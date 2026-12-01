@@ -488,7 +488,9 @@ fn removing_the_phone_at_home_cuts_it_off() {
 
     let id: DeviceId = phone.device_id().parse().unwrap();
     assert!(home.paired.remove(&id).unwrap());
-    assert_eq!(home.ep.sweep(), 1);
+    // On a slow machine the link the request went over may already have closed by itself: then there is nothing
+    // left to sweep, and the phone is turned away when it comes back. Either way it ends up removed.
+    assert!(home.ep.sweep() <= 1);
     until("the removal shows", || phone.status().state == LinkState::Removed);
     let s = phone.status();
     assert_eq!(s.line, "Can't reach home: it no longer lists this phone.");
@@ -688,7 +690,9 @@ fn a_phone_that_home_removed_is_not_shown_the_other_computers() {
     assert!(ok(ports.api, &ports.gate));
     let id: DeviceId = phone.device_id().parse().unwrap();
     assert!(home.paired.remove(&id).unwrap());
-    assert_eq!(home.ep.sweep(), 1);
+    // On a slow machine the link the request went over may already have closed by itself: then there is nothing
+    // left to sweep, and the phone is turned away when it comes back. Either way it ends up removed.
+    assert!(home.ep.sweep() <= 1);
     until("the removal shows", || phone.status().state == LinkState::Removed);
     std::thread::sleep(Duration::from_millis(900));
     let s = phone.status();

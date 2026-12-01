@@ -315,6 +315,7 @@ class StopIfIdleTest(unittest.TestCase):
 
     def test_the_wait_is_checked_on_this_machines_own_clock(self):
         # the server's clock (or this one) may be off: what counts is how long ago the transcript was written here
+        self.write([user(self.said(3605), 'Run the agents.'), dict(self.rows[1], timestamp=self.said(3600))])  # an hour ago
         self.assertTrue(self.stop(idle_s=3500)['ok'])
         self.stopped.clear()
         r = self.stop(idle_s=3700)
@@ -324,6 +325,37 @@ class StopIfIdleTest(unittest.TestCase):
         self.assertEqual(self.stopped, [])
         self.age(self.t, 3 * 3600)
         self.assertTrue(self.stop(idle_s=None)['ok'])
+
+    def said(self, ago):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now - ago))
+
+    def test_bookkeeping_lines_are_not_use(self):
+        # 2026-12-01: Claude Code appends lines with no message in them to a chat nobody uses (its watch on a page's
+        # comments wrote one every few minutes), so going by the write time alone no such chat ever stopped: four
+        # idle chats on one computer were turned down every 30 minutes for days, holding 2 GB.
+        ledger = {'type': 'artifact-autoreact-ledger', 'sessionId': SID}
+
+        def stop_after(ago):
+            self.write([user(self.said(ago + 5), 'Run the agents.'), dict(self.rows[1], timestamp=self.said(ago)), ledger, ledger])
+            self.age(self.t, 120)  # the last bookkeeping line, two minutes ago
+            return self.stop(idle_s=6 * 3600)
+        self.assertTrue(stop_after(80 * 3600)['ok'], 'nothing said for more than three days')
+        self.stopped.clear()
+        r = stop_after(20 * 3600)  # past the wait, but a stop would end its watch: that gets three days
+        self.assertEqual((r['ok'], r['error']), (False, 'It is watching a page for comments.'))
+        # other things Claude Code writes to an idle chat (Remote Control reconnecting) are no watch and no use
+        note = {'type': 'system', 'subtype': 'bridge_status', 'timestamp': self.said(120), 'content': 'Remote Control reconnected'}
+        self.write([user(self.said(20 * 3600 + 5), 'Run the agents.'), dict(self.rows[1], timestamp=self.said(20 * 3600)), note])
+        self.age(self.t, 120)
+        self.assertTrue(self.stop(idle_s=6 * 3600)['ok'])
+        self.stopped.clear()
+        self.procs[500]['age'] = 30 * 3600
+        r = self.stop(idle_s=21 * 3600)  # and the wait still holds, by the last message
+        self.assertEqual((r['ok'], r['error']), (False, 'It was used a short while ago.'))
+        self.write([ledger, ledger])  # no message to go by: no proof
+        self.age(self.t, 120)
+        self.assertFalse(self.stop(idle_s=6 * 3600)['ok'])
+        self.assertEqual(self.stopped, [])
 
     def test_a_message_held_for_it_keeps_it(self):
         # the guard blocked the prompt, so the transcript says nothing of it: only the held file does

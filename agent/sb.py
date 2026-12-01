@@ -3213,6 +3213,7 @@ def has_schedule(path):
 
 
 IDLE_STOP_MIN = 2 * 3600  # the shortest wait the server ever uses, and the one assumed when it names none
+WATCH_KEEP = 72 * 3600   # a chat still watching a page's comments is left this long after its last message
 HELD_FOR = 6 * 3600  # a held message nobody answered counts for this long, as on the server (guard.py)
 ATTACH_HOSTS = ('node', 'bun')  # what else a `claude attach` can show up as in the process list (Windows)
 
@@ -3240,6 +3241,21 @@ def attached(sid, a, procs):
     return False
 
 
+def _watching(path):
+    """Has the chat written a line of its watch on a page's comments since its last message? (Claude Code appends
+    one every few minutes for as long as the watch is up.) True when the transcript cannot be read."""
+    try:
+        lines = _read_tail_lines(path, 256 * 1024)
+    except OSError:
+        return True
+    for raw in reversed(lines):
+        if b'"type":"artifact-' in raw or b'"type": "artifact-' in raw:
+            return True
+        if b'"type":"user"' in raw or b'"type":"assistant"' in raw or b'"type": "user"' in raw or b'"type": "assistant"' in raw:
+            return False
+    return False
+
+
 def idle_stop_refusal(sid, a, now, agents, idle_s=None):
     """Why a stop that must cut nothing off (the server's "Stop idle chats") does not go ahead; None when it may.
     Asked on the chat's own machine at the moment of the stop, so nothing the server saw a minute ago is trusted.
@@ -3261,7 +3277,14 @@ def idle_stop_refusal(sid, a, now, agents, idle_s=None):
     if procs[pid]['age'] < wait:  # resuming or relaunching a chat writes nothing to its transcript: its process says so
         return 'It was started or resumed a short while ago.'
     if now - used < wait:  # by this machine's own clock, whatever the server's says
-        return 'It was used a short while ago.'
+        # Written to a moment ago, but was anything said? Claude Code writes to a chat nobody is using: bookkeeping
+        # lines, a note when Remote Control reconnects, a summary for whoever comes back. With only the write time
+        # to go by, no such chat ever stopped. Its last message decides.
+        said = transcript_stats(tp).get('last_ts')
+        if not num(said) or now - said < wait:
+            return 'It was used a short while ago.'
+        if now - said < WATCH_KEEP and _watching(tp):  # a stop would end the watch: it gets longer
+            return 'It is watching a page for comments.'
     # A message the guard holds was typed into this chat, but blocked before it reached the transcript: nothing
     # above knows of it, and the server only does if the hook's ping arrived and it has not restarted since.
     # One nobody answered is not cleared, so it stops counting after HELD_FOR (or the wait, when that is longer).

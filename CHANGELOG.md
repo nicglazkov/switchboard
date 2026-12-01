@@ -4,6 +4,10 @@ What changed in each version of Switchboard, newest first. The app shows the sam
 About > What's new. Downloads are on the
 [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.4 (2026-12-01)
+
+- Stop idle chats works again. Claude Code writes to a chat nobody is using (bookkeeping lines, a note when Remote Control reconnects), and the chat's own computer took every such write for use, so idle chats were turned down every half hour and stayed in memory until someone stopped them from the card. It now goes by the chat's last message. A chat still watching a page for comments is left for three days.
+
 ## 0.9.3 (2026-12-01)
 
 - Needs you lasts only until a chat's cache goes cold. After that the chat says "Asked" and sits with the quiet ones (a big one in Gone cold); it leaves the badge, the counts and the status line, and can still be answered from its details. A held message still needs you.

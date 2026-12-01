@@ -179,7 +179,8 @@ Check each of these in turn:
 4. Check that the chat's computer is online. An offline computer's chats are left alone.
 
 If a chat still runs a background command or a scheduled task, Switchboard leaves it alone and looks again
-after 30 minutes.
+after 30 minutes. A chat that is still watching a page for comments is left for three days after its last
+message, because stopping it ends the watch.
 
 ### The strip keeps coming back
 
