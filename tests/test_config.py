@@ -245,6 +245,30 @@ class NotesTest(unittest.TestCase):
         held = notes.pick([self.m(self.s())], {}, NOW, held=lambda m, sid: sid == 'a')
         self.assertEqual(held['text'], 'A message to Fix the lights is waiting for your OK.')
 
+    def test_a_waiting_chat_that_went_cold_no_longer_needs_you(self):
+        sm = {'seven_day': 20, 'week_projected': 40}
+        live = lambda **kw: self.s(status='waiting', activity='needs', **kw)
+        warm = notes.pick([self.m(live(cache='warm', cold_at=NOW + 60))], sm, NOW)
+        self.assertEqual(warm['kind'], 'need')
+        self.assertEqual(notes.pick([self.m(live(cache='unknown', cold_at=None))], sm, NOW)['kind'], 'need', 'not known to be cold')
+        cold = notes.pick([self.m(live(cache='cold', cold_at=NOW - 1))], sm, NOW)
+        self.assertEqual(cold['kind'], 'pace', 'nothing takes its place: no cooling line, no new need')
+        # by the clock, not by the last poll: the row still says warm, but its cold_at has passed
+        self.assertEqual(notes.pick([self.m(live(cache='warm', cold_at=NOW - 1))], sm, NOW)['kind'], 'pace')
+        self.assertEqual(notes.pick([self.m(live(cache='cold', cold_at=None))], sm, NOW)['kind'], 'pace', 'an older agent: cold, no time')
+        self.assertEqual(notes.pick([self.m(self.s(status='waiting', cold=True))], sm, NOW)['kind'], 'pace', 'a row with no live state')
+        # the count leaves the cold ones out too
+        n = notes.pick([self.m(live(cache='warm', cold_at=NOW + 60), live(sid='b', cache='cold', cold_at=NOW - 5),
+                               live(sid='c', cache='warm', cold_at=NOW + 9))], sm, NOW)
+        self.assertEqual(n['text'], 'Fix the lights is waiting for you on Studio. 1 more needs you too.')
+        # a task Claude sent, stopped at a prompt, follows the same rule
+        sent = lambda **kw: live(sent=True, **kw)
+        self.assertEqual(notes.pick([self.m(sent(cache='warm', cold_at=NOW + 60))], sm, NOW)['kind'], 'need')
+        self.assertEqual(notes.pick([self.m(sent(cache='cold', cold_at=NOW - 60))], sm, NOW)['kind'], 'pace')
+        # a held message is its own thing: it is held because the chat is cold, and the person just typed it
+        held = notes.pick([self.m(self.s(activity='held', cache='cold', cold_at=NOW - 60))], sm, NOW, held=lambda m, sid: True)
+        self.assertEqual(held['text'], 'A message to Fix the lights is waiting for your OK.')
+
     def test_a_big_warm_chat_about_to_go_cold(self):
         n = notes.pick([self.m(self.s(ctx=300_000, cache_left=240))], {'seven_day': 10, 'week_projected': 30}, NOW)
         self.assertEqual((n['kind'], n['text']), ('cooling', 'Fix the lights goes cold in 4 min. Reply soon to keep it cheap. '

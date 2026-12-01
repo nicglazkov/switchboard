@@ -252,7 +252,13 @@ fn design_lab_sample_parses() {
     assert_eq!(s.sessions().len(), 76);
     let b = board::build(&s, now, &HashSet::new(), None);
     let total: u32 = b.column_counts.iter().sum();
-    assert_eq!(total, 76 - 52 + 12, "older chats only fill Quiet up to QUIET_KEEP per computer");
+    // One chat on studio has waited six hours with a cold cache: it is with the quiet chats now, not in Needs you,
+    // so one older chat fewer fills that column.
+    assert_eq!(total, 76 - 52 + 11, "older chats only fill Quiet up to QUIET_KEEP per computer");
+    let asked = "studio:0cc479d1";
+    let asked = s.sessions().into_iter().find(|x| x.key.starts_with(asked)).unwrap();
+    assert!(asked.asked_cold(now) && !asked.needs_you(now));
+    assert_eq!((b.locate(&asked.key).unwrap().1, b.column_counts[Column::Need.index()]), (Column::Quiet, 0));
     // list-form flags still produce chips
     let first = s.session("studio:c03ef0d9-fb19-40d7-ba39-eca0294f5d87").unwrap();
     assert_eq!(first.flags.effort.as_deref(), Some("ultracode"));

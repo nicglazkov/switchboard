@@ -53,6 +53,9 @@ AGAIN_OK = {'mkdir', 'handoff_text', 'thread_pieces'}  # job steps that only rea
 QUICK_FOR, QUICK_POLL = 20, 1  # a job's machine is asked every second for its first 20 s: most resumes end by then
 RELAUNCH_WAIT = 15 * 60  # a relaunch that waits for Claude to finish its reply gives up after this
 CHILD_WAIT = 4 * 3600  # ... and one that waits for subagents or background commands, after this
+# A background command that is all a chat still runs, with Claude's turn over, for this long is one that stays up (a
+# dev server, a watcher). A Start fresh does not wait for it: the new chat starts, and the command is left alone.
+LASTING_WAIT = 30 * 60
 BUSY_THEN = {'fresh': 'Start fresh when they finish, or now, which stops them.',
              'stop': 'Stop it when they finish, or now, which cuts them off.',
              'handoff': 'Close it when they finish, or now, which stops them.',
@@ -239,12 +242,14 @@ class ServerConfig:
         # Settings that came from another computer (homestate.py: a moved or restored home) name no addresses at
         # all. This computer's own are worked out as at a first start, and the settings that came are kept.
         arrived = d is not None and self.status != durable.BROKEN and not any(k in d for k in ('bind', 'hosts', 'origins'))
-        d = self._clean(d) if d is not None else None
+        raw, d = d, self._clean(d) if d is not None else None
         if arrived:
             seeded = self._seed(Path(state_dir) / 'machines.json', port, local)
             d.update({k: seeded[k] for k in ('bind', 'hosts', 'origins')})
             try:
-                durable.put(self.path, json.dumps({k: v for k, v in d.items() if v is not None}, indent=1))
+                # The file as it came, with the addresses added. It used to be written from the settings this class
+                # reads, so anything else in it ("keys_ready_days") was gone after the first start on the new home.
+                durable.put(self.path, json.dumps(dict(raw, **{k: seeded[k] for k in ('bind', 'hosts', 'origins')}), indent=1))
             except OSError:
                 pass
         if self.status == durable.BROKEN:
@@ -531,7 +536,14 @@ class App:
         return {'ok': True, 'machine': name, 'path': r['path'], 'name': r.get('name') or '', 'size': len(data)}
 
     def _refresh_soon(self, name, delay=1.5):
-        threading.Timer(delay, lambda: self.fleet.poll_one(name)).start()
+        def run():
+            try:
+                self.fleet.poll_one(name)
+            except Exception:
+                log('poll failed: ' + traceback.format_exc(limit=1))
+        t = threading.Timer(delay, run)
+        t.daemon = True  # never what keeps a stopping server alive
+        t.start()
 
     def usage(self):
         """GET /api/usage: the fleet's plan numbers and, under `top`, the chats that used the most this week."""
@@ -872,7 +884,8 @@ class App:
             # or the verb) did answer: its list says what there is to say, and nobody waits on it blind.
             asked = e.code == 502
         if isinstance(r, dict) and isinstance(r.get('live'), bool):
-            out = {k: [str(x) for x in r.get(k) or []][:20] if isinstance(r.get(k), list) else [] for k in ('subagents', 'commands', 'pending')}
+            out = {k: [str(x) for x in r.get(k) or []][:20] if isinstance(r.get(k), list) else []
+                   for k in ('subagents', 'commands', 'pending', 'lasting')}
             return dict(out, live=r['live'], replying=bool(r.get('replying')), summary=str(r.get('summary') or ''))
         if asked or (self.fleet.state.get(name) or {}).get('agents_ok') is False:  # or its list says nothing of what runs
             return {'live': True, 'unknown': True, 'subagents': [], 'commands': [], 'replying': False, 'pending': [],
@@ -885,33 +898,56 @@ class App:
         return {'live': replying, 'subagents': [], 'commands': [], 'replying': replying, 'pending': [],
                 'summary': 'Claude is still replying.' if replying else ''}
 
-    def busy_need(self, name, sid, when, then):
+    @staticmethod
+    def _only_commands(b):
+        """All that runs in the chat is background commands: Claude's turn is over, no subagent, no result on its way."""
+        return bool(b.get('commands')) and not (b.get('subagents') or b.get('pending') or b.get('replying') or b.get('unknown'))
+
+    @classmethod
+    def _stays_up(cls, b):
+        """All that runs in the chat is commands its machine calls long-lived (a dev server, a watcher: running for
+        half an hour or more with Claude's turn over). Waiting for those to finish is waiting for ever."""
+        return cls._only_commands(b) and len(b.get('lasting') or []) >= len(b['commands'])
+
+    def busy_need(self, name, sid, when, then, lasting_ok=False):
         """None when it can go ahead (nothing running, or the user already picked "when they finish" or "now");
-        else the answer that asks: {ok: False, need: 'busy', busy, error}."""
+        else the answer that asks: {ok: False, need: 'busy', busy, error}. lasting_ok (Start fresh): commands that
+        stay up are not asked about either, since a fresh start waits for nothing of theirs."""
         if when in ('idle', 'now'):
             return None
         b = self.busy(name, sid)
-        if not b['live']:
+        if not b['live'] or (lasting_ok and self._stays_up(b)):
             return None
         if not (b['subagents'] or b['commands'] or b['pending'] or b.get('unknown')):
             then = BUSY_REPLY.get(then, then)
         return {'ok': False, 'need': 'busy', 'busy': b, 'error': f"{b['summary']} {then}".strip()}
 
-    def _wait_idle(self, jid, name, sid):
+    def _wait_idle(self, jid, name, sid, lasting_ok=False):
         """Waits until nothing in the chat would be cut off: no reply, subagent, background command or undelivered
         result. A reply alone is waited on for 15 minutes; subagents and commands for 4 hours. While the machine
-        cannot be asked, it keeps waiting (a failed check is never "nothing is running"), for 15 minutes at most."""
+        cannot be asked, it keeps waiting (a failed check is never "nothing is running"), for 15 minutes at most.
+
+        lasting_ok (Start fresh, which stops nothing that is still working): a background command that stays up is
+        not waited for. It goes ahead when the machine says that is all there is (busy's `lasting`), or when
+        commands alone have been all there is for LASTING_WAIT. Before, a chat that had left a dev server running
+        waited the whole 4 hours and then failed, while the app showed a step that had not begun.
+
+        Every wait ends, and the job's note says what it waits on and when it stops waiting. A second request for
+        the same thing that says "now" ends the wait at once (_submit sets `go`)."""
         start = self.clock()
         only_reply, blind = True, None  # blind: since when the machine has not said what is running
+        cmds = None  # since when commands have been all that runs
         while True:
             if self.jobs.get(jid, {}).get('cancel'):  # first: a called-off job never goes ahead
                 raise HttpError(409, 'Cancelled. Nothing was changed.')
+            if self.jobs.get(jid, {}).get('go'):  # asked for again, this time "now"
+                return self._go(jid)
             try:
                 self._session(name, sid)
             except HttpError:
                 return self._go(jid)
             b = self.busy(name, sid)
-            if not b['live']:
+            if not b['live'] or (lasting_ok and self._stays_up(b)):
                 return self._go(jid)
             if b.get('unknown'):
                 blind = self.clock() if blind is None else blind
@@ -920,10 +956,22 @@ class App:
                                          "Try again when it's back.")
             else:
                 only_reply, blind = not (b['subagents'] or b['commands'] or b['pending']), None
+                cmds = (self.clock() if cmds is None else cmds) if self._only_commands(b) else None
+            if lasting_ok and blind is None and cmds is not None and self.clock() - cmds > LASTING_WAIT:
+                return self._go(jid)  # it never ended: a command that stays up
             if self.clock() - start > (RELAUNCH_WAIT if only_reply and blind is None else CHILD_WAIT):
                 raise HttpError(409, ('Claude was still replying after 15 minutes' if only_reply else
-                                      'Its work was still running after 4 hours') + ", so nothing changed. Try again when it's done.")
-            self._set(jid, state='queued', step='waiting', note=b['summary'])
+                                      f"{b['summary'] or 'Its work was still running.'} That was still so after 4 hours")
+                                + ", so nothing changed. Try again when it's done, or pick Now.")
+            if blind is not None:
+                ends = 'It waits up to 15 minutes for an answer.'
+            elif only_reply:
+                ends = 'It waits up to 15 minutes.'
+            elif lasting_ok and cmds is not None:
+                ends = 'If that never ends (a dev server, a watcher), it starts anyway after 30 minutes.'
+            else:
+                ends = 'It waits up to 4 hours.'
+            self._set(jid, state='queued', step='waiting', note=f"{b['summary']} {ends}".strip())
             self.sleep(self.poll_every)
             self.fleet.poll_one(name)
 
@@ -1659,6 +1707,11 @@ class App:
                     r = (j.get('plan') or {}).get('req') or {}
                     if (j.get('kind') == kind and j.get('machine') == machine and r.get('sid') == req['sid']
                             and not r.get('relaunch') and j.get('state') not in ('done', 'error') and not j.get('cancel')):
+                        if (j.get('plan') or {}).get('wait_idle') and not (plan or {}).get('wait_idle') and not j.get('started'):
+                            # The first one waits for the chat's work to end, and this one said "now" (or was not
+                            # asked, the work being over): the wait ends here. Before, "now" was handed the waiting
+                            # job and went on waiting with it.
+                            j['go'] = True
                         return {'ok': True, 'job': other, 'machine': 'server'}
             self.feat.library.plan_tools(kind, machine, plan)  # the tools the chat starts with
             self.jobs[jid] = {'kind': kind, 'machine': machine, 'plan': plan, 'title': title, 'state': 'queued',
@@ -1718,7 +1771,7 @@ class App:
             else:
                 req = dict(plan['req'])
                 if plan.get('wait_idle'):
-                    self._wait_idle(jid, name, req['sid'])
+                    self._wait_idle(jid, name, req['sid'], lasting_ok=j['kind'] == 'fresh')
                 if plan.get('mkdir') is not None:
                     req['folder'] = self._reach(jid, name, {'verb': 'mkdir', 'folder': plan['mkdir']}).get('folder') or plan['mkdir']
                 req = self.feat.library.ready(name, plan, req)  # tools the machine lacks go there first
@@ -2174,7 +2227,7 @@ class App:
             ends = verb in ('fresh', 'stop') or (verb == 'handoff' and req['close'])  # the chat stops or moves on
             when = body.get('when')
             if ends:
-                need = self.busy_need(name, sid, when, BUSY_THEN[verb])
+                need = self.busy_need(name, sid, when, BUSY_THEN[verb], lasting_ok=verb == 'fresh')
                 if need:
                     return need
             if verb in ('pass', 'fresh', 'stop', 'dismiss'):
@@ -2276,6 +2329,9 @@ class App:
                 raise HttpError(400, 'bad event')
             if ev == 'ping':
                 return self.ping(body)
+            if ev in ('guard', 'guard_answer') and not SID_RE.fullmatch(body['session_id']):
+                # as a ping's is checked: it goes into a link, a header to Apple and what the guard remembers
+                raise HttpError(400, 'bad event')
             if ev == 'guard':
                 self.guard.block(body)
             elif ev == 'guard_answer':
@@ -2537,7 +2593,7 @@ def make_handler(app):
                     try:
                         b = json.loads(self._body(n) or b'{}')
                         raw = base64.b64decode(b.get('data') or '', validate=True)
-                    except (ValueError, AttributeError, TypeError):
+                    except (ValueError, AttributeError, TypeError, RecursionError):
                         raise HttpError(400, 'bad file')
                     if not isinstance(b, dict) or not isinstance(b.get('machine'), str):
                         raise HttpError(400, 'bad file')
@@ -2559,7 +2615,7 @@ def make_handler(app):
                     raise HttpError(413, 'too large')
                 try:
                     body = json.loads(self._body(n) or b'{}')
-                except ValueError:
+                except (ValueError, RecursionError):  # RecursionError: brackets nested thousands deep; it was a 500
                     raise HttpError(400, 'bad json')
                 if not isinstance(body, dict):
                     raise HttpError(400, 'bad json')
@@ -2721,8 +2777,13 @@ def load_push(cfg, recipient=None):
         return None, None
     except OSError as e:
         return None, f'apns.json cannot be read: {e.strerror or e}.'
+    except ValueError:  # not UTF-8 (saved as UTF-16 by an editor): it used to stop the server from starting at all
+        return None, 'apns.json is not UTF-8 text. Save it again as UTF-8.'
     try:
-        return push_sender(cfg, json.loads(text), recipient), None
+        conf = json.loads(text)
+        if not isinstance(conf, dict):
+            return None, 'apns.json has to be one JSON object: {"key_id": ..., "team": ..., "topic": ...}.'
+        return push_sender(cfg, conf, recipient), None
     except Exception as e:
         return None, apns_mod.setup_problem(e)
 

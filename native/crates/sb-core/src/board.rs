@@ -65,9 +65,10 @@ pub struct Tally {
     pub stall: u32,
     pub cold: u32,
     pub idle: u32,
-    /// Held plus waiting, without the parked ones: what needs you now.
+    /// Held plus waiting, without the parked ones: what needs you now. A chat that asked and went cold is in
+    /// neither (`Session::asked_cold`): it counts as cold or idle.
     pub need: u32,
-    /// Waiting more than a day (model::PARKED): counted in `wait`, not in `need`.
+    /// Waiting more than a day (model::PARKED) with a cache that is not cold: counted in `wait`, not in `need`.
     #[serde(default)]
     pub parked: u32,
     /// Tokens that going back to the cold, heavy chats would re-read.
@@ -92,7 +93,8 @@ pub fn tally<'a>(list: impl IntoIterator<Item = &'a Session>, now: f64) -> Tally
             t.stake += s.ctx;
             t.fresh_count += 1;
         }
-        if s.parked(now) {
+        // A parked chat whose cache is cold is not in `wait` any more, so it is not taken off `need` either.
+        if s.parked(now) && s.lamp(now) == Lamp::Wait {
             t.parked += 1;
         }
     }

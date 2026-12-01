@@ -1,6 +1,6 @@
 """The helper keeps working when something around it is broken: a transcript it cannot read, a Claude Code that does
 not answer, a holder of a claim file that died, two writers of one file."""
-import json, os, subprocess, sys, tempfile, threading, time, unittest
+import json, os, subprocess, sys, tempfile, threading, time, unittest, unittest.mock
 from pathlib import Path
 from tests.helpers import fresh_sb, user, assistant, write_transcript
 from tests.test_rpc import RpcBase, NOW, SID_A, SID_B
@@ -438,6 +438,23 @@ class BigListTest(RpcBase):
         self.assertTrue(self.sb._file_has(f, b'y', 3))
         self.assertFalse(self.sb._file_has(f, b'z', 3))
 
+
+
+class ProcessTableTest(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'Windows reads the process list without ps')
+    def test_the_process_list_is_asked_for_with_a_limit(self):
+        sb = fresh_sb(tempfile.mkdtemp())
+        seen = {}
+
+        def run(args, **kw):
+            seen.update(kw, args=args)
+            raise subprocess.TimeoutExpired(args, kw.get('timeout'))
+        with unittest.mock.patch.object(sb.subprocess, 'run', run):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                sb.process_table()
+            self.assertEqual(seen['args'][0], 'ps')
+            self.assertTrue(0 < seen['timeout'] <= 10, 'a ps that hangs would hold every hook, and Claude Code with it')
+            self.assertIsNone(sb.my_session({}), 'and whoever asked goes on without the answer')
 
 
 class StatusStateTest(unittest.TestCase):

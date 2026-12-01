@@ -118,7 +118,7 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
         x.key = (!term).then(|| "Enter".into());
         x.href = Some(url.clone());
         items.push(x);
-    } else if let (Lamp::Wait, true, Some(id)) = (l, bg, &s.bg_id) {
+    } else if let (true, true, Some(id)) = (s.asked() && !s.held, bg, &s.bg_id) {
         items.push(a(
             ActionId::Attach,
             "Copy the attach command",

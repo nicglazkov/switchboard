@@ -121,6 +121,49 @@ class BusyReportTest(unittest.TestCase):
         r = self.report(agents, procs)
         self.assertEqual(r['commands'], ['background command'])
 
+    def test_a_dev_server_left_running_is_not_a_reply_and_is_called_lasting(self):
+        # 2026-12-01: Claude Code says busy for as long as a chat's background shells run, though its turn is over.
+        # That read as "Claude is still replying", so a Start fresh that waited for the reply never went.
+        agents = [{'sessionId': SID, 'kind': 'background', 'status': 'busy', 'pid': 500}]
+        procs = {501: {'ppid': 500, 'name': '/bin/zsh', 'age': 3 * 3600}, 502: {'ppid': 500, 'name': 'node', 'age': 9 * 3600}}
+        r = self.report(agents, procs)
+        self.assertFalse(r['replying'])
+        self.assertTrue(r['live'], 'a stop or a relaunch would still end it, so they still ask')
+        self.assertEqual((r['commands'], r['lasting']), (['background command'], ['background command']))
+        self.assertEqual(r['summary'], '1 background command has been running for 3 hours.')
+
+    def test_a_command_started_a_moment_ago_is_not_one_that_stays_up(self):
+        agents = [{'sessionId': SID, 'kind': 'background', 'status': 'busy', 'pid': 500}]
+        r = self.report(agents, {501: {'ppid': 500, 'name': 'bash', 'age': 120}})
+        self.assertEqual((r['replying'], r['commands'], r['lasting']), (False, ['background command'], []))
+        self.assertEqual(r['summary'], '1 background command is still running.')
+        both = {501: {'ppid': 500, 'name': 'bash', 'age': 120}, 502: {'ppid': 500, 'name': 'zsh', 'age': 7200}}
+        r = self.report(agents, both)
+        self.assertEqual((len(r['commands']), len(r['lasting'])), (2, 1))
+        self.assertEqual(r['summary'], '2 background commands are still running.')
+        r = self.report(agents, {501: {'ppid': 500, 'name': 'cmd.exe', 'age': 0}})  # Windows does not say how long
+        self.assertEqual(r['lasting'], [])
+
+    def test_a_long_command_is_waited_for_when_the_turn_only_just_ended(self):
+        # a 40 minute build Claude said it will report on a minute ago is not a dev server: its result is still wanted
+        agents = [{'sessionId': SID, 'kind': 'background', 'status': 'busy', 'pid': 500}]
+        os.utime(self.t, (self.now - 60,) * 2)
+        r = self.report(agents, {501: {'ppid': 500, 'name': 'zsh', 'age': 40 * 60}})
+        self.assertEqual((r['commands'], r['lasting']), (['background command'], []))
+
+    def test_no_command_is_lasting_while_claude_is_still_at_work(self):
+        self.t = self.chat([user('2026-10-10T01:00:00Z', 'Fix it'),
+                            dict(assistant('2026-10-10T01:00:05Z'), message={'role': 'assistant', 'content': [], 'stop_reason': 'tool_use'})])
+        agents = [{'sessionId': SID, 'kind': 'background', 'status': 'busy', 'pid': 500}]
+        r = self.report(agents, {501: {'ppid': 500, 'name': 'zsh', 'age': 7200}})
+        self.assertEqual((r['replying'], r['lasting']), (True, []))
+        self.assertEqual(r['summary'], '1 background command is still running, and Claude is still replying.')
+
+    def test_busy_with_nothing_else_running_is_still_a_reply(self):
+        agents = [{'sessionId': SID, 'kind': 'background', 'status': 'busy', 'pid': 500}]
+        self.assertTrue(self.report(agents, {502: {'ppid': 500, 'name': 'node', 'age': 9}})['replying'])
+        self.assertTrue(self.report(agents)['replying'])
+
     def test_a_reply_in_progress(self):
         self.t = self.chat([user('2026-10-10T01:00:00Z', 'Fix it'),
                             dict(assistant('2026-10-10T01:00:05Z'), message={'role': 'assistant', 'content': [], 'stop_reason': 'tool_use'})])
@@ -438,7 +481,7 @@ class BusyServerTest(unittest.TestCase):
             if j.get('step') == 'waiting':
                 break
             time.sleep(0.005)
-        self.assertEqual((j['step'], j['note']), ('waiting', '2 subagents and 1 background command are still running.'))
+        self.assertEqual((j['step'], j['note']), ('waiting', '2 subagents and 1 background command are still running. It waits up to 4 hours.'))
         self.assertEqual(self.verbs('resume'), [])
         self.busy = {'live': False}
         self.assertEqual(self.wait(r['job'])['state'], 'done')
@@ -499,6 +542,101 @@ class BusyServerTest(unittest.TestCase):
         self.assertEqual(self.verbs('stop') + self.verbs('fresh') + self.verbs('handoff'), [])
         r = self.app.post('/api/action', {'machine': 'studio', 'sid': SID, 'verb': 'handoff'})  # no close: harmless
         self.assertTrue(r['ok'])
+
+    def lasting(self, **kw):
+        self.busy = dict({'live': True, 'subagents': [], 'commands': ['background command'], 'replying': False, 'pending': [],
+                          'lasting': ['background command'], 'summary': '1 background command has been running for 3 hours.'}, **kw)
+
+    def waiting(self, jid):
+        for _ in range(400):
+            j = self.app.job('server', jid)
+            if j.get('step') == 'waiting' or j['state'] in ('done', 'error'):
+                return j
+            time.sleep(0.005)
+        self.fail(f'never waited: {j}')
+
+    def fresh(self, **kw):
+        return self.app.post('/api/action', dict({'machine': 'studio', 'sid': SID, 'verb': 'fresh'}, **kw))
+
+    def test_start_fresh_does_not_ask_about_a_command_that_stays_up(self):
+        # 2026-12-01: a chat that had left a dev server running. Start fresh asked, "when it finishes" waited 4 hours
+        # for a command that never ends, and the phone showed "Writing the handoff" all that time.
+        self.lasting()
+        r = self.fresh()
+        self.assertTrue(r.get('ok'), r)
+        self.assertEqual(self.wait(r['job'])['state'], 'done')
+        self.assertEqual(len(self.verbs('fresh')), 1)
+
+    def test_start_fresh_that_already_waits_goes_once_the_command_is_seen_to_stay_up(self):
+        self.lasting(lasting=[], summary='1 background command is still running.')
+        self.assertEqual(self.fresh().get('need'), 'busy', 'a command started a moment ago may be work: it asks')
+        r = self.fresh(when='idle')
+        j = self.waiting(r['job'])
+        self.assertEqual(j['note'], '1 background command is still running. If that never ends (a dev server, a watcher), '
+                                    'it starts anyway after 30 minutes.')
+        self.assertEqual(self.verbs('fresh'), [])
+        self.lasting()
+        self.assertEqual(self.wait(r['job'])['state'], 'done')
+
+    def test_start_fresh_stops_waiting_for_commands_alone_after_half_an_hour(self):
+        # a machine that cannot say how long a command has run (Windows, an older Switchboard there)
+        t = [NOW]
+        self.app.clock = lambda: t[0]
+        self.lasting(lasting=[], summary='1 background command is still running.')
+        r = self.fresh(when='idle')
+        self.waiting(r['job'])
+        t[0] += 29 * 60
+        time.sleep(0.05)
+        self.assertEqual((self.app.job('server', r['job'])['step'], self.verbs('fresh')), ('waiting', []))
+        t[0] += 2 * 60
+        self.assertEqual(self.wait(r['job'])['state'], 'done')
+        self.assertEqual(len(self.verbs('fresh')), 1)
+
+    def test_start_fresh_still_waits_for_subagents_and_says_what_it_waited_on_when_it_gives_up(self):
+        t = [NOW]
+        self.app.clock = lambda: t[0]
+        self.lasting(subagents=['Audit'])
+        self.assertEqual(self.fresh().get('need'), 'busy')
+        r = self.fresh(when='idle')
+        self.assertEqual(self.waiting(r['job'])['note'], '1 background command has been running for 3 hours. It waits up to 4 hours.')
+        t[0] += 3600
+        time.sleep(0.05)
+        self.assertEqual(self.verbs('fresh'), [])
+        t[0] += 3 * 3600 + 60
+        j = self.wait(r['job'])
+        self.assertEqual(j['state'], 'error')
+        self.assertIn('still so after 4 hours, so nothing changed', j['error'])
+        self.assertIn('1 background command has been running for 3 hours.', j['error'], 'it names what it waited on')
+        self.assertEqual(self.verbs('fresh'), [])
+
+    def test_a_stop_still_asks_about_a_command_that_stays_up(self):
+        # a stop ends the command, so it is never taken as read
+        self.lasting()
+        r = self.app.post('/api/action', {'machine': 'studio', 'sid': SID, 'verb': 'stop'})
+        self.assertEqual(r.get('need'), 'busy')
+        r = self.app.post('/api/action', {'machine': 'studio', 'sid': SID, 'verb': 'stop', 'when': 'idle'})
+        self.assertEqual(self.waiting(r['job'])['step'], 'waiting')
+        time.sleep(0.05)
+        self.assertEqual(self.verbs('stop'), [])
+        self.app.post('/api/job/cancel', {'job': r['job']})
+        self.wait(r['job'])
+
+    def test_now_for_a_fresh_start_that_is_waiting_ends_the_wait(self):
+        # Before: the second request was handed the waiting job, and "now" went on waiting with it.
+        self.working()
+        r = self.fresh(when='idle')
+        self.waiting(r['job'])
+        again = self.fresh(when='now')
+        self.assertEqual(again['job'], r['job'], 'still one job, never two new chats')
+        self.assertEqual(self.wait(r['job'])['state'], 'done')
+        self.assertEqual(len(self.verbs('fresh')), 1)
+
+    def test_a_reply_alone_says_how_long_it_waits(self):
+        self.busy = {'live': True, 'subagents': [], 'commands': [], 'replying': True, 'pending': [], 'summary': 'Claude is still replying.'}
+        r = self.fresh(when='idle')
+        self.assertEqual(self.waiting(r['job'])['note'], 'Claude is still replying. It waits up to 15 minutes.')
+        self.app.post('/api/job/cancel', {'job': r['job']})
+        self.wait(r['job'])
 
     def test_stop_when_they_finish_is_queued(self):
         self.working()

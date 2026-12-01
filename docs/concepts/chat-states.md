@@ -20,6 +20,10 @@ A chat is in <span class="sb-pill need">Needs you</span> when Claude has stopped
 That can be a question at the end of a reply, a question Claude asks in the middle of its work, or a request
 for permission to use a tool.
 
+A chat stays in **Needs you** only until it goes cold. Once its cache has run out it leaves the column and is
+no longer counted or announced, because answering it is no longer cheap or urgent. The question is still
+there, and answering it works as usual.
+
 A chat that has waited more than a day is parked. It stays in the column, but it is muted, sorted to the
 bottom, and no longer counted or announced. Answering it works as usual.
 

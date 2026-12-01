@@ -31,6 +31,8 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
             format!("Waiting {d} {}", if d == 1 { "day" } else { "days" })
         }
         LiveKind::Wait => format!("Needs you, waiting {}", fmt::mins((now - s.active).max(60.) as u64)),
+        // Its cache went cold while it waited: it asked, but it is no longer "Needs you" (sb_core Session::lamp).
+        LiveKind::Asked => format!("Asked, waiting {}", fmt::mins((now - s.active).max(60.) as u64)),
         LiveKind::Run => "Working".into(),
         LiveKind::Warm => format!("Warm, {} left", sb_core::live::clock(l.left)),
         LiveKind::Cold => format!("Cold, {} to re-read", s.ctx_label()),
@@ -39,7 +41,7 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
     };
     // Needing you (or on hold, parked, stalled) never hides the cache: "Needs you, waiting 14m · Warm 4:12".
     match (&l.cache, l.kind) {
-        (Some(c), LiveKind::Held | LiveKind::Wait | LiveKind::Parked | LiveKind::Stall) => {
+        (Some(c), LiveKind::Held | LiveKind::Wait | LiveKind::Asked | LiveKind::Parked | LiveKind::Stall) => {
             format!("{head} · {}", c.text())
         }
         _ => head,
@@ -61,6 +63,11 @@ fn state_sentence(s: &Session, l: &Live, now: f64, offline: bool) -> String {
             fmt::when(s.active, now)
         ),
         LiveKind::Wait => format!("Waiting for your answer since {}.", fmt::when(s.active, now)),
+        LiveKind::Asked => format!(
+            "Waiting for your answer since {}. Its cache has gone cold, so it no longer counts as needing you, and your answer re-reads {}.",
+            fmt::when(s.active, now),
+            s.ctx_label()
+        ),
         LiveKind::Run => "Working right now.".into(),
         LiveKind::Stall => format!(
             "No word from it for {}, and it never finished its turn. It might be stuck on one step.",
@@ -517,7 +524,7 @@ impl BoardView {
         } else {
             "Writes a summary when you pick it (about a minute), then opens a new chat that starts from it. This one stays in your history."
         };
-        let needs = s.lamp(now).needs_you();
+        let needs = s.lamp(now).needs_you() || s.asked();
         // A waiting chat is answered in its card above, so this only opens the terminal.
         let resume_label = if s.held {
             "Send anyway"

@@ -299,9 +299,9 @@ impl BoardView {
         let cx = c.cx;
         let board_on = self.tab == 0 && self.main == crate::view::Main::Board;
         let hist_on = self.tab == 0 && self.main == crate::view::Main::History;
-        // Parked chats (waiting more than a day) do not count.
-        let needs =
-            c.app.snap.sessions().iter().filter(|s| !s.stale && !c.app.is_hidden(&s.key) && s.needs_you(c.now)).count();
+        // Parked chats (waiting more than a day) do not count; a lane's own window counts that lane's chats, the
+        // ones its board shows.
+        let needs = c.app.snap.needs_count(c.now, self.solo.as_deref(), |k| c.app.is_hidden(k));
         let view = match &self.solo {
             Some(m) => format!("{} lane", c.app.snap.label_of(m).unwrap_or_else(|| m.clone())),
             None => "Board".into(),
@@ -1415,8 +1415,8 @@ pub fn live_color(t: &Theme, l: &sb_core::live::Live) -> gpui::Hsla {
         K::Run => t.run,
         K::Warm if l.urgent => t.cold,
         K::Warm => t.warm,
-        K::Cold if l.expensive.is_some() => t.cold,
-        K::Cold => crate::theme::mix(t.run, t.faint, 0.6),
+        K::Cold | K::Asked if l.expensive.is_some() => t.cold,
+        K::Cold | K::Asked => crate::theme::mix(t.run, t.faint, 0.6),
         K::Wait | K::Held => t.need,
         K::Stall => t.stall,
         K::Parked | K::Idle => t.faint,

@@ -7,7 +7,7 @@ The hub owns pairing and the links (native/crates/sb-hub/src/nodeapi.rs). The se
 - sends their RPCs through the hub (transport: POST http://127.0.0.1:8132/internal/rpc/<name>), ssh for the rest;
 - answers POST /api/pair (Add a machine) with a code from the hub and the command to run on the new machine.
 """
-import ipaddress, json, os, re, urllib.error, urllib.request
+import http.client, ipaddress, json, os, re, socket, urllib.error, urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -53,7 +53,10 @@ def hub_call(method, path, body=None, timeout=10, hub=None):
         raise (fleet_mod.MaybeDelivered if midway else OSError)(msg)
     except urllib.error.URLError as e:  # the request never left: nothing listens there, or it could not be sent
         raise OSError(f'the hub is not reachable ({getattr(e, "reason", e)})')
-    except (TimeoutError, ConnectionError) as e:  # sent, and then the hub went quiet or away
+    except (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException) as e:
+        # Sent, and then the hub went quiet or away. socket.timeout: Python 3.9, where it is not a TimeoutError yet.
+        # HTTPException: an answer cut off part way (IncompleteRead, BadStatusLine) is no OSError, so it used to get
+        # past every caller that expects one, and a poll or a request ended in a traceback.
         raise fleet_mod.MaybeDelivered(f'the hub did not answer ({e or type(e).__name__})')
     except ValueError:
         raise fleet_mod.MaybeDelivered("the hub's answer could not be read")
@@ -252,7 +255,7 @@ def control_call(method, path, body=None, timeout=10, control=None):
         raise OSError(str((v.get('error') if isinstance(v, dict) else None) or f'the node answered {e.code}')[:200])
     except urllib.error.URLError as e:
         raise OSError(f'the node is not reachable ({getattr(e, "reason", e)})')
-    except (TimeoutError, ConnectionError) as e:
+    except (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException) as e:  # as in hub_call
         raise OSError(f'the node did not answer ({e or type(e).__name__})')
     except ValueError:
         raise OSError("the node's answer could not be read")

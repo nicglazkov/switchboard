@@ -417,6 +417,11 @@ impl BoardView {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.ink2)
             .cursor_pointer()
+            // It is a button: it answers the pointer like the others (a little ink over its own fill).
+            .when(!self.stopped_open, |d| {
+                let (over, down) = (crate::theme::mix(t.panel, t.ink, 0.05), crate::theme::mix(t.panel, t.ink, 0.09));
+                d.hover(move |s| s.bg(over)).active(move |s| s.bg(down))
+            })
             .when(self.stopped_open, |d| d.bg(t.press))
             .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.stopped_open = !this.stopped_open;
@@ -1121,6 +1126,8 @@ impl BoardView {
                     Some(line) => (line, t.need),
                     None => (format!("Waiting {}", fmt::mins((now - s.active).max(60.) as u64)), t.need),
                 },
+                // It asked something and went cold since: out of Needs you, and its line still says it asked.
+                Column::Cold | Column::Quiet if s.asked_cold(now) => (s.phrase(now), t.dim),
                 Column::Run if s.stalled => (live.text(), t.dim),
                 Column::Run => ("Working".into(), t.ink2),
                 Column::Warm => (cap(&live.detail), if live.urgent { t.cold } else { t.ink2 }),
@@ -1149,8 +1156,10 @@ impl BoardView {
         let pill: Option<(&str, gpui::Hsla)> =
             if job.is_some() { None } else { live.pill.map(|w| (w, crate::chrome::pill_color(&t, &live))) };
         // A big chat says so: "expensive", or what the next message re-reads once it is cold (the Cold column's line
-        // already gives the cost, so its cards skip it).
-        let cost = live.expensive.clone().filter(|_| job.is_none() && col != Column::Cold);
+        // already gives the cost, so its cards skip it; one that asked and went cold says what it asked there
+        // instead, so it keeps the badge).
+        let costed = col == Column::Cold && !s.asked_cold(now);
+        let cost = live.expensive.clone().filter(|_| job.is_none() && !costed);
         // A sent task's own mark says more than its "for Studio" name tag.
         let tag = s.tag.as_ref().filter(|_| s.tag_kind.is_some_and(|k| k.on_card()) && !s.is_sent());
         let from = s.sent.as_ref().map(|x| cap(&x.from_line()));
@@ -1284,7 +1293,7 @@ impl BoardView {
                     .when_some(cost.clone().filter(|e| cost_fits(c.card_w, &state_len, e, stale)), |d, e| {
                         d.child(crate::chrome::cost_badge(&t, &e, stale))
                     })
-                    .when(cost.is_none() && col != Column::Cold && s.ctx > 0 && c.card_w >= 190., |d| {
+                    .when(cost.is_none() && !costed && s.ctx > 0 && c.card_w >= 190., |d| {
                         d.child(div().whitespace_nowrap().child(s.ctx_label()))
                     })
                     .child(ui::spacer())
@@ -1332,7 +1341,7 @@ impl BoardView {
         let hover = t.hover;
         let age = fmt::sago(s.active, c.now);
         let full = fmt::when(s.active, c.now);
-        let tip = if s.reaped_note() { format!("Stopped, last active {full}") } else { format!("Last active {full}") };
+        let tip = quiet_tip(s.asked_cold(c.now).then(|| s.phrase(c.now)), s.reaped_note(), &full);
         let live = c.app.live_of(s, c.now, None);
         let (pill, pill_c) = (live.pill, crate::chrome::pill_color(&t, &live));
         div()
@@ -1440,6 +1449,16 @@ impl BoardView {
     }
 }
 
+/// A Quiet row's tooltip: when it was last active, "Stopped" first when the reaper stopped it. A chat that asked
+/// something and went cold has only its name and a cold pill on the row, so what it asked leads here.
+fn quiet_tip(asked: Option<String>, stopped: bool, full: &str) -> String {
+    let last = if stopped { format!("Stopped, last active {full}") } else { format!("Last active {full}") };
+    match asked {
+        Some(a) => format!("{}. {last}", a.trim_end_matches('.')),
+        None => last,
+    }
+}
+
 /// "Cache good for 4:12": a shared detail as the start of a line.
 fn cap(s: &str) -> String {
     let mut c = s.chars();
@@ -1471,7 +1490,17 @@ fn cost_fits(card_w: f32, state: &str, badge: &str, stale: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Geo, cost_fits, x_fades};
+    use super::{Geo, cost_fits, quiet_tip, x_fades};
+
+    #[test]
+    fn a_quiet_row_that_asked_says_what_it_asked_in_its_tooltip() {
+        assert_eq!(quiet_tip(None, false, "today at 14:02"), "Last active today at 14:02");
+        assert_eq!(quiet_tip(None, true, "today at 14:02"), "Stopped, last active today at 14:02");
+        assert_eq!(
+            quiet_tip(Some("Asked: which branch to merge.".into()), false, "today at 14:02"),
+            "Asked: which branch to merge. Last active today at 14:02"
+        );
+    }
 
     #[test]
     fn the_cost_badge_shows_only_where_the_state_keeps_to_one_line() {

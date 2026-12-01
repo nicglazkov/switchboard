@@ -176,6 +176,19 @@ class NodesTest(unittest.TestCase):
             nodes.transport('node:lab', {'verb': 'start'}, 1, hub='http://127.0.0.1:9')
         self.assertNotIsInstance(e.exception, fleet.MaybeDelivered, 'nothing listens there: it never left')
 
+    def test_an_answer_cut_off_part_way_is_an_oserror_like_any_other(self):
+        import http.client, socket
+        for boom in (http.client.IncompleteRead(b'{"ok"'), http.client.BadStatusLine(''), socket.timeout('timed out')):
+            def cut(req, timeout=None, boom=boom):
+                raise boom
+            with mock.patch.object(nodes, 'direct_open', cut):
+                with self.assertRaises(fleet.MaybeDelivered):  # it went out: never sent again by itself
+                    nodes.transport('node:lab', {'verb': 'start'}, 5, hub=self.hub.url)
+                self.assertIsNone(nodes.sync(fleet.Fleet([], lambda *a: {'ok': True}), hub=self.hub.url), 'the poller goes on')
+                with self.assertRaises(OSError) as e:
+                    nodes.control_call('GET', '/status', control='http://127.0.0.1:9')
+                self.assertIn('did not answer', str(e.exception))
+
     def test_an_empty_fleet_polls(self):
         f = fleet.Fleet([], lambda t, r, to: nodes.transport(t, r, to, hub=self.hub.url))
         f.poll()

@@ -51,8 +51,8 @@ The desktop app posts three system notifications.
 
 None of them shows while a Switchboard window is in front, because the board already shows the same thing. A chat
 is announced once for each time it starts waiting, and the notification is taken back when the chat stops
-waiting. Nothing is announced when the app starts, and a chat that has waited for more than a day is parked and
-stays silent.
+waiting. Nothing is announced when the app starts or when a chat goes cold, and a chat that has
+waited for more than a day is parked and stays silent.
 
 Click a notification to open the board at that chat.
 

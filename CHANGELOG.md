@@ -4,6 +4,17 @@ What changed in each version of Switchboard, newest first. The app shows the sam
 About > What's new. Downloads are on the
 [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.3 (2026-12-01)
+
+- Needs you lasts only until a chat's cache goes cold. After that the chat says "Asked" and sits with the quiet ones (a big one in Gone cold); it leaves the badge, the counts and the status line, and can still be answered from its details. A held message still needs you.
+- Phones: chats Claude sent are folded into one "Sent by Claude" line on Chats, and Chats now goes on below the open chats with every earlier chat from every computer, loaded as you scroll.
+- Phones: the app opens on Chats, not Computers.
+- Start fresh no longer hangs on a chat that left a dev server or a watcher running: it goes ahead without waiting for commands that stay up. The phone apps show a queued job as waiting, with what it waits on and for how long, and choosing Now on a second try ends the wait.
+- A chat starts again in the folder it started in. A chat that ran one cd into a subfolder and never came back was started fresh inside that subfolder from then on, and came up without the computer use its own folder had turned on.
+- Desktop: Enter in the palette always runs a row when the list changes under it, and a lane in its own window counts only its own chats.
+- Phones: long chats scroll more smoothly, selected chips and icons are readable in the dark look, Back leaves search on Android, and Chats keeps its place.
+- Home computer: a notification settings file that is not plain text no longer stops the server from starting, an answer cut off part way is handled like any lost answer, and the notification token is renewed after the clock is set back.
+
 ## 0.9.2 (2026-11-25)
 
 - Settings > Notifications on the iPhone now says whether notifications work: when the last one was sent, or what is wrong and where to fix it (the iPhone's own switch, a phone that never registered, a missing or refused key on the home computer). It no longer says only that they are off.

@@ -4,13 +4,63 @@ The tests make a few thousand temp folders a run and most never remove theirs. O
 runs often they pile up in the system's temp folder: one held 109,000 of them after a week, and everything that
 lists that folder slowed down, Switchboard's own agent included. So every temp folder a run makes goes inside
 one folder of the run's own, and that one is removed at exit. Programs the tests start get it too.
+
+A run that is killed (a timeout, Ctrl-C twice, a cancelled CI job) never reaches its exit, and its folder with
+everything in it stayed for good. So each run writes its process id into its folder, and the next run removes
+the folders of runs that are no longer there.
 """
 import atexit
 import os
 import shutil
 import tempfile
+import time
 
 KEY = 'SB_TESTS_TMP'
+PREFIX = 'sbt-'
+OWNER = '.sbt-pid'
+ORPHAN_AGE = 86400  # a folder that does not say whose it is, or whose owner cannot be asked about: a day
+
+
+def _alive(pid):
+    """Whether that process is still there. True when it cannot be told (never remove a live run's folder)."""
+    if os.name == 'nt':
+        return True  # os.kill there ends the process; the folder's age decides instead
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # there, and someone else's
+    return True
+
+
+def sweep(parent, now=None, keep=None):
+    """Remove the run folders in `parent` whose run is gone: its process no longer exists, or (where that cannot be
+    asked, or the folder does not say) nothing in it changed for a day. Returns the names removed."""
+    now, gone = time.time() if now is None else now, []
+    try:
+        names = [n for n in os.listdir(parent) if n.startswith(PREFIX)]
+    except OSError:
+        return gone
+    for n in names:
+        p = os.path.join(parent, n)
+        try:
+            if os.path.realpath(p) == keep or os.path.islink(p) or not os.path.isdir(p):
+                continue
+            old = now - os.path.getmtime(p) > ORPHAN_AGE
+            try:
+                with open(os.path.join(p, OWNER), encoding='ascii') as f:
+                    pid = int(f.read().strip())
+            except (OSError, ValueError):
+                pid = None
+            # one with an owner goes when the owner is dead; one that never said who owns it, when it is a day old
+            # (on Windows, where a process cannot be asked after, age alone decides)
+            if ((pid is None or os.name == 'nt') and old) or (pid is not None and not _alive(pid)):
+                shutil.rmtree(p, ignore_errors=True)
+                gone.append(n)
+        except OSError:
+            continue
+    return gone
 
 
 def use():
@@ -18,11 +68,17 @@ def use():
     if root and os.path.isdir(root):  # a program a test started, or this module imported under a second name
         tempfile.tempdir = root
         return root
-    root = os.path.realpath(tempfile.mkdtemp(prefix='sbt-'))
+    root = os.path.realpath(tempfile.mkdtemp(prefix=PREFIX))
+    pid = os.getpid()
+    try:
+        with open(os.path.join(root, OWNER), 'w', encoding='ascii') as f:
+            f.write(str(pid))
+        sweep(os.path.dirname(root), keep=root)  # what killed runs left behind
+    except OSError:
+        pass
     for k in (KEY, 'TMPDIR', 'TEMP', 'TMP'):
         os.environ[k] = root
     tempfile.tempdir = root
-    pid = os.getpid()
 
     def remove():
         if os.getpid() == pid:  # not a forked child on its way out

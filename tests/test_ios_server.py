@@ -223,7 +223,7 @@ class PhoneServerTest(unittest.TestCase):
         self.assertEqual(last[1], {'step': 'Chat', 'progress': 1.0, 'done': True, 'failed': False,
                                    'link': f'switchboard://session/studio/{NEW}'})
         steps = [s['step'] for _, s, end in sent if not end]
-        self.assertIn('1 subagent is still running.', steps)
+        self.assertIn('1 subagent is still running. It waits up to 4 hours.', steps)
         self.assertNotIn('live', self.app.jobs[r['job']])  # nothing more goes to an ended activity
 
     def test_the_push_that_ends_an_activity_is_tried_again_when_apple_is_not_reached(self):
@@ -431,6 +431,14 @@ class PushTokensTest(unittest.TestCase):
         st = app.get('/api/prefs')['push']
         self.assertEqual((st['ready'], st['state']), (True, 'ready'))
         self.assertTrue(app.push_ready and app.widget_pusher)
+
+    def test_an_apns_json_that_is_not_text_or_not_an_object_is_named_not_raised(self):
+        cfg = Path(mkdtemp())
+        (cfg / 'apns.json').write_bytes('{"key_id": "K", "team": "T", "topic": "x.y"}'.encode('utf-16'))
+        self.assertEqual(server.load_push(cfg), (None, 'apns.json is not UTF-8 text. Save it again as UTF-8.'),
+                         'main() loads it unguarded: a raise here kept the server from starting')
+        (cfg / 'apns.json').write_text('["key_id", "K"]')
+        self.assertIn('has to be one JSON object', server.load_push(cfg)[1])
 
     def test_apples_answers_come_in_words(self):
         import apns

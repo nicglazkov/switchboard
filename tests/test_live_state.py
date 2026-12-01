@@ -247,6 +247,24 @@ class ServerLiveTest(unittest.TestCase):
         _, _, row = self.row()
         self.assertEqual((row['held'], row['activity']), (True, 'held'))
 
+    def test_needs_you_ends_when_the_chat_goes_cold(self):
+        pushed = []
+        self.app.pusher = lambda *a: pushed.append(a)
+        self.f.rows = [s(status='waiting', ctx=300_000, cache_expires_at=NOW - 30 + 100)]
+        self.app.fleet.poll()
+        snap, _, row = self.row()
+        self.assertEqual((row['activity'], row['cache'], row['cold_at']), ('needs', 'warm', NOW + 100))
+        self.assertEqual(snap['summary']['note']['kind'], 'need')
+        self.assertEqual(self.app.get('/api/summary')['note']['kind'], 'need')
+        self.assertEqual(snap['summary']['cold'], 0)
+        self.now[0] = NOW + 101  # it went cold while it waited; no poll in between
+        snap, _, row = self.row()
+        self.assertEqual((row['activity'], row['cache'], row['cold_at']), ('needs', 'cold', NOW + 100), 'the fields the apps read stay as they were')
+        self.assertNotEqual((snap['summary']['note'] or {}).get('kind'), 'need')
+        self.assertNotEqual((self.app.get('/api/summary')['note'] or {}).get('kind'), 'need')
+        self.assertEqual((snap['summary']['cold'], snap['summary']['machine_list'][0]['cold']), (1, 1), 'it is a cold chat now')
+        self.assertEqual(pushed, [], 'going cold is not news')
+
     def test_summary_counts_from_derive(self):
         self.f.rows = [s(status='busy', sid=SID_A), s(sid='b' * 8 + SID_A[8:], ctx=300_000, cache_expires_at=NOW - 30 - 10)]
         self.app.fleet.poll()

@@ -17,6 +17,8 @@ pub enum LiveKind {
     Held,
     Wait,
     Parked,
+    /// It asked something and its cache has gone cold since: no longer "Needs you", it sits with the quiet chats.
+    Asked,
     Run,
     Stall,
     Warm,
@@ -32,6 +34,7 @@ impl LiveKind {
             LiveKind::Held => "held",
             LiveKind::Wait => "needs",
             LiveKind::Parked => "parked",
+            LiveKind::Asked => "asked",
             LiveKind::Run => "working",
             LiveKind::Stall => "stalled",
             LiveKind::Warm => "warm",
@@ -44,7 +47,7 @@ impl LiveKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Live {
     pub kind: LiveKind,
-    /// "Working", "Warm", "Cold", "Needs you", "Parked", "Held", "Stalled", "Quiet". "Working" too while a quiet
+    /// "Working", "Warm", "Cold", "Needs you", "Asked", "Parked", "Held", "Stalled", "Quiet". "Working" too while a quiet
     /// chat's terminal shows output (`hint`).
     pub word: &'static str,
     /// What goes with the word: "cache good for 4:12", "next message re-reads 41k", what Claude asked; "as of 2m
@@ -139,6 +142,8 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
     };
     let kind = match s.activity {
         Activity::Held => LiveKind::Held,
+        // "Needs you" lasts until the cache is cold (Session::lamp goes by the same test).
+        Activity::Needs if s.is_cold(now) => LiveKind::Asked,
         Activity::Needs => LiveKind::Wait,
         Activity::Parked => LiveKind::Parked,
         Activity::Working => LiveKind::Run,
@@ -163,6 +168,7 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
             LiveKind::Held => "Held",
             LiveKind::Wait => "Needs you",
             LiveKind::Parked => "Parked",
+            LiveKind::Asked => "Asked",
             LiveKind::Run => "Working",
             LiveKind::Stall => "Stalled",
             LiveKind::Warm => "Warm",
@@ -173,7 +179,7 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
     let detail = match (&stale, kind) {
         (Some(t), _) => t.clone(),
         (None, LiveKind::Held) => "your message waits to send".into(),
-        (None, LiveKind::Wait) => s
+        (None, LiveKind::Wait | LiveKind::Asked) => s
             .ask
             .as_ref()
             .map(|a| a.summary.clone())
@@ -390,7 +396,18 @@ mod tests {
             N,
             N,
         );
-        assert_eq!(live(&c, N, true, None).cache.map(|c| c.text()).as_deref(), Some("Cold, re-reads 41k"));
+        // Cold: it asked, but it is not "Needs you" any more. The words still say what it asked.
+        let l = live(&c, N, true, None);
+        assert_eq!((l.kind, l.word, l.pill), (LiveKind::Asked, "Asked", Some("cold")));
+        assert_eq!(l.text(), "Asked, waiting for your answer");
+        assert_eq!(l.cache.map(|c| c.text()).as_deref(), Some("Cold, re-reads 41k"));
+        // A warm one turns on its own when cold_at passes, without a new reply from the server.
+        let l = live(&w, N + 253.0, true, None);
+        assert_eq!((l.kind, l.word, w.needs_you(N + 253.0)), (LiveKind::Asked, "Asked", false));
+        // The live words and the board's lamp never disagree about who needs you.
+        for (s, t) in [(&w, N), (&w, N + 253.0), (&c, N)] {
+            assert_eq!(live(s, t, true, None).kind == LiveKind::Wait, s.lamp(t) == Lamp::Wait);
+        }
         let fresh = one(json!({"sid": "a", "activity": "quiet", "cache": "unknown", "ctx": 0}), N, N);
         assert_eq!(live(&fresh, N, true, None).cache, None, "nothing cached yet");
     }

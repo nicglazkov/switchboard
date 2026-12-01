@@ -23,7 +23,9 @@ class Apns:
     def jwt(self):
         with self.lock:
             now = int(self.clock())
-            if self._tok and now - self._iat < 3000:  # Apple wants a refresh between 20 and 60 min
+            # Apple wants a refresh between 20 and 60 min. 0 <=: a clock that was set back (it ran ahead, then
+            # synced) leaves a token stamped in the future, which Apple refuses until that time comes round.
+            if self._tok and 0 <= now - self._iat < 3000:
                 return self._tok
             h = _b64(json.dumps({'alg': 'ES256', 'kid': self.key_id}, separators=(',', ':')).encode())
             c = _b64(json.dumps({'iss': self.team, 'iat': now}, separators=(',', ':')).encode())

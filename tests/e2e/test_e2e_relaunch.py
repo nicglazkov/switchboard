@@ -82,7 +82,7 @@ class Relaunch(LabCase):
             jid = self.relaunch({'sid': sid, 'flags': [['--permission-mode', 'plan']], 'when': 'idle'})['job']
             j = self.lab.wait(lambda: (lambda j: j if j.get('step') == 'waiting' else None)(self.lab.get(f'/api/job/server/{jid}')[1]), 10,
                               what='the job to wait')
-            self.assertEqual(j['note'], 'A subagent is still running.')
+            self.assertEqual(j['note'], 'A subagent is still running. It waits up to 4 hours.')
             time.sleep(4)
             self.assertEqual([x for x in self.lab.rpcs('resume', 'laptop') if x['req']['sid'] == sid], [])  # nothing cut off
         finally:

@@ -1,4 +1,4 @@
-import json, sys, threading, time, unittest, urllib.request, urllib.error
+import json, sys, threading, time, unittest, unittest.mock, urllib.request, urllib.error
 from pathlib import Path
 from tempfile import mkdtemp
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
@@ -226,7 +226,12 @@ class ApnsTest(unittest.TestCase):
         now[0] += 600
         self.assertEqual(a.jwt(), tok)
         now[0] += 3000
-        self.assertNotEqual(a.jwt(), tok)
+        later = a.jwt()
+        self.assertNotEqual(later, tok)
+        now[0] -= 7200  # the clock ran ahead and was set right: a token stamped in the future is not kept
+        back = a.jwt()
+        self.assertNotEqual(back, later)
+        self.assertEqual(json.loads(base64.urlsafe_b64decode(pad(back.split('.')[1])))['iat'], now[0])
 
     def test_push_builds_curl_call(self):
         a = apns.Apns(self.kp, 'KID', 'TEAM', 'com.example.switchboard', runner=self.runner())
@@ -431,6 +436,43 @@ class HttpTest(unittest.TestCase):
         self.assertIn('Lights', self.pushes[0][1])
         self.assertEqual(self.pushes[0][2], '/s/desk/S1')
         self.assertEqual(self.pushes[0][3:], ('held', 'held-S1'))  # replaces an older one for the chat on the phone
+
+    def test_a_guard_event_with_an_id_that_is_no_session_id_is_refused(self):
+        self.pushes.clear()
+        for ev in ('guard', 'guard_answer'):
+            for sid in ('S9\r\nx-injected: 1', '../../etc', 'a' * 65, ''):
+                st, b = self.req('/api/event', {'event': ev, 'machine': 'desk', 'session_id': sid, 'title': 'Lights'})
+                self.assertEqual((st, json.loads(b)['error']), (400, 'bad event'), (ev, sid))
+        time.sleep(0.2)
+        self.assertEqual(self.pushes, [])
+        self.assertEqual(self.app.guard.pending, {})
+
+    def test_json_nested_too_deep_is_a_400_not_a_server_error(self):
+        deep = ('[' * 100_000).encode()
+        for path in ('/api/prefs', '/api/upload'):
+            r = urllib.request.Request(f'http://127.0.0.1:{self.port}{path}', data=deep, method='POST',
+                                       headers={'Content-Type': 'application/json', 'X-Switchboard': '1'})
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(r, timeout=5)
+            self.assertEqual(e.exception.code, 400, path)
+            e.exception.close()
+
+    def test_the_poll_after_an_action_never_keeps_the_server_alive_or_dies_loudly(self):
+        made, calls, real = [], [], threading.Timer
+
+        class T(real):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                made.append(self)
+
+        def boom(name):
+            calls.append(name)
+            raise OSError('gone')
+        with unittest.mock.patch.object(server.threading, 'Timer', T), unittest.mock.patch.object(self.app.fleet, 'poll_one', boom):
+            self.app._refresh_soon('desk', 0)
+            made[0].join(2)
+        self.assertTrue(made[0].daemon)
+        self.assertEqual(calls, ['desk'])
 
     def test_each_kind_of_notification_can_be_turned_off(self):
         st, b = self.req('/api/prefs')

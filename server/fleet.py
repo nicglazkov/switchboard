@@ -1007,7 +1007,9 @@ def _running(sessions):
 
 
 def _cold(sessions):
-    return sum(1 for s in sessions if s.get('cache') == 'cold' and s.get('heavy') and s.get('activity') == 'quiet')
+    """Big chats that have gone cold with nothing running in them. One that went cold while it waited on the person
+    counts here too: once cold it no longer "needs you" (notes.py), so it is a cold chat like any other."""
+    return sum(1 for s in sessions if s.get('cache') == 'cold' and s.get('heavy') and s.get('activity') in ('quiet', 'needs', 'parked'))
 
 
 def _isnum(v):

@@ -59,7 +59,7 @@ described below.
 
 | Column | What puts a chat there |
 |---|---|
-| <span class="sb-pill need">Needs you</span> | Claude is waiting for your answer, or Switchboard is holding a message you sent to a big cold chat. |
+| <span class="sb-pill need">Needs you</span> | Claude is waiting for your answer and the chat has not gone cold yet, or Switchboard is holding a message you sent to a big cold chat. |
 | <span class="sb-pill run">Working</span> | Claude is working. A chat with no progress for 6 hours says **Stalled**. |
 | <span class="sb-pill warm">Warm now</span> | The chat is idle and a reply is still cheap. The chat that goes cold soonest is first. |
 | <span class="sb-pill cold">Gone cold</span> | The chat is idle, a reply would read the whole chat again, and the chat is big (150k tokens or more). |

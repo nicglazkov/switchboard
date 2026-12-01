@@ -496,8 +496,8 @@
     "mtime": 1791782009.0,
     "ctx": 41000,
     "activity": "needs",
-    "cache": "cold",
-    "cold_at": 1791782249.0,
+    "cache": "warm",
+    "cold_at": 1791782339.0,
     "heavy": false,
     "needs": "confirm option 1 or 2"
    },
@@ -505,10 +505,128 @@
     "kind": "needs",
     "word": "Needs you",
     "detail": "confirm option 1 or 2",
+    "pill": "warm",
+    "left": 28,
+    "urgent": true,
+    "expensive": null,
+    "stale": null,
+    "hint": false
+   }
+  },
+  {
+   "name": "asked, gone cold",
+   "server_now": 1791782309.0,
+   "received": 1791782319.0,
+   "now": 1791782321.0,
+   "link": true,
+   "out_ago": null,
+   "machine": {
+    "name": "studio",
+    "label": "Studio",
+    "online": true,
+    "as_of": 1791782304.0,
+    "updated": 1791782304.0
+   },
+   "session": {
+    "sid": "11111111-2222-3333-4444-555555555555",
+    "title": "Fix the lights",
+    "kind": "background",
+    "status": "waiting",
+    "active": 1791782009.0,
+    "mtime": 1791782009.0,
+    "ctx": 41000,
+    "activity": "needs",
+    "cache": "cold",
+    "cold_at": 1791782249.0,
+    "heavy": false,
+    "needs": "confirm option 1 or 2"
+   },
+   "expect": {
+    "kind": "asked",
+    "word": "Asked",
+    "detail": "confirm option 1 or 2",
     "pill": "cold",
     "left": 0,
     "urgent": false,
     "expensive": null,
+    "stale": null,
+    "hint": false
+   }
+  },
+  {
+   "name": "asked, goes cold when cold_at passes on this clock",
+   "server_now": 1791782309.0,
+   "received": 1791782319.0,
+   "now": 1791782321.0,
+   "link": true,
+   "out_ago": null,
+   "machine": {
+    "name": "studio",
+    "label": "Studio",
+    "online": true,
+    "as_of": 1791782304.0,
+    "updated": 1791782304.0
+   },
+   "session": {
+    "sid": "11111111-2222-3333-4444-555555555555",
+    "title": "Fix the lights",
+    "kind": "background",
+    "status": "waiting",
+    "active": 1791782009.0,
+    "mtime": 1791782009.0,
+    "ctx": 41000,
+    "activity": "needs",
+    "cache": "warm",
+    "cold_at": 1791782310.0,
+    "heavy": false
+   },
+   "expect": {
+    "kind": "asked",
+    "word": "Asked",
+    "detail": "waiting for your answer",
+    "pill": "cold",
+    "left": 0,
+    "urgent": false,
+    "expensive": null,
+    "stale": null,
+    "hint": false
+   }
+  },
+  {
+   "name": "asked, gone cold, big",
+   "server_now": 1791782309.0,
+   "received": 1791782319.0,
+   "now": 1791782321.0,
+   "link": true,
+   "out_ago": null,
+   "machine": {
+    "name": "studio",
+    "label": "Studio",
+    "online": true,
+    "as_of": 1791782304.0,
+    "updated": 1791782304.0
+   },
+   "session": {
+    "sid": "11111111-2222-3333-4444-555555555555",
+    "title": "Fix the lights",
+    "kind": "background",
+    "status": "waiting",
+    "active": 1791782009.0,
+    "mtime": 1791782009.0,
+    "ctx": 200000,
+    "activity": "needs",
+    "cache": "cold",
+    "cold_at": 1791782249.0,
+    "heavy": true
+   },
+   "expect": {
+    "kind": "asked",
+    "word": "Asked",
+    "detail": "waiting for your answer",
+    "pill": "cold",
+    "left": 0,
+    "urgent": false,
+    "expensive": "re-reads 200k",
     "stale": null,
     "hint": false
    }
@@ -1083,8 +1201,8 @@
     "cold": true
    },
    "expect": {
-    "kind": "needs",
-    "word": "Needs you",
+    "kind": "asked",
+    "word": "Asked",
     "detail": "waiting for your answer",
     "pill": "cold",
     "left": 0,

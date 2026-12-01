@@ -400,14 +400,15 @@ impl BoardView {
     }
 
     pub fn pal_run(&mut self, idx: usize, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        let run = self
+        let runs: Vec<PalRun> = self
             .pal_items(cx)
             .into_iter()
             .filter_map(|i| match i {
                 PalItem::Row(r) => Some(r.run),
                 PalItem::Head(_) => None,
             })
-            .nth(idx);
+            .collect();
+        let run = pal_at(idx, runs.len()).and_then(|i| runs.into_iter().nth(i));
         self.close_overlay(window, cx);
         let Some(run) = run else { return };
         match run {
@@ -457,7 +458,8 @@ impl BoardView {
         let pw = 600f32.min(w - 32.);
         // Only the rows on screen are drawn: a uniform list (heads and rows are both 34 px), sized to its rows up to
         // the cap, so a long chat list opens and scrolls as fast as a short one.
-        let any = items.iter().any(|i| matches!(i, PalItem::Row(_)));
+        let rows = items.iter().filter(|i| matches!(i, PalItem::Row(_))).count();
+        let any = rows > 0;
         let max_h = 374f32.min(h - 220.).max(120.);
         let list = if any {
             let n = items.len();
@@ -484,7 +486,7 @@ impl BoardView {
                             PalItem::Row(r) => {
                                 let i = ri;
                                 ri += 1;
-                                pal_row(&t, r, i, i == this.pal_idx, cx)
+                                pal_row(&t, r, i, Some(i) == pal_at(this.pal_idx, rows), cx)
                             }
                         });
                     }
@@ -501,7 +503,7 @@ impl BoardView {
                 .py(px(24.))
                 .text_size(px(13.))
                 .text_color(t.faint)
-                .child(format!("Nothing matches \"{q}\". Try part of a chat's name, a machine or a command."))
+                .child(pal_empty(&q, self.pal_chats))
                 .into_any_element()
         };
         let cap = |k: &str| ui::kbd(&t, k);
@@ -579,6 +581,22 @@ impl BoardView {
     }
 }
 
+/// The row a remembered index stands for in a list of `n` rows: the last one when the list got shorter under it
+/// (a chat left the board while the palette was open), so a row is always marked and Enter always runs one.
+fn pal_at(idx: usize, n: usize) -> Option<usize> {
+    n.checked_sub(1).map(|last| idx.min(last))
+}
+
+/// What the palette says when it has no rows.
+fn pal_empty(q: &str, chats: bool) -> String {
+    match (q.is_empty(), chats) {
+        (true, true) => "No chats to open yet. Press N on the board to start one.".into(),
+        (true, false) => "Nothing to show yet.".into(),
+        (false, true) => format!("No chat matches \"{q}\". Try part of its name, its folder or its machine."),
+        (false, false) => format!("Nothing matches \"{q}\". Try part of a chat's name, a machine or a command."),
+    }
+}
+
 /// Each palette line (a section head or a row) is this tall, so the list can draw only what is on screen.
 const PAL_ROW: f32 = 34.;
 
@@ -637,4 +655,24 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<Boa
         })
         .when_some(r.key.clone(), |d, k| d.child(div().flex_none().ml(px(8.)).child(ui::kbd(t, &k))))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pal_at, pal_empty};
+
+    #[test]
+    fn the_marked_row_follows_a_list_that_got_shorter() {
+        assert_eq!(pal_at(0, 0), None);
+        assert_eq!(pal_at(2, 5), Some(2));
+        assert_eq!(pal_at(7, 5), Some(4), "the row it stood on left: the last one is marked and Enter runs it");
+    }
+
+    #[test]
+    fn an_empty_palette_never_quotes_an_empty_search() {
+        assert!(!pal_empty("", true).contains('"'));
+        assert!(!pal_empty("", false).contains('"'));
+        assert!(pal_empty("zz", true).contains("\"zz\""));
+        assert!(pal_empty("zz", false).contains("\"zz\""));
+    }
 }

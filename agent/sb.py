@@ -1694,6 +1694,7 @@ def children_active_ts(sid, bg_id=None):
 # not reached the chat yet. Any of those would be cut off or lost, so the user is asked first.
 CHILD_LIVE = 90  # a subagent or command output written this recently is still working
 REPLY_LIVE = 15 * 60  # an unfinished turn older than this is a dead one, not a reply in progress
+LASTING_CMD = 30 * 60  # a background command still running this long after Claude's turn ended is one that stays up
 PENDING_KEEP = 6 * 3600  # a result older than this that never reached the chat is not waited for
 TAIL_BYTES = 2_000_000
 SHELLS = {'bash', 'zsh', 'sh', 'fish', 'dash', 'cmd', 'powershell', 'pwsh'}
@@ -1868,26 +1869,45 @@ def busy_report(sid, now, agents=None, procs=None, transcript=None):
         if sid in (x.get('parentSessionId'), x.get('parent_session_id'), x.get('parent')) and \
                 x.get('status') not in (None, 'stopped') and x.get('state') not in ('done', 'failed'):
             subs.append((x.get('name') or x.get('description') or 'subagent')[:60])
+    shells = []  # how long each has run, in seconds (0 where the machine does not say)
     if a and a.get('pid') and procs:  # shells under the chat's own claude process: background commands, dev servers
-        n = sum(1 for p in procs.values() if p.get('ppid') == a['pid'] and _is_shell(p.get('name')))
-        extra = n - len(cmds)
-        cmds += ['background command'] * max(0, extra)
-    replying = bool(a and a.get('status') == 'busy') or (_turn_open(lines) and now - t_mtime <= REPLY_LIVE)
+        shells = [p.get('age') or 0 for p in procs.values() if p.get('ppid') == a['pid'] and _is_shell(p.get('name'))]
+        cmds += ['background command'] * max(0, len(shells) - len(cmds))
+    turn = _turn_open(lines)
+    over = bool(lines) and not turn  # the transcript says Claude's turn ended
+    # Claude Code says busy for as long as a chat's background shells or subagents run, though its turn is over: its
+    # word alone is a reply only when nothing else explains it. Else a dev server left running read as "Claude is
+    # still replying" for as long as it stayed up, and a Start fresh that waited for the reply never went.
+    said = bool(a and a.get('status') == 'busy') and not (over and (subs or cmds))
+    replying = said or (turn and now - t_mtime <= REPLY_LIVE)
+    # Commands that stay up (a dev server, a watcher): running this long with Claude's turn over. A Start fresh
+    # does not wait for those to end, since they never do (the server's _wait_idle).
+    # (the turn itself must have been over that long: a long build Claude just said it will report on is waited for)
+    old = sorted(x for x in shells if x >= LASTING_CMD) if over and not replying and now - t_mtime >= LASTING_CMD else []
+    lasting = ['background command'] * min(len(old), len(cmds))
     live = bool(subs or cmds or replying or pending)
-    return {'live': live, 'subagents': subs, 'commands': cmds, 'replying': replying, 'pending': pending,
-            'summary': busy_summary(subs, cmds, replying, pending)}
+    return {'live': live, 'subagents': subs, 'commands': cmds, 'replying': replying, 'pending': pending, 'lasting': lasting,
+            'summary': busy_summary(subs, cmds, replying, pending, old[0] if lasting and len(lasting) == len(cmds) else None)}
 
 
 def _count(n, one, many):
     return f'{n} {one if n == 1 else many}'
 
 
-def busy_summary(subs, cmds, replying, pending):
-    """Plain words for what is going on: "2 subagents and 1 background command are still running"."""
+def _for_how_long(sec):
+    h = int(sec // 3600)
+    return f'{h} hours' if h >= 2 else 'over an hour' if h == 1 else f'{int(sec // 60)} minutes'
+
+
+def busy_summary(subs, cmds, replying, pending, lasting_s=None):
+    """Plain words for what is going on: "2 subagents and 1 background command are still running". lasting_s: every
+    command has run at least this long with Claude's turn over, so it says how long ("has been running for 2 hours")."""
     running = [p for p in (_count(len(subs), 'subagent', 'subagents') if subs else '',
                            _count(len(cmds), 'background command', 'background commands') if cmds else '') if p]
     parts = []
-    if running:
+    if running and lasting_s and not subs:
+        parts.append(running[0] + (' have' if len(cmds) > 1 else ' has') + f' been running for {_for_how_long(lasting_s)}')
+    elif running:
         many = len(subs) + len(cmds) > 1
         parts.append(' and '.join(running) + (' are' if many else ' is') + ' still running')
     if replying:
@@ -2167,7 +2187,9 @@ def process_table():
             ok = k32.Process32NextW(snap, ctypes.byref(e))
         k32.CloseHandle(snap)
         return table
-    out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,comm='], capture_output=True, encoding='utf-8', errors='replace').stdout
+    # with a limit, as every other ps here: this runs inside hooks, and a ps that hangs would hold Claude Code up
+    out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,comm='], capture_output=True, encoding='utf-8', errors='replace',
+                         timeout=10).stdout
     table = {}
     for line in out.splitlines():
         parts = line.split(None, 2)
@@ -6208,6 +6230,64 @@ def find_session(sid):
     raise ValueError('session not found on this machine')
 
 
+def _first_cwd(path):
+    """The folder a chat was started in: the first one its transcript names. None when it cannot be read."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(256 * 1024)
+    except (OSError, TypeError):
+        return None
+    for line in head.split(b'\n'):
+        if b'"cwd"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and isinstance(d.get('cwd'), str) and d['cwd']:
+            return d['cwd']
+    return None
+
+
+def _own_checkout(p):
+    """A folder that is a git checkout of its own (a worktree has a .git file, a repo a .git folder)."""
+    try:
+        return (Path(p) / '.git').exists()
+    except OSError:
+        return False
+
+
+def chat_home(transcript, cwd, heal=False):
+    """Where a chat is started again. Its transcript records the folder each command left it in, so one `cd` into a
+    subfolder that never came back would move every later resume, relaunch and fresh start there, and Claude Code
+    keys what a folder has (computer use, its servers, trust) by the exact folder: the chat would come back without
+    them. So a chat that wandered into a plain subfolder of the folder it started in goes back to that one. A
+    worktree it entered is a checkout of its own and is kept: that is where its work is.
+    heal (a fresh start or a compacted thread, which begin a new transcript): a chat that was already started inside
+    a hidden notes folder of a folder Claude works in (an earlier fresh start followed the stray `cd`) goes back up
+    as well. A resume never does: its transcript lives with the folder it started in."""
+    try:
+        last = Path(cwd)
+        first = _first_cwd(transcript)
+        # (not from the home folder: a chat started there and moved into a project belongs to the project)
+        if first and Path(first).is_dir() and Path(first) != last and Path(first) in last.parents and not _is_home(first) \
+                and not any(_own_checkout(q) for q in [last] + list(last.parents)[:list(last.parents).index(Path(first))]):
+            last = Path(first)
+        if heal:
+            projects = (_jdict(claude_json_path()).get('projects') or {})
+            for _ in range(8):
+                up = last.parent
+                if not last.name.startswith('.') or _own_checkout(last) or up == last or _is_home(up) \
+                        or not up.is_dir() or not isinstance(projects.get(trust_key(up)), dict):
+                    break
+                last = up
+        if str(last) != str(cwd):
+            log(f'chat folder: starts in {last}, not where a command left it ({cwd})')
+        return str(last)
+    except (OSError, ValueError, TypeError):
+        return cwd
+
+
 def _job_dir(root, folder):
     if folder in (None, ''):
         return root  # the home folder itself launches in ~/Claude (launch_dir)
@@ -6331,11 +6411,12 @@ def rpc_jobs(verb, req, now, get_agents):
         tp, meta = find_session(sid)
         if not meta.get('cwd'):
             raise ValueError('session folder unknown')
-        if verb == 'resume' and not in_places(meta['cwd']):  # a resume runs where the chat lives, and that is outside
+        home = chat_home(tp, meta['cwd'], heal=verb == 'fresh')
+        if verb == 'resume' and not in_places(home):  # a resume runs where the chat lives, and that is outside
             raise ValueError('This chat ran outside the folders this machine shares, so it cannot be resumed. '
                              'Start fresh carries it on inside the Claude folder.')
         topic, fresh = session_topic(meta, sid)
-        job = {'verb': verb, 'sid': sid, 'transcript': tp, 'cwd': meta['cwd'], 'model_was': meta.get('model'), 'name': compose_name(topic, 'copy', name_stamp(now)),
+        job = {'verb': verb, 'sid': sid, 'transcript': tp, 'cwd': home, 'model_was': meta.get('model'), 'name': compose_name(topic, 'copy', name_stamp(now)),
                'close': bool(req.get('close')), 'held': req.get('held') if isinstance(req.get('held'), str) else None,
                'tools': check_tools(req['tools']) if req.get('tools') is not None else None, **tools_extra(req)}  # None: the chat's own list
         if verb == 'resume' and req.get('relaunch'):
@@ -6418,7 +6499,7 @@ def rpc_jobs(verb, req, now, get_agents):
         clean = [{'title': str(p.get('title') or '')[:200], 'kind': 'handoff' if p.get('kind') == 'handoff' else 'condensed',
                   'text': p['text'], 'started': p.get('started') if isinstance(p.get('started'), (int, float)) else None,
                   'directives': [str(d)[:600] for d in (p.get('directives') or [])[:200] if isinstance(d, str)]} for p in pieces]
-        return _queue({'verb': 'compact', 'sid': sid, 'transcript': tp, 'cwd': meta['cwd'], 'model_was': meta.get('model'),
+        return _queue({'verb': 'compact', 'sid': sid, 'transcript': tp, 'cwd': chat_home(tp, meta['cwd'], heal=True), 'model_was': meta.get('model'),
                        'pieces': clean, 'name': compose_name(topic, 'compacted', name_stamp(now)),
                        'tools': check_tools(req['tools']) if req.get('tools') is not None else None, **tools_extra(req)}, now)
     if verb == 'handoff_text':
@@ -9113,11 +9194,12 @@ def rpc_feat(verb, req, now, get_agents):
             raise ValueError('on must be true or false')
         if on and not (_computer_use() or {}).get('supported'):
             raise ValueError((_computer_use() or {}).get('why') or 'computer use is not available here')
-        _, meta = find_session(sid)
-        if not meta.get('cwd') or not Path(meta['cwd']).is_dir():
+        tp, meta = find_session(sid)
+        cwd = chat_home(tp, meta['cwd']) if meta.get('cwd') else None  # where it starts again: what Claude Code reads
+        if not cwd or not Path(cwd).is_dir():
             raise ValueError('session folder unknown')
-        changed = set_computer_use(meta['cwd'], on)
-        return {'ok': True, 'changed': changed, 'on': computer_use_on(meta['cwd']), 'folder': meta['cwd']}
+        changed = set_computer_use(cwd, on)
+        return {'ok': True, 'changed': changed, 'on': computer_use_on(cwd), 'folder': cwd}
     raise ValueError(f'unknown verb {verb!r}')
 
 # ---------------------------------------------------------------- v2: what this machine can do (caps), and asking Claude

@@ -387,8 +387,11 @@ class ServerSideTest(Base):
     def test_settings_that_came_without_addresses_get_this_computers_own(self):
         import server
         c, s = self.folders('srv')
-        (c / 'server.json').write_text(json.dumps({'keys': 'both', 'peers': ['203.0.113.0/24'], 'allow': ['private']}))
+        (c / 'server.json').write_text(json.dumps({'keys': 'both', 'peers': ['203.0.113.0/24'], 'allow': ['private'],
+                                                   'keys_ready_days': 3}))
         cfg = server.ServerConfig(c, s, port=8130, local=lambda: ['10.0.0.9', 'new'])
+        import keys
+        self.assertEqual(keys.read_days(c / 'server.json'), 3, 'a setting this class does not read stays in the file')
         self.assertEqual(cfg.bind, ['0.0.0.0'])
         self.assertIn('10.0.0.9', cfg.hosts)
         self.assertEqual(cfg.origins, ['http://10.0.0.9:8130', 'http://new:8130'])
