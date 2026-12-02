@@ -70,7 +70,7 @@ def transport(target, req, timeout, hub=None):
     return fleet_mod.ssh_transport(target, req, timeout)
 
 
-NOT_LINKED = 'not linked to the hub any more. Link it again from Add a machine, or remove it in Settings.'
+NOT_LINKED = 'not linked to the hub any more. Link it again from Add a computer, or remove it in Settings.'
 
 
 def sync(fleet, hub=None):
@@ -196,7 +196,7 @@ def pair(host, hub=None, cfg_dir=None, origins=(), kit_node=KIT_NODE):
     if base:
         return dict(out, install=install_lines(addr, r['code'], base))
     return dict(out, install={'mac': line, 'linux': line, 'windows': line},  # nowhere to download from: the pair line alone
-                note='Install switchboard-node on the new machine first, then run this line there.')
+                note='Install switchboard-node on the new computer first, then run this line there.')
 
 
 # ---------------------------------------------------------------- the node's control API (keys)

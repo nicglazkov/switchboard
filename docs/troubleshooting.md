@@ -6,12 +6,12 @@ description: Find the fix for a Switchboard problem by its symptom, from an inst
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-This page lists the problems people run into with Switchboard, grouped by where they show. Each link leads to a
-page with the cause and the fix.
+The problems people run into with Switchboard, grouped by where they show up. Each link leads to a page with the
+cause and the fix.
 
 ## Start here
 
-Most problems show in one of two places. On your home computer, the one of your computers that runs Switchboard
+Most problems show up in one of two places. On your home computer, the one of your computers that runs Switchboard
 itself, run:
 
 ```sh
@@ -81,5 +81,5 @@ It says which home computer the helper is linked to.
 
 ## Still stuck
 
-Open **About Switchboard**, select **Copy diagnostics**, and open an issue with what it copied. Refer to
+Open **About Switchboard**, select **Copy diagnostics**, and open an issue with what it copied. See
 [Get help](support.md).

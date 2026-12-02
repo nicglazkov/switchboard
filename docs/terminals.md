@@ -23,10 +23,9 @@ connect to it yourself, before you can read what Claude wrote or type a reply.
   you're at.
 - **Nothing to set up per computer**: once a computer is on the board, its chats open. You don't write any
   connection commands yourself.
-- **Closing isn't stopping**: closing a tab only leaves the chat. The chat keeps running on its computer, and you
-  can open it again from anywhere.
-- **It survives a bad connection**: a terminal that loses its connection comes back by itself, with the screen and
-  the scrollback you had.
+- **Closing a tab keeps the chat**: the chat stays on its computer, and you can open it again from anywhere.
+- **It survives a bad connection**: a terminal that loses its connection reconnects on its own, with the screen
+  and the scrollback you had.
 
 ## Use cases
 
@@ -38,8 +37,8 @@ connect to it yourself, before you can read what Claude wrote or type a reply.
 
 ## How it works
 
-A chat keeps running on its own computer. The tab in the app is a view of it: what you type travels to the chat,
-and what the chat draws travels back.
+A chat runs on its own computer, and the tab in the app is a view of it. What you type goes to the chat, and
+what the chat draws comes back.
 
 <figure class="sb-fig" markdown="0">
 --8<-- "docs/diagrams/term-keystroke.svg"
@@ -55,11 +54,10 @@ computer.</figcaption>
 4. The home computer passes it to the app, and the tab redraws.
 
 When the chat runs on the home computer itself, steps 2 and 3 happen inside that one computer. The figure doesn't
-draw how the computers reach each other. For more information, refer to
-[How the pieces fit](architecture.md).
+show how the computers reach each other. For that, see [How the pieces fit](architecture.md).
 
-Your own shells take no part in this. A shell runs on the computer you're at and never goes through the home
-computer. It isn't on the board, and it isn't reopened the next time you start the app.
+Your own shells work differently. A shell runs on the computer you're at and never goes through the home
+computer. It isn't on the board, and it doesn't reopen the next time you start the app.
 
 ## Use terminals
 
@@ -69,16 +67,16 @@ computer. It isn't on the board, and it isn't reopened the next time you start t
 4. Copy, paste and drag files in.
 
 On Windows and Linux, press ++ctrl++ where this page says ++cmd++. While a terminal has the keyboard there, add
-++shift++ as well (++ctrl+shift+t++), because plain ++ctrl++ keys belong to the program in the terminal. Refer to
+++shift++ as well (++ctrl+shift+t++), because plain ++ctrl++ keys belong to the program in the terminal. See
 [Keyboard shortcuts](shortcuts.md#in-a-terminal).
 
 ### Prerequisites
 
-Before you can open a chat's terminal, you must:
+Before you can open a chat's terminal, you need to:
 
-- Have the chat's computer on the board and online. Refer to [Add your computers](machines.md).
+- Have the chat's computer on the board and online. See [Add your computers](machines.md).
 - Run Switchboard on a Mac or Linux home computer, or on a Windows one installed with version 0.9.0 or later.
-  The part that carries terminals, the hub, isn't on a Windows home computer installed before that. Refer to
+  A Windows home computer installed before that doesn't have the hub, the part that carries terminals. See
   [Install Switchboard](install.md#a-windows-server).
 
 ### Open a chat's terminal
@@ -92,8 +90,8 @@ Select a chat on the board, then choose where its terminal opens.
 | Press ++alt+enter++ (++option+enter++ on a Mac) | A floating sheet over the board |
 | Press ++cmd+o++, then type a few letters of a chat's name | A tab, for any chat |
 
-A chat that was stopped is resumed first, in the background on its computer, and then opens. Typing `exit`,
-`/exit`, `quit` or `/quit` on an empty line leaves the chat and closes the tab. The chat keeps running.
+A chat that is asleep wakes up first, in the background on its computer, and then its terminal opens. Typing
+`exit`, `/exit`, `quit` or `/quit` on an empty line leaves the chat and closes the tab. The chat keeps running.
 
 ### Open your own shell
 
@@ -141,7 +139,7 @@ folded, stay on each computer.
 ### Rename a chat
 
 Double-click a tab's title, type the new name, and press ++enter++. ++esc++ puts the old name back. The name
-changes everywhere the chat shows. Refer to [Chats and what they cost](chats.md).
+changes everywhere the chat shows. See [Chats and what they cost](chats.md).
 
 ### Copy and paste
 
@@ -152,8 +150,8 @@ changes everywhere the chat shows. Refer to [Chats and what they cost](chats.md)
 - **Images**: an image on the clipboard is sent to the chat's computer, and its path there is pasted into the
   chat.
 
-A program that uses the mouse itself receives your clicks and drags. Hold ++shift++ to select text and to
-right-click as usual.
+A program that uses the mouse gets your clicks and drags. Hold ++shift++ to select text and to right-click as
+usual.
 
 ### Drag files in
 
@@ -161,7 +159,7 @@ Drop a file on a chat's terminal to send it to the chat's computer. Switchboard 
 its path into the chat. A file can be up to 20 MB, and folders can't be sent. **Attach** in the terminal does the
 same through a file picker.
 
-On your own shell, a dropped file isn't copied anywhere. Its path is typed at the cursor.
+A file dropped on your own shell isn't copied anywhere. Switchboard types its path at the cursor.
 
 ## Change how terminals look {#look}
 
@@ -179,7 +177,7 @@ Hover a color scheme to preview it in every open terminal. ++cmd+plus++ and ++cm
 from inside a terminal, and ++cmd+0++ returns to the default.
 
 The color scheme, cursor and blink are the same on every computer you use the app on. The default terminal and the
-text size are kept on each computer. This is because shells and screens differ between computers.
+text size are kept on each computer, because shells and screens differ between computers.
 
 Claude Code draws for a dark terminal. If you pick a light scheme, run `/theme` in Claude Code and pick a light
 theme there too.
@@ -190,8 +188,8 @@ Closing a chat's tab normally leaves the chat running, and **Stop** on its card 
 its tab closes, open **Settings**, select **Terminal**, and turn on **Stop a chat when its tab closes**. The
 setting is off by default and applies to this computer only.
 
-With the setting on, a chat stops with its tab once its reply is done. A chat set to **Keep running** is never
-stopped this way, and **Close group** asks first when it would stop chats.
+With the setting on, closing a tab stops its chat once the reply is done. A chat set to **Keep running** stays
+up, and **Close group** asks first when it would stop chats.
 
 Closing your own shell always ends it. On a Mac and on Linux, Switchboard asks first when a program is still
 running in the shell, and asks again if you quit the app. On Windows it can't tell, so it doesn't ask.
@@ -200,8 +198,8 @@ running in the shell, and asks again if you quit the app. On Windows it can't te
 
 - A chat's terminal needs a Mac or Linux home computer today. With a Windows home computer you still get the
   board and your own shells.
-- Only background chats open in the app. A chat that is open in a terminal on its own computer has to be typed
-  into there.
+- Only background chats open in the app. If a chat is open in a terminal on its own computer, you have to type
+  into it there.
 - A file you drag in can be up to 20 MB.
 - Chat names take English letters, digits, spaces and a few punctuation marks.
 - Your own shells aren't saved with the tabs, so they don't reopen the next time you start the app.
@@ -212,13 +210,13 @@ running in the shell, and asks again if you quit the app. On Windows it can't te
 
 The connection to the chat dropped. The chat itself is still running on its computer.
 
-1. Wait. The terminal tries again by itself for about five minutes, and keeps what you could see and scroll back
-   to.
-2. To try at once, select **Reconnect now**, or press ++enter++ when you've typed nothing.
+1. Wait. The terminal keeps trying on its own for about five minutes, and keeps what you could see and scroll
+   back to.
+2. To try right away, select **Reconnect now**, or press ++enter++ when you've typed nothing.
 
-Keys you type while it reconnects are sent when it's back, if that happens within five seconds. After that they're
-dropped and the bar says so. This is because an ++enter++ typed at a screen that has since changed shouldn't land
-blind. A paste isn't kept: paste again once the terminal is back.
+Keys you type while it reconnects are sent when it's back, if that happens within five seconds. After that
+they're dropped and the bar says so, because the screen may have changed and an ++enter++ could land on
+something you never saw. A paste isn't kept, so paste again once the terminal is back.
 
 ### The screen looks wrong
 

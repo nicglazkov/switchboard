@@ -46,7 +46,7 @@ fn sig(a: &Ask) -> String {
 
 /// The line under the card once Send is done with: what went in, or that the terminal never opened for it.
 fn sent_note(text: &str, ok: bool) -> String {
-    if ok { format!("Sent: {text}") } else { "Not sent, its terminal didn't open. Try Send again.".into() }
+    if ok { format!("Sent: {text}") } else { "Not sent because its terminal didn't open. Try Send again.".into() }
 }
 
 /// A reply from the card to chat `key` sets off, unless one is still on its way there.
@@ -573,7 +573,12 @@ impl BoardView {
                             )
                             .when(!q.options.is_empty(), |d| d.child(chips))
                             .when(q.about_you, |d| {
-                                d.child(div().text_size(px(11.5)).text_color(t.faint).child("About you, so no guess"))
+                                d.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.faint)
+                                        .child("About you, so it didn't guess"),
+                                )
                             })
                             .children(f.typed.get(qi).map(|e| field(&t, e))),
                     );

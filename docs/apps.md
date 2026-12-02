@@ -10,7 +10,7 @@ description: The Switchboard desktop app for macOS, Windows and Linux, what it c
     The desktop app is available for macOS, Windows and Linux. There is no phone app to download today.
 
 The app lets you see and run your chats from any of your computers. It shows the board that your home computer
-keeps, the home computer being the one of your computers that runs Switchboard itself.
+keeps. The home computer is the computer that runs Switchboard itself.
 
 ## Benefits
 
@@ -18,7 +18,7 @@ keeps, the home computer being the one of your computers that runs Switchboard i
   Windows and Linux.
 - **Nothing to sign in to**: the app finds your home computer on your network and has no account.
 - **No administrator password**: the app installs for your user account only.
-- **It keeps itself current**: the app looks for a new version once a day and asks before it installs anything.
+- **It checks for updates**: the app looks for a new version once a day and asks before it installs anything.
 
 ## What each app can do today
 
@@ -30,8 +30,8 @@ keeps, the home computer being the one of your computers that runs Switchboard i
 | iPhone | Exists, but you can't get it | Not on the App Store or TestFlight |
 | Android | Being written | Nothing to install |
 
-The desktop app does the same on all three systems. What differs comes from the home computer, not from the app:
-a chat's terminal needs a home computer on a Mac or Linux. For more information, refer to
+The desktop app does the same on all three systems. The one difference comes from the home computer:
+a chat's terminal needs a home computer on a Mac or Linux. For more information, see
 [Terminals](terminals.md).
 
 ## Get the desktop app
@@ -44,9 +44,9 @@ To get the desktop app:
 
 ### Prerequisites
 
-Before you can use the app, you must:
+Before you use the app, you need to:
 
-- Have a home computer, or be ready to make this computer the home computer. Refer to
+- Have a home computer, or be ready to make this computer the home computer. See
   [Install Switchboard](install.md).
 - Have one of these: macOS 11 or later on Apple silicon or Intel, 64-bit Windows, or x86_64 Linux with a Vulkan
   driver, libxkbcommon, and X11 or Wayland.
@@ -75,7 +75,7 @@ Download the file for your system from the
        turn them on.
 
     The installer needs no administrator rights. It puts the app in `%LOCALAPPDATA%\Programs\Switchboard`, with a
-    Start menu shortcut and an entry in Windows Settings under Apps. To install from a script, refer to
+    Start menu shortcut and an entry in Windows Settings under Apps. To install from a script, see
     [Commands](commands.md#the-desktop-installer).
 
 === "Linux"
@@ -100,12 +100,12 @@ finds none, it offers two choices:
   **Connect**. Replace `192.0.2.10` with your home computer's address.
 - **Run the server on this computer**: makes this computer the home computer.
 
-For more information, refer to [Install Switchboard](install.md).
+See [Install Switchboard](install.md).
 
 ## Update the app
 
 The app looks for a new version once a day, through your home computer, and shows **Update ready** at the top of
-the window. For more information, refer to [Updates](updates.md).
+the window. See [Updates](updates.md).
 
 ## Remove the app
 
@@ -122,7 +122,7 @@ the window. For more information, refer to [Updates](updates.md).
 
     Delete the files you unpacked.
 
-Removing the app doesn't remove the home computer's software or the helper on your computers. Refer to
+Removing the app doesn't remove the home computer's software or the helper on your computers. See
 [Install Switchboard](install.md#uninstalling).
 
 ## iPhone {#iphone}
@@ -132,12 +132,12 @@ today. It isn't on the App Store or TestFlight, there is no download, and its so
 repository.
 
 Where these docs mention the iPhone, they apply once you have the app. Away from home, the iPhone app needs a VPN
-(virtual private network) to reach your home computer, like the desktop app. Refer to
+(virtual private network) to reach your home computer, like the desktop app. See
 [Install Switchboard](install.md#away-from-home).
 
 Since version 0.9.0, the iPhone app pairs with the home computer by a device key. You scan a code once, and the
 iPhone finds the home computer from any network with no VPN. **Connect by address** stays in the app, and the
-widgets still use addresses. Refer to [Pair a phone](features/pair-a-phone.md).
+widgets still use addresses. See [Pair a phone](features/pair-a-phone.md).
 
 ### Set up iPhone notifications {#iphone-notifications}
 
@@ -170,14 +170,14 @@ To set up iPhone notifications, on the home computer:
     ```
 
 To check the setup, open Settings > Notifications in the iPhone app. The first row says whether notifications work
-and, when they do not, what is wrong: the iPhone's own switch for the app, a phone that has not registered, or the
-key on the home computer. Select **Send a test** to get one notification on every registered phone. A setup that
-you fix on the home computer is picked up within a minute.
+and, when they don't, what is wrong: the iPhone's own switch for the app, a phone that hasn't registered, or the
+key on the home computer. Select **Send a test** to get one notification on every registered phone. A fix
+you make on the home computer takes effect within a minute.
 
 Sending needs a `curl` with HTTP/2 on the home computer, and nothing else: since version 0.9.1 the server signs
-Apple's token itself. If the key or `curl` cannot be used, the server's log says `push disabled` and why.
+Apple's token itself. If the key or `curl` can't be used, the server's log says `push disabled` and why.
 
-For what the notifications are and what they carry, refer to [Notifications](features/notifications.md).
+For what the notifications are and what they carry, see [Notifications](features/notifications.md).
 
 ## Android {#android}
 
@@ -185,7 +185,7 @@ There is no Android app to install: nothing on Google Play and no download. A na
 source isn't in the public repository.
 
 The app being written pairs with the home computer the same way as the iPhone app, by scanning a code, typing it
-or opening a link. Refer to [Pair a phone](features/pair-a-phone.md).
+or opening a link. See [Pair a phone](features/pair-a-phone.md).
 
 ## Limitations
 
@@ -193,7 +193,7 @@ or opening a link. Refer to [Pair a phone](features/pair-a-phone.md).
 - **Linux is x86_64 only**: there is no build for ARM.
 - **The app needs a home computer**: it shows nothing until it's connected to one.
 - **Away from home needs a VPN**: the app reaches the home computer only on your own network or over a VPN.
-  Device keys, which arrived with version 0.9.0, remove this limit for a paired computer or phone. Refer to
+  Device keys, which arrived with version 0.9.0, remove this limit for a paired computer or phone. See
   [Pair a computer](features/pair-a-computer.md).
 - **No file picker on some Linux desktops**: without `xdg-desktop-portal`, a terminal can't open a file picker, so
   drag files in instead.
@@ -215,4 +215,4 @@ The app searched your network and found no home computer.
 2. Click **Search again**.
 3. Click **Type an address** and enter the home computer's address.
 
-If it still doesn't connect, refer to [Troubleshooting](troubleshooting.md).
+If it still doesn't connect, see [Troubleshooting](troubleshooting.md).

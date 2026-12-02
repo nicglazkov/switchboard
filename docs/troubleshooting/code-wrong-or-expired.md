@@ -11,16 +11,16 @@ failed".
 
 ## Cause
 
-A code works once, for 10 minutes. This is because the code is all a computer needs to join your home computer,
-the one of your computers that runs Switchboard itself. A code stops working when:
+A code works once, for 10 minutes, because the code is all a computer needs to join your home computer, the one
+of your computers that runs Switchboard itself. A code stops working when:
 
 - More than 10 minutes passed since it was made.
 - It was already used, by this computer or another one.
-- It was typed wrong.
+- You typed it wrong.
 
 ## Fix
 
-1. Get a new code. In the app, open **Settings**, select **Machines**, then **Add a machine**. Or run this on
+1. Get a new code. In the app, open **Settings**, select **Computers**, then **Add a computer**. Or run this on
    the home computer:
 
     ```sh

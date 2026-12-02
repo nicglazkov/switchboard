@@ -6,12 +6,12 @@ description: Continue a chat on a different computer. Switchboard writes a summa
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Continue on another computer lets you move a chat's work to a different computer. Switchboard writes a summary
-of the chat on the computer it runs on, then starts a new chat from that summary on the computer you pick.
+Continue on another computer moves a chat's work to a different computer. Switchboard writes a summary of the
+chat on the computer it runs on, then starts a new chat from that summary on the computer you pick.
 
 ## Benefits
 
-- **Change desks without starting over**: the new chat knows the goal, your instructions and what is done.
+- **Switch computers without starting over**: the new chat knows the goal, your instructions and what is done.
 - **The chat's setup comes along**: model, effort, permission mode, agent, extra instructions and Chrome
   setting are kept.
 - **The old chat stays**: it moves to **Replaced** and says where the work went.
@@ -30,8 +30,8 @@ Continue is [Start fresh](resume-or-start-fresh.md) with a different destination
 2. It sends the summary to the other computer and starts a new chat there with it.
 3. The old chat is marked **Continued on** with the other computer's name, and moves to **Replaced**.
 
-Only the summary travels. The chat's history and your files stay on the first computer. This is because each
-chat works with the files of the computer it runs on.
+Only the summary is sent. The chat's history and your files stay on the first computer, because each chat
+works with the files of the computer it runs on.
 
 The new chat starts in the other computer's Claude folder, the folder Switchboard keeps chats in by default.
 When Claude moves a chat itself, as described below, it starts in the folder of the same name on the other
@@ -45,7 +45,7 @@ What comes along with the chat:
 - **Extra folders**: each one that also exists on the other computer.
 - **Tools from your library**: installed on the other computer first if it lacks them.
 
-A setting the other computer can't take is left out. Leaving one out never stops the move.
+A setting the other computer can't take is left out, and the move goes ahead without it.
 
 ## Continue a chat on another computer
 
@@ -57,15 +57,15 @@ To move a chat:
 
 ### Prerequisites
 
-Before you can continue a chat on another computer, you must:
+Before you can continue a chat on another computer, you need to:
 
-- Have at least two computers on your board, both online. Refer to [Add your computers](../machines.md).
+- Have at least two computers on your board, both online. See [Add your computers](../machines.md).
 - Have the project's files on the other computer if the work needs them.
 
 ### Select the chat
 
 Select the chat on [the board](../board.md) and press ++c++, or open the chat's menu and choose **Continue on
-another machine**. With no other computer online, the action is greyed out.
+another computer**. With no other computer online, the action is greyed out.
 
 ### Choose the computer
 
@@ -93,9 +93,9 @@ Replace `example-mac` with your computer's name.
 
 ## Limitations
 
-- **Files don't move.** Uncommitted changes on the first computer are not on the second. Push or copy them
+- **Files don't move.** Uncommitted changes on the first computer aren't on the second. Push or copy them
   first.
-- **The new chat starts from a summary.** It doesn't have the old chat's full history. Refer to
+- **The new chat starts from a summary.** It doesn't have the old chat's full history. See
   [Resume or start fresh](resume-or-start-fresh.md).
 - **A worktree doesn't come along.** A worktree is set when a chat starts and belongs to one computer.
-- **Both computers must be online** until the new chat has started.
+- **Both computers have to be online** until the new chat has started.

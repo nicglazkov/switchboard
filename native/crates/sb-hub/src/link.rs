@@ -298,7 +298,7 @@ impl Links {
     /// Make `link` the machine's link; the one it replaces (if any) is told to close.
     pub fn insert(&self, link: Arc<Link>) {
         if let Some(old) = lock(&self.map).insert(link.name.clone(), link) {
-            old.close(link_proto::CLOSE_REPLACED, "A newer link for this machine took over.");
+            old.close(link_proto::CLOSE_REPLACED, "A newer link for this computer took over.");
         }
     }
 

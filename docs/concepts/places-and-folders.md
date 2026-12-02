@@ -9,8 +9,8 @@ description: Which folders Switchboard may open on each computer, the Claude fol
 A place is a folder on one of your computers that Switchboard may open: to start a chat in it, or to show it in
 Files. Every computer has its own places, and the computer itself decides what they are.
 
-This matters because the app you hold isn't always the computer that holds the files. A rule kept only in an app
-could be skipped by another app, so each computer checks every request against its own places before it answers.
+The app in your hand isn't always on the computer that holds the files. A rule kept only in an app could be
+skipped by another app, so each computer checks every request against its own places before it answers.
 
 ## The parts of a computer's disk
 
@@ -29,14 +29,14 @@ computer turns that name into a real folder, and refuses anything that falls out
 The Claude folder is the folder on a computer where new chats start unless you pick another one. It's the first
 place in every list, and it's always open to the app.
 
-You pick it for each computer in **Settings**, under **Machines**, on that computer's page. Until you pick one,
+You pick it for each computer in **Settings**, under **Computers**, on that computer's page. Until you pick one,
 chats on that computer start in its home folder. A chat that starts inside the Claude folder starts without a
 question.
 
 ## Anywhere in home
 
 **Anywhere in home** lets chats and Files use any folder in a computer's home folder, such as Documents, Desktop
-or iCloud Drive. It's on for each computer unless you turn it off, in **Settings**, under **Machines**, on that
+or iCloud Drive. It's on for each computer unless you turn it off, in **Settings**, under **Computers**, on that
 computer's page, in the group **Beyond the Claude folder**.
 
 With it on, the computer's places also include **Home**, **Desktop**, **Documents**, **Downloads**, the usual code
@@ -49,11 +49,11 @@ home, so the switch only saves you from moving it back and forth.
 ## Places added at a computer
 
 A folder outside the home folder, such as a second drive, is reachable only as a place that someone added while
-sitting at that computer. The home computer and the apps can never add one. This is because a place widens what
-every app can reach on that computer, and that decision belongs to whoever is at its keyboard.
+sitting at that computer. The home computer and the apps can never add one. A place widens what every app can
+reach on that computer, so whoever is at its keyboard decides.
 
-You add a place with the helper's `places add` command, give it a short name, and it then shows in that
-computer's list under **Added on this machine**. Refer to [Commands](../commands.md#sbpy-the-helper).
+You add a place with the helper's `places add` command and give it a short name. It then shows in that
+computer's list under **Added on this computer**. See [Commands](../commands.md#sbpy-the-helper).
 
 ## Private folders
 
@@ -67,15 +67,15 @@ whatever an app asks for:
 - **Anything behind a symbolic link**: links are never followed.
 
 Files that look like keys or secrets, such as `id_rsa` or a name ending in `.pem`, are listed but never read.
-For the full list, refer to [Files](../features/files.md).
+For the full list, see [Files](../features/files.md).
 
 Think of the helper as a doorman who works from a short list kept at the door. An app can ask for any room it
-likes, and the doorman only ever opens the ones on the list.
+likes, but the doorman opens only the ones on the list.
 
 ## Trust for a folder Claude hasn't worked in
 
-Claude Code asks before it works in a folder for the first time, and remembers the answer. Switchboard keeps to
-the same answers.
+Claude Code asks before it works in a folder for the first time, and remembers the answer. Switchboard uses the
+same answers.
 
 Inside the Claude folder there's no question. Anywhere else, a chat starts without a question only in a folder
 you already let Claude into, or in a folder inside one. For any other folder the app shows **Let Claude work in**
@@ -84,7 +84,7 @@ commands there, in that folder and the ones inside it.
 
 Saying yes records the same answer that accepting Claude Code's own prompt would, so Claude Code doesn't ask
 again in its terminal. If you once said no to that folder in Claude Code, the app tells you, and it asks again
-every time. It never opens the folder silently.
+every time. It never opens that folder without asking.
 
 Files shows where each folder stands before you start anything: **Claude can work here**, **Claude hasn't worked
 here yet** or **You said no to Claude here before**.
@@ -102,4 +102,4 @@ Files offers **Open the switch on** followed by the Mac's name. That opens the r
 that Mac's own screen, for the person sitting there to turn the switch on. **Check again** then reads the folder
 once more.
 
-For more information, refer to [Privacy and security](../privacy.md).
+See [Privacy and security](../privacy.md).

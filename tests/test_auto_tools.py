@@ -56,7 +56,7 @@ class AgentAutoTest(tl.InstallTest):
         self.assertEqual(ctx.splitlines(), [
             'Switchboard tools in this chat:',
             '- alpha: Use it to say hello to people. (skill + MCP)',
-            'Tools that need a key on this machine: keyed (API_KEY).',
+            'Tools that need a key on this computer: keyed (API_KEY).',
             'Call the switchboard `library` tool to see new or updated tools; a new one needs a relaunch to load '
             '(ask the user, the conversation carries over).'])
         self.assertEqual(list((self.sb.paths()['state'] / 'tools_pending').glob('*.json')), [], 'taken by the hook')
@@ -110,7 +110,7 @@ class AgentAutoTest(tl.InstallTest):
         text = self.sb.tools_catalog(self.sb.tools_rec(tools, {}, 'auto', [{'tool': 'k', 'missing': ['A_KEY']}], meta))
         self.assertLessEqual(len(text), self.sb.CATALOG_MAX)
         self.assertIn('more (see library)', text)
-        self.assertIn('Tools that need a key on this machine: k (A_KEY).', text)
+        self.assertIn('Tools that need a key on this computer: k (A_KEY).', text)
         self.assertTrue(text.endswith('the conversation carries over).'))
         self.assertTrue(all(len(l) < 200 for l in text.splitlines()))
         self.assertIsNone(self.sb.tools_catalog(self.sb.tools_rec([], {}, 'auto', [], {})))

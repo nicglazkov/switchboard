@@ -1,7 +1,7 @@
 # Contributing
 
 Thanks for wanting to help. Bug reports, fixes and small features are all welcome. For anything large, open an
-issue first so we can agree on the shape before you spend time on it.
+issue first so we can agree on the approach before you spend time on it.
 
 ## Layout
 

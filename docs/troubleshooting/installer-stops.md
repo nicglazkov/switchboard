@@ -6,8 +6,9 @@ description: The installer for the home computer or for a computer's helper stop
 
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
-The installer for your home computer, the one of your computers that runs Switchboard itself, or the line you
-pasted on a computer you are adding, stops before it is done and prints one of the messages below.
+The installer stops before it is done and prints one of the messages below. This can be the installer for your
+home computer, the one of your computers that runs Switchboard itself, or the line you pasted on a computer you
+are adding.
 
 The home computer's installer keeps its full output in `~/.local/share/switchboard/logs/install.log`. It also
 shows the last lines of the step that failed.
@@ -34,7 +35,8 @@ Since version 0.9.0, the installers bring Python of their own, and this message 
 ## Ports "in use by another program"
 
 **Cause**: the home computer needs ports 8130, 8131 and 8132, and another program holds one of them. The
-installer's check names the port. A Switchboard that is already installed is fine: it restarts.
+installer's check names the port. A Switchboard that is already installed doesn't count, because the installer
+restarts it.
 
 **Fix**:
 
@@ -46,14 +48,14 @@ installer's check names the port. A Switchboard that is already installed is fin
 **Cause**: you are installing from a copy of the repository, there is no ready-made hub, and building one with
 Rust failed.
 
-**Fix**: install from a release, which brings a ready-made hub. Refer to
+**Fix**: install from a release, which brings a ready-made hub. See
 [Install Switchboard](../install.md#run-the-installer). To install without the hub, add `--no-hub`. You then
-have no terminals and add computers over ssh only.
+have no terminals and can add computers only over ssh.
 
 ## "the server did not start"
 
-**Cause**: the server was installed and didn't answer in time. When an older Switchboard was there, the
-installer puts it back and starts it again.
+**Cause**: the server was installed and didn't answer in time. If an older Switchboard was there, the installer
+puts it back and starts it again.
 
 **Fix**:
 
@@ -66,11 +68,11 @@ installer puts it back and starts it again.
 
 **Fix**: use one of these.
 
-- Use the line from **Add a machine** in the app. When the home computer has no helper for the system, that
+- Use the line from **Add a computer** in the app. When the home computer has no helper for the system, that
   line downloads it from the newest release on GitHub.
 - Give the home computer every build: run its installer again with `--node-dir` and a folder that holds
   `switchboard-node-mac`, `switchboard-node-linux` and `switchboard-node.exe` from a release.
-- Add the computer over ssh. Refer to [Add your computers](../machines.md#over-ssh).
+- Add the computer over ssh. See [Add your computers](../machines.md#over-ssh).
 
 ## "did not match its checksum; nothing was changed"
 

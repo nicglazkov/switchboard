@@ -412,7 +412,7 @@ async fn session(hub: Arc<Hub>, mut ws: WebSocket, origin: Option<String>, q: Te
         }
         (None, Some(n), _) => {
             let msg = format!(
-                "{} is not linked to the hub right now. Check that switchboard-node is running there.",
+                "{} isn't linked to the hub right now. Check that switchboard-node is running there.",
                 n.label()
             );
             return refuse(&mut ws, proto::CLOSE_INTERNAL, &msg).await;

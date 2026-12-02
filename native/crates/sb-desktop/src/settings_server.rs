@@ -471,7 +471,7 @@ impl SettingsView {
             ),
             Self::crow(
                 t,
-                "Add a machine downloads",
+                "Add a computer downloads",
                 None,
                 Some(
                     part(
@@ -586,7 +586,7 @@ impl SettingsView {
                     format!("Version {} is ready", o.version),
                     Some(format!(
                         "This server has {ver}. Updating takes about a minute: your chats keep running, and open \
-                         terminals reconnect by themselves."
+                         terminals reconnect on their own."
                     )),
                     Some(ctl.into_any_element()),
                 )
@@ -649,9 +649,9 @@ impl SettingsView {
             .map(|u| (u.got as f32 / u.total as f32).clamp(0.02, 1.));
         let note = match at {
             0 => "Downloading the new server from the release.".to_string(),
-            1 => "Checking it is exactly the release's file.".to_string(),
+            1 => "Checking it matches the release's file.".to_string(),
             2 => "Putting it in place.".to_string(),
-            _ => "Starting it again. The app reconnects by itself.".to_string(),
+            _ => "Starting it again. The app reconnects on its own.".to_string(),
         };
         div()
             .flex()
@@ -775,7 +775,7 @@ impl SettingsView {
                 t,
                 "Restart the server",
                 Some(
-                    "Fixes most problems. It takes a few seconds; open terminals reconnect by themselves and chats keep \
+                    "Fixes most problems. It takes a few seconds; open terminals reconnect on their own and chats keep \
                      running."
                         .into(),
                 ),

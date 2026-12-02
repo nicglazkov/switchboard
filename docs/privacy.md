@@ -10,8 +10,8 @@ Switchboard runs on your own computers. There is no account to make and no Switc
 it sends no usage data or crash reports anywhere. This page lists what is kept where, what crosses the network,
 and what anyone outside your devices can see.
 
-Switchboard connects your devices in one of two ways. By address is how it works until you choose otherwise. By device key arrived
-with version 0.9.0 and is off until you turn it on. Where the two differ, this page says so.
+Switchboard connects your devices in one of two ways. It connects by address unless you change that. Connecting
+by device key came with version 0.9.0 and is off until you turn it on. Where the two differ, this page says so.
 
 ## What stays home
 
@@ -23,8 +23,8 @@ with version 0.9.0 and is off until you turn it on. Where the two differ, this p
 - **Private folders stay private.** The file browser hides dot files and private folders. A file that looks like
   a key or a secret is listed but never opened: **This looks like a key or a secret, so Switchboard won't open
   it.**
-- **New folders need your yes.** Before Claude works in a folder it hasn't been in, Switchboard asks you first,
-  the same question Claude Code would ask.
+- **New folders need your OK.** Before Claude works in a folder it hasn't been in, Switchboard asks you the
+  same question Claude Code would ask.
 
 ## What is stored where
 
@@ -47,9 +47,9 @@ Device keys add these files:
 A device key's secret half never leaves its device. On a computer, Switchboard keeps it in that one file and
 doesn't put it in a keychain. It is never sent anywhere, and no other device ever needs it.
 
-There is one exception, and it happens only when you ask for it. Moving the home computer sends its key to the
+The one exception happens only when you ask for it. Moving the home computer sends its key to the
 computer that takes over, inside the encrypted connection between the two, and a backup of the home computer
-holds the key sealed behind a recovery code. Both are command line only for now. Refer to
+holds the key sealed behind a recovery code. Both are command line only for now. See
 [Move or replace the home computer](features/move-or-replace-home.md).
 
 | What | Where it is kept |
@@ -59,8 +59,8 @@ holds the key sealed behind a recovery code. Both are command line only for now.
 | A backup of the home computer: the board's history, your settings, the library, the paired list and the home computer's key | In one file on the home computer, in `~/.local/share/switchboard/home-backup/`, or where you put it with `--to`. It is sealed, and opens only with the recovery code |
 | The recovery code | Nowhere. It is shown once, when the first backup is made. The home computer keeps a key made from it, in `~/.config/switchboard/backup.key`, so that later backups don't ask |
 
-A backup doesn't hold the text of your chats. That stays in Claude Code's own files on each computer. A backup
-file and its recovery code together are the home computer, so keep them apart.
+A backup doesn't hold the text of your chats. That stays in Claude Code's own files on each computer. Anyone who
+has both a backup file and its recovery code can restore your home computer, so keep them apart.
 
 A paired phone keeps these in the app. The phone apps that pair are not released yet.
 
@@ -72,14 +72,14 @@ A paired phone keeps these in the app. The phone apps that pair are not released
 | The last board the phone saw, so it has something to show when the home computer is out of reach | In a file in the app's storage, left out of backups |
 | Replies written while the home computer was out of reach, for up to a day | In a file in the app's storage, left out of backups |
 
-**Leave this home computer** in the app makes the phone forget the home computer. Refer to
+**Leave this home computer** in the app makes the phone forget the home computer. See
 [Pair a phone](features/pair-a-phone.md).
 
 ## What leaves your network, and when
 
 | What | Goes to | When |
 |---|---|---|
-| The newest release's list of builds, and the builds | GitHub. The home computer fetches them | An app checks for updates, at most every 5 minutes, or downloads one. Refer to [Updates](updates.md#where-updates-come-from) |
+| The newest release's list of builds, and the builds | GitHub. The home computer fetches them | An app checks for updates, at most every 5 minutes, or downloads one. See [Updates](updates.md#where-updates-come-from) |
 | A request for the helper's programs | GitHub. The new computer fetches them | You add a computer with the app's line while your home computer has no downloads of its own |
 | iPhone notifications: chat names, computer names and short status lines | Apple's push service | Only once you add an Apple push key to the home computer. Each kind has its own switch |
 | A waiting chat's last message | Claude, on your own plan | Only with **Summarize waiting chats** on |
@@ -117,12 +117,11 @@ A program on your computer, such as the app, then talks only to the helper on th
 step never leaves the computer.
 
 A paired phone has no helper, so the phone app carries its own traffic to the home computer, with the same
-encryption. Inside the phone, the app talks to itself on two local ports, and each request there must carry a
-secret that the app makes new every time it starts. This is because other apps on the phone can reach those
-ports too.
+encryption. Inside the phone, the app talks to itself on two local ports. Other apps on the phone can reach those
+ports too, so each request there has to carry a secret that the app makes new every time it starts.
 
 While `keys` is set to `both`, connections by address still work beside the keyed ones, as described above. In
-`only`, the home computer stops answering by address at all. For more information, refer to
+`only`, the home computer stops answering by address at all. For more, see
 [Connections](concepts/connections.md).
 
 ## What others can see
@@ -142,7 +141,7 @@ from that code. That value is made slow to compute on purpose, so nobody can wor
 within the code's ten minutes.
 
 For keyed connections, Switchboard contacts only the relay it is given and uses no lookup service to find your
-computers. You can run the relay yourself. Refer to
+computers. You can run the relay yourself. See
 [Run your own relay](features/run-your-own-relay.md).
 
 ### Apple, with notifications as they work today
@@ -193,10 +192,10 @@ network or your own [Tailscale](https://tailscale.com) network.
     Switchboard away from home.
 
 With device keys there are still no passwords. The home computer accepts a connection only from a device whose
-key is on its paired list, and with `keys` set to `only` its ports stop answering your network at all. For more
-information, refer to [Device keys and pairing](concepts/device-keys-and-pairing.md).
+key is on its paired list, and with `keys` set to `only` its ports stop answering your network at all. For more, see
+[Device keys and pairing](concepts/device-keys-and-pairing.md).
 
-What Switchboard protects, in either way of connecting:
+Whichever way you connect, Switchboard protects these:
 
 - **Adding a computer** takes a one-time code that works once and expires after 10 minutes.
 - **A computer added over ssh** gets a key that can only run the Switchboard helper: no shell and no port
@@ -205,11 +204,11 @@ What Switchboard protects, in either way of connecting:
   and answers only this computer, home and office networks (10.x, 172.16 to 172.31, 192.168.x), link-local
   addresses, Tailscale (100.64.0.0/10) and their IPv6 kinds. Anything else gets **forbidden address**, and the
   log says so at most once a minute. This covers port `8130`. Ports `8131` and `8132` still rely on your
-  network. To let another network in, refer to [Ports, files and settings](reference.md#serverjson).
+  network. To let another network in, see [Ports, files and settings](reference.md#serverjson).
 - **The home computer answers only to its own names.** It checks the `Host` of each request against the
   addresses it knows, so a web page you visit can't reach it by renaming itself.
 - **Updates are signed.** The app installs only builds signed with the release key, and checks each file's
-  SHA-256. Refer to [Updates](updates.md#why-you-can-trust-an-update).
+  SHA-256. See [Updates](updates.md#why-you-can-trust-an-update).
 - **Downloads are checked for damage.** `install-agent.sh` checks `sb.py` and `switchboard-node` against the
   home computer's `SHA256SUMS` when it has one, and `get-server.sh` checks the kit against the `.sha256` beside
   it. The sums come from the same place as the files, so they catch a broken download, not a source that lies.

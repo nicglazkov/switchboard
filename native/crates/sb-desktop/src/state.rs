@@ -1883,7 +1883,7 @@ impl AppState {
             ActionId::Attach => {
                 if let Some(id) = self.snap.session(key).and_then(|s| s.bg_id.clone()) {
                     copy_text(cx, format!("claude attach {id}"));
-                    self.toast("Copied. Run it in a terminal on that machine.", None, false, cx);
+                    self.toast("Copied. Run it in a terminal on that computer.", None, false, cx);
                 }
                 return;
             }
@@ -2089,9 +2089,9 @@ impl AppState {
                             None => format!("Stopped {n}"),
                         };
                         let sub = if mb > 0.0 {
-                            format!("About {} freed. It comes back when you open it.", fmt::mem(mb))
+                            format!("About {} freed. It wakes up when you open it.", fmt::mem(mb))
                         } else {
-                            "It comes back when you open it.".into()
+                            "It wakes up when you open it.".into()
                         };
                         let act = one.and_then(|d| {
                             d.sid.clone().map(|sid| NoticeAct::Resume {

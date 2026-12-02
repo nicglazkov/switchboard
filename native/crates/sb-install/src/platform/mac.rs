@@ -87,7 +87,7 @@ impl Platform for Mac {
 
     fn set_in_dock(&self, app: &Path, on: bool) -> io::Result<Applied> {
         if !real_home() {
-            return Ok(Applied::Skipped("HOME is not this account's home folder, so the Dock was left alone".into()));
+            return Ok(Applied::Skipped("HOME isn't this account's home folder, so the Dock was left alone".into()));
         }
         let mut dock = plist::Value::from_reader(io::Cursor::new(run(Command::new("/usr/bin/defaults").args([
             "export",
@@ -97,13 +97,13 @@ impl Platform for Mac {
         .map_err(io::Error::other)?;
         let url = file_url(app);
         let Some(d) = dock.as_dictionary_mut() else {
-            return Err(io::Error::other("the Dock's settings are not a dictionary"));
+            return Err(io::Error::other("the Dock's settings aren't a dictionary"));
         };
         if !d.contains_key("persistent-apps") {
             d.insert("persistent-apps".into(), plist::Value::Array(vec![]));
         }
         let Some(apps) = d.get_mut("persistent-apps") else { return Err(io::Error::other("no Dock app list")) };
-        let Some(apps) = apps.as_array_mut() else { return Err(io::Error::other("the Dock's app list is not a list")) };
+        let Some(apps) = apps.as_array_mut() else { return Err(io::Error::other("the Dock's app list isn't a list")) };
         let before = apps.len();
         let has = apps.iter().any(|t| tile_url(t).as_deref() == Some(url.as_str()));
         if on && !has {

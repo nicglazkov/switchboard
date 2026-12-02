@@ -925,7 +925,7 @@ impl BrowserView {
                 ),
             ),
             Some(None) => card
-                .child(div().text_size(px(12.5)).text_color(t.faint).child("Working out the cost on each machine...")),
+                .child(div().text_size(px(12.5)).text_color(t.faint).child("Working out the cost on each computer...")),
             Some(Some(Err(e))) => card.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad)).child(
                 div().flex().child(
                     ui::line_btn(t, "br-compact-retry", 30.)
@@ -940,7 +940,7 @@ impl BrowserView {
                 let mut note = cost.text.clone();
                 if c.found < c.chats {
                     note.push_str(&format!(
-                        " {} of the {} chats couldn't be read (their machine is offline), so they're left out.",
+                        " {} of the {} chats couldn't be read (their computer is offline), so they're left out.",
                         c.chats - c.found,
                         c.chats
                     ));
@@ -995,8 +995,11 @@ impl BrowserView {
 
     fn detail(&self, t: &Theme, now: f64, focused: bool, cx: &Context<Self>) -> AnyElement {
         let Some(r) = self.sel_row.clone() else {
-            let msg =
-                if self.loading { "Looking through every machine..." } else { "Pick a chat to see what it was about." };
+            let msg = if self.loading {
+                "Looking through every computer..."
+            } else {
+                "Pick a chat to see what it was about."
+            };
             return div()
                 .size_full()
                 .flex()
@@ -1397,7 +1400,7 @@ impl BrowserView {
         let machines: Vec<(String, String)> =
             self.app.read(cx).snap.machines.iter().map(|m| (m.name.clone(), m.label.clone())).collect();
         // The machine filter: segmented buttons for up to four choices, a dropdown past that.
-        let mut mchoices = vec![(String::new(), "All machines".to_string())];
+        let mut mchoices = vec![(String::new(), "All computers".to_string())];
         mchoices.extend(machines);
         let mseg = if mchoices.len() <= 4 {
             let mut seg = ui::seg_box(&t);

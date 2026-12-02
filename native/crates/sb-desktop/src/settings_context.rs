@@ -275,13 +275,13 @@ impl ContextPage {
         let rows: Vec<AnyElement> = match &self.machines {
             None => vec![ui::loading(t, "st-cx-load", "Asking each computer").into_any_element()],
             Some(Err(e)) => vec![
-                ui::wrap(format!("The computers could not be read: {e}"))
+                ui::wrap(format!("The computers couldn't be read: {e}"))
                     .text_size(px(12.5))
                     .text_color(t.faint)
                     .into_any_element(),
             ],
             Some(Ok(ms)) if ms.is_empty() => vec![
-                ui::wrap("No computers yet. Add one under Machines.")
+                ui::wrap("No computers yet. Add one under Computers.")
                     .text_size(px(12.5))
                     .text_color(t.faint)
                     .into_any_element(),
@@ -292,7 +292,7 @@ impl ContextPage {
             t,
             "On each computer",
             Some(
-                "Switchboard sets the value only where no compact window was chosen by hand, and only ever changes or removes what it wrote.",
+                "Switchboard sets the value only on computers where you haven't chosen a compact window yourself, and it only changes or removes what it wrote.",
             ),
             rows,
         )
@@ -304,7 +304,7 @@ impl ContextPage {
             return ui::setup_card(
                 t,
                 "info",
-                "This server cannot set this yet",
+                "This server can't set this yet",
                 "Update the server to choose where long chats are compacted. Until then every computer keeps what its own Claude Code settings say.",
                 None,
             )
@@ -327,7 +327,7 @@ impl ContextPage {
                 t,
                 "info",
                 "This server only knows 300k",
-                "It is older than this app: it can compact long chats at 300k or leave Claude Code's default, nothing between. Update the server to pick another value.",
+                "It's older than this app, so it can compact long chats at 300k or leave Claude Code's default, with nothing in between. Update the server to pick another value.",
                 None,
             ))
             .child(
@@ -345,7 +345,7 @@ impl Render for ContextPage {
         let head = SettingsView::head(
             &t,
             "Context window",
-            "How much of a long chat Claude Code keeps word for word before it compacts it: replaces the older part with a summary. One setting, for every computer and every model.",
+            "How much of a long chat Claude Code keeps word for word before it compacts it, which replaces the older part with a summary. This one setting covers every computer and every model.",
         );
         let Some(prefs) = self.app.read(cx).prefs.clone() else {
             let load = ui::loading(&t, "st-cx-prefs", "Reading your choice from the server");
@@ -386,7 +386,7 @@ impl Render for ContextPage {
         div().child(head).child(self.card(&t, shown)).child(self.machines(&t, choice)).child(SettingsView::group(
             &t,
             "Follows from this",
-            Some("Not settings of their own: they move with the slider, chat by chat."),
+            Some("These follow the slider, chat by chat. You don't set them separately."),
             follows,
         ))
     }

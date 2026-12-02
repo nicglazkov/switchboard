@@ -1346,7 +1346,7 @@ impl BoardView {
                                 "add-new".into(),
                                 "plus",
                                 "New chat".into(),
-                                "Any machine and folder, with a terminal".into(),
+                                "Any computer and folder, with a terminal".into(),
                                 Some(ui::term_cap("N")),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1372,7 +1372,7 @@ impl BoardView {
                                 "add-history".into(),
                                 "history",
                                 "Find an older chat".into(),
-                                "Every chat on every machine".into(),
+                                "Every chat on every computer".into(),
                                 Some(ui::term_cap("B")),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

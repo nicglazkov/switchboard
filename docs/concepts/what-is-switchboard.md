@@ -37,9 +37,9 @@ computer it runs on.</figcaption>
 </figure>
 
 The chats themselves stay where they are. A chat on the closet PC still runs on the closet PC, with that
-computer's files and tools. The board carries its state and your answers, not the work.
+computer's files and tools. The board only carries the chat's state and your answers.
 
-For more information, refer to [How the pieces fit](../architecture.md).
+See [How the pieces fit](../architecture.md).
 
 ## Benefits
 
@@ -50,7 +50,7 @@ The board sorts chats into columns: <span class="sb-pill need">Needs you</span>,
 <span class="sb-pill cold">Gone cold</span>. A chat that asks a question moves to **Needs you** within seconds,
 and you can answer it from its card.
 
-For more information, refer to [The board](../board.md).
+See [The board](../board.md).
 
 ### You know what a chat costs before you go back to it
 
@@ -59,7 +59,7 @@ Claude read the whole chat again, which uses more of your plan. Switchboard show
 and what a reply would cost once it is cold. For a large cold chat it offers **Start fresh**, which continues
 the work in a new chat from a summary.
 
-For more information, refer to [Chats and what they cost](../chats.md).
+See [Chats and what they cost](../chats.md).
 
 ### Your computers work as one
 
@@ -73,7 +73,7 @@ For more information, refer to [Chats and what they cost](../chats.md).
 Switchboard runs on your own computers. There is no account to create, and your chats and files are not stored
 anywhere else.
 
-For more information, refer to [Privacy and security](../privacy.md).
+See [Privacy and security](../privacy.md).
 
 ## Use cases
 
@@ -86,4 +86,4 @@ For more information, refer to [Privacy and security](../privacy.md).
 
 ## Get started
 
-To set up Switchboard, refer to [Install Switchboard](../install.md). It takes about ten minutes.
+To set up Switchboard, see [Install Switchboard](../install.md). It takes about ten minutes.

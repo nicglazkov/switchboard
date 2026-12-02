@@ -6,7 +6,7 @@ description: How Switchboard estimates what the next message in a chat will cost
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-What a chat costs is how much of your Claude plan its next message will use. Switchboard estimates that before
+A chat's cost is how much of your Claude plan its next message will use. Switchboard estimates that before
 you send the message, so you can choose between going back to the chat and starting a new one from a summary.
 
 ## Weighted tokens
@@ -23,13 +23,12 @@ each kind a weight and adds them up into one number, such as **about 92k**.
 | Written by Claude as its reply | 5 |
 
 The weights are the ratios between prices on Claude's API (application programming interface). Your plan may
-weigh tokens differently, and that isn't published. This is why every number is an estimate, and the app says
-so.
+weigh tokens differently, and that isn't published, so every number is an estimate, and the app says so.
 
 ## Not a percent of your week
 
-Switchboard shows these estimates in tokens, not as a percent of your weekly limit. This is because nothing
-reports how many tokens one percent of a plan holds, and Switchboard doesn't make that number up.
+Switchboard shows these estimates in tokens, not as a percent of your weekly limit. Nothing reports how many
+tokens one percent of a plan holds, and Switchboard won't make that number up.
 
 For a sense of scale: in one month measured on one setup, one percent of the weekly limit came to about 8.3
 million weighted tokens, and it moved between 5.6 and 9.7 million from week to week. By that measure a cold
@@ -67,8 +66,8 @@ Resume grows with the chat and Start fresh hardly does, so there is a size where
 it, the gap widens with every token. The lines are estimates for a 1-hour cache.</figcaption>
 </figure>
 
-In real use the two met between 75k and 80k tokens. Switchboard therefore calls a chat under 80k small and
-suggests **Resume** for it, even when it is cold.
+In real use the two met between 75k and 80k tokens. So Switchboard calls a chat under 80k small and suggests
+**Resume** for it, even when it is cold.
 
 The measured savings by size of the cold chat:
 
@@ -79,7 +78,7 @@ The measured savings by size of the cold chat:
 ## How much Start fresh saves over a month
 
 These sizes are medians from 178 fresh starts on three computers, from October 20 to November 21, 2026. Your
-own numbers differ with your tools and your `CLAUDE.md`.
+own numbers will differ with your tools and your `CLAUDE.md`.
 
 Over that month Start fresh saved about 1.2% of everything the plan spent, counting the first message of each
 new chat. Counting the cheaper replies that follow in a smaller chat, the estimate is about 4%.
@@ -97,4 +96,4 @@ message.
 Since version 0.8.23, each computer records what every summary really used and counts it against what the
 fresh start saved.
 
-For more information, refer to [Resume or start fresh](../features/resume-or-start-fresh.md).
+See [Resume or start fresh](../features/resume-or-start-fresh.md).

@@ -17,7 +17,7 @@ class Candidates(unittest.TestCase):
 
     def test_mac_names_are_bonjour_names(self):
         got = setup.candidates(lan=lambda: None, ts=lambda: ([], None), hostname=lambda: 'Laptop', mac=True)
-        self.assertEqual(got, [('laptop.local', "this machine's name")])
+        self.assertEqual(got, [('laptop.local', "this computer's name")])
 
     def test_nothing_found(self):
         self.assertEqual(setup.candidates(lan=lambda: None, ts=lambda: ([], None), hostname=lambda: 'localhost'), [])

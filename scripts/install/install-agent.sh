@@ -51,7 +51,7 @@ case "$(uname -s)" in
   *) die "this script is for macOS and Linux. On Windows, use install-agent.ps1 in PowerShell." ;;
 esac
 [ -z "$SERVER" ] || printf '%s' "$SERVER" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.:_-]*$|^\[[0-9A-Fa-f:.]+\]$' || die "--server takes an address or a name, like 10.0.0.5 or studio.local"
-[ -z "$CODE" ] || printf '%s' "$CODE" | grep -Eq '^[A-Za-z0-9-]{4,20}$' || die "--code takes the code shown in Add a machine"
+[ -z "$CODE" ] || printf '%s' "$CODE" | grep -Eq '^[A-Za-z0-9-]{4,20}$' || die "--code takes the code shown in Add a computer"
 [ -z "$CODE$SSHKEY" ] || [ -n "$SERVER" ] || [ -n "$NODE_SRC" ] || die "--code needs --server (where to link)"
 # --pair: a short code (letters, digits and dashes) or a switchboard://pair/ link. Checked before anything is changed.
 [ -z "$PAIR" ] || [ -z "$CODE" ] || die "--pair and --code are two ways to join: use one."
@@ -166,7 +166,7 @@ if [ -n "$CODE$PAIR" ]; then
   NODE="$TMP/switchboard-node"
   if [ -n "$NODE_SRC" ]; then cp "$NODE_SRC" "$NODE"
   else
-    fetch "$DL/switchboard-node-$OSN" "$NODE" || die "the server has no switchboard-node for $OSN yet. Add this machine over ssh instead (see docs/install.md)."
+    fetch "$DL/switchboard-node-$OSN" "$NODE" || die "the server has no switchboard-node for $OSN yet. Add this computer over ssh instead (see docs/install.md)."
     sums_ok "$NODE" "switchboard-node-$OSN" || die "switchboard-node from $DL did not match its checksum; nothing was changed."
   fi
   chmod +x "$NODE"
@@ -190,7 +190,7 @@ if [ -n "$CODE$PAIR" ]; then
     install -m 755 "$NODE" "$HOME/.local/bin/switchboard-node"
     pkill -f "$HOME/.local/bin/switchboard-node run" 2>/dev/null || true
     nohup "$HOME/.local/bin/switchboard-node" run >>"$HOME/.local/share/switchboard/node.log" 2>&1 &
-    say "This machine has no user service manager, so switchboard-node is running in the background now."
+    say "This computer has no user service manager, so switchboard-node is running in the background now."
     say "After a restart, start it again with: ~/.local/bin/switchboard-node run &"
   fi
 fi
@@ -216,4 +216,4 @@ if [ -n "$SSHKEY" ]; then
 fi
 
 say ""
-say "Done. This machine shows up in Switchboard within a minute."
+say "Done. This computer shows up in Switchboard within a minute."

@@ -306,9 +306,9 @@ impl HomeLink {
     /// made behind them, and a request that arrives first waits a few seconds for it. Calling it again while
     /// running with the same home changes nothing and returns the same ports.
     pub fn start(&self, home: HomeInfo) -> Result<LinkPorts, LinkError> {
-        let id: DeviceId = home.id.parse().map_err(|_| LinkError::other("That is not a home computer's id."))?;
+        let id: DeviceId = home.id.parse().map_err(|_| LinkError::other("That isn't a home computer's id."))?;
         if home.relay.as_deref().is_some_and(|r| !valid_relay(r)) {
-            return Err(LinkError::other("The relay address saved for the home computer is not one."));
+            return Err(LinkError::other("The relay address saved for the home computer isn't one."));
         }
         self.rt().block_on(async {
             let _turn = self.turn.lock().await;
@@ -319,7 +319,7 @@ impl HomeLink {
             }
             self.halt().await;
             let wanted = lock(&self.inner).last_ports;
-            let bound = |e: std::io::Error| LinkError::other(format!("This phone could not open a local port ({e})."));
+            let bound = |e: std::io::Error| LinkError::other(format!("This phone couldn't open a local port ({e})."));
             let api = Port::bind(wanted.map(|w| w.0), Target::Api).await.map_err(bound)?;
             let hub = Port::bind(wanted.map(|w| w.1), Target::Hub).await.map_err(bound)?;
             let ports = LinkPorts {
@@ -426,13 +426,13 @@ impl HomeLink {
         away_after: Duration,
     ) -> Result<Arc<HomeLink>, LinkError> {
         let bytes: [u8; KEY_LEN] =
-            key.try_into().map_err(|_| LinkError::other("This phone's key could not be read (it is not 32 bytes)."))?;
+            key.try_into().map_err(|_| LinkError::other("This phone's key couldn't be read (it isn't 32 bytes)."))?;
         let relay = relay.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
         if let Some(r) = &relay
             && !valid_relay(r)
         {
             return Err(LinkError::other(format!(
-                "{r} is not a relay address. It should look like https://relay.example.com"
+                "{r} isn't a relay address. It should look like https://relay.example.com"
             )));
         }
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -440,7 +440,7 @@ impl HomeLink {
             .thread_name("switchboard-link")
             .enable_all()
             .build()
-            .map_err(|e| LinkError::other(format!("The connection could not start ({e}).")))?;
+            .map_err(|e| LinkError::other(format!("The connection couldn't start ({e}).")))?;
         Ok(Arc::new(HomeLink {
             rt: Some(rt),
             key: DeviceKey::from_bytes(bytes),
@@ -500,7 +500,7 @@ impl HomeLink {
         }
         let ep = LinkEndpoint::bind(&self.key, self.options(&peer.relay), Arc::new(Nobody))
             .await
-            .map_err(|e| LinkError::other(format!("The connection could not start ({e}).")))?;
+            .map_err(|e| LinkError::other(format!("The connection couldn't start ({e}).")))?;
         let about = About {
             name: if name.trim().is_empty() { "Phone".into() } else { name.trim().to_string() },
             kind: Kind::Phone,
@@ -543,7 +543,7 @@ impl HomeLink {
         let relay = resolve_relay(None, self.relay.as_deref(), home.relay.as_deref(), BUILT_IN_RELAY).0;
         let ep = LinkEndpoint::bind(&self.key, self.options(&relay), Arc::new(Nobody))
             .await
-            .map_err(|e| LinkError::other(format!("The connection could not start ({e}).")))?;
+            .map_err(|e| LinkError::other(format!("The connection couldn't start ({e}).")))?;
         let peer = Peer { id, relay, addrs: store::load(&self.dir, &home.id) };
         let tunnel = Tunnel::new(ep.clone(), peer);
         let task = tokio::spawn(tunnel.clone().run());

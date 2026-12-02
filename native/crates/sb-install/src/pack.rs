@@ -28,7 +28,7 @@ pub fn make(installer: &Path, files: &[(String, &Path)], out: &Path) -> io::Resu
     let mut len = HEAD.len() as u64 + 4;
     for (name, path) in files {
         if name.is_empty() || name.contains(['/', '\\', ':']) || name.starts_with('.') {
-            return Err(io::Error::other(format!("{name:?} is not a plain file name")));
+            return Err(io::Error::other(format!("{name:?} isn't a plain file name")));
         }
         let raw = std::fs::read(path)?;
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());

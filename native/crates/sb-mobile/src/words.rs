@@ -143,6 +143,6 @@ mod tests {
         assert!(matches!(pair_error(&PairError::Timeout), LinkError::Unreachable { .. }));
         assert!(msg(PairError::WrongCode).starts_with("That code didn't match."));
         assert!(msg(PairError::Gone).starts_with("That code has expired or was already used."));
-        assert_eq!(msg(PairError::Refused(String::new())), "The other computer could not add this phone.");
+        assert_eq!(msg(PairError::Refused(String::new())), "The other computer couldn't add this phone.");
     }
 }

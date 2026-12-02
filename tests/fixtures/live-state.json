@@ -421,7 +421,7 @@
    "expect": {
     "kind": "stalled",
     "word": "Stalled",
-    "detail": "no word for 7h",
+    "detail": "nothing for 7h",
     "pill": "stalled",
     "left": 0,
     "urgent": false,
@@ -741,7 +741,7 @@
    "expect": {
     "kind": "held",
     "word": "Held",
-    "detail": "your message waits to send",
+    "detail": "your message is on hold",
     "pill": "cold",
     "left": 0,
     "urgent": false,

@@ -23,7 +23,7 @@ pub fn words(shown: &str, declined: bool, on: &str, what: &str) -> Words {
     Words {
         title: format!("Let Claude work in {folder}?"),
         body: format!(
-            "Claude has not worked in this folder on {on} yet. If you say yes, it can read and change the files in it and run commands there, as it does in your Claude folder. Only this folder and the ones inside it."
+            "Claude hasn't worked in this folder on {on} yet. If you say yes, it can read and change the files in it and run commands there, the same as in your Claude folder. That covers only this folder and the ones inside it."
         ),
         declined: declined
             .then(|| "You said no to this folder in Claude before. Saying yes here changes that answer.".to_string()),

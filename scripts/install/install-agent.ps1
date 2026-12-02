@@ -38,7 +38,7 @@ function Say([string]$m) { Write-Host $m }
 function Die([string]$m) { Write-Host "install-agent: $m" -ForegroundColor Red; throw "install-agent: $m" }
 
 if ($Server -and $Server -notmatch '^[A-Za-z0-9][A-Za-z0-9.:_-]*$|^\[[0-9A-Fa-f:.]+\]$') { Die '-Server takes an address or a name, like 10.0.0.5 or studio.local' }
-if ($Code -and $Code -notmatch '^[A-Za-z0-9-]{4,20}$') { Die '-Code takes the code shown in Add a machine' }
+if ($Code -and $Code -notmatch '^[A-Za-z0-9-]{4,20}$') { Die '-Code takes the code shown in Add a computer' }
 if (($Code -or $SshKey) -and -not $Server -and -not $Node) { Die '-Code needs -Server (where to link)' }
 # -Pair: a short code (letters, digits and dashes) or a switchboard://pair/ link. Checked before anything is changed.
 if ($Pair -and $Code) { Die '-Pair and -Code are two ways to join: use one.' }

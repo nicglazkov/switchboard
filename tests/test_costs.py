@@ -63,7 +63,7 @@ class CostModelTest(unittest.TestCase):
         self.assertEqual(c['band'], 'big')
         self.assertEqual(c['resume']['cold'], 544_900)
         self.assertEqual(c['pick']['cold'], 'fresh')
-        self.assertEqual(c['band_text']['cold'], '300k, big: resuming re-reads all 300k at full price')
+        self.assertEqual(c['band_text']['cold'], '300k, big: going back re-reads all 300k at full price')
 
     def test_a_written_summary_costs_nothing(self):
         c = self.sb.cost_model(145_000, condensed=55_000, summary_ready=True, note=5_000)
@@ -91,9 +91,9 @@ class CostModelTest(unittest.TestCase):
         self.assertEqual([self.sb.ctx_band(n) for n in (0, 79_999, 80_000, 149_999, 150_000)],
                          ['small', 'small', 'medium', 'medium', 'big'])
         self.assertEqual(self.sb.band_words(145_000, False),
-                         '145k, resuming re-reads 145k; Start fresh is cheaper if you do not need the history')
+                         "145k, going back re-reads 145k. Start fresh is cheaper if you don't need the history")
         self.assertEqual(self.sb.band_words(200_000, True), '200k, reply while warm')
-        self.assertEqual(self.sb.band_words(200_000, False), '200k, big: resuming re-reads all 200k at full price')
+        self.assertEqual(self.sb.band_words(200_000, False), '200k, big: going back re-reads all 200k at full price')
 
 
 class CondensedSizeTest(unittest.TestCase):

@@ -288,7 +288,7 @@ fn every_address_can_be_moved_and_none_off_this_computer() {
 
     for name in ["SWITCHBOARD_NODE_CONTROL", "SWITCHBOARD_NODE_API_TARGET", "SWITCHBOARD_NODE_HUB_FORWARD"] {
         let off = |k: &str| (k == name).then(|| "192.0.2.1:8137".to_string());
-        assert!(Ports::new(&off).unwrap_err().contains("not on this computer"), "{name}");
+        assert!(Ports::new(&off).unwrap_err().contains("isn't on this computer"), "{name}");
     }
     // a tunnel never leads to the hub's main port, which answers this computer's own requests
     let main = |k: &str| (k == "SWITCHBOARD_NODE_HUB_TARGET").then(|| "127.0.0.1:8132".to_string());
@@ -735,7 +735,7 @@ async fn a_computer_that_pairs_again_keeps_its_name_and_a_taken_name_gets_a_numb
     // and a short code is no use where no relay is set
     let err = a.join("ABCD-EFGH", None, vec![], false).await.unwrap_err();
     assert!(err.contains("relay"), "{err}");
-    assert!(a.join("not a code", None, vec![], false).await.unwrap_err().contains("not a pairing code or link"));
+    assert!(a.join("not a code", None, vec![], false).await.unwrap_err().contains("isn't a pairing code or link"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1071,7 +1071,7 @@ fn only_a_helper_that_does_not_know_the_verb_is_said_to_need_an_update() {
     assert_eq!(took_of(&json!({"ok": true, "took": true, "have": have})), Some(true));
     assert_eq!(took_of(&json!({"ok": true, "took": false, "have": have})), Some(true), "it held a newer one");
     // its own refusals have a kind: the helper knows what a list is
-    let refused = json!({"ok": false, "kind": "bad_request", "error": "That list of devices was not taken: x."});
+    let refused = json!({"ok": false, "kind": "bad_request", "error": "That list of devices wasn't taken: x."});
     assert_eq!(took_of(&refused), Some(true));
     assert_eq!(took_of(&json!({"ok": false, "kind": "not_here", "error": "x"})), Some(true));
     // what an older helper's script says to a verb it does not know
@@ -1435,8 +1435,8 @@ async fn with_home_away_a_computer_shows_its_own_chats_and_the_other_computers_a
         (200, 3, Some(listed.body.seq))
     );
     for (id, why) in [
-        (listed.body.home, "The home computer cannot be blocked."),
-        (tower.status().unwrap().id, "That is this computer."),
+        (listed.body.home, "The home computer can't be blocked."),
+        (tower.status().unwrap().id, "That's this computer."),
     ] {
         let (status, v) = control(&tower, "POST", "/devices/block", Some(json!({"id": id.to_string()}))).await;
         assert_eq!((status, v["error"].as_str()), (409, Some(why)));

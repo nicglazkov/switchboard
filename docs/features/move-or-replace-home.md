@@ -11,8 +11,8 @@ description: Move the home computer to another of your computers without pairing
     turned on.
 
 The home computer is the one of your computers that runs Switchboard itself. You can move that job to another of
-your computers, or bring it back from a backup on a new computer. Your other computers and phones follow by
-themselves, with nothing to pair again.
+your computers, or bring it back from a backup on a new computer. Your other computers and phones follow
+automatically, and you don't pair anything again.
 
 ## Why it matters
 
@@ -24,8 +24,8 @@ computer is whichever computer holds that key and the home computer's files. Mov
 - **Nothing pairs again**: computers and phones find the home computer by the same key, wherever it now is.
 - **A short gap**: in a test between a Mac and a Windows PC, nobody answered as the home computer for about
   3 seconds.
-- **Never two at once**: the old home computer stops answering before the other one starts. A move that is cut
-  short leaves no home computer, not two, and one command finishes it.
+- **Never two at once**: the old home computer stops answering before the other one starts. If a move is cut
+  short, you're left with no home computer rather than two, and one command finishes the move.
 - **A way back from a dead computer**: a backup file and its recovery code are enough to make a new home
   computer.
 
@@ -55,9 +55,9 @@ another computer, which then answers as the home computer.
 
 ### Prerequisites
 
-Before you can move the home computer, you must:
+Before you can move the home computer, you need to:
 
-- Have keys turned on. Refer to [Pair a computer](pair-a-computer.md#turn-keys-on).
+- Have keys turned on. See [Pair a computer](pair-a-computer.md#turn-keys-on).
 - Have the other computer paired, connected and on the same release.
 
 ### Prepare the other computer
@@ -109,8 +109,8 @@ To have the old home computer leave your computers altogether, add `--retire`:
 switchboard-node home move example-desktop --retire
 ```
 
-After a move to a standby install, run the installer once more on the new home computer without `--standby`.
-This is because a standby install doesn't start Switchboard when the computer starts.
+A standby install doesn't start Switchboard when the computer starts. So after a move to one, run the installer
+once more on the new home computer without `--standby`.
 
 ### Finish or call off a move that stopped
 
@@ -127,8 +127,8 @@ To call it off:
 switchboard-node home move --undo
 ```
 
-Calling off works until the other computer has taken over. If Switchboard can't tell whether it has, it refuses,
-and `--resume` is the way forward.
+You can call a move off until the other computer has taken over. If Switchboard can't tell whether it has, it
+refuses, and you need to use `--resume` instead.
 
 ## Back up the home computer
 
@@ -145,7 +145,7 @@ Recovery code: XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-X
 Write it down now. It is shown this once and is kept nowhere on this computer.
 ```
 
-Later backups use the same code and print none. To choose where the file goes, add `--to` and a path:
+Later backups use the same code and don't print it again. To choose where the file goes, add `--to` and a path:
 
 ```text
 switchboard-node home backup --to /Volumes/example-disk/home.sbk
@@ -176,8 +176,8 @@ When it ends, the computer is the home computer as it was when the backup was ma
 - A device you removed after the backup is removed again as soon as another of your computers connects.
 
 **Never start the old home computer after a restore**, and never restore one backup on two computers. If the old
-one does start, it stands down by itself when it hears of the new one, and says "This computer was the home
-computer until it moved. It is not answering as home."
+one does start, it stands down on its own when it hears of the new one, and says "This computer was the home
+computer until it moved. It isn't answering as home."
 
 ## After a move
 
@@ -189,8 +189,8 @@ as safe as the home computer itself.
 Before you sell, give away or throw out a disk that held the home computer's key, wipe it, unless it was
 encrypted all along with FileVault, BitLocker or LUKS. `--retire` alone isn't enough.
 
-If somebody else may have copied the key, a move doesn't help. This is because the key that moves is the same
-key. Set up a new home computer and pair every device again.
+A move doesn't help if somebody else may have copied the key, because the key that moves is the same key. Set up
+a new home computer and pair every device again.
 
 ## Limitations
 
@@ -219,5 +219,5 @@ computer itself.
 
 ### The backup doesn't open
 
-A wrong recovery code and a damaged file can't be told apart, and the message names both. Check the code first,
+Switchboard can't tell a wrong recovery code from a damaged file, so the message names both. Check the code first,
 one group at a time. A restore that fails changes nothing.

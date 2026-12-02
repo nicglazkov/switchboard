@@ -61,9 +61,9 @@ class AutoPick(LabCase):
         self.lab.wait(lambda: not any(m['online'] for m in self.lab.sessions()['machines']), 15, what='every machine offline')
         code, r = self.lab.post('/api/route', {'prompt': 'anything'})
         self.assertEqual(code, 400)
-        self.assertEqual(r['error'], 'No machine Auto can use is online right now.')
+        self.assertEqual(r['error'], 'No computer Auto can use is online right now.')
         code, r = self.lab.post('/api/new', {'machine': 'auto', 'prompt': 'anything'})
-        self.assertEqual((code, r['error']), (400, 'No machine Auto can use is online right now.'))
+        self.assertEqual((code, r['error']), (400, 'No computer Auto can use is online right now.'))
 
     def test_new_with_auto_starts_on_the_pick(self):
         before = len(self.lab.rpcs('start'))
@@ -96,7 +96,7 @@ class AutoPick(LabCase):
         try:
             caps.write_text(json.dumps({'studio': False, 'laptop': False, 'tower': False}))
             code, r = self.lab.post('/api/route', {'prompt': 'anything'})
-            self.assertEqual((code, r['error']), (400, 'Auto is off: no machine shares what it can do yet.'))
+            self.assertEqual((code, r['error']), (400, 'Auto is off: no computer shares what it can do yet.'))
             caps.write_text(json.dumps({'studio': True, 'laptop': False, 'tower': False}))
             time.sleep(0.05)
             self.assertEqual(route(self.lab, 'Train the classifier with CUDA')['machine'], 'studio')  # the only one it may use

@@ -30,7 +30,7 @@ const TOUR: [(&str, &str, &str); 4] = [
     (
         "2-inspector",
         "Know what picking up a chat costs",
-        "Each chat shows what resuming it would read again, and offers a fresh start from its summary when that is cheaper.",
+        "Each chat shows what resuming it would read again, and offers a fresh start from its summary when that's cheaper.",
     ),
     (
         "3-new",
@@ -526,7 +526,7 @@ impl Installer {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(title(t, "The installer cannot continue"))
+                    .child(title(t, "The installer can't continue"))
                     .child(sub(t, e.clone()))
                     .into_any_element();
             }
@@ -784,7 +784,7 @@ impl Installer {
                 .bg(t.cold.opacity(if t.dark { 0.10 } else { 0.08 }))
                 .shadow(vec![Theme::ring(t.cold.opacity(0.45))])
                 .child(div().flex().items_center().gap(px(10.)).child(icon("warn", 17., t.cold)).child(
-                    div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(format!("{NAME} did not quit")),
+                    div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(format!("{NAME} didn't quit")),
                 ))
                 .child(div().text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2).child(
                     "It may be waiting on something, such as a question it asked. Switch to it and quit it, or \
@@ -834,7 +834,7 @@ impl Installer {
                         Kind::Reinstall => format!("{NAME} {} is reinstalled", s.version),
                         _ => format!("{NAME} is installed"),
                     },
-                    format!("It is in {}.", s.dir.label),
+                    format!("It's in {}.", s.dir.label),
                 ),
                 Err(e) => (String::new(), e.clone()),
             }
@@ -881,7 +881,7 @@ impl Installer {
                         "eject",
                         "archive",
                         "Eject the disk image and move it to the Trash",
-                        "It is not needed once the app is installed.",
+                        "It isn't needed once the app is installed.",
                         check(t, self.eject_after),
                     )
                     .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
@@ -956,9 +956,7 @@ impl Installer {
             ))
             .child(sub(
                 t,
-                format!(
-                    "From {place}. Your Claude Code chats, and the {NAME} server on any computer, are not touched."
-                ),
+                format!("From {place}. Your Claude Code chats, and the {NAME} server on any computer, aren't touched."),
             ))
             .child(
                 div()
@@ -988,8 +986,7 @@ impl Installer {
     }
 
     fn error(&self, t: &Theme, e: &str) -> AnyElement {
-        let head =
-            if self.uninstalling { "Uninstall stopped".to_string() } else { format!("{NAME} was not installed") };
+        let head = if self.uninstalling { "Uninstall stopped".to_string() } else { format!("{NAME} wasn't installed") };
         div()
             .flex()
             .items_start()

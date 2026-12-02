@@ -20,10 +20,10 @@ All three ports are on the home computer.
 | `8131` | The downloads for adding a computer: `install-agent.sh`, `install-agent.ps1`, `node/sb.py`, the `switchboard-node` builds and `node/SHA256SUMS` |
 | `8132` | The hub: chat terminals, and the links from your computers |
 
-None of the ports has a password. For more information, refer to
+None of the ports has a password. For more, see
 [Privacy and security](privacy.md#no-passwords-on-purpose).
 
-Version 0.9.0 added two ports. Both answer the computer they are on and nothing else.
+Version 0.9.0 added two ports. Both answer only the computer they are on.
 
 | Port | Where | What it carries |
 |---|---|---|
@@ -97,7 +97,7 @@ it by hand.
 | Linux without systemd | Background processes, with their process ids in `~/.local/share/switchboard/run/` | `~/.local/share/switchboard/logs/` |
 | Windows | Logon tasks `SwitchboardServer` and `SwitchboardDownloads`. Version 0.9.0 added `SwitchboardHub` | `%LOCALAPPDATA%\Switchboard\logs\` |
 
-`switchboard logs` prints the last lines on every system. Refer to [Commands](commands.md).
+`switchboard logs` prints the last lines on every system. See [Commands](commands.md).
 
 ### server.json {#serverjson}
 
@@ -119,8 +119,8 @@ addresses. A request from any other address is refused unless `peers` lists it, 
 address it refused.
 
 !!! note ""
-    With `"peers": ["any"]`, anyone who can reach port 8130 can see and run your chats. This is because Switchboard
-    has no passwords. Refer to [Privacy and security](privacy.md#no-passwords-on-purpose).
+    With `"peers": ["any"]`, anyone who can reach port 8130 can see and run your chats, because Switchboard has
+    no passwords. See [Privacy and security](privacy.md#no-passwords-on-purpose).
 
 ### Copies of its files {#copies-of-its-files}
 
@@ -132,18 +132,18 @@ server renames it `<name>.bad-<date>-<time>`, keeps the newest three of those, u
 says so in its log. A file that is there but won't open is tried again, and if it still won't open, the server
 uses the `.bak` copy and leaves the file as it is.
 
-When there is no good copy either, the server falls back to the careful choice:
+When there is no good copy either, the server falls back to the safest choice:
 
 | File | Until you fix it |
 |---|---|
 | `server.json` | The server answers its own computer only. Put a good file back, or delete the file and its `.bad` copies to start from the defaults, then restart. |
 | `fleet.json` | Each of your computers is kept to its Claude folder, and **Anywhere in home** is off. |
-| `prefs.json` | Settings are at their defaults, the ones you turn on yourself are off, and chats don't stop by themselves. |
-| `keep.json`, `tabs.json` | Chats don't stop by themselves. |
+| `prefs.json` | Settings are at their defaults, the ones you turn on yourself are off, and Switchboard doesn't put chats to sleep. |
+| `keep.json`, `tabs.json` | Switchboard doesn't put chats to sleep. |
 | `term.key` | The server makes a new key. Restart the home computer's software if terminals don't open. |
 
 The helper on each computer treats its own files in `~/.claude/switchboard/` the same way and says so in `sb.log`.
-For more information, refer to [Troubleshooting](troubleshooting.md).
+For more, see [Troubleshooting](troubleshooting.md).
 
 ## On each computer
 
@@ -177,7 +177,7 @@ For more information, refer to [Troubleshooting](troubleshooting.md).
 
 The settings file is `settings.json`. The log is `Switchboard.log`. Past 2 MB it becomes `Switchboard.log.1`, and
 five files are kept. A crash also writes `crash-<time>.txt` beside it, and the ten newest are kept. The log writes
-your home folder as `~`. For more information, refer to [Get help](support.md).
+your home folder as `~`. For more, see [Get help](support.md).
 
 ## Environment variables
 
@@ -219,7 +219,7 @@ Version 0.9.0 added these:
 | `SWITCHBOARD_HUB_MAX` | The most terminals open at once. A chat open on several devices is one terminal. | `16` |
 | `SWITCHBOARD_HUB_MAX_VIEWERS` | The most views of those terminals open at once, over all your devices. | Four for each terminal, so `64` |
 | `SWITCHBOARD_HUB_IDLE` | The seconds with no input or output before the hub closes a terminal. `0` means never. | `7200` |
-| `SWITCHBOARD_HUB_TUNNEL_LISTEN` | Since version 0.9.0: where the hub listens for paired computers while keys are on. It must be an address of the computer itself. | `127.0.0.1:8136` |
+| `SWITCHBOARD_HUB_TUNNEL_LISTEN` | Since version 0.9.0: where the hub listens for paired computers while keys are on. It has to be an address on the computer itself. | `127.0.0.1:8136` |
 
 ### The helper and switchboard-node
 
@@ -242,7 +242,7 @@ Version 0.9.0 added these for `switchboard-node`:
 | `SWITCHBOARD_NODE_API_FORWARD` | On a paired computer, the address that leads to the home computer's server, or `off`. | `127.0.0.1:8130` |
 | `SWITCHBOARD_NODE_HUB_FORWARD` | On a paired computer, the address that leads to the home computer's hub, or `off`. | `127.0.0.1:8132` |
 
-Each of the five addresses must be on the computer itself, such as `127.0.0.1` and a port.
+Each of the five addresses has to be on the computer itself, such as `127.0.0.1` and a port.
 
 ### The installers
 

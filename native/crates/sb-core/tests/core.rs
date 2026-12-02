@@ -524,7 +524,7 @@ fn same_board_ignores_fetch_times_only() {
     assert!(!a.same_board(&c), "a changed title is a new board");
     let mut d = b.clone();
     d.machines[1].online = Some(d.machines[1].online == Some(false));
-    assert!(!a.same_board(&d), "a machine going on or offline is a new board");
+    assert!(!a.same_board(&d), "a computer going on or offline is a new board");
 }
 
 #[test]
@@ -610,7 +610,7 @@ fn v2_fields() {
     let a = actions::for_session(kept, &s, NOW);
     let keep = a.iter().find(|x| x.id == ActionId::Keep).unwrap();
     assert_eq!(keep.title, "Kept running");
-    assert_eq!(keep.note, "Switchboard leaves it running. Click to let Switchboard stop it when idle.");
+    assert_eq!(keep.note, "Switchboard leaves it running. Click to let it sleep when it's idle.");
     let stop_at = a.iter().position(|x| x.id == ActionId::Stop).unwrap();
     assert_eq!(a[stop_at - 1].id, ActionId::Keep, "Keep running sits right above Stop");
     assert!(!a.iter().any(|x| x.id == ActionId::Unlink), "no history, nothing to split");
@@ -695,16 +695,16 @@ fn three_size_bands_with_the_actual_size() {
     assert_eq!(Band::words(40_000, false), "40k, small, so going back is cheap");
     assert_eq!(
         Band::words(145_000, false),
-        "145k, resuming re-reads 145k, so Start fresh is cheaper if you don't need the history"
+        "145k, going back re-reads 145k. Start fresh is cheaper if you don't need the history"
     );
-    assert_eq!(Band::words(200_000, false), "200k, big: resuming re-reads all 200k at full price");
+    assert_eq!(Band::words(200_000, false), "200k, big: going back re-reads all 200k at full price");
     for k in [40_000, 145_000, 200_000] {
         assert!(Band::words(k, true).ends_with("reply while warm"), "a warm chat is cheap at any size");
     }
     assert_eq!(one(40_000.0, 0.0, None).band_words(NOW), "40k, small, so going back is cheap");
     assert_eq!(one(145_000.0, 600.0, None).band_words(NOW), "145k, reply while warm");
     let warm_medium: String = one(145_000.0, 600.0, None).explain(NOW).iter().map(|r| r.text.as_str()).collect();
-    assert!(warm_medium.contains("resuming re-reads all 145k"), "{warm_medium}");
+    assert!(warm_medium.contains("going back re-reads all 145k"), "{warm_medium}");
     let cold_small: String = one(40_000.0, 0.0, None).explain(NOW).iter().map(|r| r.text.as_str()).collect();
     assert!(cold_small.contains("going back is cheap"), "{cold_small}");
 }
@@ -838,14 +838,14 @@ fn a_rename_shows_at_once_and_says_where_it_cannot() {
 #[test]
 fn a_cleanup_stop_says_what_is_still_running() {
     let r = serde_json::json!({"ok": true, "stopped": ["studio/a"], "skipped": ["studio/b"],
-        "failed": [{"key": "mbp/c", "error": "Claude Code could not confirm it stopped."}], "queued": [{"key": "studio/d", "job": "j1"}]});
+        "failed": [{"key": "mbp/c", "error": "Claude Code couldn't confirm it stopped."}], "queued": [{"key": "studio/d", "job": "j1"}]});
     let s = sb_core::CleanStopped::read(&r);
     assert_eq!(s.queued, vec![("studio/d".to_string(), "j1".to_string())]);
     assert_eq!(
         s.not_stopped,
         vec![
             ("studio/b".to_string(), String::new()),
-            ("mbp/c".to_string(), "Claude Code could not confirm it stopped.".to_string())
+            ("mbp/c".to_string(), "Claude Code couldn't confirm it stopped.".to_string())
         ]
     );
     assert_eq!(sb_core::CleanStopped::read(&serde_json::json!({"ok": true})), sb_core::CleanStopped::default());
@@ -1011,7 +1011,7 @@ fn the_keys_routes_decode_as_the_server_sends_them() {
         ("GET", "/api/keys/readiness") => (
             200,
             r#"{"ok":true,"keys":"both","ready":false,"days":7,"watching_since":1799000000.0,
-                "blockers":[{"kind":"machine","text":"Tower is not paired with this home computer. Pair it with a code first, or it loses its connection.","machine":"tower","label":"Tower","paired":false},
+                "blockers":[{"kind":"machine","text":"Tower isn't paired with this home computer. Pair it with a code first, or it loses its connection.","machine":"tower","label":"Tower","paired":false},
                             {"kind":"direct","text":"The iPhone app connected by address 2 hours ago. It would stop working. Pair the phone with this home computer in the app first.","client":"iPhone","last":1799990000.0}],
                 "machines":[{"name":"studio","label":"Studio","home":true,"paired":false,"seen":null,"path":null},
                             {"name":"laptop","label":"Netbook","home":false,"paired":true,"seen":1799999990.0,"path":"direct"}],
@@ -1066,11 +1066,11 @@ fn the_mode_route_is_called_and_its_answers_kept() {
             Some("off") => (200, r#"{"ok":true,"keys":"off","restarting":false}"#.into()),
             Some("only") => (
                 409,
-                r#"{"ok":false,"error":"Not yet: switching to keys only now would cut something off. Tower is not paired.","blockers":[{"kind":"machine","text":"Tower is not paired."}]}"#.into(),
+                r#"{"ok":false,"error":"Not yet: switching to keys only now would cut something off. Tower isn't paired.","blockers":[{"kind":"machine","text":"Tower isn't paired."}]}"#.into(),
             ),
             Some("by-hand") => (
                 409,
-                r#"{"ok":false,"error":"This server cannot restart itself from here. To change this, run on the home computer: switchboard keys on","command":"switchboard keys on"}"#.into(),
+                r#"{"ok":false,"error":"This server can't restart itself from here. To change this, run on the home computer: switchboard keys on","command":"switchboard keys on"}"#.into(),
             ),
             _ => (400, r#"{"ok":false,"error":"keys must be off, both or only"}"#.into()),
         },
@@ -1087,7 +1087,7 @@ fn the_mode_route_is_called_and_its_answers_kept() {
         Err(ModeRefusal {
             text: "Not yet: switching to keys only now would cut something off.".into(),
             command: None,
-            blockers: vec!["Tower is not paired.".into()],
+            blockers: vec!["Tower isn't paired.".into()],
         })
     );
     let by_hand = core.keys_set_mode("by-hand").unwrap().unwrap_err();
@@ -1106,13 +1106,13 @@ fn a_home_node_that_does_not_answer_is_said_in_the_servers_words() {
     let (base, _) = serve(|method, path, _| match (method, path) {
         ("GET", "/api/summary") => (200, SUMMARY.into()),
         ("GET", "/api/keys/devices") | ("POST", "/api/pair_device") => {
-            (502, r#"{"ok":false,"error":"The node on this computer did not answer (connection refused)."}"#.into())
+            (502, r#"{"ok":false,"error":"The node on this computer didn't answer (connection refused)."}"#.into())
         }
         _ => (404, r#"{"ok":false,"error":"not found"}"#.into()),
     });
     let core = core_at(base, "keys-502");
     for e in [core.keys_devices().err().unwrap(), core.pair_device().err().unwrap()] {
-        assert!(e.to_string().contains("The node on this computer did not answer"), "{e}");
+        assert!(e.to_string().contains("The node on this computer didn't answer"), "{e}");
     }
 }
 

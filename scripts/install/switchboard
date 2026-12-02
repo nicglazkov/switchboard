@@ -148,13 +148,13 @@ PY
 }
 
 status() {
-  echo "Switchboard on this machine ($(mode))"
+  echo "Switchboard on this computer ($(mode))"
   local keys; keys=$(keys_mode)
   echo "  server     http://127.0.0.1:$PORT  $(up "http://127.0.0.1:$PORT/api/summary")"
   if [ -x "$HOME/.local/bin/switchboard-hub" ]; then
     echo "  hub        http://127.0.0.1:$HUB_PORT  $(up "http://127.0.0.1:$HUB_PORT/healthz")"
   else
-    echo "  hub        not installed (terminals and linked machines are off)"
+    echo "  hub        not installed (terminals and linked computers are off)"
   fi
   if [ "$keys" = only ]; then
     echo "  downloads  not served (keys only)"

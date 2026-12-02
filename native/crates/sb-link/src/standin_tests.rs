@@ -349,7 +349,7 @@ async fn away_the_board_is_what_the_other_computers_say_and_who_is_missing_has_a
     assert_eq!(v["away"]["line"], "Home is away. Showing chats from Laptop.");
     // (an old version number is no reason to say it needs an update: home never said its helper cannot answer)
     assert_eq!(v["away"]["missing"][1], json!({"machine": "tower", "label": "Tower", "why": "unreachable"}));
-    assert_eq!(v["machines"][2]["error"], "Tower cannot be reached just now.");
+    assert_eq!(v["machines"][2]["error"], "Tower can't be reached right now.");
     lab.computers.lock().unwrap().insert("laptop".into(), Err(io::ErrorKind::TimedOut));
     let (_, v) = api(&s, "POST", "/api/refresh", Some(json!({}))).await;
     assert_eq!(v["away"]["line"], "Home is away. No other computer can be reached.");

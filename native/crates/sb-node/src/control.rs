@@ -109,7 +109,7 @@ async fn guard(
 fn body(bytes: &[u8]) -> Result<Value, Box<Response>> {
     match serde_json::from_slice::<Value>(if bytes.is_empty() { b"{}" } else { bytes }) {
         Ok(v @ Value::Object(_)) => Ok(v),
-        _ => Err(Box::new(refuse(StatusCode::BAD_REQUEST, "the request is not a JSON object"))),
+        _ => Err(Box::new(refuse(StatusCode::BAD_REQUEST, "the request isn't a JSON object"))),
     }
 }
 
@@ -139,7 +139,7 @@ async fn pair_join(State(k): State<Arc<Shared>>, bytes: axum::body::Bytes) -> Re
     for a in v["addrs"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         match a.as_str().and_then(|a| a.parse::<SocketAddr>().ok()) {
             Some(a) => addrs.push(a),
-            None => return bad(format!("{a} is not an address like 192.0.2.10:4433")),
+            None => return bad(format!("{a} isn't an address like 192.0.2.10:4433")),
         }
     }
     let replace = v["replace"] == true;
@@ -165,7 +165,7 @@ async fn devices_remove(State(k): State<Arc<Shared>>, bytes: axum::body::Bytes) 
         Err(r) => return *r,
     };
     let Some(id) = v["id"].as_str().and_then(|s| s.parse::<DeviceId>().ok()) else {
-        return refuse(StatusCode::BAD_REQUEST, "that is not a device id");
+        return refuse(StatusCode::BAD_REQUEST, "that isn't a device id");
     };
     match k.remove(&id).await {
         Ok(true) => answer(json!({"ok": true})),
@@ -199,7 +199,7 @@ async fn devices_block(State(k): State<Arc<Shared>>, uri: axum::http::Uri, bytes
         Err(r) => return *r,
     };
     let Some(id) = v["id"].as_str().and_then(|s| s.parse::<DeviceId>().ok()) else {
-        return refuse(StatusCode::BAD_REQUEST, "that is not a device id");
+        return refuse(StatusCode::BAD_REQUEST, "that isn't a device id");
     };
     if uri.path().ends_with("/unblock") {
         return match k.unblock(&id) {
@@ -313,7 +313,7 @@ async fn ask(k: &Shared, method: &str, path: &str, body: Option<Value>, secs: u6
     }
 }
 
-const NOT_RUNNING: &str = "The helper is not running with keys on, on this computer. On the home computer, turn \
+const NOT_RUNNING: &str = "The helper isn't running with keys on, on this computer. On the home computer, turn \
                            keys on in the app first; then start it: switchboard-node run";
 
 fn shared() -> Result<Arc<Shared>, i32> {
@@ -338,7 +338,7 @@ pub async fn status_lines() -> Option<Vec<String>> {
         Asked::No(_) if k.role() == crate::keys::Role::Off => None,
         Asked::No(why) => Some(vec!["Keys: on, and not running.".into(), format!("Problem: {why}")]),
         Asked::Nobody if k.role() != crate::keys::Role::Off => {
-            Some(vec!["Keys: on, but the helper is not running. Start it: switchboard-node run".into()])
+            Some(vec!["Keys: on, but the helper isn't running. Start it: switchboard-node run".into()])
         }
         Asked::Nobody => None,
     }
@@ -418,7 +418,7 @@ pub async fn pair(typed: &str, name: Option<String>, addrs: Vec<String>, replace
     for a in &addrs {
         match a.parse::<SocketAddr>() {
             Ok(a) => parsed.push(a),
-            Err(_) => return crate::fail(&format!("{a} is not an address like 192.0.2.10:4433"), 2),
+            Err(_) => return crate::fail(&format!("{a} isn't an address like 192.0.2.10:4433"), 2),
         }
     }
     let running = !matches!(ask(&k, "GET", "/status", None, 5).await, Asked::Nobody) || k.held_elsewhere();
@@ -429,7 +429,7 @@ pub async fn pair(typed: &str, name: Option<String>, addrs: Vec<String>, replace
                 Ok((v["home"]["name"].as_str().unwrap_or("").to_string(), v["machine"].as_str().map(str::to_string)))
             }
             Asked::No(why) => Err(why),
-            Asked::Nobody => Err("The helper that is running did not answer. Stop it and try again.".to_string()),
+            Asked::Nobody => Err("The helper that's running didn't answer. Stop it and try again.".to_string()),
         }
     } else {
         k.join(typed, name, parsed, replace).await.map(|w| (w.home_name, w.machine)).map_err(|e| e.text)
@@ -466,7 +466,7 @@ pub async fn code() -> i32 {
     match ask(&k, "POST", "/pair/new", Some(json!({})), 30).await {
         Asked::Yes(v) => {
             let Ok(p) = serde_json::from_value::<PairNew>(v) else {
-                return crate::fail("The helper's answer could not be read.", 1);
+                return crate::fail("The helper's answer couldn't be read.", 1);
             };
             match &p.code {
                 Some(c) => say!("Code: {c}"),
@@ -489,7 +489,7 @@ pub async fn code() -> i32 {
 async fn list(k: &Shared) -> Result<Vec<DeviceRow>, i32> {
     match ask(k, "GET", "/devices", None, 10).await {
         Asked::Yes(v) => serde_json::from_value::<Vec<DeviceRow>>(v["devices"].clone())
-            .map_err(|_| crate::fail("The helper's answer could not be read.", 1)),
+            .map_err(|_| crate::fail("The helper's answer couldn't be read.", 1)),
         Asked::No(why) => Err(crate::fail(&why, 1)),
         Asked::Nobody => Err(crate::fail(NOT_RUNNING, 1)),
     }
@@ -564,8 +564,8 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                     "{}",
                     match v["role"].as_str() {
                         Some("home") => "This computer is the home computer.",
-                        Some("member") => "This computer is paired with a home computer. It is not the home computer.",
-                        _ => "This computer is not a home computer, and is not paired with one.",
+                        Some("member") => "This computer is paired with a home computer. It isn't the home computer.",
+                        _ => "This computer isn't a home computer, and isn't paired with one.",
                     }
                 );
                 if let Some(line) = v["stood_down"]["line"].as_str() {
@@ -573,7 +573,7 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                 }
                 if let Some(to) = v["move"]["to"].as_str() {
                     say!(
-                        "A move to {to} was started and is not finished. Finish it: switchboard-node home move --resume"
+                        "A move to {to} was started and isn't finished. Finish it: switchboard-node home move --resume"
                     );
                 }
                 say!(
@@ -581,7 +581,7 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                     if v["can_host"] == true {
                         "It has the parts a home computer needs, so the home computer can move here."
                     } else {
-                        "It does not have the parts a home computer needs. To add them: install-server.sh --standby"
+                        "It doesn't have the parts a home computer needs. To add them: install-server.sh --standby"
                     }
                 );
                 if v["role"] == "home" {
@@ -598,7 +598,7 @@ pub async fn home_cmd(args: &[String]) -> i32 {
             }
             Asked::No(why) => crate::fail(&why, 1),
             Asked::Nobody => {
-                crate::fail("The helper is not running on this computer. Start it: switchboard-node run", 1)
+                crate::fail("The helper isn't running on this computer. Start it: switchboard-node run", 1)
             }
         },
         Some("move") => {
@@ -619,7 +619,7 @@ pub async fn home_cmd(args: &[String]) -> i32 {
             };
             if ask_body["to"].is_string() {
                 say!(
-                    "Moving the home computer. The server here stops now, and nobody answers as home until the other computer has taken over."
+                    "Moving the home computer. The server here stops now, and nothing answers as home until the other computer takes over."
                 );
             }
             match ask(&k, "POST", "/home/move", Some(ask_body), 3700).await {
@@ -631,19 +631,19 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                     let name = v["home"]["name"].as_str().unwrap_or("the other computer");
                     say!("The home computer is now {name}.");
                     if let Some(ms) = v["gap_ms"].as_u64().filter(|m| *m > 0) {
-                        say!("Nobody answered as the home computer for {}.{} seconds.", ms / 1000, (ms % 1000) / 100);
+                        say!("Nothing answered as the home computer for {}.{} seconds.", ms / 1000, (ms % 1000) / 100);
                     }
                     if v["retired"] == true {
-                        say!("This computer was retired: it holds no key and is on no list.");
+                        say!("This computer was retired. It has no key and isn't on any list.");
                     } else {
-                        say!("This computer goes on as one of its computers. Nothing else needs doing here.");
+                        say!("This computer carries on as one of its computers. There's nothing else to do here.");
                     }
                     say!("{OLD_COPIES}");
                     0
                 }
                 Asked::No(why) => crate::fail(&why, 1),
                 Asked::Nobody => {
-                    crate::fail("The helper is not running on this computer. Start it: switchboard-node run", 1)
+                    crate::fail("The helper isn't running on this computer. Start it: switchboard-node run", 1)
                 }
             }
         }
@@ -665,9 +665,9 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                         say!("");
                         say!("Recovery code: {code}");
                         say!("");
-                        say!("Write it down now. It is shown this once and is kept nowhere on this computer.");
+                        say!("Write it down now. It's shown only this once and isn't kept anywhere on this computer.");
                         say!(
-                            "Without it no backup of this home computer can be opened. With it and a backup file, anybody can become this home computer: keep the two apart."
+                            "Without it, no backup of this home computer can be opened. With it and a backup file, anyone can become this home computer, so keep the two apart."
                         );
                     } else {
                         say!("It opens with the recovery code that was shown when the first backup was made.");
@@ -717,7 +717,7 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                         "A device that was removed after the backup is removed again as soon as another of your computers connects."
                     );
                     say!(
-                        "If the old home computer still exists, do not start it. If it does start, it stands down by itself when it hears of this one."
+                        "If the old home computer still exists, don't start it. If it does start, it stands down on its own when it hears about this one."
                     );
                     0
                 }
@@ -767,7 +767,7 @@ pub fn pick_listed(rows: &[Value], name: &str) -> Result<(DeviceId, String), Str
     match fits.as_slice() {
         [one] => match one["id"].as_str().and_then(|i| i.parse::<DeviceId>().ok()) {
             Some(id) => Ok((id, one["name"].as_str().unwrap_or(name).to_string())),
-            None => Err("The helper's answer could not be read.".into()),
+            None => Err("The helper's answer couldn't be read.".into()),
         },
         [] => Err(format!("No device on the home computer's list is called {name}.")),
         _ => {
@@ -805,7 +805,7 @@ pub async fn block_cmd(name: &str, block: bool) -> i32 {
             0
         }
         Asked::Yes(_) => {
-            say!("{called} was not blocked.");
+            say!("{called} wasn't blocked.");
             0
         }
         Asked::No(why) => crate::fail(&why, 1),

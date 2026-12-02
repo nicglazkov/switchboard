@@ -1,5 +1,5 @@
 ---
-description: A Windows computer stays offline after a restart or a power cut until someone signs in. Why, and what to do with the chats that were running.
+description: A Windows computer stays offline after a restart or a power cut until someone signs in. Why, and how to get back to the chats that were running.
 ---
 
 # A Windows computer doesn't come back after a restart
@@ -7,7 +7,7 @@ description: A Windows computer stays offline after a restart or a power cut unt
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
 A Windows PC restarted, after an update or a power cut, and it stays **Offline** on the board. A chat that was
-running there has a tab that says "Stopped when example-pc restarted", with the PC's own name.
+open in a tab keeps its tab, and the tab says the chat was open before the PC restarted.
 
 ## Cause
 
@@ -17,7 +17,7 @@ when the PC starts. A PC that waits at the sign-in screen is on, but its helper 
 ## Fix
 
 1. Sign in to Windows on the PC. The helper starts, and the PC shows on the board within a minute.
-2. Select **Resume** on a chat that was stopped by the restart. Nothing is lost: the chat starts again where
-   it was.
+2. Open the tab of a chat that was running when the PC restarted, and type. The chat wakes up where it was, and
+   costs nothing until you send a message.
 
-If the PC is signed in and still offline, refer to [A computer is offline or missing](computer-offline.md).
+If the PC is signed in and still offline, see [A computer is offline or missing](computer-offline.md).

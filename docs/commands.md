@@ -7,9 +7,9 @@ description: Every command Switchboard installs, on the home computer and on eac
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 This page lists the commands that Switchboard installs. Most people never need them, because the app's Settings
-do the same things. The commands and their output say server for the home computer, and machine for a computer.
+do the same things. The commands and their output say server for the home computer.
 
-Commands that arrived with version 0.9.0 are listed apart, under
+Commands added in version 0.9.0 are listed separately, under
 [New in version 0.9.0](#new-in-version-090).
 
 ## On the home computer
@@ -31,7 +31,7 @@ switchboard status
 ```
 
 `switchboard` with nothing after it does the same. On Windows the hub line says that the hub isn't available. For
-more information, refer to [Ports, files and settings](reference.md).
+more information, see [Ports, files and settings](reference.md).
 
 ### switchboard start
 
@@ -70,7 +70,7 @@ Common flags:
 - `LINES`: how many lines to print. The default is 60 lines from the journal on Linux with systemd, and 20 lines
   from each log file otherwise. On Windows, `logs` always prints 30 lines of the server's and the downloads' logs.
 
-For more information, refer to [Get help](support.md).
+For more, see [Get help](support.md).
 
 ### switchboard setup
 
@@ -91,7 +91,7 @@ Common flags:
 - `--ssh-key`: prints the home computer's ssh public key, and makes the key the first time.
 - `--yes`, `-y`: takes the suggested answer everywhere and asks nothing. The default is to ask.
 
-Setting `NO_COLOR` or `SWITCHBOARD_PLAIN` in the environment turns colors off. For more information, refer to
+Setting `NO_COLOR` or `SWITCHBOARD_PLAIN` in the environment turns colors off. For more, see
 [Install Switchboard](install.md) and [Add your computers](machines.md).
 
 ## Installers
@@ -116,7 +116,7 @@ Common flags:
   one.
 - Any other flag is passed on to `install-server.sh`.
 
-For more information, refer to [Install Switchboard](install.md).
+For more, see [Install Switchboard](install.md).
 
 ### install-server.sh
 
@@ -142,7 +142,7 @@ Common flags:
 - `--plain`: prints plain lines with no colors or spinner. This is also what you get when the output is piped.
 - `--uninstall`: stops and removes what the installer put in place. Your settings and history are kept.
 
-For more information, refer to [Install Switchboard](install.md#installer-options).
+For more, see [Install Switchboard](install.md#installer-options).
 
 ### install-server.ps1
 
@@ -159,7 +159,7 @@ Common flags:
 - `-NoSetup`: doesn't run first-run setup at the end. Off by default.
 - `-Uninstall`: stops and removes what the installer put in place. Your settings and history are kept.
 
-For more information, refer to [Install Switchboard](install.md#a-windows-server).
+For more, see [Install Switchboard](install.md#a-windows-server).
 
 ### pack-server-kit.sh
 
@@ -179,7 +179,7 @@ Common flags:
 - `--no-sources`: leaves out the Rust sources.
 - `--no-vendor`: leaves out the bundled `python-zeroconf`.
 
-For more information, refer to [Install Switchboard](install.md#host-your-own-kit).
+For more, see [Install Switchboard](install.md#host-your-own-kit).
 
 ### install-agent.sh and install-agent.ps1
 
@@ -205,7 +205,7 @@ Common flags:
 - `--node PATH` (`-Node`): installs this `switchboard-node`. The default is to download it from the home computer.
 - `--update` (`-Update`): replaces a helper that is already installed. The default is to keep it.
 
-For more information, refer to [Add your computers](machines.md) and [Updates](updates.md).
+For more, see [Add your computers](machines.md) and [Updates](updates.md).
 
 ## On each computer: switchboard-node
 
@@ -229,7 +229,7 @@ Common flags:
 
 ### switchboard-node install
 
-Copies the program into place, sets it to run when you sign in and starts it. The computer must be paired first.
+Copies the program into place, sets it to run when you sign in and starts it. Pair the computer first.
 
 ```sh
 switchboard-node install
@@ -253,8 +253,8 @@ switchboard-node status
 
 ### switchboard-node uninstall
 
-Stops the program, takes it out of what starts it when you sign in, and removes the program and `node.json`. It
-prints what it removed. The computer stays in **Settings**, **Machines** until you remove it there.
+Stops the program, keeps it from starting when you sign in, and removes the program and `node.json`. It
+prints what it removed. The computer stays in **Settings**, **Computers** until you remove it there.
 
 ```sh
 switchboard-node uninstall
@@ -268,12 +268,12 @@ Prints the program's version.
 switchboard-node --version
 ```
 
-For more information, refer to [Add your computers](machines.md).
+For more, see [Add your computers](machines.md).
 
 ## On each computer: sb.py, the helper {#sbpy-the-helper}
 
 The helper is the file `~/.claude/switchboard/sb.py`. Run it with `python3`, or with `python` on Windows. Claude
-Code and the home computer run its other commands, such as `hook`, `statusline`, `rpc` and `mcp`, by themselves.
+Code and the home computer run its other commands, such as `hook`, `statusline`, `rpc` and `mcp`, on their own.
 
 ### sb.py install
 
@@ -313,7 +313,7 @@ Common flags:
 - `remove NAME`: removes a place.
 - `roam on|off`: turns **Anywhere in home** on or off for this computer.
 
-For more information, refer to [Places and folders](concepts/places-and-folders.md).
+For more, see [Places and folders](concepts/places-and-folders.md).
 
 ### sb.py secret
 
@@ -329,18 +329,18 @@ Common flags:
 - `rm TOOL NAME`: removes the key.
 - `list [TOOL]`: prints which keys are set and which are missing, never their values. The default is every tool.
 
-Replace `TOOL` with the tool's name and `NAME` with the key's name. For more information, refer to
+Replace `TOOL` with the tool's name and `NAME` with the key's name. For more, see
 [Library](features/library.md).
 
 ## New in version 0.9.0
 
 !!! note ""
-    The commands and flags in this section arrived with Switchboard 0.9.0. Device keys are off until you turn
+    The commands and flags in this section were added in Switchboard 0.9.0. Device keys are off until you turn
     them on.
 
 On a Windows home computer, `switchboard.ps1` takes the same commands: `link`, `keys`, `code`, `pair`,
 `devices`, `forget` and `uninstall`. Keys need the hub and `switchboard-node` on the home computer. Without the
-hub, `keys on` answers "Keys need the hub on this home computer, and it is not installed here." Refer to
+hub, `keys on` answers "Keys need the hub on this home computer, and it is not installed here." See
 [Install Switchboard](install.md#a-windows-server).
 
 ### switchboard link
@@ -352,8 +352,8 @@ Code, installs `switchboard-node` and links it with a code from the hub on the s
 switchboard link
 ```
 
-On a computer that is linked already, it says so and changes nothing. The installer runs this by itself on a
-first install, unless you pass `--no-link`.
+On a computer that is linked already, it says so and changes nothing. The installer runs this automatically on
+a first install, unless you pass `--no-link`.
 
 ### switchboard keys
 
@@ -376,10 +376,10 @@ Common flags:
 
 `status` answers "Ready for keys only." or "Not ready for keys only yet:" with what stands in the way. Ready
 means that every computer connects with its key and that nothing has connected by address for 7 days. To change
-the 7, set `keys_ready_days` in `server.json`. Refer to [Ports, files and settings](reference.md#serverjson).
+the 7, set `keys_ready_days` in `server.json`. See [Ports, files and settings](reference.md#serverjson).
 
 The desktop app does the same in **Settings**, **Devices**, with **Turn keys on** and **Close the network
-port**. For more information, refer to [Connections](concepts/connections.md#the-three-modes).
+port**. For more, see [Connections](concepts/connections.md#the-three-modes).
 
 ### switchboard code
 
@@ -420,13 +420,13 @@ switchboard forget NAME
 Replace `NAME` with the device's name as `switchboard devices` shows it, or with the start of its id.
 
 `switchboard code`, `pair`, `devices` and `forget` pass what you type to `switchboard-node`, which has the same
-four commands. For more information, refer to [Pair a computer](features/pair-a-computer.md).
+four commands. For more, see [Pair a computer](features/pair-a-computer.md).
 
 ### switchboard uninstall
 
 Removes everything Switchboard put on this computer: the helper from Claude Code, `switchboard-node`, the home
 computer's software and services, and Switchboard's own Python. It asks first, then lists what it removed and
-what it left. The desktop app is named and not removed.
+what it left. It names the desktop app but doesn't remove it.
 
 ```sh
 switchboard uninstall [--purge] [--yes]
@@ -438,12 +438,12 @@ Common flags:
   The default is to keep them.
 - `--yes`, `-y`: asks nothing.
 
-For more information, refer to [Install Switchboard](install.md#uninstalling).
+For more, see [Install Switchboard](install.md#uninstalling).
 
 ### switchboard-node pair, with a code or a link
 
 Pairs this computer with a home computer by device key. The form with an address and a one-time code, described
-above, stays as it is.
+above, still works.
 
 ```sh
 switchboard-node pair CODE-OR-LINK [--name NAME] [--addr IP:PORT]
@@ -472,7 +472,7 @@ computer only, until the home computer's list of devices changes.
 switchboard-node block example-laptop
 ```
 
-Replace `example-laptop` with the device's name. Refer to
+Replace `example-laptop` with the device's name. See
 [When the home computer is away](features/when-home-is-away.md#block-a-device-on-one-computer).
 
 ### switchboard-node home
@@ -495,7 +495,7 @@ Other forms:
 - `home restore FILE`: makes this computer the home computer from a backup. It reads the recovery code from
   standard input.
 
-For more information, refer to [Move or replace the home computer](features/move-or-replace-home.md).
+For more, see [Move or replace the home computer](features/move-or-replace-home.md).
 
 ### switchboard-node relay
 
@@ -505,8 +505,8 @@ Sets the relay this computer meets other computers through, or sets none.
 switchboard-node relay URL
 ```
 
-Replace `URL` with your relay's address, such as `https://relay.example.com`, or with `none`. For more
-information, refer to [Run your own relay](features/run-your-own-relay.md).
+Replace `URL` with your relay's address, such as `https://relay.example.com`, or with `none`. For more, see
+[Run your own relay](features/run-your-own-relay.md).
 
 ### switchboard-node uninstall --purge
 
@@ -535,8 +535,8 @@ switchboard-node uninstall --purge
 | `install-server.ps1` | `-Keys` | Turns keys on after installing, and prints a code for the next computer |
 | `install-server.ps1` | `-NoTasks` | Registers no logon tasks, so nothing starts when you sign in |
 
-The installers also bring Python for Switchboard's own use, so a computer needs none of its own. For more
-information, refer to [Install Switchboard](install.md#with-device-keys).
+The installers also bring Python for Switchboard's own use, so a computer needs none of its own. For more, see
+[Install Switchboard](install.md#with-device-keys).
 
 ## The desktop installer {#the-desktop-installer}
 
@@ -573,4 +573,4 @@ With `--quiet`, the exit code says what happened:
 | `2` | Wrong flags |
 | `3` | Refused, because a newer version is already installed |
 
-For more information, refer to [The apps](apps.md).
+For more, see [The apps](apps.md).

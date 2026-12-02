@@ -6,19 +6,19 @@ description: Two ways back to a quiet chat. Resume reopens it as it is; Start fr
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Resume and Start fresh are the two ways back to a chat you have left alone. **Resume** reopens the chat as it
+Resume and Start fresh are the two ways back into a chat you haven't used for a while. **Resume** reopens the chat as it
 is, with its whole history. **Start fresh** writes a summary of the chat and carries on in a new chat that
 starts from that summary.
 
 ## Why it matters
 
-A chat that has gone cold makes Claude read all of it again on your next message. For a long chat that single
+Once a chat has gone cold, your next message makes Claude read all of it again. For a long chat, that one
 message can cost more than a whole new chat. Switchboard shows both costs before you choose.
 
 ## Benefits
 
 - **You see the cost first**: a chat's details show what Resume and Start fresh would each cost right now.
-- **Your instructions survive**: the summary keeps every instruction you gave that still applies, in your own
+- **Your instructions are kept**: the summary keeps every instruction you gave that still applies, in your own
   words where they matter.
 - **One click**: Switchboard writes the summary, opens the new chat in the same folder and moves the old one
   out of the way.
@@ -28,7 +28,7 @@ message can cost more than a whole new chat. Switchboard shows both costs before
 
 - **A long chat from yesterday**: start fresh, so the next message doesn't read 200k tokens again.
 - **A short chat that went cold**: resume it. Under 80k tokens, going back costs less than a summary.
-- **A chat close to being compacted**: start fresh before Claude Code shortens the chat by itself.
+- **A chat close to being compacted**: start fresh before Claude Code shortens the chat on its own.
 - **A chat you need word for word**: resume it, and accept the one expensive message.
 
 ## How it works
@@ -50,12 +50,12 @@ reads, plus the summary.
 long the old chat was.</figcaption>
 </figure>
 
-The numbers in both figures are estimates for one cold chat of 180k tokens. For how they are worked out, refer
-to [What a chat costs](../concepts/what-a-chat-costs.md).
+The numbers in both figures are estimates for one cold chat of 180k tokens. For how they are worked out, see
+[What a chat costs](../concepts/what-a-chat-costs.md).
 
 ### The summary
 
-The summary is written on the chat's own computer by Claude, from a condensed copy of the chat. The condensed
+Claude writes the summary on the chat's own computer, from a condensed copy of the chat. The condensed
 copy holds your messages, text you pasted, Claude's replies and the names of the tools it used. It leaves out
 what the tools returned.
 
@@ -87,7 +87,7 @@ A chat's details mark one of the two as **Suggested**. Switchboard applies these
    that is from 270k.
 5. **The chat is cold**: whichever costs less. Under 80k tokens that is always Resume.
 
-Where chats compact is a setting. For more information, refer to [Settings](../settings.md#context-window).
+Where chats compact is a setting. See [Settings](../settings.md#context-window).
 
 ## Use Resume or Start fresh
 
@@ -99,9 +99,9 @@ To go back to a chat:
 
 ### Prerequisites
 
-Before you can resume or start a chat fresh, you must:
+Before you can resume or start a chat fresh, you need to:
 
-- Have the chat's computer online. Refer to [Add your computers](../machines.md).
+- Have the chat's computer online. See [Add your computers](../machines.md).
 
 ### Open the chat's details
 
@@ -111,7 +111,7 @@ each that says what it does and what it costs. **How is this estimated?** shows 
 ### Resume the chat
 
 Select **Resume**, or press ++r++ with the chat selected. In a chat's menu the same action is **Resume as is**.
-A chat that was stopped also offers **Resume and open**, which resumes it and opens its terminal.
+A chat that is asleep also offers **Open terminal**, which wakes it up and opens its terminal.
 
 ### Start the chat fresh
 
@@ -122,11 +122,11 @@ If Claude is still replying, Switchboard asks whether to start fresh when the re
 stops the reply.
 
 **Start fresh** is also on the strip above a chat's terminal, beside the cache. It isn't there while Claude is
-working. For more information, refer to [Terminals](../terminals.md).
+working. See [Terminals](../terminals.md).
 
 ## Change who writes the summary
 
-Summaries are written by Opus unless you change it. To change it, open **Settings**, then **Chats**, and under
+Opus writes the summaries unless you change it. To change it, open **Settings**, then **Chats**, and under
 **Summaries** set **Who writes them** to **Sonnet**. Sonnet is quicker and uses less of your plan. Opus writes
 the most careful summaries.
 
@@ -137,12 +137,13 @@ agent, extra instructions and Chrome setting. A star on the chat follows it into
 
 ## Limitations
 
-- **A summary is not the chat.** Details that didn't make it into 900 words are only in the old chat. Claude
-  can read them there, but it has to go and look.
-- **Tool output is not summarized.** What a command printed or a file contained reaches the summary only
+- **A summary is shorter than the chat.** Details that didn't make it into 900 words are only in the old chat.
+  Claude can read them there, but it has to go and look.
+- **Tool output isn't summarized.** What a command printed or a file contained reaches the summary only
   through what you and Claude said about it.
 - **The costs are estimates.** They use API price ratios, and your plan may count tokens differently.
-- **Resume is for chats that have stopped.** A chat that is still running is already open, so **Resume as is**
-  is greyed out. Open its terminal instead, or answer it on its own computer if it runs in a terminal there.
-- **Start fresh saves on single messages, not on your whole week.** Measured over a month, it saved about 1.2%
-  of all usage, or about 4% counting later replies.
+- **Resume is for chats that aren't running.** A chat that is still running is already open, so
+  **Resume as is** is greyed out. Open its terminal instead, or answer it on its own computer if it runs in a
+  terminal there.
+- **Start fresh saves on single messages.** It doesn't change much across a whole week: measured over a
+  month, it saved about 1.2% of all usage, or about 4% counting later replies.

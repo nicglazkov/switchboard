@@ -38,7 +38,7 @@ STAGING, BEFORE = '.home-staging', '.home-before'
 SCRATCH = (STAGING, BEFORE)
 MARKER = 'home-stepdown.json'
 LOCKS = ('server.lock',)
-STEPPED_DOWN = 'This computer was the home computer until it moved. It is not answering as home.'
+STEPPED_DOWN = "This computer was the home computer until it moved. It isn't answering as home."
 # This computer's own, in either folder: never packed, and never taken from an archive.
 OWN_NAMES = {
     'node.json', 'blocked.json', 'home-move.json', 'home-arrive.json', 'home-witness.json', MARKER,
@@ -310,7 +310,7 @@ def stage(config, state, archive, expect=None):
                         raise damaged('there is more after its end')
                     if not seen:
                         if m.name != FIRST or not m.isfile():
-                            raise damaged('it does not start as home state does')
+                            raise damaged('it does not start the way a home state file does')
                         head = json.loads(t.extractfile(m).read(65536).decode('utf-8'))
                         v = head.get('v') if isinstance(head, dict) else None
                         if not isinstance(v, int) or v < 1:

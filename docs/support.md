@@ -6,18 +6,18 @@ description: Where to get help with Switchboard, how to report a bug or a securi
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Switchboard is an open source project, and help comes through its GitHub repository. This page lists where to
-go for each kind of question and what to send with a bug report.
+Switchboard is an open source project, and help comes through its GitHub repository. Where to go depends on the
+kind of question.
 
 ## Where to go
 
-- **Something isn't working**: most problems have a known fix. Refer to [Troubleshooting](troubleshooting.md).
-- **A short question**: refer to [Questions](faq.md).
+- **Something isn't working**: most problems have a known fix. See [Troubleshooting](troubleshooting.md).
+- **A short question**: see [Questions](faq.md).
 - **A bug**: open an issue at
   [github.com/nicglazkov/switchboard/issues](https://github.com/nicglazkov/switchboard/issues/new) with the
   details listed below.
 - **A feature you want**: open an issue that says what you were trying to do.
-- **A security problem**: report it privately, not in an issue. Refer to
+- **A security problem**: report it privately, not in an issue. See
   [Privacy and security](privacy.md#report-a-security-problem).
 
 ## What to include in a bug report
@@ -36,7 +36,7 @@ go for each kind of question and what to send with a bug report.
 ## Where the logs are
 
 **Show log** in **About Switchboard** opens the app's log folder. If the app crashes, it writes a file named
-`crash-<time>.txt` in the same folder. Nothing is sent anywhere.
+`crash-<time>.txt` in the same folder. The app doesn't send logs or crash files anywhere.
 
 | Log | macOS | Windows | Linux |
 |---|---|---|---|
@@ -45,4 +45,4 @@ go for each kind of question and what to send with a bug report.
 | The link program, `switchboard-node` | `~/Library/Logs/switchboard-node.log` | None | `journalctl --user -u switchboard-node`, or `~/.local/share/switchboard/node.log` without systemd |
 | The helper, `sb.py` | `~/.claude/switchboard/sb.log` | `%USERPROFILE%\.claude\switchboard\sb.log` | `~/.claude/switchboard/sb.log` |
 
-For every file Switchboard keeps, refer to [Ports, files and settings](reference.md).
+For every file Switchboard keeps, see [Ports, files and settings](reference.md).

@@ -181,7 +181,7 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     };
     if !alive {
         let mut x =
-            a(ActionId::ResumeOpen, "Open terminal", "Brings it back on its machine, then opens its terminal", "term");
+            a(ActionId::ResumeOpen, "Open terminal", "Wakes it up on its computer, then opens its terminal", "term");
         x.primary = !recommend_fresh;
         items.push(x);
     }
@@ -189,7 +189,7 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     resume.disabled = alive;
     resume.key = Some("R".into());
     items.push(resume);
-    let mut cont = a(ActionId::Continue, "Continue on another machine", "Writes a handoff and starts there", "cont");
+    let mut cont = a(ActionId::Continue, "Continue on another computer", "Writes a handoff and starts there", "cont");
     cont.key = Some("C".into());
     cont.disabled = snap.other_machines(&s.machine).is_empty();
     items.push(cont);
@@ -205,14 +205,14 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     ));
     if s.can_keep() {
         let (title, note) = if s.keep {
-            ("Kept running", "Switchboard leaves it running. Click to let Switchboard stop it when idle.")
+            ("Kept running", "Switchboard leaves it running. Click to let it sleep when it's idle.")
         } else {
-            ("Keep running", "Switchboard stops idle background chats to free memory. Not this one.")
+            ("Keep running", "Idle background chats sleep after a while. Click to keep this one running.")
         };
         items.push(a(ActionId::Keep, title, note, "pin"));
     }
     if bg && alive {
-        let mut stop = a(ActionId::Stop, "Stop", "Ends the background session. It comes back when you open it", "stop");
+        let mut stop = a(ActionId::Stop, "Stop", "Ends the background session. It wakes up when you open it", "stop");
         stop.danger = true;
         items.push(stop);
     }
@@ -220,7 +220,7 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
         items.push(a(
             ActionId::Adopt,
             "Move to my chats",
-            "It joins your own chats in the columns and is left running like them",
+            "It joins your own chats in the columns and keeps running like them",
             "user",
         ));
     }
@@ -244,7 +244,7 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
         if can_rename {
             "Shows on every device, and in Claude Code's own list"
         } else {
-            "Update Switchboard on that machine to rename its chats"
+            "Update Switchboard on that computer to rename its chats"
         },
         "pencil",
     );
@@ -317,7 +317,7 @@ pub fn for_replaced(r: &Replaced, snap: &Snapshot) -> Vec<Action> {
     let mut resume = a(
         ActionId::Resume,
         "Resume as is",
-        if r.alive { "It's still open on that machine" } else { "Re-opens this older chat, as it was" },
+        if r.alive { "It's still open on that computer" } else { "Re-opens this older chat, as it was" },
         "resume",
     );
     resume.disabled = r.alive;

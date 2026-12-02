@@ -127,9 +127,9 @@ fn local(port: u16) -> SocketAddr {
 /// An address on this computer, from "127.0.0.1:8137" or "http://127.0.0.1:8137".
 fn loopback_addr(name: &str, v: &str) -> Result<SocketAddr, String> {
     let t = v.trim().trim_start_matches("http://").trim_end_matches('/');
-    let a: SocketAddr = t.parse().map_err(|_| format!("{name}: {v} is not an address like 127.0.0.1:8137"))?;
+    let a: SocketAddr = t.parse().map_err(|_| format!("{name}: {v} isn't an address like 127.0.0.1:8137"))?;
     if !a.ip().to_canonical().is_loopback() {
-        return Err(format!("{name}: {v} is not on this computer (use 127.0.0.1 and a port)"));
+        return Err(format!("{name}: {v} isn't on this computer (use 127.0.0.1 and a port)"));
     }
     Ok(a)
 }
@@ -153,7 +153,7 @@ impl Ports {
             hub_forward: forward("SWITCHBOARD_NODE_HUB_FORWARD", 8132)?,
             hub: at("SWITCHBOARD_NODE_HUB", sb_hub::config::PORT)?,
             bind: match env("SWITCHBOARD_NODE_BIND") {
-                Some(v) => Some(v.trim().parse().map_err(|_| format!("SWITCHBOARD_NODE_BIND: {v} is not an address"))?),
+                Some(v) => Some(v.trim().parse().map_err(|_| format!("SWITCHBOARD_NODE_BIND: {v} isn't an address"))?),
                 None => None,
             },
             away_after: match env("SWITCHBOARD_NODE_AWAY_AFTER") {
@@ -162,7 +162,7 @@ impl Ports {
                         .parse::<u64>()
                         .ok()
                         .filter(|s| (1..=3600).contains(s))
-                        .ok_or_else(|| format!("SWITCHBOARD_NODE_AWAY_AFTER: {v} is not a number of seconds"))?,
+                        .ok_or_else(|| format!("SWITCHBOARD_NODE_AWAY_AFTER: {v} isn't a number of seconds"))?,
                 ),
                 None => standin::AWAY_AFTER,
             },
@@ -275,7 +275,7 @@ fn other_home(old: &HomeConfig) -> Refusal {
     )
 }
 
-const LOCAL_NETWORK: &str = "This Mac is not letting switchboard-node use the local network. Turn it on in System \
+const LOCAL_NETWORK: &str = "This Mac isn't letting switchboard-node use the local network. Turn it on in System \
                              Settings, Privacy & Security, Local Network.";
 
 /// The two numbers home signs its list of devices with. `seq` rises whenever who is on the list changes;
@@ -761,7 +761,7 @@ impl Shared {
                 }
                 Ok(key)
             }
-            Err(e) => Err(format!("this computer's key cannot be read or made at {} ({e})", self.places.key.display())),
+            Err(e) => Err(format!("this computer's key can't be read or made at {} ({e})", self.places.key.display())),
         }
     }
 
@@ -785,11 +785,11 @@ impl Shared {
         if let Some(r) = &relay.0
             && !valid_relay(r)
         {
-            return Err(format!("the relay address {r} is not one (it should look like https://relay.example.com)"));
+            return Err(format!("the relay address {r} isn't one (it should look like https://relay.example.com)"));
         }
         let key = self.key()?;
         let id = key.id();
-        let bound = |e: std::io::Error| format!("the endpoint could not start ({e})");
+        let bound = |e: std::io::Error| format!("the endpoint couldn't start ({e})");
         match role {
             Role::Off => Err("keys are off".into()),
             Role::Home => {
@@ -1081,7 +1081,7 @@ impl Shared {
             .map_err(|e| e.to_string())?;
         if !ep.relay_ready(Duration::from_secs(8)).await {
             ep.close().await;
-            return Err("the relay did not answer".into());
+            return Err("the relay didn't answer".into());
         }
         let (tx, mut rx) = mpsc::channel::<PairIncoming>(4);
         let serving = ep.clone();
@@ -1193,7 +1193,7 @@ impl Shared {
             if let Some(m) = &grant.machine {
                 let _ = self.hub("POST", &format!("/internal/unpair/{m}"), Some(&json!({})), 20).await;
             }
-            return Err(format!("the list of paired devices could not be saved ({e})"));
+            return Err(format!("the list of paired devices couldn't be saved ({e})"));
         }
         Ok(grant)
     }
@@ -1240,8 +1240,7 @@ impl Shared {
         let rt = self.running()?;
         let home = Shared::home_of(&rt)?;
         let device = home.paired.get(id);
-        let was =
-            home.paired.remove(id).map_err(|e| format!("The list of paired devices could not be saved ({e})."))?;
+        let was = home.paired.remove(id).map_err(|e| format!("The list of paired devices couldn't be saved ({e})."))?;
         rt.ep.cut(id);
         rt.ep.sweep();
         if was {
@@ -1462,7 +1461,7 @@ impl Shared {
     pub fn node_roster(&self, req: &Value) -> Value {
         let refuse = |kind: &str, why: String| json!({"ok": false, "error": why, "kind": kind});
         let Ok(envelope) = serde_json::from_value::<Envelope>(req["roster"].clone()) else {
-            return refuse("bad_request", "That is not a list of devices.".into());
+            return refuse("bad_request", "That isn't a list of devices.".into());
         };
         let rt = self.runtime();
         if rt.as_ref().is_some_and(|r| r.home.is_some()) || self.mode() != Mode::Off {
@@ -1477,12 +1476,12 @@ impl Shared {
                     let blocks = Blocks::load(&self.places.blocked);
                     take_roster(&cache, &blocks, None, &envelope).map(|t| (t, cache.stamp()))
                 }
-                None => return refuse("not_here", "This computer is not paired with a home computer.".into()),
+                None => return refuse("not_here", "This computer isn't paired with a home computer.".into()),
             },
         };
         match done {
             Ok((took, have)) => json!({"ok": true, "took": took, "have": have}),
-            Err(e) => refuse("bad_request", format!("That list of devices was not taken: {e}.")),
+            Err(e) => refuse("bad_request", format!("That list of devices wasn't taken: {e}.")),
         }
     }
 
@@ -1490,7 +1489,7 @@ impl Shared {
 
     fn member_of(rt: &Runtime) -> Result<&MemberSide, String> {
         rt.member.as_ref().ok_or_else(|| {
-            "The home computer does not block devices. Remove one instead: switchboard-node forget <name>".to_string()
+            "The home computer doesn't block devices. Remove one instead: switchboard-node forget <name>".to_string()
         })
     }
 
@@ -1525,16 +1524,16 @@ impl Shared {
         let rt = self.running()?;
         let m = Shared::member_of(&rt)?;
         let r = m.cache.get().ok_or("This computer holds no list of devices yet.")?;
-        let device = r.device(id).ok_or("No such device is on the home computer's list.")?;
+        let device = r.device(id).ok_or("That device isn't on the home computer's list.")?;
         if *id == r.body.home {
-            return Err("The home computer cannot be blocked.".into());
+            return Err("The home computer can't be blocked.".into());
         }
         if *id == rt.id {
-            return Err("That is this computer.".into());
+            return Err("That's this computer.".into());
         }
         m.blocks
             .block(*id, &device.name, r.stamp(), unix_now())
-            .map_err(|e| format!("{} could not be saved ({e}).", self.places.blocked.display()))?;
+            .map_err(|e| format!("{} couldn't be saved ({e}).", self.places.blocked.display()))?;
         rt.ep.cut(id);
         rt.ep.sweep();
         log(format!(
@@ -1550,7 +1549,7 @@ impl Shared {
         let rt = self.running()?;
         let m = Shared::member_of(&rt)?;
         let was =
-            m.blocks.unblock(id).map_err(|e| format!("{} could not be saved ({e}).", self.places.blocked.display()))?;
+            m.blocks.unblock(id).map_err(|e| format!("{} couldn't be saved ({e}).", self.places.blocked.display()))?;
         if was {
             log(format!("keys: {} is no longer blocked on this computer", id.short()));
         }
@@ -1635,11 +1634,11 @@ impl Shared {
         }
         let h = &req["home"];
         let Some(id) = h["id"].as_str().and_then(|s| s.parse::<DeviceId>().ok()).filter(DeviceId::is_key) else {
-            return refuse("The home computer did not say who it is.");
+            return refuse("The home computer didn't say who it is.");
         };
         let relay = h["relay"].as_str().filter(|r| !r.is_empty()).map(str::to_string);
         if relay.as_deref().is_some_and(|r| !valid_relay(r)) {
-            return refuse("The relay address is not one.");
+            return refuse("The relay address isn't one.");
         }
         let addrs: Vec<SocketAddr> = h["addrs"]
             .as_array()
@@ -1659,7 +1658,7 @@ impl Shared {
         let name: String = h["name"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(64).collect();
         cfg.home = Some(HomeConfig { id, relay, name, addrs });
         if let Err(e) = crate::save_to(&self.places.config, &cfg) {
-            return refuse(&format!("The settings could not be saved ({e})."));
+            return refuse(&format!("The settings couldn't be saved ({e})."));
         }
         self.reload.notify_one();
         json!({"ok": true, "id": key.id().to_string(), "name": crate::hostname_label(), "os": crate::os_name(),
@@ -1683,7 +1682,7 @@ impl Shared {
         replace: bool,
     ) -> Result<Welcome, Refusal> {
         let input = PairInput::parse(typed)
-            .map_err(|e| Refusal::new("bad_input", format!("That is not a pairing code or link ({e}).")))?;
+            .map_err(|e| Refusal::new("bad_input", format!("That isn't a pairing code or link ({e}).")))?;
         let _busy = self.busy.lock().await;
         // A link says which home computer it is from: one from another home is turned down before anything
         // here is stopped. (A code does not say; the home computer it leads to turns this computer down.)
@@ -1719,7 +1718,7 @@ impl Shared {
         if self.kit.unfinished() {
             return no(
                 "moving",
-                "A move of the home computer was started on this computer and did not finish. Finish it first: \
+                "A move of the home computer was started on this computer and didn't finish. Finish it first: \
                  switchboard-node home move --resume",
             );
         }
@@ -1766,7 +1765,7 @@ impl Shared {
         }
         let ep = LinkEndpoint::bind(&key, self.options(&peer.relay, false, false), Arc::new(Nobody))
             .await
-            .map_err(|e| Refusal::new("endpoint", format!("The endpoint could not start ({e}).")))?;
+            .map_err(|e| Refusal::new("endpoint", format!("The endpoint couldn't start ({e}).")))?;
         let about = About {
             name: name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
                 let h = crate::hostname_label();
@@ -1781,7 +1780,7 @@ impl Shared {
                 if local_network_off(std::env::consts::OS, &e.to_string()) {
                     Refusal::new("local_network", LOCAL_NETWORK)
                 } else {
-                    Refusal::new("unreachable", format!("Cannot reach the home computer ({e})."))
+                    Refusal::new("unreachable", format!("Can't reach the home computer ({e})."))
                 }
             })?;
             let channel = out.channel;
@@ -1815,7 +1814,7 @@ impl Shared {
         crate::save_to(&self.places.config, &cfg).map_err(|e| {
             Refusal::new(
                 "save",
-                format!("Paired, but the settings could not be saved ({e}). Pair again with a new code."),
+                format!("Paired, but the settings couldn't be saved ({e}). Pair again with a new code."),
             )
         })?;
         if moved {
@@ -1839,11 +1838,11 @@ impl Shared {
         if let Some(u) = url
             && !valid_relay(u)
         {
-            return Err(format!("{u} is not a relay address. It should look like https://relay.example.com"));
+            return Err(format!("{u} isn't a relay address. It should look like https://relay.example.com"));
         }
         let mut cfg = self.config().unwrap_or_default();
         cfg.relay = url.map(str::to_string);
-        crate::save_to(&self.places.config, &cfg).map_err(|e| format!("The settings could not be saved ({e})."))?;
+        crate::save_to(&self.places.config, &cfg).map_err(|e| format!("The settings couldn't be saved ({e})."))?;
         self.reload.notify_one();
         Ok(())
     }
@@ -1860,8 +1859,8 @@ impl Shared {
         }
         let why = self.trouble.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match why {
-            Some(w) => Refusal::new("not_running", format!("Keys are not running on this computer: {w}.")),
-            None => Refusal::new("not_running", "Keys are not running on this computer yet."),
+            Some(w) => Refusal::new("not_running", format!("Keys aren't running on this computer: {w}.")),
+            None => Refusal::new("not_running", "Keys aren't running on this computer yet."),
         }
     }
 
@@ -1889,7 +1888,7 @@ impl Shared {
                     .to_string(),
             ),
             (Some(_), false, Some(e)) if local_network_off(os, e) => problems.push(LOCAL_NETWORK.to_string()),
-            (Some(u), false, Some(e)) => problems.push(format!("Cannot reach the relay at {u} ({e}).")),
+            (Some(u), false, Some(e)) => problems.push(format!("Can't reach the relay at {u} ({e}).")),
             _ => {}
         }
         let refused = rt.member.as_ref().is_some_and(|m| m.tunnel.status().refused);
@@ -1911,13 +1910,13 @@ impl Shared {
                             problems.push(LOCAL_NETWORK.to_string());
                         }
                     }
-                    Some(e) => problems.push(format!("Cannot reach the home computer ({e}).")),
+                    Some(e) => problems.push(format!("Can't reach the home computer ({e}).")),
                     None => {}
                 }
             }
             for f in m.forwards.iter().filter(|f| !f.ok) {
                 problems.push(format!(
-                    "{} on this computer is in use by another program, so programs here cannot reach the home \
+                    "{} on this computer is in use by another program, so programs here can't reach the home \
                      computer's {} through it.",
                     f.addr,
                     if f.target == "api" { "server" } else { "hub" }
@@ -1927,14 +1926,12 @@ impl Shared {
             away = m.standin.away();
             if m.blocks.unread() {
                 problems.push(
-                    "The list of devices blocked here cannot be read, so no device is answered by this computer."
-                        .into(),
+                    "The list of devices blocked here can't be read, so this computer won't answer any device.".into(),
                 );
             }
             if m.cache.get().is_some_and(|r| r.stale(unix_now())) {
                 problems.push(
-                    "The home computer's list of devices is more than 7 days old, so no device is answered by this \
-                     computer until it reaches the home computer again."
+                    "The home computer's list of devices is more than 7 days old, so this computer won't answer any device until it reaches the home computer again."
                         .into(),
                 );
             }
@@ -1961,7 +1958,7 @@ impl Shared {
         if let Some(h) = &rt.home {
             devices = h.paired.list().len();
             if h.paired.unread() {
-                problems.push("The list of paired devices cannot be read, so every device is refused.".into());
+                problems.push("The list of paired devices can't be read, so every device is refused.".into());
             }
             let asked = h.asked.lock().unwrap_or_else(|e| e.into_inner());
             updates = asked.iter().map(|(m, a)| UpdateRow { machine: m.clone(), state: a.1.clone() }).collect();

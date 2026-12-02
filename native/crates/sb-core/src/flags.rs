@@ -9,7 +9,7 @@ use crate::api::ApiSetup;
 /// machine's own Claude Code settings say (it may not ask first); "default" asks every time (the server writes it
 /// the way that machine's Claude Code takes it, "manual" on a newer one). The same six modes as the flags drawer.
 pub const PERMS: [(&str, &str); 7] = [
-    ("", "Machine default"),
+    ("", "Computer default"),
     ("default", "Asks first"),
     ("acceptEdits", "Accept edits"),
     ("plan", "Plan"),
@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn asks_first_is_a_choice_of_its_own() {
         // "" sends no flag (the machine's own default mode); "Asks first" says so by name
-        assert_eq!(PERMS[0], ("", "Machine default"));
+        assert_eq!(PERMS[0], ("", "Computer default"));
         assert!(Opts::default().flags().is_empty());
         let o = Opts { perm: "default".into(), ..Default::default() };
         assert_eq!(o.flags(), vec![vec!["--permission-mode".to_string(), "default".to_string()]]);

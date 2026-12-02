@@ -16,17 +16,17 @@ one exact program. A helper that isn't signed with a Developer ID counts as a ne
 the permission no longer applies to it. The helper then can't reach a home computer at an address on your home
 network. The home computer is the one of your computers that runs Switchboard itself.
 
-A helper signed with a Developer ID keeps its permission across updates. A helper you built yourself is not
+A helper signed with a Developer ID keeps its permission across updates. A helper you built yourself isn't
 signed that way.
 
 ## Fix
 
 1. On the Mac, open System Settings, select **Privacy & Security**, then **Local Network**.
 2. Turn on the switch for `switchboard-node`.
-3. Wait for the Mac to show on the board. The helper keeps trying by itself.
+3. Wait for the Mac to show on the board. The helper keeps trying on its own.
 
 If the Mac still can't connect, link it by an address that isn't on the local network, such as a Tailscale
 name:
 
 1. On the home computer, run `switchboard setup` and pick the Tailscale name as the address.
-2. Add the Mac again with a new code. Refer to [Add your computers](../machines.md#add-a-computer-with-a-code).
+2. Add the Mac again with a new code. See [Add your computers](../machines.md#add-a-computer-with-a-code).

@@ -9,23 +9,23 @@ description: Answer a waiting Claude Code chat from its card on the Switchboard 
 !!! note ""
     This page covers the desktop app. Sending an answer needs the chat's computer to be online.
 
-Answer from the board lets you reply to a waiting chat from its card. The card in **Needs you** shows what
-Claude asked, shaped as a choice, a short form, a checklist or a box to type in, and Switchboard types your
-answer into the chat for you.
+You can reply to a waiting chat from its card on the board. The card in **Needs you** shows what Claude asked,
+as a choice, a short form, a checklist or a box to type in, and Switchboard types your answer into the chat
+for you.
 
 ## Why it matters
 
-A long task often stops on a small question: which of two options, or whether a step is done. Without an
-answer, the chat waits, on a computer you may not be sitting at. One click from the board sets it going again.
+A long task often pauses on a small question: which of two options, or whether a step is done. Until you
+answer, the chat waits, on a computer you may not be sitting at. One click from the board gets it going again.
 
 ## Benefits
 
 - **One click for a clear choice**: when Claude recommends an option, the card's button sends it.
-- **The question in plain sight**: the card shows what Claude needs on two lines, so you don't have to open the
-  chat to learn why it stopped.
-- **Nothing guessed about you**: a question about you, such as what you own or prefer, never comes with an
-  answer picked in advance.
-- **Your words, typed for you**: the answer goes into the chat's own terminal, the same as if you had typed it
+- **The question on the card**: the card shows what Claude needs on two lines, so you don't have to open the
+  chat to see why it's waiting.
+- **No guesses about you**: a question about you, such as what you own or prefer, never comes with an answer
+  picked in advance.
+- **Your words, typed for you**: the answer goes into the chat's own terminal, just as if you had typed it
   there.
 
 ## Use cases
@@ -38,8 +38,8 @@ answer, the chat waits, on a computer you may not be sitting at. One click from 
 
 ## How it works
 
-A small helper on each computer watches that computer's chats and reports to one of your computers, known as
-the home computer. The home computer keeps the board.
+A small helper on each computer watches that computer's chats and reports to one of your computers, the home
+computer, which keeps the board.
 
 <figure class="sb-fig" markdown="0">
 --8<-- "docs/diagrams/answer-flow.svg"
@@ -47,17 +47,17 @@ the home computer. The home computer keeps the board.
 along the bottom.</figcaption>
 </figure>
 
-1. The chat stops and asks. Claude Code records that it is waiting, and the helper on that computer notices
+1. The chat pauses and asks. Claude Code records that it is waiting, and the helper on that computer notices
    within a few seconds.
 2. The helper reports the chat's new state and the question to the home computer.
-3. The board moves the chat to **Needs you** and shows the question on its card. For how you are told when the
-   app isn't in front of you, refer to [Notifications](notifications.md).
+3. The board moves the chat to **Needs you** and shows the question on its card. For how you find out when the
+   app isn't in front of you, see [Notifications](notifications.md).
 4. You pick an answer on the card or in the chat's details.
 5. The app opens the chat's terminal in a tab, types your answer and presses ++enter++. The chat returns to
    **Working**.
 
-The figure doesn't draw the path the terminal takes between your computer and the chat's computer. For more
-information, refer to [Terminals](../terminals.md).
+The figure leaves out the path the terminal takes between your computer and the chat's computer. See
+[Terminals](../terminals.md).
 
 ### What a card shows
 
@@ -81,7 +81,7 @@ Switchboard builds the card from the first of these that applies:
 1. **Claude Code's own question**: when Claude asked with its question tool, the card shows those questions and
    options exactly.
 2. **A summary by Claude**: with **Summarize waiting chats** turned on, Claude reads the chat's last message and
-   shapes it into one of the five kinds. This uses your Claude plan and sends that last message to Claude.
+   turns it into one of the five kinds. This uses your Claude plan and sends that last message to Claude.
 3. **The chat's own words**: with the setting off, the card is an **Open question** that shows what the chat
    says it needs.
 
@@ -97,12 +97,11 @@ To answer a waiting chat:
 
 ### Prerequisites
 
-Before you can answer from the board, you must:
+Before you can answer from the board, you need to:
 
 - Have the chat's computer online. An offline computer's card says that you can't send answers right now.
 - Have a chat that Switchboard can open in a terminal tab. A chat that is open in a terminal on its own
-  computer can't be opened in a tab, so answer it at that terminal. For more information, refer to
-  [Terminals](../terminals.md).
+  computer can't be opened in a tab, so answer it at that terminal. See [Terminals](../terminals.md).
 
 ### Find the chat in Needs you
 
@@ -112,7 +111,7 @@ button that selects it.
 ### Answer with the card's button
 
 Click the button on the card when it names the answer you want: the recommended option, **Done**, or the fix.
-Switchboard sends it at once.
+Switchboard sends it right away.
 
 A fix asks you to confirm first. **Restart this chat with Chrome** shows what the restart would re-read, with
 **Restart with Chrome** and **Cancel**.
@@ -151,7 +150,7 @@ what was typed. The chat then moves from **Needs you** to **Working**.
 
 ### Answer a permission question
 
-When Claude Code stops to ask permission for a tool, the chat moves to **Needs you** like any waiting chat.
+When Claude Code pauses to ask permission for a tool, the chat moves to **Needs you** like any waiting chat.
 The permission question is Claude Code's own menu, not a message, so answer it in the chat's terminal:
 
 1. Double-click the card to open the chat's terminal.
@@ -159,19 +158,19 @@ The permission question is Claude Code's own menu, not a message, so answer it i
 
 ## Turn the summary on or off
 
-To choose whether Claude sums up what a waiting chat asks:
+To choose whether Claude summarizes what a waiting chat asks:
 
 1. Open **Settings**.
 2. Select **AI and your Claude setup**.
 3. Turn **Summarize waiting chats** on or off.
 
 With it off, a card shows the chat's own words and the kind is **Open question**, unless Claude asked with its
-question tool. For more information, refer to [Settings](../settings.md).
+question tool. See [Settings](../settings.md).
 
 ## Limitations
 
-- **The answer is typed, not delivered another way**: Switchboard opens the chat's terminal and types into it.
-  If the terminal can't open, nothing is sent.
+- **The answer is typed into the terminal**: Switchboard opens the chat's terminal and types into it. If the
+  terminal can't open, nothing is sent.
 - **A card is cut short**: the summary takes two lines and an option's label takes one. The details show all
   of it.
 - **Limits on what a card holds**: a choice shows up to 4 options and 6 assumptions, a form up to 5 questions
@@ -181,8 +180,7 @@ question tool. For more information, refer to [Settings](../settings.md).
 - **A summary waits for the chat to settle**: Claude writes it only after the chat has been still for 20
   seconds. Until then the card shows the chat's own words.
 - **A chat that has waited more than a day is muted**: it stays in **Needs you** and you can still answer it,
-  but it no longer counts toward the column's number. For more information, refer to
-  [Chat states](../concepts/chat-states.md).
+  but it no longer counts toward the column's number. See [Chat states](../concepts/chat-states.md).
 
 ## Troubleshooting
 
@@ -201,5 +199,5 @@ your answer when the computer is back on the board.
 
 ### The card shows the chat's words, not a choice
 
-Switchboard shapes a question into a choice or a form only when Claude asked with its question tool, or when
+Switchboard turns a question into a choice or a form only when Claude asked with its question tool, or when
 **Summarize waiting chats** is on. Turn the setting on, or type your answer in the box.

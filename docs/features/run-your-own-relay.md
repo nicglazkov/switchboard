@@ -21,7 +21,7 @@ devices talk to each other, from which addresses, and how much. On your own rela
 
 ## Benefits
 
-- **Yours alone to trust**: who connects to whom stays on a server you rent.
+- **Only you see the connections**: the record of who connects to whom stays on a server you rent.
 - **Small and cheap**: the relay copies bytes and does no heavy work. The smallest server plan is enough.
 - **One command**: a script installs the relay, gets its certificate and starts it.
 - **Unchanged software**: the relay is the open source `iroh-relay`, version 1.5.0, with nothing added.
@@ -39,7 +39,7 @@ Every helper connects outward to the relay and stays connected. When two compute
 relay passes their traffic to each other. It also helps them find a direct path, and most connections move to
 one within a second. From then on they cost the relay nothing.
 
-For more information, refer to [Connections](../concepts/connections.md).
+See [Connections](../concepts/connections.md).
 
 ## Set up a relay
 
@@ -52,7 +52,7 @@ To run your own relay:
 
 ### Prerequisites
 
-Before you can set up a relay, you must:
+Before you can set up a relay, you need to:
 
 - Have a Linux server with systemd and a public IPv4 address, which you can log in to as root.
 - Have a DNS name that you control, such as `relay.example.com`.
@@ -70,7 +70,7 @@ The smallest plan at most providers is enough:
 | System | Any Linux with systemd, x86_64 or arm64 | Ubuntu and Debian are the easy choices. |
 | Address | A public IPv4 address | Computers behind home routers must be able to reach it. |
 
-Pick a location close to your devices. This is because relayed traffic goes there and back.
+Pick a location close to your devices, because relayed traffic goes there and back.
 
 Then create a DNS `A` record for your name that points at the server, and wait until it resolves. The
 certificate request fails otherwise, and Let's Encrypt limits how often you can try again.
@@ -142,7 +142,7 @@ Switchboard comes with**. It adds **Not connected** when the helper can't reach 
 your own, leave the field empty and select **Save**.
 
 A relay set where Switchboard starts, with the `SWITCHBOARD_RELAY` environment variable, has no **Change**
-button. This is because the variable wins, so the relay is changed there.
+button. The variable wins, so change the relay there.
 
 With no relay, the section says **None** and shows **This computer's address** with **Copy**. A computer that
 pairs with a link then needs that address too.
@@ -229,12 +229,12 @@ scripts/deploy-relay.sh root@relay.example.com uninstall
 
 - **Linux with systemd only.** The script installs on nothing else. A Docker recipe is in
   `scripts/relay/docker-compose.yml`.
-- **Anyone who knows the address can use the relay.** This is because a computer that isn't paired yet has to
-  reach it too. The limits keep that affordable, and nobody who uses it can read or join your connections.
+- **Anyone who knows the address can use the relay.** A computer that isn't paired yet has to reach it too. The
+  limits keep that affordable, and nobody who uses it can read or join your connections.
 - **A Mac's helper can't reach a relay on a local network address.** macOS blocks it without asking. Give Macs
   the relay's public or Tailscale address.
 - **A phone has no relay setting.** It uses the relay in the link it paired with, so set the relay on the home
-  computer before you pair a phone. Refer to [Pair a phone](pair-a-phone.md).
+  computer before you pair a phone. See [Pair a phone](pair-a-phone.md).
 - **A test relay has no certificate.** `install --dev --port 3340 --user` serves plain HTTP for a private or
   Tailscale address only. Its address is `http://` followed by the server's address and `:3340`.
 
@@ -252,9 +252,9 @@ host.
 
 ### Computers stay connected through the relay
 
-Check that UDP `7842` is open on the server. Some networks allow no direct path at all, and a relayed connection
-still works on those. It is slower, not broken.
+Check that UDP `7842` is open on the server. Some networks allow no direct path at all. A relayed connection
+still works on those, only slower.
 
 ### The helper says it cannot reach the relay
 
-Refer to [Pair a computer](pair-a-computer.md#cannot-reach-the-relay).
+See [Pair a computer](pair-a-computer.md#cannot-reach-the-relay).

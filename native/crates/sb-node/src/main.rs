@@ -124,7 +124,7 @@ fn left_behind(windows: bool, env: &dyn Fn(&str) -> Option<String>) -> Option<Pa
 
 fn left_behind_says(old: &Path, now: &Path) -> String {
     format!(
-        "There is a link in {}, where earlier versions kept it when HOME was set. To use it, copy that file to {}.",
+        "There's a link in {}, where earlier versions kept it when HOME was set. To use it, copy that file to {}.",
         old.display(),
         now.display()
     )
@@ -206,13 +206,13 @@ fn load_from(p: &Path) -> Result<NodeConfig, String> {
         (Some(c), _) => c,
         (None, Status::Broken) => {
             let kept = store.kept().map(|k| format!(" (kept as {k})")).unwrap_or_default();
-            return Err(format!("{} is not readable{kept} and has no good copy. Pair again.", p.display()));
+            return Err(format!("{} isn't readable{kept} and has no good copy. Pair again.", p.display()));
         }
-        (None, _) => return Err("This machine is not paired yet.".to_string()),
+        (None, _) => return Err("This machine isn't paired yet.".to_string()),
     };
     // (a file that only holds what keys need, such as the relay on the home computer, links nothing)
     if c.token.is_empty() || (c.hub.is_empty() && c.home.is_none()) {
-        return Err("This machine is not paired yet.".to_string());
+        return Err("This machine isn't paired yet.".to_string());
     }
     // (a hub address written by hand: `pair` never saves one like this)
     match asks_for_tls(&c.hub) {
@@ -242,7 +242,7 @@ fn asks_for_tls(s: &str) -> Option<String> {
     let low = s.trim().to_ascii_lowercase();
     let scheme = ["https://", "wss://"].into_iter().find(|p| low.starts_with(p))?;
     Some(format!(
-        "{} asks for an encrypted link ({scheme}), which Switchboard does not have yet: the node talks to the hub \
+        "{} asks for an encrypted link ({scheme}), which Switchboard doesn't have yet: the node talks to the hub \
          in plain ws. Use the hub's plain address, like 192.0.2.10 or http://192.0.2.10:{HUB_PORT}, on a network \
          you trust (your own LAN or a tailnet).",
         s.trim()
@@ -264,7 +264,7 @@ pub fn hub_addr(s: &str) -> Result<String, String> {
     let ok =
         !h.is_empty() && h.bytes().all(|c| c.is_ascii_alphanumeric() || b".-:[]%_".contains(&c)) && !h.starts_with('-');
     if !ok {
-        return Err(format!("{s} is not a hub address. Use the hub's IP or name, like 192.0.2.10."));
+        return Err(format!("{s} isn't a hub address. Use the hub's IP or name, like 192.0.2.10."));
     }
     let has_port = if h.starts_with('[') { h.contains("]:") } else { h.matches(':').count() == 1 };
     Ok(if has_port { h.to_string() } else { format!("{h}:{HUB_PORT}") })
@@ -338,13 +338,13 @@ pub(crate) async fn http_json(
         Ok::<_, std::io::Error>(out)
     };
     let out = match tokio::time::timeout(patience, io).await {
-        Err(_) => return Err(format!("The hub at {addr} did not answer.")),
-        Ok(Err(e)) => return Err(format!("Cannot reach the hub at {addr} ({e}).")),
+        Err(_) => return Err(format!("The hub at {addr} didn't answer.")),
+        Ok(Err(e)) => return Err(format!("Can't reach the hub at {addr} ({e}).")),
         Ok(Ok(o)) => o,
     };
     let out = String::from_utf8_lossy(&out);
     let (head, body) =
-        out.split_once("\r\n\r\n").ok_or_else(|| format!("The hub at {addr} sent something that is not HTTP."))?;
+        out.split_once("\r\n\r\n").ok_or_else(|| format!("The hub at {addr} sent something that isn't HTTP."))?;
     let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
     Ok((status, serde_json::from_str(body.trim()).unwrap_or(Value::Null)))
 }
@@ -420,7 +420,7 @@ async fn pair(args: &[String]) -> i32 {
             say!("Start it with: switchboard-node run");
             0
         }
-        Err(e) => fail(&format!("Paired, but could not save the settings ({e}). Pair again with a new code."), 1),
+        Err(e) => fail(&format!("Paired, but couldn't save the settings ({e}). Pair again with a new code."), 1),
     }
 }
 
@@ -468,7 +468,7 @@ fn install_path() -> std::path::PathBuf {
 }
 
 fn sh(cmd: &str, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new(cmd).args(args).output().map_err(|e| format!("could not run {cmd} ({e})"))?;
+    let out = std::process::Command::new(cmd).args(args).output().map_err(|e| format!("couldn't run {cmd} ({e})"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -614,8 +614,8 @@ fn launcher_text(exe_name: &str) -> String {
 
 /// What `status` and `install` say about when the node on a Windows PC is running: its task starts at this user's
 /// logon, so after a restart or a power cut it is back when they sign in, not before.
-const WINDOWS_RETURNS: &str = "It is started again if it stops, and after a restart or a power cut it returns when \
-                               you sign in to Windows.";
+const WINDOWS_RETURNS: &str =
+    "It restarts if it stops, and after a restart or a power cut it comes back when you sign in to Windows.";
 
 const LABEL: &str = "com.switchboard.node";
 /// The Windows logon task.
@@ -666,9 +666,9 @@ fn install() -> i32 {
         let home_s = home().display().to_string();
         if me.canonicalize().ok() != dest.canonicalize().ok() {
             let dir = dest.parent().ok_or("no folder")?;
-            std::fs::create_dir_all(dir).map_err(|e| format!("could not make {} ({e})", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("couldn't make {} ({e})", dir.display()))?;
             let tmp = dest.with_extension("new");
-            std::fs::copy(&me, &tmp).map_err(|e| format!("could not copy the node ({e})"))?;
+            std::fs::copy(&me, &tmp).map_err(|e| format!("couldn't copy the node ({e})"))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -684,7 +684,7 @@ fn install() -> i32 {
                 }
                 let _ = std::fs::rename(&dest, dest.with_extension(format!("{}.old", std::process::id())));
             }
-            std::fs::rename(&tmp, &dest).map_err(|e| format!("could not put the node in {} ({e})", dest.display()))?;
+            std::fs::rename(&tmp, &dest).map_err(|e| format!("couldn't put the node in {} ({e})", dest.display()))?;
         }
         let exe = dest.display().to_string();
         let text = service_text(&exe, &home_s);
@@ -717,7 +717,7 @@ fn install() -> i32 {
             // launcher is a file of its own: it is written again only when its text changed, and that does not
             // register anything.
             if !std::fs::read_to_string(&vbs).is_ok_and(|t| t == text) {
-                std::fs::write(&vbs, &text).map_err(|e| format!("could not write {} ({e})", vbs.display()))?;
+                std::fs::write(&vbs, &text).map_err(|e| format!("couldn't write {} ({e})", vbs.display()))?;
             }
             if !sh("schtasks", &["/Query", "/TN", TASK, "/XML"]).is_ok_and(|x| task_runs(&x, &vbs_s)) {
                 // "/SC ONLOGON" means any user's logon, which only an administrator may set: from a plain
@@ -726,7 +726,7 @@ fn install() -> i32 {
                 let user = sh("whoami", &[])?;
                 let xml = dest.with_file_name("switchboard-node-task.xml");
                 std::fs::write(&xml, utf16(&task_xml(&user, &vbs_s)))
-                    .map_err(|e| format!("could not write {} ({e})", xml.display()))?;
+                    .map_err(|e| format!("couldn't write {} ({e})", xml.display()))?;
                 let made = sh("schtasks", &["/Create", "/F", "/TN", TASK, "/XML", &xml.display().to_string()]);
                 let _ = std::fs::remove_file(&xml);
                 made?;
@@ -808,13 +808,13 @@ fn uninstall(args: &[String]) -> i32 {
     let mut any = false;
     let failed = uninstall::carry_out_saying(&uninstall::plan(&places), &sh, patience, &mut |line| {
         if !any && let Some(m) = &machine {
-            say!("Switchboard still lists this machine, as {m}, until you remove it in Settings, Machines.");
+            say!("Switchboard still lists this computer, as {m}, until you remove it in Settings, Computers.");
         }
         any = true;
         say!("{line}");
     });
     if !any {
-        say!("switchboard-node was not installed on this machine: there was nothing to remove.");
+        say!("switchboard-node wasn't installed on this machine: there was nothing to remove.");
         return 0;
     }
     if failed { fail("not everything could be removed (see above).", 1) } else { 0 }
@@ -1093,7 +1093,7 @@ mod tests {
         let says = left_behind_says(Path::new("C:/old/node.json"), Path::new("C:/new/node.json"));
         assert_eq!(
             says,
-            "There is a link in C:/old/node.json, where earlier versions kept it when HOME was set. To use it, copy \
+            "There's a link in C:/old/node.json, where earlier versions kept it when HOME was set. To use it, copy \
              that file to C:/new/node.json."
         );
     }
@@ -1188,7 +1188,7 @@ mod tests {
     fn an_address_that_asks_for_tls_is_refused_not_downgraded() {
         for s in ["https://hub.example.com", "wss://192.0.2.10:8132/", " HTTPS://hub.example.com:443 "] {
             let e = hub_addr(s).unwrap_err();
-            assert!(e.contains("does not have yet") && e.contains(s.trim()), "{e}");
+            assert!(e.contains("doesn't have yet") && e.contains(s.trim()), "{e}");
             assert!(e.contains("http://192.0.2.10:8132"), "it says what to type instead: {e}");
         }
         // plain addresses are read as before
@@ -1392,7 +1392,7 @@ mod tests {
         // for running long, and a second start while it runs must not make a second launcher
         assert!(t.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(t.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
-        assert!(WINDOWS_RETURNS.contains("returns when you sign in"));
+        assert!(WINDOWS_RETURNS.contains("comes back when you sign in"));
     }
 
     #[test]
@@ -1425,12 +1425,12 @@ mod tests {
         std::fs::write(&path, r#"{"hub": "192.0.2.10:8132", "mach"#).unwrap();
         std::fs::remove_file(d.join("node.json.bak")).unwrap();
         let e = load_from(&path).unwrap_err();
-        assert!(e.contains("is not readable") && e.contains("node.json.bad-") && e.contains("Pair again"), "{e}");
+        assert!(e.contains("isn't readable") && e.contains("node.json.bad-") && e.contains("Pair again"), "{e}");
         assert!(!path.exists());
         assert!(load_from(&path).is_err());
         save_to(&path, &cfg("third")).unwrap();
         assert_eq!(load_from(&path).unwrap().token, "third");
-        assert_eq!(load_from(&d.join("none.json")).unwrap_err(), "This machine is not paired yet.");
+        assert_eq!(load_from(&d.join("none.json")).unwrap_err(), "This machine isn't paired yet.");
         let _ = std::fs::remove_dir_all(&d);
     }
 

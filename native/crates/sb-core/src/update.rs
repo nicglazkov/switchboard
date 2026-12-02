@@ -1478,7 +1478,7 @@ mod tests {
             let target = root.join(if kind == Kind::Bundle { "Switchboard.app" } else { "Switchboard.exe" });
             let old = old_path(kind, &target);
             assert_eq!(target_of_old(kind, &old).as_deref(), Some(target.as_path()), "{kind:?}");
-            assert_eq!(target_of_old(kind, &target), None, "{kind:?}: the app itself is not a kept copy");
+            assert_eq!(target_of_old(kind, &target), None, "{kind:?}: the app itself isn't a kept copy");
             // Only the kept copy is there, and it is the one running.
             app_at(kind, &old, "old");
             assert_eq!(restore_if_stranded(kind, &old), Some(target.clone()), "{kind:?}");

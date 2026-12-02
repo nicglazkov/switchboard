@@ -148,11 +148,11 @@ impl Why {
 
     fn sentence(self, label: &str) -> String {
         match self {
-            Why::Unreachable => format!("{label} cannot be reached just now."),
+            Why::Unreachable => format!("{label} can't be reached right now."),
             Why::NeedsUpdate => {
                 format!("{label} needs an update before it can answer while the home computer is away.")
             }
-            Why::Refused => format!("{label} does not answer this device."),
+            Why::Refused => format!("{label} isn't answering this device."),
             Why::IsHome => "The home computer is away.".to_string(),
         }
     }
@@ -405,15 +405,15 @@ impl StandIn {
                 // what the server asks of a POST, so no web page can make one
                 let json = head.header("content-type").is_some_and(|c| c.starts_with("application/json"));
                 if head.header("x-switchboard") != Some("1") || !json {
-                    return (403, refusal("bad_request", "That request is not one of Switchboard's."));
+                    return (403, refusal("bad_request", "That request isn't one of Switchboard's."));
                 }
                 let bytes = match http1::read_request_body(local, head, BODY_MAX).await {
                     Ok(b) => b,
-                    Err(_) => return (400, refusal("bad_request", "The request could not be read.")),
+                    Err(_) => return (400, refusal("bad_request", "The request couldn't be read.")),
                 };
                 match serde_json::from_slice::<Value>(&bytes) {
                     Ok(v @ Value::Object(_)) => v,
-                    _ => return (400, refusal("bad_request", "The request is not a JSON object.")),
+                    _ => return (400, refusal("bad_request", "The request isn't a JSON object.")),
                 }
             }
             _ => return home_away(),
@@ -651,7 +651,7 @@ impl StandIn {
         let ask = match (body["bg"].as_str(), body["sid"].as_str()) {
             (Some(bg), _) => json!({"bg": bg}),
             (None, Some(sid)) if valid_sid(sid) => json!({"sid": sid}),
-            _ => return (400, refusal("bad_request", "That is not a session id.")),
+            _ => return (400, refusal("bad_request", "That isn't a session id.")),
         };
         let device = match self.owner(body).await {
             Ok(d) => d,
@@ -681,7 +681,7 @@ impl StandIn {
             return home_away();
         };
         let Some(sid) = body["sid"].as_str().filter(|s| valid_sid(s)) else {
-            return (400, refusal("bad_request", "That is not a session id."));
+            return (400, refusal("bad_request", "That isn't a session id."));
         };
         let device = match self.owner(body).await {
             Ok(d) => d,

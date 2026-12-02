@@ -330,12 +330,12 @@ class ChromeAutoTest(ServerBase):
         self.app.fleet.poll()
         self.app.feat.auto.refresh(self.app.fleet.snapshot()['machines'], force=True, wait=5)
         r = self.app.post('/api/route', {'prompt': 'check my site in the browser', 'chrome': True, 'rules': True, 'chrome_machine': 'desk'})
-        self.assertEqual((r['machine'], r['by'], r['why']), ('desk', 'chrome', "Desk is this chat's Chrome machine."))
+        self.assertEqual((r['machine'], r['by'], r['why']), ('desk', 'chrome', "Desk is this chat's Chrome computer."))
         self.app.fleet.state['desk']['online'] = False
         self.app.fleet.state['tower'].update(online=True)
         self.app.feat.auto.data['tower']['caps']['chrome']['connector'] = True
         r = self.app.post('/api/route', {'prompt': 'x', 'chrome': True, 'rules': True, 'chrome_machine': 'desk'})
-        self.assertEqual((r['machine'], r['why']), ('tower', 'Tower is the only machine online with Claude in Chrome.'))
+        self.assertEqual((r['machine'], r['why']), ('tower', 'Tower is the only computer online with Claude in Chrome.'))
         m = {m['name']: m for m in self.app.sessions()['machines']}
         self.assertEqual((m['desk']['chrome']['connector'], m['desk']['chrome_pref'], m['tower']['chrome_pref']), (True, False, False))
 

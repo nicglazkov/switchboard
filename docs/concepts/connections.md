@@ -49,10 +49,10 @@ app and the phone apps say **Direct**. That covers more than one kind of network
 ## What Through the relay means
 
 The status says **connected through the relay**, and the apps say **Through the relay**, when the two devices
-can't reach each other, for example a laptop in a cafe and a home computer behind a home router. A relayed connection is slower than a direct one. It
-isn't broken, and nothing about what you can do changes.
+can't reach each other, for example a laptop in a cafe and a home computer behind a home router. A relayed
+connection is slower than a direct one, but you can do everything you can do on a direct one.
 
-Neither computer needs a port opened on its router for this. Both connect outward to the relay.
+Neither computer needs a port opened on its router for this, because both connect outward to the relay.
 
 ## What the relay can and can't see
 
@@ -67,11 +67,11 @@ commands Switchboard sends. It also can't join in. The home computer accepts onl
 and the relay holds none of them.
 
 Switchboard uses one relay, the one it is given, and no other outside service to find your computers. You can
-run that relay yourself. Refer to [Run your own relay](../features/run-your-own-relay.md).
+run that relay yourself. See [Run your own relay](../features/run-your-own-relay.md).
 
 ## When a path dies
 
-A path can die without a word: a laptop changes networks, or a router restarts. The helper notices this itself.
+A path can die without warning: a laptop changes networks, or a router restarts. The helper notices on its own.
 A request that gets no answer for 2 seconds, on a connection that has heard nothing at all for 10 seconds, closes
 the connection, and the next request connects again.
 
@@ -96,7 +96,7 @@ One setting on the home computer decides how your devices may connect. It is `ke
 
 In `only`, the home computer stops listening on your network altogether. It no longer announces itself there,
 and the downloads for adding a computer by address are not served. A value that Switchboard doesn't recognize
-counts as `only`. This is because the careful reading of a typing mistake is the one that opens nothing.
+counts as `only`, so a typing mistake closes the network port and can't leave it open.
 
 To change the mode, run `switchboard keys on` for `both`, `switchboard keys only` or `switchboard keys off` on
 the home computer. The command writes the setting and restarts what needs it. If you edit the file by hand, run
@@ -122,8 +122,8 @@ It lists each computer and says "Ready for keys only." when both of these hold:
 - **Nothing has connected by address for 7 days**, and the home computer has been watching for that long.
 
 Otherwise it says "Not ready for keys only yet:" and lists each thing that stands in the way, in plain words,
-such as a computer that isn't paired yet or the iPhone app that connected by address two hours ago. A computer
-you removed is not waited for.
+such as a computer that isn't paired yet or the iPhone app that connected by address two hours ago. It doesn't
+wait for a computer you removed.
 
 `switchboard keys only` refuses while something would be cut off, and changes nothing. `--force` switches anyway.
 
@@ -143,7 +143,7 @@ stands in the way, in the same words as the command.
 
 When nothing does, the card's title is **Ready to close the network port**. Select **Close the network port**,
 then **Click again to close the port**. The home computer restarts its server, and from then on it answers paired
-devices only. Paired devices are not interrupted.
+devices only. Paired devices stay connected throughout.
 
 A home computer whose server can't restart itself, such as a Windows one, shows the command to run in place of
 the switch.

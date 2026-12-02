@@ -116,8 +116,8 @@ impl ApiAwayComputer {
             Some("needs_update") => {
                 format!("{label} needs an update before it can answer while the home computer is away.")
             }
-            Some("refused") => format!("{label} does not answer this device."),
-            _ => format!("{label} cannot be reached just now."),
+            Some("refused") => format!("{label} isn't answering this device."),
+            _ => format!("{label} can't be reached right now."),
         }
     }
     /// The same in a word or two, under the computer's name.
@@ -459,8 +459,8 @@ impl ApiCleanItem {
             return why;
         }
         match why.trim().trim_end_matches('.') {
-            "" => "Switchboard stops it by itself.".into(),
-            w => format!("{w}. Switchboard stops it by itself."),
+            "" => "Switchboard stops it on its own.".into(),
+            w => format!("{w}. Switchboard stops it on its own."),
         }
     }
     /// The command line, for a labelled process that has one.
@@ -2597,10 +2597,10 @@ mod options_tests {
          "explain": "Uses your Claude plan to write a short summary of what a waiting chat is asking. The chat's last message is sent to Claude.",
          "off": "When off, the card shows what the chat says it needs, as it said it."},
         {"key": "ai_auto_machine", "kind": "ai", "label": "Let Claude pick for Auto", "on": true,
-         "explain": "Uses your Claude plan to pick the machine for a task sent to Auto.", "off": "When off, Auto picks by fixed rules."},
+         "explain": "Uses your Claude plan to pick the computer for a task sent to Auto.", "off": "When off, Auto picks by fixed rules."},
         {"key": "setup_explore_agent", "kind": "setup", "label": "Explore agent on Sonnet", "on": false,
-         "explain": "Writes ~/.claude/agents/Explore.md on each machine.",
-         "off": "When off, Switchboard deletes the file only if it is the one Switchboard wrote."},
+         "explain": "Writes ~/.claude/agents/Explore.md on each computer.",
+         "off": "When off, Switchboard deletes the file only if it's the one Switchboard wrote."},
         {"kind": "ai", "label": "no key"}, "odd"],
       "push": {"ready": false, "explain": "Notifications are off.", "setup": "~/.config/switchboard/apns.json"}}"#;
 
@@ -2664,7 +2664,7 @@ mod options_tests {
         let helper = item(r#", "by": "claude", "cmd": "claude -p summarize", "auto": true"#);
         assert_eq!(helper.row_title(), "Leftover Claude helper");
         assert!(helper.stops_itself() && helper.listed(), "shown because the person asked to see helpers");
-        assert_eq!(helper.row_why(), "Its terminal is gone. Started 9h ago. Switchboard stops it by itself.");
+        assert_eq!(helper.row_why(), "Its terminal is gone. Started 9h ago. Switchboard stops it on its own.");
         assert!(!item(r#", "by": "claude""#).stops_itself(), "listed without auto: a click still stops it");
         assert!(!item(r#", "by": "outside", "auto": true"#).stops_itself());
         // odd values are dropped, the row stays

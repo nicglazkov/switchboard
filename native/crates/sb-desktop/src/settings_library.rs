@@ -128,10 +128,10 @@ impl SettingsView {
         }
         if n.machine.is_empty() || app.snap.machines.iter().any(|m| m.name == n.machine && m.is_offline()) {
             n.error = Some(if app.snap.machines.iter().all(|m| m.is_offline()) {
-                "None of your machines is online, and a tool is built by a chat on one of them. Try again when one is."
+                "None of your computers is online, and a tool is built by a chat on one of them. Try again when one is."
                     .into()
             } else {
-                "Pick a machine that is online to build it on.".into()
+                "Pick a computer that's online to build it on.".into()
             });
             return cx.notify();
         }
@@ -207,7 +207,7 @@ impl SettingsView {
         let mut body = div().child(Self::head(
             t,
             "Library",
-            "Tools you built, kept on the server so a chat on any machine can use them. A chat gets a tool when you attach it, or when the tool is on for every new chat.",
+            "Tools you built, kept on the server so a chat on any computer can use them. A chat gets a tool when you attach it, or when the tool is on for every new chat.",
         ));
         let has_lib = matches!(app.library, Some(Ok(_)));
         body = body.child(
@@ -292,7 +292,7 @@ impl SettingsView {
                 t,
                 "cube",
                 "No tools yet",
-                "Import a skill or an MCP server from one of your machines, or describe a new tool and a chat builds it.",
+                "Import a skill or an MCP server from one of your computers, or describe a new tool and a chat builds it.",
                 None,
             ))
             .into_any_element()
@@ -378,7 +378,7 @@ impl SettingsView {
                 );
             }
             keys = keys.child(
-                ui::wrap("Each machine keeps its own copy in its keychain. The values never go to the server.")
+                ui::wrap("Each computer keeps its own copy in its keychain. The values never go to the server.")
                     .text_size(px(12.))
                     .text_color(t.faint),
             );
@@ -417,7 +417,7 @@ impl SettingsView {
                 t,
                 "On for every new chat",
                 Some(if def {
-                    "New chats on every machine start with it.".into()
+                    "New chats on every computer start with it.".into()
                 } else {
                     "Only chats you attach it to get it.".into()
                 }),
@@ -476,7 +476,7 @@ impl SettingsView {
                             .gap(px(2.))
                             .child(div().text_size(px(13.5)).text_color(t.ink).child("When to use"))
                             .child(if when.trim().is_empty() {
-                                ui::wrap("Not set, so Claude goes by the description. One line tells it when to reach for this.").text_size(px(12.5)).text_color(t.faint)
+                                ui::wrap("Not set, so Claude goes by the description. One line here tells it when to use this tool.").text_size(px(12.5)).text_color(t.faint)
                             } else {
                                 ui::wrap(when.clone()).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.dim)
                             }),
@@ -491,7 +491,7 @@ impl SettingsView {
 
         // Each machine
         let mut machines = div().flex().flex_col().gap(px(2.)).child(
-            div().mb(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Machines"),
+            div().mb(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Computers"),
         );
         for m in &app.snap.machines {
             machines = machines.child(self.machine_line(t, lib, tool, m, app, window, cx));
@@ -530,7 +530,7 @@ impl SettingsView {
         } else if busy {
             (if on { format!("Putting v{} there", tool.latest) } else { "Taking it off".into() }, t.dim)
         } else if !on {
-            ("Not on this machine".to_string(), t.faint)
+            ("Not on this computer".to_string(), t.faint)
         } else {
             match st.installed {
                 Some(v) if v == tool.latest || tool.latest == 0 => (format!("v{v} installed"), t.dim),
@@ -687,7 +687,7 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(8.))
                     .child(
-                        ui::wrap(format!("Run this in a terminal on {}. It asks for the value without showing it, and keeps it in that machine's keychain.", m.label))
+                        ui::wrap(format!("Run this in a terminal on {}. It asks for the value without showing it, and keeps it in that computer's keychain.", m.label))
                             .text_size(px(12.5))
                             .line_height(relative(1.4))
                             .text_color(t.dim),
@@ -789,7 +789,7 @@ impl SettingsView {
         let mut out = div().flex().flex_col().gap(px(4.)).child(head);
         if arming {
             out = out.child(
-                ui::wrap("Deleting takes it off every machine and out of every chat, and removes all its versions.")
+                ui::wrap("Deleting takes it off every computer and out of every chat, and removes all its versions.")
                     .text_size(px(12.))
                     .text_color(t.faint),
             );
@@ -864,7 +864,7 @@ impl SettingsView {
                 list =
                     list.child(div().py(px(6.)).text_size(px(12.5)).text_color(t.faint).child("No versions listed."));
             }
-            out = out.child(list).child(ui::wrap("Every version is kept. Machines with the tool get the one marked latest, and running chats keep the version they started with.").mt(px(2.)).text_size(px(12.)).text_color(t.faint));
+            out = out.child(list).child(ui::wrap("Every version is kept. Computers with the tool get the one marked latest, and running chats keep the version they started with.").mt(px(2.)).text_size(px(12.)).text_color(t.faint));
         }
         out.into_any_element()
     }
@@ -959,8 +959,8 @@ impl SettingsView {
         let mut p = Self::panel(
             t,
             "lib-imp-x",
-            "Import from a machine",
-            "Pick a machine, then a skill or an MCP server it has. A skill brings its whole folder. An MCP server keeps its command, but its env values stay behind and each one becomes a key to set on every machine.",
+            "Import from a computer",
+            "Pick a computer, then a skill or an MCP server it has. A skill brings its whole folder. An MCP server keeps its command, but its env values stay behind and each one becomes a key to set on every computer.",
             cx,
             |this, _| this.lib_import = None,
         )

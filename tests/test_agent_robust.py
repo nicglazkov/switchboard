@@ -50,7 +50,7 @@ class OddTranscriptTest(RpcBase):
         for req in ({'verb': 'browse'}, {'verb': 'report', 'sid': SID_B}, {'verb': 'summary', 'sid': SID_B}, {'verb': 'transcript', 'sid': SID_B},
                     {'verb': 'thread_cost', 'sids': [SID_B]}, {'verb': 'ask', 'sid': SID_B}):
             r = sb.rpc(req, NOW, agents=[])
-            self.assertNotEqual(r.get('error'), 'Something went wrong. Check sb.log on that machine.', req)
+            self.assertNotEqual(r.get('error'), 'Something went wrong. Check sb.log on that computer.', req)
         sb.handle_hook({'hook_event_name': 'UserPromptSubmit', 'session_id': SID_B, 'transcript_path': str(p), 'prompt': 'hi'},
                              NOW, 1, spawn=lambda *a: None, notify=lambda e: None)
         self.assertFalse(sb.paths()['log'].exists() and 'Traceback' in sb.paths()['log'].read_text(), sb.paths()['log'].read_text()[-1500:] if sb.paths()['log'].exists() else '')

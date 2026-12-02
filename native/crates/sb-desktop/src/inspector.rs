@@ -51,7 +51,7 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
 const LEFT_OFF: &str = "Where it left off";
 
 /// The label over a command a chat had left running when it last ran (a dev server, say). It names no stop either.
-const LEFT_RUNNING: &str = "It had left this running";
+const LEFT_RUNNING: &str = "It left this running";
 
 /// The inspector's one quiet line under the state sentence: (its label, its text, whether the text is a command
 /// and reads in the code face). A chat that is not running and was in the middle of something says what, under
@@ -87,7 +87,7 @@ fn state_sentence(s: &Session, l: &Live, now: f64, offline: bool) -> String {
         ),
         LiveKind::Run => "Working right now.".into(),
         LiveKind::Stall => format!(
-            "No word from it for {}, and it never finished its turn. It might be stuck on one step.",
+            "It has been silent for {} and never finished its turn. It might be stuck on one step.",
             fmt::sago(s.active, now)
         ),
         LiveKind::Warm => format!("Warm for {} more. Replies stay cheap until then.", fmt::mins(l.left)),
@@ -667,7 +667,7 @@ impl BoardView {
         let (head, why) = if away && pick == Pick::Fresh {
             (
                 "Start fresh needs the home computer.".to_string(),
-                "It is away, so resuming is what works now.".to_string(),
+                "It's away, so Resume is what works right now.".to_string(),
             )
         } else {
             (head, g.why.clone())
@@ -849,7 +849,7 @@ impl BoardView {
                     .into_any_element(),
                 cell("Last active", txt(fmt::when(s.active, now))).into_any_element(),
             ))
-            .child(row(cell("Machine", txt(machine)).into_any_element(), cell("Memory", txt(mem)).into_any_element()))
+            .child(row(cell("Computer", txt(machine)).into_any_element(), cell("Memory", txt(mem)).into_any_element()))
             .into_any_element()
     }
 
@@ -1209,7 +1209,7 @@ impl BoardView {
                     .when(!has, |d| d.child(div().text_color(t.faint).child("(no extension)")))
                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let pick = if own { None } else { Some(name.clone()) };
-                        let ok = format!("{label} is this chat's Chrome machine");
+                        let ok = format!("{label} is this chat's Chrome computer");
                         let (m2, s2) = (machine.clone(), sid.clone());
                         this.app.update(cx, |st, cx| st.set_chat_chrome(m2, s2, pick, ok, cx));
                     })),
@@ -1221,7 +1221,7 @@ impl BoardView {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Chrome machine"))
+                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Chrome computer"))
                 .child(div().text_size(px(12.)).text_color(t.faint).child("This chat only. Start fresh and Continue keep it."))
                 .when(s.chrome_missing, |d| {
                     d.child(
@@ -1277,7 +1277,7 @@ impl BoardView {
                 mrow(
                     format!("m-cont-{}", s.key),
                     "cont",
-                    "Continue on another machine",
+                    "Continue on another computer",
                     "Moves it with a handoff".into(),
                 )
                 .on_click(
@@ -1316,8 +1316,8 @@ impl BoardView {
                 })
                 .and_then(|d| d.mb);
             let frees = mb
-                .map(|m| format!("Frees {}. It comes back when you open it.", fmt::mem(m)))
-                .unwrap_or_else(|| "Frees its memory. It comes back when you open it.".into());
+                .map(|m| format!("Frees {}. It wakes up when you open it.", fmt::mem(m)))
+                .unwrap_or_else(|| "Frees its memory. It wakes up when you open it.".into());
             let k3 = s.key.clone();
             more = more.child(
                 div()
@@ -1542,7 +1542,7 @@ impl BoardView {
             .child(ui::lbl("Continue on", t.label).px(px(8.)).pt(px(2.)).pb(px(6.)));
         if others.is_empty() {
             menu = menu.child(
-                div().px(px(8.)).pb(px(2.)).text_size(px(12.)).text_color(t.dim).child("No other machine is online."),
+                div().px(px(8.)).pb(px(2.)).text_size(px(12.)).text_color(t.dim).child("No other computer is online."),
             );
         }
         for m in others {
@@ -1651,7 +1651,7 @@ impl BoardView {
                     "Continued on {}",
                     n.label.clone().or_else(|| c.app.snap.label_of(&n.machine)).unwrap_or_else(|| n.machine.clone())
                 ),
-                None => "Continued on another machine".to_string(),
+                None => "Continued on another computer".to_string(),
             },
             Some("linked") => "Linked by you".to_string(),
             _ => "Picked up in a newer chat".to_string(),

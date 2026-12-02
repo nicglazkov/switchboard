@@ -464,7 +464,7 @@ class Uninstall(Scripts):
         (self.bin / 'switchboard-hub').write_text('x')
         out = self.uninstall()
         self.assertNotIn('switchboard-node', out)
-        self.assertIn('Switchboard is removed from this machine', out)
+        self.assertIn('Switchboard is removed from this computer', out)
 
     def test_a_node_too_old_to_remove_itself_is_said_to_be_still_there(self):
         node, cfg = self.node('127.0.0.1:8132')

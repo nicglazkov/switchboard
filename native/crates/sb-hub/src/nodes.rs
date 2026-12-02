@@ -76,13 +76,13 @@ pub enum PairError {
 impl PairError {
     pub fn message(&self) -> String {
         match self {
-            PairError::BadCode => "That code is wrong or has expired. Make a new one with Add a machine.".into(),
+            PairError::BadCode => "That code is wrong or has expired. Make a new one with Add a computer.".into(),
             PairError::TooMany => "Too many wrong codes. Wait 10 minutes, then try again.".into(),
-            PairError::BadName => "A machine name is 1 to 32 lowercase letters and digits.".into(),
+            PairError::BadName => "A computer name is 1 to 32 lowercase letters and digits.".into(),
             PairError::Taken(l) => format!("{l} already uses that name. Pick another with --name."),
-            PairError::Store(e) => format!("The hub could not save the machine ({e})."),
+            PairError::Store(e) => format!("The hub couldn't save the computer ({e})."),
             PairError::Unread(e) => format!(
-                "The hub could not read its list of linked machines ({e}), so it is not changing it. Check that \
+                "The hub couldn't read its list of linked computers ({e}), so it isn't changing it. Check that \
                  file on the server, then try again."
             ),
         }
@@ -145,7 +145,7 @@ impl Nodes {
             Ok(list) => (list, None),
             Err(e) => {
                 crate::server::log(format!(
-                    "{}: {e}; no linked machines until it can be read, and it is not written until then",
+                    "{}: {e}; no linked computers until it can be read, and it is not written until then",
                     path.display()
                 ));
                 (vec![], Some(e))
@@ -634,7 +634,7 @@ mod tests {
         let whole = std::fs::read(&p).unwrap();
         std::fs::write(&p, &whole[..whole.len() / 2]).unwrap();
         let n = Nodes::load(&p);
-        assert_eq!(n.find(&lab).map(|x| x.name), Some("lab".into()), "the machines in the copy still link");
+        assert_eq!(n.find(&lab).map(|x| x.name), Some("lab".into()), "the computers in the copy still link");
         assert_eq!(n.find(&desk), None, "the one paired after the copy has to pair again");
         assert_eq!(std::fs::read(p.with_extension("json.bad")).unwrap(), &whole[..whole.len() / 2]);
         assert_eq!(names(&p), ["lab"], "the copy is back in place, so the next start reads it");

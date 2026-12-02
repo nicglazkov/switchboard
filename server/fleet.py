@@ -206,10 +206,10 @@ class FleetConfig:
             rows = [dict(m, roam=False) for m in self._clean(self._rows(d))]
             if durable.unopened(self.path):
                 log('fleet.json could not be opened: its last good copy is in use, and the file is left as it is. '
-                    'Each machine is kept to its Claude folder ("Anywhere in home" off) until the file opens again.')
+                    'Each computer is kept to its Claude folder ("Anywhere in home" off) until the file opens again.')
                 return rows
             log('fleet.json could not be read: its last good copy is in use, and the damaged file is kept beside it. '
-                'Each machine is kept to its Claude folder ("Anywhere in home" off) until you turn it on again in Settings.')
+                'Each computer is kept to its Claude folder ("Anywhere in home" off) until you turn it on again in Settings.')
             try:
                 self.save(rows)  # written down, so a restart does not turn it back on
             except OSError:
@@ -217,7 +217,7 @@ class FleetConfig:
             return rows
         seeded = [m for m in (self._read(self.seed) or []) if not m['target'].startswith('node:')] if self.seed else []
         if status == durable.BROKEN:
-            log('fleet.json could not be read and has no good copy. The machines the hub knows are kept, each in its own '
+            log('fleet.json could not be read and has no good copy. The computers the hub knows are kept, each in its own '
                 'Claude folder ("Anywhere in home" off) until you set them again in Settings.')
             return [dict(m, roam=False) for m in seeded]
         try:
@@ -413,12 +413,12 @@ class Fleet:
         already on the list keeps its name for it (the user may have renamed it). True when something changed."""
         m = clean_machine(dict(m, roam=False) if self.closed and not by_user and isinstance(m, dict) else m)
         if m is None:
-            raise FleetError('That machine needs a short id (a-z, 0-9) and an address.')
+            raise FleetError('That computer needs a short id (a-z, 0-9) and an address.')
         with self.lock:
             if m['name'] in self.machines:
                 return False
             if len(self.order) >= MACHINES_MAX:
-                raise FleetError(f'Switchboard can keep up to {MACHINES_MAX} machines.')
+                raise FleetError(f'Switchboard can keep up to {MACHINES_MAX} computers.')
             self.state[m['name']] = self._blank()
             self.machines = dict(self.machines, **{m['name']: m})
             self.order = self.order + [m['name']]
@@ -484,7 +484,7 @@ class Fleet:
     def reorder(self, names):
         with self.lock:
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names) or sorted(names) != sorted(self.order):
-                raise FleetError('The new order has to name every machine once.')
+                raise FleetError('The new order has to name every computer once.')
             if names == self.order:
                 return False
             self.order = list(names)

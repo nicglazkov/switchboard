@@ -254,7 +254,7 @@ def start_update(state, want, sha, busy_ok=False, now=None):
         # It used to take any version then, an old one too: the check below needs something to compare with. The
         # install line puts the VERSION file back.
         raise ValueError('This server does not know its own version (its VERSION file is missing or damaged), so it '
-                         'cannot tell an update from a step back. Run the install line again on the server.')
+                         'cannot tell an update from a downgrade. Run the install line again on the server.')
     if vkey(want) < vkey(cur):
         raise ValueError(f'This server already has {cur}.')
     now = now or time.time()

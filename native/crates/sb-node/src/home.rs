@@ -74,12 +74,12 @@ const INCOMING: &str = "home-incoming";
 const OUTGOING: &str = "home-outgoing";
 const BACKUPS: &str = "home-backup";
 
-pub const STOOD_DOWN: &str = "This computer was the home computer until it moved. It is not answering as home.";
-pub const MOVING: &str = "The home computer is moving to another computer. Try again when that is done.";
-const NO_PARTS: &str = "That computer does not have the parts a home computer needs. Install them there first: \
+pub const STOOD_DOWN: &str = "This computer was the home computer until it moved. It isn't answering as home.";
+pub const MOVING: &str = "The home computer is moving to another computer. Try again when that's done.";
+const NO_PARTS: &str = "That computer doesn't have the parts a home computer needs. Install them there first: \
                         install-server.sh --standby";
-const NOBODY_HOME: &str = "This computer has stepped down and the other computer has not confirmed that it took \
-                           over, so nobody is the home computer right now. When the other computer can be reached, \
+const NOBODY_HOME: &str = "This computer has stepped down and the other computer hasn't confirmed that it took \
+                           over, so there's no home computer right now. When the other computer can be reached, \
                            run: switchboard-node home move --resume";
 
 /// The two folders the server keeps its settings and its state in.
@@ -159,7 +159,7 @@ impl PyMover {
         let out = cmd.output().await.map_err(|e| {
             Refusal::new(
                 "failed",
-                format!("The home computer's state could not be handled: {python} did not start ({e})."),
+                format!("The home computer's state couldn't be handled: {python} didn't start ({e})."),
             )
         })?;
         let text = String::from_utf8_lossy(&out.stdout);
@@ -168,10 +168,10 @@ impl PyMover {
             Some(v) if v["ok"] == true => Ok(v),
             Some(v) => Err(Refusal::new(
                 kind_of(v["kind"].as_str()),
-                v["error"].as_str().unwrap_or("The home computer's state could not be handled.").to_string(),
+                v["error"].as_str().unwrap_or("The home computer's state couldn't be handled.").to_string(),
             )),
             None => {
-                Err(Refusal::new("failed", "The home computer's state could not be handled: the tool said nothing."))
+                Err(Refusal::new("failed", "The home computer's state couldn't be handled: the tool said nothing."))
             }
         }
     }
@@ -180,7 +180,7 @@ impl PyMover {
         match (v["sha256"].as_str(), v["bytes"].as_u64()) {
             (Some(s), Some(b)) => Ok(Packed { sha256: s.to_string(), bytes: b }),
             _ => {
-                Err(Refusal::new("failed", "The home computer's state could not be handled: the tool's answer is odd."))
+                Err(Refusal::new("failed", "The home computer's state couldn't be handled: the tool's answer is odd."))
             }
         }
     }
@@ -246,8 +246,8 @@ impl Parts for CmdParts {
             cmd.args(&self.argv[1..]).arg(verb).stdin(null()).stdout(null()).stderr(null()).kill_on_drop(true);
             let ran = tokio::time::timeout(Duration::from_secs(180), cmd.status()).await;
             match ran {
-                Err(_) => Err(format!("{} {verb} did not finish", self.argv[0])),
-                Ok(Err(e)) => Err(format!("{} did not start ({e})", self.argv[0])),
+                Err(_) => Err(format!("{} {verb} didn't finish", self.argv[0])),
+                Ok(Err(e)) => Err(format!("{} didn't start ({e})", self.argv[0])),
                 Ok(Ok(st)) if st.success() => Ok(()),
                 Ok(Ok(st)) => Err(format!("{} {verb} ended with {st}", self.argv[0])),
             }
@@ -314,7 +314,7 @@ impl Kit {
                 false
             }
             fn pack<'a>(&'a self, _: &'a Folders, _: &'a Path) -> Fut<'a, Result<Packed, Refusal>> {
-                Box::pin(async { Err(Refusal::new("no_parts", "The home computer's parts are not on this computer.")) })
+                Box::pin(async { Err(Refusal::new("no_parts", "The home computer's parts aren't on this computer.")) })
             }
             fn stage<'a>(
                 &'a self,
@@ -322,10 +322,10 @@ impl Kit {
                 _: &'a Path,
                 _: Option<&'a str>,
             ) -> Fut<'a, Result<Packed, Refusal>> {
-                Box::pin(async { Err(Refusal::new("no_parts", "The home computer's parts are not on this computer.")) })
+                Box::pin(async { Err(Refusal::new("no_parts", "The home computer's parts aren't on this computer.")) })
             }
             fn swap<'a>(&'a self, _: &'a Folders) -> Fut<'a, Result<(), Refusal>> {
-                Box::pin(async { Err(Refusal::new("no_parts", "The home computer's parts are not on this computer.")) })
+                Box::pin(async { Err(Refusal::new("no_parts", "The home computer's parts aren't on this computer.")) })
             }
             fn discard<'a>(&'a self, _: &'a Folders) -> Fut<'a, Result<(), Refusal>> {
                 Box::pin(async { Ok(()) })
@@ -451,7 +451,7 @@ fn clear_marker(config: &Path) {
 /// What a person is told on a computer that stood down.
 pub fn stood_down_line(note: &StoodDown) -> String {
     match note.why.as_str() {
-        "moving" => format!("{STOOD_DOWN} The move is not finished: switchboard-node home move --resume"),
+        "moving" => format!("{STOOD_DOWN} The move isn't finished: switchboard-node home move --resume"),
         "superseded" => format!(
             "{STOOD_DOWN} Another computer answers as the home computer now (it was moved there, or brought back \
              there from a backup). To use this computer again, pair it with the home computer: switchboard-node \
@@ -546,7 +546,7 @@ fn save<T: Serialize>(path: &Path, v: &T) -> Result<(), Refusal> {
     Store::new(path)
         .private()
         .put_json(v, true)
-        .map_err(|e| Refusal::new("save", format!("{} could not be saved ({e}). Nothing was changed.", path.display())))
+        .map_err(|e| Refusal::new("save", format!("{} couldn't be saved ({e}). Nothing was changed.", path.display())))
 }
 
 // ---- asking another computer -----------------------------------------------------------------------------------
@@ -566,7 +566,7 @@ async fn own_ask(
     };
     let a = tokio::time::timeout(Duration::from_secs(secs), asked)
         .await
-        .map_err(|_| "it did not answer".to_string())?
+        .map_err(|_| "it didn't answer".to_string())?
         .map_err(|e| e.to_string())?;
     Ok((a.status, a.json().unwrap_or(Value::Null)))
 }
@@ -627,7 +627,7 @@ impl Line {
         options.bind = options.bind.map(|a| SocketAddr::new(a.ip(), 0));
         let ep = LinkEndpoint::bind(key, options, Arc::new(Nobody))
             .await
-            .map_err(|e| format!("the endpoint could not start ({e})"))?;
+            .map_err(|e| format!("the endpoint couldn't start ({e})"))?;
         let tunnel = Tunnel::new(ep.clone(), peer);
         let task = tokio::spawn(tunnel.clone().run());
         Ok(Line { ep, tunnel, task })
@@ -792,8 +792,8 @@ impl own::Moves for Taker {
         Box::pin(async move {
             let s = self.shared.upgrade().ok_or_else(gone)?;
             let bad = |why: &str| (axum::http::StatusCode::BAD_REQUEST, "bad_request", why.to_string());
-            let staged = ask["staged"].as_str().ok_or_else(|| bad("The request does not say what is staged."))?;
-            let epoch = ask["epoch"].as_u64().ok_or_else(|| bad("The request does not say which epoch."))?;
+            let staged = ask["staged"].as_str().ok_or_else(|| bad("The request doesn't say what is staged."))?;
+            let epoch = ask["epoch"].as_u64().ok_or_else(|| bad("The request doesn't say which epoch."))?;
             let key = ask["key"].as_str().and_then(unhex32).ok_or_else(|| bad("The request carries no key."))?;
             let key = DeviceKey::from_bytes(*key);
             if key.id() != self.home {
@@ -801,7 +801,7 @@ impl own::Moves for Taker {
                 return Err((
                     axum::http::StatusCode::FORBIDDEN,
                     "bad_key",
-                    "That is not the home computer's key.".into(),
+                    "That isn't the home computer's key.".into(),
                 ));
             }
             let old = &ask["old"];
@@ -861,7 +861,7 @@ impl Shared {
         if self.kit.file(ARRIVE_JOURNAL).exists() {
             return Err(Refusal::new("committed", "This computer has taken over already."));
         }
-        let failed = |e: std::io::Error| Refusal::new("failed", format!("The state could not be written here ({e})."));
+        let failed = |e: std::io::Error| Refusal::new("failed", format!("The state couldn't be written here ({e})."));
         let dir = private_dir(&self.kit.folders.state, INCOMING).map_err(failed)?;
         let file = dir.join("state.tar");
         let received = async {
@@ -902,10 +902,7 @@ impl Shared {
         let _busy = self.busy.lock().await;
         let st = self.kit.mover.status(&self.kit.folders).await?;
         if st.staged.as_deref() != Some(staged) {
-            return Err(Refusal::new(
-                "nothing",
-                "What the home computer sent is not staged on this computer any more.",
-            ));
+            return Err(Refusal::new("nothing", "What the home computer sent isn't staged on this computer any more."));
         }
         if st.held {
             return Err(Refusal::new(
@@ -918,7 +915,7 @@ impl Shared {
         save(&self.kit.file(ARRIVE_JOURNAL), &journal)?;
         if let Err(e) = put_key(&self.kit.file(ARRIVING_KEY), &key) {
             let _ = std::fs::remove_file(self.kit.file(ARRIVE_JOURNAL));
-            return Err(Refusal::new("save", format!("The key could not be saved here ({e}). Nothing was changed.")));
+            return Err(Refusal::new("save", format!("The key couldn't be saved here ({e}). Nothing was changed.")));
         }
         drop(key);
         self.settle_locked().await?;
@@ -967,7 +964,7 @@ impl Shared {
             if self.kit.mover.status(&self.kit.folders).await?.staged.is_some() {
                 self.kit.mover.swap(&self.kit.folders).await?;
             }
-            let no = |e: std::io::Error| Refusal::new("save", format!("The key could not be saved here ({e})."));
+            let no = |e: std::io::Error| Refusal::new("save", format!("The key couldn't be saved here ({e})."));
             DeviceKey::install(&self.places.key, &key).map_err(no)?;
             j.state = "keyed".into();
             save(&path, &j)?;
@@ -978,10 +975,10 @@ impl Shared {
         cfg.home = None;
         cfg.hub = self.ports.hub.to_string();
         crate::save_to(&self.places.config, &cfg)
-            .map_err(|e| Refusal::new("save", format!("The settings could not be saved ({e}).")))?;
+            .map_err(|e| Refusal::new("save", format!("The settings couldn't be saved ({e}).")))?;
         let paired = Paired::load(&self.places.paired);
         let listed =
-            |e: std::io::Error| Refusal::new("save", format!("The list of paired devices could not be saved ({e})."));
+            |e: std::io::Error| Refusal::new("save", format!("The list of paired devices couldn't be saved ({e})."));
         if let Some(was) = &j.was {
             paired.remove(was).map_err(listed)?;
         }
@@ -1013,7 +1010,7 @@ impl Shared {
         };
         store
             .put_json(&c, true)
-            .map_err(|e| Refusal::new("save", format!("The list's numbers could not be saved ({e}).")))?;
+            .map_err(|e| Refusal::new("save", format!("The list's numbers couldn't be saved ({e}).")))?;
         clear_marker(config);
         let _ = std::fs::remove_file(&path);
         log(match (&j.restored, j.old_name.is_empty()) {
@@ -1233,7 +1230,7 @@ impl Shared {
             (MoveAsk::To { .. }, Some(j)) => Err(Refusal::new(
                 "unfinished",
                 format!(
-                    "A move to {} was started and did not finish. Finish it: switchboard-node home move --resume. Or \
+                    "A move to {} was started and didn't finish. Finish it: switchboard-node home move --resume. Or \
                      call it off: switchboard-node home move --undo",
                     j.target.name
                 ),
@@ -1300,12 +1297,12 @@ impl Shared {
         if wait_up(&line.tunnel, Duration::from_secs(15)).await.is_err() {
             return Err(Refusal::new(
                 "unreachable",
-                format!("{name} cannot be reached from here right now. Nothing was changed."),
+                format!("{name} can't be reached from here right now. Nothing was changed."),
             ));
         }
         let (status, v) = own_ask(&line.tunnel, "GET", "/own/v1/home/status", None, 20)
             .await
-            .map_err(|e| Refusal::new("unreachable", format!("{name} did not answer ({e}). Nothing was changed.")))?;
+            .map_err(|e| Refusal::new("unreachable", format!("{name} didn't answer ({e}). Nothing was changed.")))?;
         if status == 404 {
             return Err(Refusal::new(
                 "version",
@@ -1316,7 +1313,7 @@ impl Shared {
             return Err(Refusal::new(
                 "refused",
                 format!(
-                    "{name} did not agree ({}). Nothing was changed.",
+                    "{name} didn't agree ({}). Nothing was changed.",
                     v["error"].as_str().unwrap_or("no reason given")
                 ),
             ));
@@ -1367,12 +1364,12 @@ impl Shared {
             }
         }
         if !quiet {
-            return back(self.clone(), Refusal::new("held", "The server on this computer did not stop.")).await;
+            return back(self.clone(), Refusal::new("held", "The server on this computer didn't stop.")).await;
         }
         let out = match private_dir(&self.kit.folders.state, OUTGOING) {
             Ok(d) => d.join("state.tar"),
             Err(e) => {
-                return back(self.clone(), Refusal::new("failed", format!("The state could not be packed ({e}).")))
+                return back(self.clone(), Refusal::new("failed", format!("The state couldn't be packed ({e}).")))
                     .await;
             }
         };
@@ -1391,13 +1388,13 @@ impl Shared {
             Ok((200, v)) if v["ok"] == true && v["staged"] == j.sha256.as_str() => {}
             Ok((_, v)) => {
                 let why = v["error"].as_str().unwrap_or("it gave no reason").to_string();
-                return back(self.clone(), Refusal::new("refused", format!("{name} did not take the state ({why}).")))
+                return back(self.clone(), Refusal::new("refused", format!("{name} didn't take the state ({why}).")))
                     .await;
             }
             Err(e) => {
                 return back(
                     self.clone(),
-                    Refusal::new("unreachable", format!("The state did not reach {name} ({e}).")),
+                    Refusal::new("unreachable", format!("The state didn't reach {name} ({e}).")),
                 )
                 .await;
             }
@@ -1412,22 +1409,20 @@ impl Shared {
             put_key(&self.kit.file(NEXT_KEY), &next).map_err(|e| {
                 Refusal::new(
                     "save",
-                    format!(
-                        "This computer's next key could not be saved ({e}). Run: switchboard-node home move --undo"
-                    ),
+                    format!("This computer's next key couldn't be saved ({e}). Run: switchboard-node home move --undo"),
                 )
             })?;
             j.next = Some(next.id());
         }
         write_marker(&self.kit.folders.config, "moving", &j.home, j.epoch)
-            .map_err(|e| Refusal::new("save", format!("The note that this computer stepped down could not be saved ({e}). Run: switchboard-node home move --undo")))?;
+            .map_err(|e| Refusal::new("save", format!("The note that this computer stepped down couldn't be saved ({e}). Run: switchboard-node home move --undo")))?;
         j.state = "stepped_down".into();
         save(&path, &j)?;
         self.tick().await; // the note is there, so this stops the endpoint that answered as home
         if self.runtime().is_some_and(|r| r.home.is_some()) {
             return Err(Refusal::new(
                 "failed",
-                "This computer could not stop answering as home. Run: switchboard-node home move --undo",
+                "This computer couldn't stop answering as home. Run: switchboard-node home move --undo",
             ));
         }
         log(format!("keys: {STOOD_DOWN} The key goes to {name} now."));
@@ -1443,7 +1438,7 @@ impl Shared {
         let key = read_key(&self.places.key).filter(|k| k.id() == j.home).ok_or_else(|| {
             Refusal::new(
                 "key",
-                "The home computer's key is not on this computer any more, so the move cannot be finished from here.",
+                "The home computer's key isn't on this computer any more, so the move can't be finished from here.",
             )
         })?;
         let line = Line::open(self, &key, j.target.peer())
@@ -1504,7 +1499,7 @@ impl Shared {
             match (j.retire, read_key(&self.kit.file(NEXT_KEY))) {
                 (false, Some(next)) => {
                     DeviceKey::install(&self.places.key, &next)
-                        .map_err(|e| Refusal::new("save", format!("This computer's new key could not be saved ({e}). Run: switchboard-node home move --resume")))?;
+                        .map_err(|e| Refusal::new("save", format!("This computer's new key couldn't be saved ({e}). Run: switchboard-node home move --resume")))?;
                     cfg.home = Some(HomeConfig {
                         id: j.home,
                         relay: j.target.relay.clone(),
@@ -1541,7 +1536,7 @@ impl Shared {
             crate::save_to(&self.places.config, &cfg).map_err(|e| {
                 Refusal::new(
                     "save",
-                    format!("The settings could not be saved ({e}). Run: switchboard-node home move --resume"),
+                    format!("The settings couldn't be saved ({e}). Run: switchboard-node home move --resume"),
                 )
             })?;
             let _ = write_marker(&config, "moved", &j.home, j.epoch);
@@ -1553,9 +1548,9 @@ impl Shared {
             "keys: {} is the home computer now. {}",
             j.target.name,
             if j.retire {
-                "This computer was retired: it holds no key."
+                "This computer was retired and has no key."
             } else {
-                "This computer goes on as one of its computers."
+                "This computer carries on as one of its computers."
             }
         ));
         Ok(json!({"ok": true, "state": "done", "home": {"id": j.home.to_string(), "name": j.target.name},
@@ -1608,7 +1603,7 @@ impl Shared {
                         return Err(Refusal::new(
                             "nothing",
                             format!(
-                                "{} no longer holds the state this computer sent, so it cannot take over. Call the \
+                                "{} no longer holds the state this computer sent, so it can't take over. Call the \
                                  move off, then start again: switchboard-node home move --undo",
                                 j.target.name
                             ),
@@ -1641,7 +1636,7 @@ impl Shared {
             return Err(Refusal::new(
                 "committed",
                 format!(
-                    "{name} is the home computer now, so there is nothing to call off. Finish here: switchboard-node home move --resume"
+                    "{name} is the home computer now, so there's nothing to call off. Finish here: switchboard-node home move --resume"
                 ),
             ));
         }
@@ -1677,7 +1672,7 @@ impl Shared {
             return Err(Refusal::new(
                 "unsure",
                 format!(
-                    "The key was on its way to {name} when the move stopped, and {name} does not say that it has not \
+                    "The key was on its way to {name} when the move stopped, and {name} doesn't say that it hasn't \
                      taken over. Calling the move off now could leave two home computers, so nothing was changed. \
                      When {name} can be reached, run: switchboard-node home move --resume"
                 ),
@@ -1686,7 +1681,7 @@ impl Shared {
         if key.is_none() {
             return Err(Refusal::new(
                 "key",
-                "The home computer's key is not on this computer any more, so the move cannot be called off from here.",
+                "The home computer's key isn't on this computer any more, so the move can't be called off from here.",
             ));
         }
         scrub(&self.kit.folders.config, NEXT_KEY);
@@ -1732,13 +1727,13 @@ impl Shared {
         if !self.kit.mover.present() {
             return Err(Refusal::new(
                 "no_parts",
-                "The tool that packs the home computer's state is not on this computer.",
+                "The tool that packs the home computer's state isn't on this computer.",
             ));
         }
         let key = read_key(&self.places.key)
             .filter(|k| k.id() == rt.id)
-            .ok_or_else(|| Refusal::new("key", "This computer's key cannot be read."))?;
-        let failed = |e: std::io::Error| Refusal::new("failed", format!("The backup could not be written ({e})."));
+            .ok_or_else(|| Refusal::new("key", "This computer's key can't be read."))?;
+        let failed = |e: std::io::Error| Refusal::new("failed", format!("The backup couldn't be written ({e})."));
         let out = match to {
             Some(p) => p,
             None => private_dir(&self.kit.folders.state, BACKUPS).map_err(failed)?.join(format!(
@@ -1792,8 +1787,12 @@ impl Shared {
 
     /// Makes this computer the home computer from a backup and its recovery code.
     pub async fn home_restore(self: &Arc<Shared>, file: &Path, code: &str) -> Result<Value, Refusal> {
-        let code = RecoveryCode::parse(code)
-            .ok_or_else(|| Refusal::new("bad_code", "That is not a recovery code. It is 26 letters and digits, as it was shown when the first backup was made."))?;
+        let code = RecoveryCode::parse(code).ok_or_else(|| {
+            Refusal::new(
+                "bad_code",
+                "That isn't a recovery code. It's 26 letters and digits, shown when the first backup was made.",
+            )
+        })?;
         let _one = self
             .kit
             .one
@@ -1825,7 +1824,7 @@ impl Shared {
         if read_mode(&self.places.server_json) != Mode::Off && stood_down(&self.kit.folders.config).is_none() {
             return Err(Refusal::new(
                 "is_home",
-                "This computer is a home computer already. A backup is restored on a computer that is not one.",
+                "This computer is a home computer already. A backup is restored on a computer that isn't one.",
             ));
         }
         let cfg = self.config().unwrap_or_default();
@@ -1840,8 +1839,7 @@ impl Shared {
         }
         // what this computer held of the home's list, as one of its computers: usually newer than the backup
         let witness = cfg.home.as_ref().and_then(|_| RosterCache::load(&self.places.roster, home).get());
-        let failed =
-            |e: std::io::Error| Refusal::new("failed", format!("The backup could not be unpacked here ({e})."));
+        let failed = |e: std::io::Error| Refusal::new("failed", format!("The backup couldn't be unpacked here ({e})."));
         let tar = private_dir(&self.kit.folders.state, INCOMING).map_err(failed)?.join("restore.tar");
         let (from, to) = (file.to_path_buf(), tar.clone());
         let opened = tokio::task::spawn_blocking(move || {
@@ -1894,7 +1892,7 @@ impl Shared {
         if let Err(e) = put_key(&self.kit.file(ARRIVING_KEY), &key) {
             let _ = std::fs::remove_file(self.kit.file(ARRIVE_JOURNAL));
             let _ = self.kit.mover.discard(&self.kit.folders).await;
-            return Err(Refusal::new("save", format!("The key could not be saved here ({e}). Nothing was changed.")));
+            return Err(Refusal::new("save", format!("The key couldn't be saved here ({e}). Nothing was changed.")));
         }
         drop(key);
         if let Some(w) = &witness {

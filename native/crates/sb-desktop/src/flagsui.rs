@@ -58,8 +58,8 @@ pub fn perm_choices(now: &str) -> Vec<(&'static str, &'static str)> {
 pub fn group_notes(kind: Option<&str>, status: Option<&str>) -> (&'static str, &'static str) {
     if status == Some("stopped") {
         return (
-            "Typed straight into a running chat. This one is not running, so they go in when it comes back.",
-            "Claude Code reads these when it starts, so the chat comes back with them and carries on with its history.",
+            "Typed straight into a running chat. This one is asleep, so they go in when it wakes up.",
+            "Claude Code reads these when it starts, so the chat wakes up with them and carries on with its history.",
         );
     }
     if kind == Some("interactive") {
@@ -869,7 +869,7 @@ impl BoardView {
             })
             .when(!v.complete, |e| {
                 e.child(
-                    ui::wrap("Switchboard on that machine doesn't report every flag yet. Update it to see them all.")
+                    ui::wrap("Switchboard on that computer doesn't report every flag yet. Update it to see them all.")
                         .mt(px(6.))
                         .text_size(px(12.))
                         .text_color(t.dim),
@@ -936,7 +936,7 @@ impl BoardView {
                 let busy = plan.is_some_and(|p| p.busy);
                 let body = plan.map(|p| p.body.clone()).unwrap_or_default();
                 let key = d.key.clone();
-                foot.child(note("Claude restarts in the same folder with the new flags and picks up where it left off. An open terminal reconnects by itself.".into(), t.ink2))
+                foot.child(note("Claude restarts in the same folder with the new flags and picks up where it left off. An open terminal reconnects on its own.".into(), t.ink2))
                     .when(busy, |f| f.child(note("Claude is replying right now. You can wait for it to finish, or relaunch now.".into(), t.cold)))
                     .child(
                         div().flex().justify_end().gap(px(8.)).child(back).child(primary("fl-go", "Relaunch".into()).child(ui::icon("resume", 14., t.on_accent)).on_click(cx.listener(
@@ -1232,7 +1232,7 @@ mod tests {
         let (live, relaunch) = group_notes(Some("interactive"), Some("idle"));
         assert!(live.contains("can't type into it") && relaunch.contains("command"));
         assert!(group_notes(Some("background"), Some("idle")).0.contains("No restart"));
-        assert!(group_notes(Some("interactive"), Some("stopped")).0.contains("not running"));
+        assert!(group_notes(Some("interactive"), Some("stopped")).0.contains("is asleep"));
     }
 
     #[test]

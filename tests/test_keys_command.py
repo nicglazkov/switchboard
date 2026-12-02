@@ -185,7 +185,7 @@ class Keys(scripts.Scripts):
         self.assertEqual(self.answer(), 'here')
         code, out = self.sb('keys', 'only', '--force')
         self.assertEqual(code, 0, out)
-        self.assertEqual(out, 'Warning: switching to keys only although something may be cut off:\n'
+        self.assertEqual(out, 'Warning: switching to keys only even though something may be cut off:\n'
                               '  Laptop is not paired yet.\n'
                               'To go back: switchboard keys on\n'
                               'This home computer now uses keys only: its ports are closed to the network.\n'
@@ -497,7 +497,7 @@ class AgentPair(scripts.Scripts):
                 self.assertEqual(self.calls(), [f'pair {typed} --name My Laptop', 'install'])
                 self.assertIn('Paired with Home. This computer is laptop there.\n', out)
                 self.assertTrue((self.bin / 'switchboard-node').is_file())
-                self.assertTrue(out.endswith('\nDone. This machine shows up in Switchboard within a minute.\n'), out)
+                self.assertTrue(out.endswith('\nDone. This computer shows up in Switchboard within a minute.\n'), out)
 
     def test_a_relay_is_set_before_pairing(self):
         code, out = self.agent('--pair', 'ABCD-EFGH', '--relay', 'https://relay.example.com', '--node', str(self.node))
@@ -596,8 +596,8 @@ class WindowsScripts(unittest.TestCase):
         self.assertIn("Where-Object { $_.ExecutablePath -and ($exes -contains $_.ExecutablePath) }", ctl)
         self.assertIn('$exes = @($HubExe); if ($ByHand) { $exes += $NodeExe }', ctl)
         self.assertIn('if (Test-Path $HubExe) { Write-Host "  hub        http://127.0.0.1:$HubPort  $(Up "http://127.0.0.1:$HubPort/healthz")" }', ctl)
-        self.assertIn("else { Write-Host '  hub        not installed (terminals and linked machines are off)' }", ctl)
-        self.assertIn('echo "  hub        not installed (terminals and linked machines are off)"', (INSTALL / 'switchboard').read_text())
+        self.assertIn("else { Write-Host '  hub        not installed (terminals and linked computers are off)' }", ctl)
+        self.assertIn('echo "  hub        not installed (terminals and linked computers are off)"', (INSTALL / 'switchboard').read_text())
         # the firewall line names the hub's port when there is a hub
         self.assertIn('$fw = if ($HasHub) { "$Port,$DlPort,$HubPort" } else { "$Port,$DlPort" }', inst)
 

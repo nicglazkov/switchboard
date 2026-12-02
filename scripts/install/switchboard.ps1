@@ -98,7 +98,7 @@ function Status {
     Write-Host 'Switchboard on this PC'
     Write-Host "  server     http://127.0.0.1:$Port  $(Up "http://127.0.0.1:$Port/api/summary")"
     if (Test-Path $HubExe) { Write-Host "  hub        http://127.0.0.1:$HubPort  $(Up "http://127.0.0.1:$HubPort/healthz")" }
-    else { Write-Host '  hub        not installed (terminals and linked machines are off)' }
+    else { Write-Host '  hub        not installed (terminals and linked computers are off)' }
     if ($keys -eq 'only') { Write-Host '  downloads  not served (keys only)' }
     else { Write-Host "  downloads  http://127.0.0.1:$DlPort  $(Up "http://127.0.0.1:$DlPort/node/SHA256SUMS")" }
     if ($keys -eq 'both') { Write-Host '  keys       on: computers connect with a key or by address' }

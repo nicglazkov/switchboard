@@ -909,7 +909,7 @@ impl Client {
             let u: crate::api::ApiUpload =
                 serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
             if u.path.is_empty() {
-                return Err(CoreError::Bad("The machine didn't say where it put the file.".into()));
+                return Err(CoreError::Bad("The computer didn't say where it put the file.".into()));
             }
             Ok(u)
         })
@@ -1885,13 +1885,14 @@ mod tests {
 
     #[test]
     fn a_folder_claude_was_never_let_into_is_its_own_error() {
-        let body = br#"{"ok": false, "error": "Claude has not worked in ~/Documents/site yet. Allow it to start a chat there.",
+        let body =
+            br#"{"ok": false, "error": "Claude hasn't worked in ~/Documents/site yet. Allow it to start a chat there.",
             "need": "trust", "folder_shown": "~/Documents/site", "declined": false}"#;
         match check(409, body) {
             Err(CoreError::Trust { message, folder_shown, declined }) => {
                 assert_eq!(folder_shown, "~/Documents/site");
                 assert!(!declined);
-                assert!(message.starts_with("Claude has not worked in"));
+                assert!(message.starts_with("Claude hasn't worked in"));
             }
             other => panic!("expected Trust, got {other:?}"),
         }

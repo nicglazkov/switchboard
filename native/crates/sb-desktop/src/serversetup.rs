@@ -644,7 +644,7 @@ impl BoardView {
                     .child(if hub {
                         item(
                             "term",
-                            "The hub comes with it, for terminals and for linking machines with a code.".into(),
+                            "The hub comes with it, for terminals and for linking computers with a code.".into(),
                         )
                     } else {
                         item(
@@ -851,7 +851,7 @@ impl BoardView {
                         .px(px(14.))
                         .text_size(px(13.))
                         .child(ui::icon("plus", 13., t.dim))
-                        .child("Add a machine")
+                        .child("Add a computer")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.setup = None;
                             cx.notify();

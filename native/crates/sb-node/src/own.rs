@@ -149,7 +149,7 @@ fn object(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, Box<Response>> {
         .is_some_and(|c| c.starts_with("application/json"));
     match serde_json::from_slice::<Value>(bytes) {
         Ok(v @ Value::Object(_)) if json => Ok(v),
-        _ => Err(Box::new(no(StatusCode::BAD_REQUEST, "bad_request", "The request is not a JSON object."))),
+        _ => Err(Box::new(no(StatusCode::BAD_REQUEST, "bad_request", "The request isn't a JSON object."))),
     }
 }
 
@@ -323,11 +323,11 @@ async fn roster_post(State(s): State<Arc<Surface>>, headers: HeaderMap, bytes: a
         Err(r) => return *r,
     };
     let Ok(envelope) = serde_json::from_value::<Envelope>(v) else {
-        return no(StatusCode::BAD_REQUEST, "bad_request", "That is not a list of devices.");
+        return no(StatusCode::BAD_REQUEST, "bad_request", "That isn't a list of devices.");
     };
     match s.lists.offer(&envelope) {
         Ok(took) => yes(json!({"ok": true, "took": took, "have": s.lists.held().map(|r| r.stamp())})),
-        Err(e) => no(StatusCode::BAD_REQUEST, "bad_request", format!("That list of devices was not taken: {e}.")),
+        Err(e) => no(StatusCode::BAD_REQUEST, "bad_request", format!("That list of devices wasn't taken: {e}.")),
     }
 }
 
@@ -373,7 +373,7 @@ async fn home_receive(
     };
     let sha = q.get("sha256").filter(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit()));
     let Some(sha) = sha else {
-        return no(StatusCode::BAD_REQUEST, "bad_request", "The request does not say which file it sends.");
+        return no(StatusCode::BAD_REQUEST, "bad_request", "The request doesn't say which file it sends.");
     };
     moved(m.receive(sha.to_ascii_lowercase(), body).await)
 }
@@ -404,7 +404,7 @@ async fn home_discard(State(s): State<Arc<Surface>>, Extension(caller): Extensio
 async fn board(State(s): State<Arc<Surface>>) -> Response {
     match s.board().await {
         Ok(v) => yes(v),
-        Err(e) => no(StatusCode::BAD_GATEWAY, "failed", format!("This computer could not list its chats ({e}).")),
+        Err(e) => no(StatusCode::BAD_GATEWAY, "failed", format!("This computer couldn't list its chats ({e}).")),
     }
 }
 
@@ -421,10 +421,10 @@ async fn term_ticket(State(s): State<Arc<Surface>>, headers: HeaderMap, bytes: a
     if !v["bg"].is_null() {
         match v["bg"].as_str().filter(|b| sb_hub::ticket::valid_bg(b)) {
             Some(b) => bg = Some(b.to_string()),
-            None => return bad("That is not a background id."),
+            None => return bad("That isn't a background id."),
         }
     } else if !sid.is_some_and(valid_sid) {
-        return bad("That is not a session id.");
+        return bad("That isn't a session id.");
     }
     let Some(hub) = &s.hub else {
         return no(StatusCode::NOT_FOUND, "not_here", "This computer has no name at the home computer yet.");
@@ -448,7 +448,7 @@ async fn term_ticket(State(s): State<Arc<Surface>>, headers: HeaderMap, bytes: a
         let c = match (&chat, &board) {
             (Some(c), _) => c,
             (None, Err(e)) => {
-                return no(StatusCode::BAD_GATEWAY, "failed", format!("This computer could not list its chats ({e})."));
+                return no(StatusCode::BAD_GATEWAY, "failed", format!("This computer couldn't list its chats ({e})."));
             }
             (None, Ok(_)) => return no(StatusCode::NOT_FOUND, "not_here", "That chat isn't on the list anymore."),
         };
@@ -461,14 +461,14 @@ async fn term_ticket(State(s): State<Arc<Surface>>, headers: HeaderMap, bytes: a
                 return need("terminal", "busy", why);
             }
             _ => {
-                return need("resume", "not_here", "This chat isn't running. Resume it to open its terminal.".into());
+                return need("resume", "not_here", "This chat is asleep. It wakes up when you open it.".into());
             }
         }
     }
     let bg = bg.unwrap_or_default();
     match hub.local_ticket(&bg) {
         Some(t) => yes(json!({"ok": true, "t": t, "bg": bg, "title": title, "machine": name, "label": label})),
-        None => bad("That is not a background id."),
+        None => bad("That isn't a background id."),
     }
 }
 
@@ -484,10 +484,10 @@ async fn action(
     };
     // Checked here, before the helper script sees anything: a verb from the list, and an id that is one.
     let Some(verb) = v["verb"].as_str().filter(|v| VERBS.contains(v)) else {
-        return no(StatusCode::BAD_REQUEST, "bad_request", "That is not something a chat here can be asked to do.");
+        return no(StatusCode::BAD_REQUEST, "bad_request", "That isn't something a chat here can be asked to do.");
     };
     let Some(sid) = v["sid"].as_str().filter(|s| valid_sid(s)) else {
-        return no(StatusCode::BAD_REQUEST, "bad_request", "That is not a session id.");
+        return no(StatusCode::BAD_REQUEST, "bad_request", "That isn't a session id.");
     };
     log(format!("own: {} ({}) asked to {verb} the chat {sid}", caller.name, caller.id.short()));
     let r = crate::link::rpc(&s.cfg(), &json!({"verb": verb, "sid": sid}), 60).await;
@@ -519,7 +519,7 @@ pub fn router(s: Arc<Surface>) -> Router {
         // (GET only: the POST above is the ticket)
         r = r.merge(sb_hub::server::local_router(hub.clone(), "/own/v1/term"));
     }
-    r.fallback(|| async { no(StatusCode::NOT_FOUND, "not_here", "This computer does not answer that.") })
+    r.fallback(|| async { no(StatusCode::NOT_FOUND, "not_here", "This computer doesn't answer that.") })
 }
 
 /// Serves every stream the endpoint hands over, each as its caller.
@@ -1004,7 +1004,7 @@ esac
         );
         let (status, v) = lab.ask("POST", "/own/v1/term", Some(json!({"sid": "old-chat"}))).await;
         assert_eq!((status, v["need"].as_str(), v["kind"].as_str()), (200, Some("resume"), Some("not_here")));
-        assert_eq!(v["error"], "This chat isn't running. Resume it to open its terminal.");
+        assert_eq!(v["error"], "This chat is asleep. It wakes up when you open it.");
         let (status, v) = lab.ask("POST", "/own/v1/term", Some(json!({"sid": "nobody-knows"}))).await;
         assert_eq!((status, v["kind"].as_str()), (404, Some("not_here")));
         assert_eq!(v["error"], "That chat isn't on the list anymore.");

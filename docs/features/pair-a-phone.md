@@ -10,8 +10,8 @@ description: Pair an iPhone or an Android phone with your home computer by scann
     Device keys arrived with Switchboard 0.9.0 and are off until you turn them on. The iPhone and
     Android apps that pair are not released yet.
 
-Pairing lets the Switchboard app on your phone connect to your home computer, the one of your computers that runs
-Switchboard itself, by the phone's own device key. You scan a code on the home computer's screen once, and the
+Pairing lets the Switchboard app on your phone connect to your home computer, the computer that runs Switchboard
+itself, by the phone's own device key. You scan a code on the home computer's screen once, and the
 phone finds the home computer from any network.
 
 ## Benefits
@@ -36,7 +36,7 @@ home computer, good for ten minutes and for one use, puts that key on the home c
 A computer leaves its key to the helper. A phone has no helper, so the same parts run inside the app. The app
 connects directly when it can and through the relay when it can't.
 
-For more information, refer to [Device keys and pairing](../concepts/device-keys-and-pairing.md).
+See [Device keys and pairing](../concepts/device-keys-and-pairing.md).
 
 ## Pair a phone with the home computer
 
@@ -48,12 +48,12 @@ To pair a phone:
 
 ### Prerequisites
 
-Before you can pair a phone, you must:
+Before you pair a phone, you need to:
 
-- Have keys turned on, on the home computer. Refer to [Pair a computer](pair-a-computer.md#turn-keys-on).
-- Have a relay set on the home computer. This is because a phone finds the home computer through the relay named
-  in the code's link. Refer to [Run your own relay](run-your-own-relay.md).
-- Have a build of the app that pairs. Refer to [The apps](../apps.md#iphone).
+- Have keys turned on, on the home computer. See [Pair a computer](pair-a-computer.md#turn-keys-on).
+- Have a relay set on the home computer. A phone finds the home computer through the relay named in the code's
+  link. See [Run your own relay](run-your-own-relay.md).
+- Have a build of the app that pairs. See [The apps](../apps.md#iphone).
 
 ### Get a code on the home computer
 
@@ -109,14 +109,14 @@ On the home computer, the phone appears in **Settings**, **Devices** as a **Phon
 ## Use the app when the home computer is out of reach
 
 A paired phone keeps the last board it saw. When the home computer doesn't answer, the app shows that board with
-its age, such as **Updated 12 min ago**, and keeps trying by itself.
+its age, such as **Updated 12 min ago**, and keeps trying on its own.
 
 A reply you send in that time waits on the phone, and the board says so: "1 reply is waiting to send to" and the
 chat's name. The app sends it when the home computer answers again. A reply that waited more than a day is not
 sent. The app says **Reply expired** and puts the words back in that chat's message box.
 
 If the chat went cold while your reply waited, the app asks first and offers **Resume**, **Start fresh** and
-**Not now**. For more information, refer to [Warm and cold](../concepts/warm-and-cold.md).
+**Not now**. See [Warm and cold](../concepts/warm-and-cold.md).
 
 ## Join another home computer
 
@@ -149,9 +149,9 @@ or over Tailscale.
 - **Widgets still use addresses.** The iPhone widgets read the board from the home computer's address, so they
   need an address that reaches.
 - **Notifications don't come through the gateway yet.** The phone apps aren't wired to it, so iPhone
-  notifications still need a push key on the home computer. Refer to [The apps](../apps.md#iphone-notifications).
+  notifications still need a push key on the home computer. See [The apps](../apps.md#iphone-notifications).
 - **One home computer at a time.** Joining another one replaces the first.
 
 ## Troubleshooting
 
-Refer to [A phone can't join or can't reach home](../troubleshooting/phone-cant-join.md).
+See [A phone can't join or can't reach home](../troubleshooting/phone-cant-join.md).

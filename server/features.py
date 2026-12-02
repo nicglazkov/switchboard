@@ -463,9 +463,9 @@ class Reaper:
         that saves a note of it first."""
         feats = m.get('features') or []
         if not m.get('online') or m.get('agents_ok') is False:
-            return 'its machine has not said what is running'
+            return 'its computer has not said what is running'
         if 'stop_if_idle' not in feats:
-            return 'its machine cannot check a stop itself yet'
+            return 'its computer cannot check a stop itself yet'
         if 'activity' not in s:  # a replaced chat is listed raw
             s = dict(s, **fleet_mod.derive(s, now, m.get('skew') or 0.0, updated=m.get('updated')))
         notes, d = 'stop_notes' in feats, d or {}
@@ -1715,9 +1715,9 @@ def rules_pick(cands, prompt, folder=''):
     elif repo:
         why = f'Has {repo.rsplit("/", 1)[-1]} checked out.'
     elif needs:
-        why = f'No online machine has {and_join([NEED_NAME[k] for k in needs])}. This one has the most free memory.'
+        why = f'No online computer has {and_join([NEED_NAME[k] for k in needs])}. This one has the most free memory.'
     else:
-        why = f'Most free memory right now ({mem:g} GB).' if mem else 'The only machine online.' if len(cands) == 1 else 'Most free memory right now.'
+        why = f'Most free memory right now ({mem:g} GB).' if mem else 'The only computer online.' if len(cands) == 1 else 'Most free memory right now.'
     return name, (repo or folder or ''), why
 
 
@@ -1916,10 +1916,10 @@ class Auto:
         snap = self.app.fleet.snapshot()
         online = [m['name'] for m in snap['machines'] if m.get('online') and (names is None or m['name'] in names)]
         if want in online:
-            return want, f'{self.app._label(want)} is this chat\'s Chrome machine.'
+            return want, f'{self.app._label(want)} is this chat\'s Chrome computer.'
         have = [n for n in online if (self.chrome(n) or {}).get('connector')]
         if len(have) == 1:
-            return have[0], f'{self.app._label(have[0])} is the only machine online with Claude in Chrome.'
+            return have[0], f'{self.app._label(have[0])} is the only computer online with Claude in Chrome.'
         return None
 
     def candidates(self):
@@ -1928,8 +1928,8 @@ class Auto:
         return [x for x in out if x[2]], snap
 
     def none_reason(self):
-        return ('Auto is off: no machine shares what it can do yet.' if not self.enabled()
-                else 'No machine Auto can use is online right now.')
+        return ('Auto is off: no computer shares what it can do yet.' if not self.enabled()
+                else 'No computer Auto can use is online right now.')
 
     def route(self, prompt, folder='', rules_only=False, chrome=False, chrome_machine=None):
         """{'machine', 'label', 'folder', 'create', 'why', 'by'}: Claude's pick when the user turned that on
@@ -2001,7 +2001,7 @@ class Auto:
     def ask_claude(self, cands, snap, prompt, folder):
         askers = self.askers(cands, snap)
         if not askers:
-            raise RuntimeError('no machine can ask Claude right now')
+            raise RuntimeError('no computer can ask Claude right now')
         by = {m['name']: m for m in snap['machines']}
         rows = []
         for n, label, c in cands:
@@ -2024,7 +2024,7 @@ class Auto:
                 if d['machine'] not in names:  # a label instead of the name, or something made up
                     d['machine'] = next((n for n, l, _ in cands if l.lower() == d['machine'].lower()), None)
                     if not d['machine']:
-                        raise ValueError('it picked a machine that is not in the list')
+                        raise ValueError('it picked a computer that is not in the list')
                 return {'machine': d['machine'], 'folder': str(d.get('folder') or ''), 'why': clean_why(d.get('why')) or 'Claude picked it.',
                         'by': 'claude', 'asker': asker}
             except Exception as e:
@@ -2127,7 +2127,7 @@ class Dispatch:
             target, folder = pick['machine'], pick['folder']
         elif not isinstance(target, str) or target not in app.fleet.machines:
             raise self.HttpError(400, 'unknown machine')
-        a = re.sub(r'[^A-Za-z0-9 ]', '', app._label(fm))[:20].strip() or 'another machine'
+        a = re.sub(r'[^A-Za-z0-9 ]', '', app._label(fm))[:20].strip() or 'another computer'
         tail = f' (for {a})'
         name = quick_topic(task, 64 - len(tail)) + tail
         req = {'verb': 'start', 'folder': folder, 'prompt': f'{task.strip()}\n\n{DISPATCH_NOTE.format(a=app._label(fm))}',
@@ -2481,7 +2481,7 @@ class Dispatch:
                 r = self.app._call(rec['machine'], {'verb': 'report', 'sid': rec['sid']}, timeout=20)
                 rec['report'] = r.get('text') or ''
                 if not rec['report']:
-                    rec['note'] = 'It stopped without a written report.'
+                    rec['note'] = 'It finished without writing a report.'
             except Exception as e:
                 rec.update(report='', note=f'Could not read its report: {str(e)[:160]}')
             return

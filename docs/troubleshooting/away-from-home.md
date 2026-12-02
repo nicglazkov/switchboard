@@ -12,8 +12,8 @@ with you says **Offline** on the board.
 ## Cause
 
 Your home computer, the one of your computers that runs Switchboard itself, answers at an address on your home
-network. That address means nothing on another network. Switchboard has no passwords, so its ports must never
-be forwarded to the internet.
+network. That address doesn't work from another network. Switchboard has no passwords, so never forward its
+ports to the internet.
 
 ## Fix
 
@@ -24,14 +24,14 @@ Today, use a VPN (virtual private network) such as [Tailscale](https://tailscale
    check, open **Settings**, select **Server**, then **Server addresses**.
 3. Away from home, turn Tailscale on on the device, then open the app.
 
-A laptop that runs chats needs one more step. This is because a computer added with a code keeps the one
-address it was added with.
+A laptop that runs chats needs one more step, because a computer added with a code keeps the one address it was
+added with.
 
 1. On the home computer, run `switchboard setup` and pick the Tailscale name as the address.
-2. Add the laptop again with a new code. Refer to [Add your computers](../machines.md#add-a-computer-with-a-code).
+2. Add the laptop again with a new code. See [Add your computers](../machines.md#add-a-computer-with-a-code).
 
 ## With device keys
 
-Device keys remove the need for a VPN. A paired computer or phone finds the home computer by its key from any
-network. The phone apps that pair are not released yet. Refer to
+With device keys you don't need a VPN. A paired computer or phone finds the home computer by its key from any
+network. The phone apps that pair aren't released yet. See
 [Pair a computer](../features/pair-a-computer.md) and [Pair a phone](../features/pair-a-phone.md).

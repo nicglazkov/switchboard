@@ -106,10 +106,10 @@ pub fn open_pair(cx: &mut App) {
     {
         return;
     }
-    let opts = options("Add a machine, Switchboard", 600., 600., (480., 460.), cx);
+    let opts = options("Add a computer, Switchboard", 600., 600., (480., 460.), cx);
     match cx.open_window(opts, |window, cx| cx.new(|cx| PairView::new(window, cx))) {
         Ok(h) => app.update(cx, |s, _| s.pair_win = Some(h.into())),
-        Err(e) => log::error!("could not open Add a machine: {e:#}"),
+        Err(e) => log::error!("could not open Add a computer: {e:#}"),
     }
 }
 
@@ -645,7 +645,7 @@ impl FilesView {
                     return;
                 }
                 s.preview = Some(match res {
-                    Ok(r) => r.file.ok_or_else(|| "The machine didn't send a file.".to_string()),
+                    Ok(r) => r.file.ok_or_else(|| "The computer didn't send a file.".to_string()),
                     Err(e) => Err(e.to_string()),
                 });
                 s.pane.scroll_to_item(0);
@@ -740,7 +740,7 @@ impl FilesView {
         }
         let added: Vec<&ApiPlace> = p.added().collect();
         if !added.is_empty() {
-            col = col.child(div().h(px(12.))).child(group("Added on this machine".into()));
+            col = col.child(div().h(px(12.))).child(group("Added on this computer".into()));
             for (i, pl) in added.into_iter().enumerate() {
                 col = col.child(row(pl, 100 + i));
             }
@@ -957,8 +957,8 @@ impl FilesView {
                 t,
                 "mac",
                 t.dim,
-                "No machine to browse yet".into(),
-                "Files show up here once a machine has the latest Switchboard update.".into(),
+                "No computer to browse yet".into(),
+                "Files show up here once a computer has the latest Switchboard update.".into(),
                 vec![],
             )
             .into_any_element();
@@ -1483,7 +1483,7 @@ impl FilesView {
                     .h(px(28.))
                     .text_size(px(12.5))
                     .child(ui::icon("plus", 12., t.dim))
-                    .child("Add a machine")
+                    .child("Add a computer")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| open_pair(cx))),
             )
             .child(
@@ -1839,7 +1839,7 @@ impl PairView {
 impl Render for PairView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = self.body(window, cx);
-        crate::frame::framed(window, &Theme::get(cx), "Add a machine", body)
+        crate::frame::framed(window, &Theme::get(cx), "Add a computer", body)
     }
 }
 
@@ -1860,15 +1860,15 @@ impl PairView {
             .bg(t.bg)
             .font_family(crate::theme::UI)
             .text_color(t.ink)
-            .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).child("Add a machine"))
+            .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).child("Add a computer"))
             .child(div().text_size(px(13.)).text_color(t.dim).child(
-                "Link another computer that runs Claude Code. It connects out to your home computer, so you need no SSH, just your network or Tailscale.",
+                "Link another computer that runs Claude Code. It connects out to your home computer, so you don't need SSH, just your network or Tailscale.",
             ));
         let err = self.error.clone().map(|e| div().text_size(px(12.5)).text_color(t.bad).child(e));
         let Some(r) = self.r.clone() else {
             let steps = [
                 "Get a code here. It works once, for 10 minutes.",
-                "Paste one line in a terminal on the new machine.",
+                "Paste one line in a terminal on the new computer.",
                 "It shows up on the board within a minute.",
             ];
             for (i, s) in steps.iter().enumerate() {
@@ -1975,7 +1975,7 @@ impl PairView {
         }
         let line = self.line().unwrap_or_default();
         col.child(div().flex().child(seg))
-            .child(div().text_size(px(12.5)).text_color(t.dim).child(if self.os == "windows" { "In PowerShell on the new machine:" } else { "In Terminal on the new machine:" }))
+            .child(div().text_size(px(12.5)).text_color(t.dim).child(if self.os == "windows" { "In PowerShell on the new computer:" } else { "In Terminal on the new computer:" }))
             .child(div().p(px(12.)).rounded(px(ui::R_CTRL)).border_1().border_color(t.line).bg(t.bg2).font_family(NUM).text_size(px(12.)).child(line.clone()))
             .children(err)
             .child(
@@ -2030,7 +2030,7 @@ mod tests {
     fn a_mac_window_is_titled_by_what_it_is_and_the_others_keep_the_apps_name() {
         use super::window_title;
         assert_eq!(window_title("Settings, Switchboard", true), "Settings");
-        assert_eq!(window_title("Add a machine, Switchboard", true), "Add a machine");
+        assert_eq!(window_title("Add a computer, Switchboard", true), "Add a computer");
         assert_eq!(window_title("Settings, Switchboard", false), "Settings, Switchboard");
         assert_eq!(window_title("Switchboard", true), "Switchboard");
     }

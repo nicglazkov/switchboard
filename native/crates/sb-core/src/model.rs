@@ -153,9 +153,9 @@ impl Band {
         match Band::of(ctx) {
             Band::Small => format!("{k}, small, so going back is cheap"),
             Band::Medium => {
-                format!("{k}, resuming re-reads {k}, so Start fresh is cheaper if you don't need the history")
+                format!("{k}, going back re-reads {k}. Start fresh is cheaper if you don't need the history")
             }
-            Band::Big => format!("{k}, big: resuming re-reads all {k} at full price"),
+            Band::Big => format!("{k}, big: going back re-reads all {k} at full price"),
         }
     }
 }
@@ -698,7 +698,7 @@ impl Session {
             SentState::Stalled => format!("Stalled, nothing for {}", span(self.active)),
             SentState::Read => format!("Done {ago}, report read"),
             SentState::Done => format!("Done {ago}, report not read yet"),
-            SentState::Failed => format!("Stopped without a report, {ago}"),
+            SentState::Failed => format!("Ended without a report, {ago}"),
         })
     }
 
@@ -831,7 +831,7 @@ impl Session {
         } else if l == Lamp::Warm && self.band() == Band::Medium {
             r.t("Replies stay cheap for ")
                 .b(&fmt::mins(self.cache_left(now)))
-                .t(". After that, resuming re-reads all ")
+                .t(". After that, going back re-reads all ")
                 .b(&kk)
                 .t(", so Start fresh is cheaper if you don't need the history.");
         } else if l == Lamp::Warm {
@@ -839,7 +839,7 @@ impl Session {
                 .b(&fmt::mins(self.cache_left(now)))
                 .t(&format!(", and at {kk} it stays cheap to come back to later."));
         } else if self.cache_now(now) == Cache::Unknown && self.band() == Band::Medium {
-            r.t("Not sure yet how long its cache stays warm. Once it's cold, resuming re-reads all ").b(&kk).t(".");
+            r.t("Not sure yet how long its cache stays warm. Once it's cold, going back re-reads all ").b(&kk).t(".");
         } else if self.cache_now(now) == Cache::Unknown && self.band() == Band::Big {
             r.t("Not sure yet how long its cache stays warm. Once it's cold, going back re-reads all ")
                 .b(&kk)
@@ -847,7 +847,7 @@ impl Session {
         } else if self.cache_now(now) == Cache::Unknown {
             r.t(&format!("Not sure yet how long its cache stays warm, but at {kk} going back is cheap."));
         } else if self.band() == Band::Medium {
-            r.t("The cache expired, so resuming re-reads all ")
+            r.t("The cache expired, so going back re-reads all ")
                 .b(&kk)
                 .t(". ")
                 .b("Start fresh")
@@ -1033,7 +1033,7 @@ impl Replaced {
             Some("linked") => "You linked a newer chat to it".into(),
             Some("continued") => match &self.by_machine {
                 Some(m) => format!("Continued on {}", label_of(m).unwrap_or_else(|| m.clone())),
-                None => "Continued on another machine".into(),
+                None => "Continued on another computer".into(),
             },
             _ => "Replaced by a newer session".into(),
         }
@@ -1579,7 +1579,7 @@ pub fn session_at(
                 .clone()
                 .or_else(|| x.machine.clone())
                 .filter(|l| !l.is_empty())
-                .unwrap_or_else(|| "another machine".into()),
+                .unwrap_or_else(|| "another computer".into()),
             sid: x.sid.clone().filter(|m| !m.is_empty()),
             title: text_field(x.title.as_deref(), 200),
             id: x.id.clone().filter(|m| !m.is_empty()),
@@ -2082,7 +2082,7 @@ mod tests {
         };
         let snap = fleet(&row("idle", ""), true);
         let s = snap.session("studio:t1").unwrap();
-        assert_eq!(s.lamp(NOW), Lamp::Wait, "its own state is what the machine said");
+        assert_eq!(s.lamp(NOW), Lamp::Wait, "its own state is what the computer said");
         assert!(!s.needs_you(NOW) && !s.sent_asks(NOW));
         assert_eq!(s.sent_state(NOW), Some(SentState::Done));
         let b = board::build(&snap, NOW, &Default::default(), None);

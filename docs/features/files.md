@@ -17,8 +17,8 @@ a text file, find the chats that work in a folder, and start a new chat in it.
 - **Every computer in one window**: switch between your computers' folders with one click.
 - **Start where the work is**: **New chat here** starts a chat in the folder you're looking at, on that computer.
 - **See who is working there**: each folder lists the chats that use it, with their terminal one click away.
-- **Private things stay private**: hidden files and private folders are never listed, and files that look like
-  keys or secrets are never opened.
+- **Private things stay private**: Files never lists hidden files or private folders, and never opens a file
+  that looks like a key or a secret.
 
 ## Use cases
 
@@ -29,11 +29,11 @@ a text file, find the chats that work in a folder, and start a new chat in it.
 ## How it works
 
 Files shows what a small helper on each computer reports. The helper is the part of Switchboard that runs on
-every computer you add. It lists a folder or reads the start of a file only when you ask for it, and nothing is
-copied to the home computer or kept after you close the window.
+every computer you add. It lists a folder or reads the start of a file only when you ask for it. It doesn't copy
+anything to the home computer, and it keeps nothing after you close the window.
 
-The helper decides what it's willing to show. An app can name only a folder under one of that computer's places,
-and the helper refuses hidden and private folders whatever the app asks for. For more information, refer to
+The helper decides what to show. An app can name only a folder under one of that computer's places, and the
+helper refuses hidden and private folders whatever the app asks for. See
 [Places and folders](../concepts/places-and-folders.md).
 
 ## Use Files
@@ -45,9 +45,9 @@ and the helper refuses hidden and private folders whatever the app asks for. For
 
 ### Prerequisites
 
-Before you can browse a computer, you must:
+Before you can browse a computer, you need to:
 
-- Have the computer on the board and online. Refer to [Add your computers](../machines.md).
+- Have the computer on the board and online. See [Add your computers](../machines.md).
 
 ### Open Files and pick a computer
 
@@ -64,7 +64,7 @@ The sidebar lists the computer's places. A place is a folder that Switchboard ma
 | **Home**, **Desktop**, **Documents**, **Downloads** | While **Anywhere in home** is on for the computer, and the folder exists |
 | **Developer**, **Projects**, **Code**, **src**, **repos** | The same, for the ones that exist in the home folder |
 | **iCloud Drive** | The same, on a Mac |
-| Places under **Added on this machine** | When someone added them at that computer |
+| Places under **Added on this computer** | When someone added them at that computer |
 
 The middle of the window lists the folder's folders first and then its files, with **Name**, **Size** and
 **Changed**. Use the arrow keys to move and ++enter++ to open a folder. ++left++ or ++cmd+up++ goes to the folder
@@ -84,8 +84,8 @@ text file and says **Showing the start of the file** when there is more. A file 
 ### Start or open a chat in the folder
 
 - **New chat here** opens the new chat sheet with this computer and this folder already picked.
-- **Chats in this folder** lists up to six chats that work in the folder, each with **Open terminal** or
-  **Resume**. A line under them says how many more there are.
+- **Chats in this folder** lists up to six chats that work in the folder, each with **Open terminal**. A line
+  under them says how many more there are.
 - **Paste the path** puts the selected file's path into one of those chats, in quotes when the path has a space.
 
 ## What Files never shows or opens
@@ -105,23 +105,22 @@ A file looks like a key or a secret when:
 - its name contains `secret`, `credential`, `password` or `token`;
 - its contents start like a private key, whatever its name.
 
-These rules are enforced on the computer that holds the files, not in the app. This is because a rule the app
-enforced could be skipped by another app.
+The computer that holds the files enforces these rules. If the app enforced them, another app could skip them.
 
 ## Limitations
 
 - Files only reads. It can't edit, move, delete, upload or download a file.
 - A preview is the first 64 KB of a text file.
 - A folder lists up to 400 folders and 400 files.
-- Folders outside the home folder show only as a place added at that computer.
-- A computer that is offline can't be browsed.
+- A folder outside the home folder shows only if someone added it as a place at that computer.
+- You can't browse a computer that is offline.
 
 ## Troubleshooting
 
 ### A place says No permission
 
 macOS hasn't let the helper read that folder. Select **Open the switch on** followed by the Mac's name, turn the
-switch on at that Mac, then select **Check again**. For more information, refer to
+switch on at that Mac, then select **Check again**. See
 [Places and folders](../concepts/places-and-folders.md).
 
 ### A place says Missing
@@ -136,5 +135,5 @@ and add the folders you need as places at that computer.
 
 ### A folder looks empty
 
-Files says **Nothing in this folder** when everything in it is hidden: dot files and private folders don't show.
-On a Mac, a folder you haven't given permission for can also look empty, and Files says so.
+Files says **Nothing in this folder** when everything in it is hidden, because dot files and private folders
+don't show. On a Mac, a folder you haven't given permission for can also look empty, and Files says so.

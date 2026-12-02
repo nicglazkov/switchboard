@@ -9,8 +9,8 @@ description: Pair a computer with your home computer by its device key, using a 
 !!! note ""
     Device keys arrived with Switchboard 0.9.0 and are off until you turn them on.
 
-Pairing lets a computer connect to your home computer, the one of your computers that runs Switchboard itself, by
-its own device key. You make a code on the home computer, type it on the other computer, and the two stay
+Pairing lets a computer connect to your home computer, the computer that runs Switchboard itself, by its own
+device key. You make a code on the home computer, type it on the other computer, and the two stay
 connected wherever they are.
 
 ## Benefits
@@ -31,7 +31,7 @@ connected wherever they are.
 Each computer has a device key, a secret it makes for itself. The home computer keeps a list of the keys it
 accepts. A code or a link, good for ten minutes and for one use, puts a new computer on that list.
 
-For more information, refer to [Device keys and pairing](../concepts/device-keys-and-pairing.md).
+See [Device keys and pairing](../concepts/device-keys-and-pairing.md).
 
 ## Pair a computer with a code
 
@@ -44,10 +44,10 @@ To pair a computer:
 
 ### Prerequisites
 
-Before you can pair a computer, you must:
+Before you pair a computer, you need to:
 
-- Have the helper, `switchboard-node`, on both computers. Refer to [Add your computers](../machines.md).
-- Have a relay set on the home computer if you want a short code. A link works without one. Refer to
+- Have the helper, `switchboard-node`, on both computers. See [Add your computers](../machines.md).
+- Have a relay set on the home computer if you want a short code. A link works without one. See
   [Run your own relay](run-your-own-relay.md).
 
 ### Turn keys on
@@ -71,7 +71,7 @@ switchboard keys on
 
 It answers "Keys are on. This home computer still answers by address as well." Computers can now connect by key,
 and everything that connects by address keeps working. The command needs the helper on the home computer, and
-tells you to run `switchboard link` first when it isn't there. For the other modes, refer to
+tells you to run `switchboard link` first when it isn't there. For the other modes, see
 [Connections](../concepts/connections.md#the-three-modes).
 
 To confirm, ask the helper on the home computer:
@@ -163,7 +163,7 @@ The page shows a code, a link, and the link as a QR code, with **Copy code** and
 for example "Works once, for 9:41". When the time runs out it says **Expired**, and **Get a new code** makes
 another.
 
-A home computer with no relay shows a link and a QR code only. This is because short codes need a relay.
+A home computer with no relay shows a link and a QR code only, because short codes need a relay.
 
 ### Join on the other computer
 
@@ -179,7 +179,7 @@ A link from a home computer with no relay can't say where that computer is. The 
 **This computer's address**. It looks like `192.0.2.20:41641`.
 
 An app that already connects by address doesn't show the join screen. On that computer, open **Settings**, select
-**Devices**, and select **Pair this computer**. Switchboard gets a code and uses it there, with nothing to type.
+**Devices**, and select **Pair this computer**. Switchboard gets a code and uses it there, so you don't type anything.
 
 ### Read the list
 
@@ -192,7 +192,7 @@ computer or a phone, and how it was paired. Beside it is one of these:
 | **Last seen**, with a time | The device connected with its key before, and isn't connected now |
 | **Not connected yet** | The device is paired and hasn't connected with its key |
 
-The page reads the list again every 10 seconds while it is open, so a row changes by itself.
+The page reads the list again every 10 seconds while it is open, so a row updates on its own.
 
 To remove a device, select **Remove** beside its name, then **Remove** with the device's name to confirm. Its key
 stops working right away, and it needs a new code to come back.
@@ -200,11 +200,11 @@ stops working right away, and it needs a new code to come back.
 ### Set the relay
 
 On the home computer, the same page has a **Relay** section. It shows the relay in use and where it was set, and
-**Change** lets you type another. Refer to [Run your own relay](run-your-own-relay.md#set-the-relay-in-the-desktop-app).
+**Change** lets you type another. See [Run your own relay](run-your-own-relay.md#set-the-relay-in-the-desktop-app).
 
 ### Close the network port
 
-Once every computer connects with its key, the page offers **Close the network port**. Refer to
+Once every computer connects with its key, the page offers **Close the network port**. See
 [Connections](../concepts/connections.md#before-you-choose-only).
 
 ## List paired devices
@@ -240,12 +240,12 @@ characters or more, works too. The helper answers:
 Removed example-mac. Its key no longer works here.
 ```
 
-The device is disconnected in the same moment. A removed computer stays on the board, offline, until you remove
+The device is disconnected right away. A removed computer stays on the board, offline, until you remove
 it in **Settings** too.
 
 ## Limitations
 
-- **The phone apps that pair are not released yet.** A phone pairs with the same code, by scanning it. Refer to
+- **The phone apps that pair are not released yet.** A phone pairs with the same code, by scanning it. See
   [Pair a phone](pair-a-phone.md).
 - **A short code needs a relay.** A code is too short to say where the home computer is, so the two computers
   meet at a relay. Without one, `switchboard-node code` prints a link only.
@@ -253,7 +253,7 @@ it in **Settings** too.
   network. Give a Mac the relay's public or Tailscale address, not an address on your home network.
 - **A Windows home computer needs the hub for keys.** The hub is installed on Windows only from a copy of
   Switchboard that carries it. The desktop app can't switch keys on for a Windows home computer, and shows the
-  PowerShell command to run in its place. Refer to [Install Switchboard](../install.md#a-windows-server).
+  PowerShell command to run in its place. See [Install Switchboard](../install.md#a-windows-server).
 - **A computer pairs with one home computer.** To move it to another, pair it again there.
 
 ## Troubleshooting
@@ -264,7 +264,7 @@ below.
 ### Status says Keys: off
 
 Keys aren't turned on for this computer. On the home computer, run `switchboard keys on`, as described in
-[Turn keys on](#turn-keys-on). Any other computer turns keys on by itself when you pair it.
+[Turn keys on](#turn-keys-on). Any other computer turns keys on automatically when you pair it.
 
 ### Status says the helper is not running
 
@@ -296,7 +296,7 @@ Replace `https://relay.example.com` with your relay's address.
 Problem: Cannot reach the relay at https://relay.example.com (...).
 ```
 
-Check that the address is right and that the relay is up. Refer to
+Check that the address is right and that the relay is up. See
 [Run your own relay](run-your-own-relay.md#check-that-it-works).
 
 ### This Mac is not letting switchboard-node use the local network
@@ -348,7 +348,7 @@ Problem: examplemac needs an update before it can use keys.
 ```
 
 This appears on the home computer for a computer that was on your board before keys and whose helper is too old.
-Update Switchboard on that computer. Refer to [Updates](../updates.md).
+Update Switchboard on that computer. See [Updates](../updates.md).
 
 ### The list of paired devices cannot be read
 
@@ -357,8 +357,8 @@ Problem: The list of paired devices cannot be read, so every device is refused.
 ```
 
 The file `~/.local/share/switchboard/paired.json` on the home computer can't be opened, or was written by a
-newer version. Switchboard refuses every device until the file reads again. This is because an unreadable list must
-never be treated as an empty one that it could then overwrite.
+newer version. Switchboard refuses every device until the file reads again. That way an unreadable list is never
+treated as an empty one and overwritten.
 
 ### That code is wrong, or has expired
 

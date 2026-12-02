@@ -19,7 +19,7 @@ usual reasons are:
 - The helper isn't running there.
 - The computer can't reach the address it was added with.
 
-Nothing is lost. The computer's chats come back when it does.
+You don't lose anything. The computer's chats show again when it reconnects.
 
 ## Fix
 
@@ -37,7 +37,7 @@ Nothing is lost. The computer's chats come back when it does.
     ```
 
     If the address it prints is no longer your home computer's address, add the computer again with a new code.
-    Refer to [Add your computers](../machines.md#when-the-address-changes).
+    See [Add your computers](../machines.md#when-the-address-changes).
 
 4. Read the helper's log for the reason:
 

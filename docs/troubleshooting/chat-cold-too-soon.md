@@ -24,12 +24,11 @@ neither is known, the chat says **cache ?**.
 1. Open the chat's terminal and read the strip on top. It says **Warm** with the time left, **Cold** with what
    the next message reads again, or **Cache ?**.
 2. If the chat is cold and small, send your message. A chat under 80k tokens is cheap to go back to.
-3. If the chat is cold and big, choose between **Resume** and **Start fresh**. Refer to
+3. If the chat is cold and big, choose between **Resume** and **Start fresh**. See
    [Resume or start fresh](../features/resume-or-start-fresh.md).
 4. If your message was held, send the same message again or type `go` within 15 minutes.
 
-If the card is gray, the state is old, not wrong: the computer hasn't reported for 45 seconds. Refer to
-[A computer is offline or missing](computer-offline.md).
+If the card is gray, it shows the last state Switchboard knew, because the computer hasn't reported for 45
+seconds. See [A computer is offline or missing](computer-offline.md).
 
-For more information, refer to [Warm and cold](../concepts/warm-and-cold.md) and
-[Cold chat guard](../features/cold-chat-guard.md).
+See also [Warm and cold](../concepts/warm-and-cold.md) and [Cold chat guard](../features/cold-chat-guard.md).

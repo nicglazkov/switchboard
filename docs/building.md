@@ -6,7 +6,7 @@ description: For developers. Build Switchboard on your own computer, run the tes
 
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
-This page is for working on Switchboard. To install it, refer to [Install Switchboard](install.md).
+This page is for working on Switchboard. To install it, see [Install Switchboard](install.md).
 
 ## On your own computer
 
@@ -170,7 +170,7 @@ the app also has a copy built in for About > Open source licenses.
 ## Signing
 
 Signing identities and notarization keys come from environment variables when a script runs. They are never
-written into the repository, and the scripts never copy a certificate or key off the machine that holds it.
+written into the repository, and the scripts never copy a certificate or key off the computer that holds it.
 
 Without them every build is signed ad hoc. `build-dmg.sh` signs both apps and the image with a Developer ID when
 `SB_SIGN_IDENTITY` is set (the name of a certificate in the build Mac's keychain), and notarizes and staples the

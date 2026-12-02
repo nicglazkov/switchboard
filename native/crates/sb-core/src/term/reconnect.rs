@@ -119,7 +119,7 @@ mod tests {
             after_close(&Closed::Failed("Couldn't reach the terminal hub.".into()), None, true),
             "the hub is away for a moment"
         );
-        assert!(after_close(&lost, Some(Some(255)), true), "ssh lost the machine");
+        assert!(after_close(&lost, Some(Some(255)), true), "ssh lost the computer");
         assert!(!after_close(&Closed::Normal, Some(Some(0)), true), "detached on purpose");
         assert!(!after_close(&Closed::Normal, Some(Some(1)), true), "the attach ended with an error");
         assert!(!after_close(&Closed::ByClient, None, true));

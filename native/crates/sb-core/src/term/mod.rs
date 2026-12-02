@@ -156,9 +156,9 @@ pub fn parse_ticket(status: u16, body: &[u8], base: &str, req: &TermRequest) -> 
 
 fn default_need_message(need: Need) -> &'static str {
     match need {
-        Need::Resume => "This chat isn't running.",
-        Need::Terminal => "This chat is open in a terminal on its machine, so you can't open it here.",
-        Need::Offline => "That machine is offline.",
+        Need::Resume => "This chat is asleep.",
+        Need::Terminal => "This chat is open in a terminal on its computer, so you can't open it here.",
+        Need::Offline => "That computer is offline.",
     }
 }
 

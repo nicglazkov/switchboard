@@ -172,7 +172,7 @@ class OrphanRulesTest(unittest.TestCase):
         killed, still = [], lambda orphans: {o['pid']: False for o in orphans}
         r = self.sb.reap_orphans([], kill=lambda o: killed.append(o['pid']), burning=still)
         self.assertEqual((killed, [o['pid'] for o in r['failed']]), ([501], [508, 509]))
-        self.assertIn('only a person stops it', r['failed'][0]['error'])
+        self.assertIn('only you can stop it', r['failed'][0]['error'])
         killed.clear()
         r = self.sb.reap_orphans([], kill=lambda o: killed.append(o['pid']), pids={508}, by_user=True, burning=lambda o: self.fail('sampled'))
         self.assertEqual((killed, r['failed']), ([508], []))

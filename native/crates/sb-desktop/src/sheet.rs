@@ -588,7 +588,7 @@ impl NewSheet {
                 s.prev_want = None;
                 s.prev = Some(match res {
                     Ok(r) => Preview::Pick {
-                        label: r.label.or(r.machine).unwrap_or_else(|| "a machine".into()),
+                        label: r.label.or(r.machine).unwrap_or_else(|| "a computer".into()),
                         why: r.why.unwrap_or_default(),
                         typed: !msg.trim().is_empty(),
                     },
@@ -841,7 +841,7 @@ impl NewSheet {
                     .when(any, |d| d.child(div().px(px(8.)).pb(px(5.)).child(ui::lbl("Recent", t.faint))).child(rows))
                     .when(!any, |d| {
                         d.child(
-                            ui::wrap("Folders your chats use show here. Choose\u{2026} browses the whole machine.")
+                            ui::wrap("Folders your chats use show here. Choose\u{2026} browses the whole computer.")
                                 .px(px(8.))
                                 .text_size(px(12.))
                                 .text_color(t.faint),
@@ -1069,7 +1069,7 @@ impl NewSheet {
         };
         if self.is_auto() {
             let who = if self.rules_pick() { "Rules pick" } else { "Claude picks" };
-            return format!("{who} the machine{auto_place}{mode}{model}");
+            return format!("{who} the computer{auto_place}{mode}{model}");
         }
         format!("On {} in {place}{mode}{model}", self.label(cx))
     }
@@ -1295,7 +1295,7 @@ impl NewSheet {
                 (None, None) => "No tools".to_string(),
             };
             let on = if self.machine == AUTO_MACHINE {
-                "the machine Auto picks".to_string()
+                "the computer Auto picks".to_string()
             } else {
                 app.snap.label_of(&self.machine).unwrap_or_else(|| self.machine.clone())
             };
@@ -1590,8 +1590,8 @@ impl NewSheet {
         let mut use_to: Option<(String, String)> = None;
         if self.is_auto() {
             text = match pref {
-                Some(p) => format!("Auto sends this chat to {}, its Chrome machine.", p.label),
-                None => "Auto sends it to a machine with Claude in Chrome.".into(),
+                Some(p) => format!("Auto sends this chat to {}, its Chrome computer.", p.label),
+                None => "Auto sends it to a computer with Claude in Chrome.".into(),
             };
         } else if let Some(m) = snap.machine(&self.machine) {
             let alt = pref
@@ -1606,15 +1606,15 @@ impl NewSheet {
                     );
                     match alt {
                         Some(a) => use_to = Some((a.name.clone(), a.label.clone())),
-                        None => text.push_str(" No machine online has it right now."),
+                        None => text.push_str(" No computer online has it right now."),
                     }
                 }
                 _ => match pref {
                     Some(p) if p.name != m.name && up(p) => {
-                        text = format!("{} is this chat's Chrome machine.", p.label);
+                        text = format!("{} is this chat's Chrome computer.", p.label);
                         use_to = Some((p.name.clone(), p.label.clone()));
                     }
-                    Some(p) if p.name == m.name => text = format!("{} is this chat's Chrome machine.", m.label),
+                    Some(p) if p.name == m.name => text = format!("{} is this chat's Chrome computer.", m.label),
                     _ if has(m) => text = format!("Claude in Chrome on {}.", m.label),
                     _ => {}
                 },
@@ -1630,7 +1630,7 @@ impl NewSheet {
                 ui::setup_note(
                     t,
                     "globe",
-                    "No machine online has Claude in Chrome yet. Settings shows which machines have it.",
+                    "No computer online has Claude in Chrome yet. Settings shows which computers have it.",
                     open,
                 )
                 .into_any_element(),
@@ -1670,7 +1670,7 @@ impl NewSheet {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.))
-                .child(div().text_color(t.faint).child("This chat's Chrome machine:"));
+                .child(div().text_color(t.faint).child("This chat's Chrome computer:"));
             for m in &snap.machines {
                 let on = self.chrome_machine.as_deref() == Some(m.name.as_str());
                 let name = m.name.clone();
@@ -1793,7 +1793,7 @@ impl NewSheet {
                     })),
             );
         } else if self.opt.dirs.is_empty() {
-            dirs = dirs.child(div().text_size(px(12.)).text_color(t.faint).child("Pick a machine to add folders."));
+            dirs = dirs.child(div().text_size(px(12.)).text_color(t.faint).child("Pick a computer to add folders."));
         }
         let err = self.other_error();
         let well = if t.dark { t.bg2 } else { t.bg };
@@ -2020,9 +2020,9 @@ impl NewSheet {
             )
             .child(div().text_size(px(12.5)).line_height(relative(1.5)).text_color(t.ink2).child(ui::runs_text(
                 &[
-                    TextRun { text: "Picked with the machine.".into(), bold: true },
+                    TextRun { text: "Picked with the computer.".into(), bold: true },
                     TextRun {
-                        text: " A repo the message names, if that machine has it, or else its Claude folder. Type a folder below to pick it yourself."
+                        text: " A repo the message names, if that computer has it, or else its Claude folder. Type a folder below to pick it yourself."
                             .into(),
                         bold: false,
                     },
@@ -2524,7 +2524,7 @@ impl Render for NewSheet {
         let path = match self.target(cx) {
             _ if self.is_auto() => match self.target(cx) {
                 Some((f, _)) if !f.is_empty() => f,
-                _ => "Picked with the machine".to_string(),
+                _ => "Picked with the computer".to_string(),
             },
             Some((f, _)) if f.is_empty() => self.root_text(),
             Some((f, _)) if places::is_outside(&f) => places::shown(&f, "Claude folder"),
@@ -2562,7 +2562,7 @@ impl Render for NewSheet {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(Self::field(&t, "Machine", machines).when(auto, |d| d.child(self.preview_line(&t, cx))))
+            .child(Self::field(&t, "Computer", machines).when(auto, |d| d.child(self.preview_line(&t, cx))))
             .child(Self::field(&t, "Mode", modes).when(!locked, |d| {
                 d.child(div().text_size(px(12.)).line_height(relative(1.35)).text_color(t.faint).child(mode_hint))
             }))
@@ -2746,7 +2746,7 @@ impl Render for NewSheet {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(t.faint)
-                                    .child("Runs in the background on that machine, with a link to open it anywhere."),
+                                    .child("Runs in the background on that computer, with a link to open it anywhere."),
                             ),
                     )
                     .child(self.setups(&t, preset_focused, cx))
@@ -2842,7 +2842,7 @@ impl Render for NewSheet {
 
 /// Why a new chat can't start right now, said where the sheet otherwise says where it would go.
 fn offline_words(auto: bool, label: &str) -> String {
-    if auto { "No machine is online for Auto to pick".into() } else { format!("{label} is offline") }
+    if auto { "No computer is online for Auto to pick".into() } else { format!("{label} is offline") }
 }
 
 /// What Auto says when its pick came from its rules, because Let Claude pick for Auto is off.
@@ -2857,7 +2857,7 @@ mod tests {
     #[test]
     fn a_start_that_cannot_happen_says_why() {
         assert_eq!(offline_words(false, "Studio"), "Studio is offline");
-        assert_eq!(offline_words(true, "Auto"), "No machine is online for Auto to pick");
+        assert_eq!(offline_words(true, "Auto"), "No computer is online for Auto to pick");
     }
 
     #[test]

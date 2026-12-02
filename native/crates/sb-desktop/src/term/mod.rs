@@ -201,18 +201,18 @@ fn enter_waits(link_away: bool, held: typeahead::Held) -> bool {
 }
 
 /// A stopped chat is being brought back: the card's one calm line, with what becomes of keys typed meanwhile.
-const REVIVING: &str = "Bringing this chat back…";
+const REVIVING: &str = "Waking this chat up…";
 
 /// A card's words, with a line about keys that waited for a resume that did not bring the chat back.
 fn with_unsent(body: String, unsent: bool) -> String {
-    if unsent { format!("{} What you typed was not sent.", body.trim_end()) } else { body }
+    if unsent { format!("{} What you typed wasn't sent.", body.trim_end()) } else { body }
 }
 
 fn reviving_text(held: typeahead::Held, step: &str) -> String {
     match held {
         typeahead::Held::Nothing => format!("{}. It opens here as soon as it's running.", step.trim_end_matches('.')),
-        typeahead::Held::Waiting => "What you typed is sent when it's back.".into(),
-        typeahead::Held::Dropped => "It took too long, so what you typed was not sent.".into(),
+        typeahead::Held::Waiting => "What you typed is sent when it's awake.".into(),
+        typeahead::Held::Dropped => "It took too long, so what you typed wasn't sent.".into(),
     }
 }
 
@@ -243,7 +243,7 @@ fn waking_text(held: typeahead::Held) -> &'static str {
     match held {
         typeahead::Held::Nothing => "Connecting…",
         typeahead::Held::Waiting => "Connecting… what you typed is sent when it's open",
-        typeahead::Held::Dropped => "Connecting… what you typed was not sent",
+        typeahead::Held::Dropped => "Connecting… what you typed wasn't sent",
     }
 }
 
@@ -252,7 +252,7 @@ fn reconnecting_text(held: typeahead::Held) -> &'static str {
     match held {
         typeahead::Held::Nothing => "Reconnecting…",
         typeahead::Held::Waiting => "Reconnecting… what you typed is sent when it's back",
-        typeahead::Held::Dropped => "Reconnecting… what you typed was not sent",
+        typeahead::Held::Dropped => "Reconnecting… what you typed wasn't sent",
     }
 }
 
@@ -330,8 +330,8 @@ impl Phase {
             Phase::Job(_) => "Starting",
             Phase::Ended { code: Some(_), .. } => "Exited",
             Phase::Ended { .. } => "Detached",
-            Phase::Need { need: Need::Resume, .. } => "Not running",
-            Phase::Need { need: Need::Terminal, .. } => "Open on its machine",
+            Phase::Need { need: Need::Resume, .. } => "Asleep",
+            Phase::Need { need: Need::Terminal, .. } => "Open on its computer",
             Phase::Need { need: Need::Offline, .. } => "Offline",
             Phase::Failed(_) => "Not connected",
             // seen for a frame at most: a parked tab that shows connects at once
@@ -391,23 +391,23 @@ fn local_title(reported: &str, name: &str, program: &str) -> String {
 
 /// The body of the card when the server answers this tab that its chat is not running.
 const NOT_RUNNING_BODY: &str =
-    "Bring it back and it opens here. It starts on its machine, and costs nothing until you send a message.";
+    "Wake it and it opens here. It starts on its computer, and costs nothing until you send a message.";
 
 /// The title of a tab whose chat is not running and comes back when it is used. It names no stop.
-const RESTING: &str = "This chat comes back when you use it";
+const RESTING: &str = "This chat is asleep";
 /// The bar's word under such a tab: the board's word for the same chat.
 const QUIET: &str = "Quiet";
 /// The one button on such a card. Typing does the same.
-const BRING_BACK: &str = "Bring it back now";
+const BRING_BACK: &str = "Wake it now";
 
 /// The card of a tab that says on the list's word that its chat is not running: (title, body). None of them says
 /// that anything was stopped, or by whom: the tab shows the chat's last screen and brings it back when used.
 fn resting_card(message: &str, label: &str) -> (String, String) {
-    const HOW: &str = "Type, or bring it back now. Nothing is lost, and it costs nothing until you send a message.";
+    const HOW: &str = "Type, or wake it now. Nothing is lost, and it costs nothing until you send a message.";
     if message == STOPPED_STAR {
-        (RESTING.into(), format!("Starred, so its tab came back. {HOW}"))
+        (RESTING.into(), format!("Starred, so its tab reopened. {HOW}"))
     } else if message == STOPPED_CUT {
-        (RESTING.into(), format!("It was open before {label} restarted, so its tab came back. {HOW}"))
+        (RESTING.into(), format!("It was open before {label} restarted, so its tab reopened. {HOW}"))
     } else {
         (RESTING.into(), HOW.into())
     }
@@ -982,7 +982,7 @@ impl TermTab {
         Some(if park::stopped_by_itself(alive, by.as_deref(), self.stopped_here(cx)) {
             Phase::Need { need: Need::Resume, message: STOPPED_AUTO.into() }
         } else {
-            Phase::Ended { note: "This chat was stopped. Reconnect brings it back.".into(), retry: true, code: None }
+            Phase::Ended { note: "This chat was stopped. Reconnect to start it again.".into(), retry: true, code: None }
         })
     }
 
@@ -2723,7 +2723,7 @@ impl TermTab {
                 let step = match self.phase {
                     Phase::Ticket => "Asking Switchboard for a terminal.",
                     Phase::Dial => "Reaching the terminal hub.",
-                    _ => "Starting claude attach on its machine.",
+                    _ => "Starting claude attach on its computer.",
                 };
                 let held = self.ahead.state(Instant::now());
                 if self.reviving && held != typeahead::Held::Nothing {
@@ -2744,7 +2744,7 @@ impl TermTab {
                     Some((sb_core::JobKind::Auto, l)) if l != sb_core::jobs::AUTO => {
                         format!("Starting the chat on {l}")
                     }
-                    Some((sb_core::JobKind::Auto, _)) => "Claude is picking the machine".into(),
+                    Some((sb_core::JobKind::Auto, _)) => "Claude is picking the computer".into(),
                     _ => REVIVING.into(),
                 };
                 let body = if self.reviving {
@@ -2768,7 +2768,7 @@ impl TermTab {
                 } else {
                     (
                         RESTING.into(),
-                        "Nothing is lost. It comes back by itself when you're back in this window.".into(),
+                        "Nothing is lost. It reopens on its own when you're back in this window.".into(),
                         Some(BRING_BACK),
                     )
                 }
@@ -2779,7 +2779,7 @@ impl TermTab {
                 (title, body, Some(BRING_BACK))
             }
             Phase::Need { need: Need::Resume, .. } => {
-                ("This chat isn't running".into(), NOT_RUNNING_BODY.into(), Some(BRING_BACK))
+                ("This chat is asleep".into(), NOT_RUNNING_BODY.into(), Some(BRING_BACK))
             }
             Phase::Need { need: Need::Terminal, .. } => (
                 format!("It's open in a terminal on {label}"),
@@ -3985,7 +3985,7 @@ mod link_tests {
         assert_eq!(reconnecting_text(ahead.state(t0)), "Reconnecting…");
         ahead.key(b"y\r", t0);
         assert_eq!(reconnecting_text(ahead.state(t0)), "Reconnecting… what you typed is sent when it's back");
-        assert_eq!(reconnecting_text(ahead.state(t0 + KEEP)), "Reconnecting… what you typed was not sent");
+        assert_eq!(reconnecting_text(ahead.state(t0 + KEEP)), "Reconnecting… what you typed wasn't sent");
         assert_eq!(ahead.state(t0 + KEEP), Held::Dropped);
     }
 
@@ -3996,14 +3996,14 @@ mod link_tests {
         ahead.wait_up_to(REVIVE_KEEP);
         let t0 = Instant::now();
         assert_eq!(
-            reviving_text(ahead.state(t0), "Starting it on its machine."),
-            "Starting it on its machine. It opens here as soon as it's running."
+            reviving_text(ahead.state(t0), "Starting it on its computer."),
+            "Starting it on its computer. It opens here as soon as it's running."
         );
         ahead.key(b"go on\r", t0);
         let later = t0 + Duration::from_secs(60);
-        assert_eq!(reviving_text(ahead.state(later), "x"), "What you typed is sent when it's back.");
+        assert_eq!(reviving_text(ahead.state(later), "x"), "What you typed is sent when it's awake.");
         assert_eq!(ahead.state(t0 + REVIVE_KEEP), Held::Dropped);
-        assert!(reviving_text(Held::Dropped, "x").ends_with("was not sent."));
+        assert!(reviving_text(Held::Dropped, "x").ends_with("wasn't sent."));
         // plain words, no dashes
         for s in [REVIVING.to_string(), reviving_text(Held::Waiting, "x"), reviving_text(Held::Dropped, "x")] {
             assert!(!s.contains('\u{2014}') && !s.contains('\u{2013}'), "{s}");
@@ -4014,7 +4014,7 @@ mod link_tests {
     fn the_card_says_keys_that_waited_for_a_failed_resume_were_not_sent() {
         let body = NOT_RUNNING_BODY.to_string();
         assert_eq!(with_unsent(body.clone(), false), body);
-        assert_eq!(with_unsent(body.clone(), true), format!("{body} What you typed was not sent."));
+        assert_eq!(with_unsent(body.clone(), true), format!("{body} What you typed wasn't sent."));
     }
 
     #[test]
@@ -4138,7 +4138,7 @@ mod park_tests {
         for m in [STOPPED_STAR, STOPPED_CUT, STOPPED_AUTO] {
             assert!(placeholder(m));
         }
-        assert!(!placeholder("This chat is not running."));
+        assert!(!placeholder("This chat is asleep."));
         // and none of their cards names a stop, or asks for a Resume as a step of its own
         for m in [STOPPED_STAR, STOPPED_CUT, STOPPED_AUTO] {
             let (title, body) = resting_card(m, "Studio");

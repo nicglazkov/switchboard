@@ -6,8 +6,8 @@ description: Every keyboard shortcut in the Switchboard desktop app, on Mac, Win
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-This page lists every keyboard shortcut in the Switchboard desktop app. Where one column is given, read
-++ctrl++ on Windows and Linux for ++cmd++ on a Mac.
+This page lists every keyboard shortcut in the Switchboard desktop app. Where a table has one column of keys,
+use ++ctrl++ on Windows and Linux in place of ++cmd++.
 
 !!! note ""
     Inside a terminal on Windows and Linux, plain ++ctrl+w++, ++ctrl+t++, ++ctrl+o++, ++ctrl+b++, ++ctrl+k++,
@@ -34,8 +34,8 @@ This page lists every keyboard shortcut in the Switchboard desktop app. Where on
 
 ## On the board
 
-The letter keys work when nothing is open over the board and you aren't typing in a field. For more
-information, refer to [The board](board.md).
+The letter keys work when nothing is open over the board and you aren't typing in a field. See
+[The board](board.md).
 
 | Key | What it does |
 |---|---|
@@ -43,7 +43,7 @@ information, refer to [The board](board.md).
 | ++k++ or ++up++ | Select the previous chat |
 | ++l++ or ++right++ | Move to the next column that has a chat, in the same row |
 | ++h++ or ++left++ | Move to the previous column that has a chat, in the same row |
-| ++enter++ | Open the chat in a terminal tab, resuming it first if it was stopped |
+| ++enter++ | Open the chat in a terminal tab. A chat that is asleep wakes up first |
 | ++shift+enter++ | Open the chat's terminal in a window |
 | ++alt+enter++ | Open the chat's terminal as a floating sheet |
 | ++f++ | Start fresh |
@@ -62,8 +62,7 @@ information, refer to [The board](board.md).
 ## In a terminal
 
 ++enter++, ++esc++ and ++tab++ go to the program in the terminal. Selecting text copies it. A right-click
-copies the selection, or pastes when nothing is selected. For more information, refer to
-[Terminals](terminals.md).
+copies the selection, or pastes when nothing is selected. See [Terminals](terminals.md).
 
 | Mac | Windows and Linux | What it does |
 |---|---|---|

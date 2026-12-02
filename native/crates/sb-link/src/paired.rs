@@ -284,7 +284,7 @@ mod tests {
         let list = p.list();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "new name");
-        assert_eq!(list[0].machine, None, "a machine name the hub would refuse is not stored");
+        assert_eq!(list[0].machine, None, "a computer name the hub would refuse is not stored");
         let _ = fs::remove_dir_all(&d);
     }
 

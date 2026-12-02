@@ -368,7 +368,7 @@ def cmd_safe(argv):
     quoting Python gives each argument, so a prompt such as `x" & calc & "` would run calc. Then text cmd.exe treats
     specially is refused instead."""
     if str(argv[0]).lower().endswith(('.cmd', '.bat')) and any(CMD_UNSAFE_RE.search(str(a)) for a in argv[1:]):
-        raise ValueError('Claude Code on this machine is a .cmd shim, which cannot take this text safely. '
+        raise ValueError('Claude Code on this computer is a .cmd shim, which cannot take this text safely. '
                          'Install the native Claude Code (claude.exe) there.')
     return argv
 
@@ -861,8 +861,8 @@ def band_words(ctx, warm):
     if warm:
         return f'{k}, reply while warm'
     return {'small': f'{k}, small, so going back is cheap',
-            'medium': f'{k}, resuming re-reads {k}; Start fresh is cheaper if you do not need the history',
-            'big': f'{k}, big: resuming re-reads all {k} at full price'}[ctx_band(ctx)]
+            'medium': f'{k}, going back re-reads {k}. Start fresh is cheaper if you don\'t need the history',
+            'big': f'{k}, big: going back re-reads all {k} at full price'}[ctx_band(ctx)]
 
 
 CONDENSE_POLL_S = 3.0       # one list poll spends this long counting transcripts; the rest are counted by the next
@@ -3370,7 +3370,7 @@ def idle_stop_refusal(sid, a, now, agents, idle_s=None, asked_ok=False, stalled_
     written by them in that time, after a check that they are not in use ('command'; plan['cmds'] names them).
     plan['retry_s']: do not ask again before."""
     plan = plan if plan is not None else {}
-    unseen = 'This machine could not see what is running in it.'
+    unseen = 'This computer could not tell what is running in it.'
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
     status = a.get('status')
     stalled = status == 'busy' and num(stalled_s) and stalled_s > 0
@@ -3424,7 +3424,7 @@ def idle_stop_refusal(sid, a, now, agents, idle_s=None, asked_ok=False, stalled_
         if b['subagents'] or b['pending'] or b['commands']:
             return b['summary'] or 'Something is still running in it.'
         if now - children_active_ts(sid, a.get('id')) < wait:
-            return 'Something under it wrote a short while ago.'
+            return 'Something it started wrote output a short while ago.'
     elif b['live'] or status == 'busy':
         why = b['summary'] or ('It is not idle.' if status == 'busy' else 'Something is still running in it.')
         if not (only and cmd_ok):
@@ -3442,13 +3442,13 @@ def idle_stop_refusal(sid, a, now, agents, idle_s=None, asked_ok=False, stalled_
     if has_schedule(tp):
         return 'It has a scheduled task.'
     if wake_due(tp, now):
-        return 'It is about to wake itself.'
+        return 'It is about to wake up on its own.'
     if stalled:
         burn = cpu_burning([pid] + _descendants(pid, procs))
         if burn is None:
             return unseen
         if burn:
-            return 'A process of it is using the processor.'
+            return 'One of its processes is using the processor.'
         plan['kind'] = 'working'
     elif b['live'] or status == 'busy':
         v = cmd_in_use(sid, a, procs, now, old, said, shells)
@@ -3876,15 +3876,15 @@ def cmd_in_use(sid, a, procs, now, period, said=None, shells=None):
     if isinstance(c, dict) and isinstance(c.get('in_use'), bool) and isinstance(c.get('at'), (int, float)) and 0 <= now - c['at'] < CHECK_KEEP:
         left = int(CHECK_KEEP - (now - c['at']))
         if not ident or not _same_set(c.get('set'), ident):
-            return {'in_use': True, 'why': 'other commands run in it than at the last check', 'cmds': [], 'retry_s': left}
+            return {'in_use': True, 'why': 'it is running different commands than at the last check', 'cmds': [], 'retry_s': left}
         if c['in_use']:
             return dict(c, retry_s=left, cached=True)
         if now - c['at'] >= CHECK_FRESH:  # found idle a while ago: what can be seen for nothing is looked at again
             pid = a.get('pid')
             if cpu_burning([pid] + _descendants(pid, procs)) is not False:
-                return {'in_use': True, 'why': 'a process of it is using the processor, or that could not be read', 'cmds': [], 'retry_s': None}
+                return {'in_use': True, 'why': 'one of its processes is using the processor, or that could not be checked', 'cmds': [], 'retry_s': None}
         return dict(c, cached=True)
-    rec = {'in_use': True, 'why': 'what runs under it could not be read', 'cmds': [], 'set': ident}
+    rec = {'in_use': True, 'why': 'what is running under it could not be read', 'cmds': [], 'set': ident}
     try:
         ev = cmd_evidence(sid, a, procs, now, period, said) if ident else None
     except Exception:
@@ -4553,7 +4553,7 @@ class _NoAgents(list):
     """What claude_agents() gives when Claude Code could not be asked: empty, and not the same as "nothing runs"."""
 
 
-AGENTS_UNKNOWN = "Couldn't ask Claude Code on that machine what is running, so nothing was changed. Try again in a moment."
+AGENTS_UNKNOWN = "Couldn't ask Claude Code on that computer what is running, so nothing was changed. Try again in a moment."
 
 
 def agents_known(agents):
@@ -6101,7 +6101,7 @@ def _root_private(p, root=None):
     return _home_private(p) and not _home_private(root or machine_root())
 
 
-PRIVATE_MSG = 'That folder is private to the machine.'
+PRIVATE_MSG = 'That folder is private to the computer.'
 
 
 def _clean_parts(rel, strict=False):
@@ -6117,7 +6117,7 @@ def _place_root(name):
     for p in local_places():
         if p['name'] == name:
             return Path(os.path.expanduser(p['path'])).resolve()
-    raise ValueError('There is no such place on this machine.')
+    raise ValueError('There is no such place on this computer.')
 
 
 def resolve_folder(folder, must_exist=True, strict_last=False):
@@ -6129,7 +6129,7 @@ def resolve_folder(folder, must_exist=True, strict_last=False):
     f = folder.replace('\\', '/')
     if f == '~' or f.startswith('~/'):
         if not roam_on():
-            raise ValueError('This machine keeps chats in its Claude folder. Settings can let them start anywhere in home.')
+            raise ValueError('This computer keeps chats in its Claude folder. Settings can let them start anywhere in home.')
         base, parts, in_home = user_home(), _clean_parts(f[1:]), True
         if _private(parts):
             raise ValueError(PRIVATE_MSG)
@@ -6155,7 +6155,7 @@ def resolve_folder(folder, must_exist=True, strict_last=False):
         raise ValueError('folder names may use letters, digits, space, dot, dash and underscore (max 64)')
     p = base.joinpath(*parts).resolve()
     if p != base and base not in p.parents:
-        raise ValueError('That folder is outside the places this machine shares.')
+        raise ValueError('That folder is outside the places this computer shares.')
     # Again on the real path: the name asked for can differ from it by letter case (macOS, Windows), a symlink on the
     # way (~/Documents/keys -> ~/.ssh) or a Windows short name (APPDAT~1).
     real = _below(base, p)
@@ -6312,7 +6312,7 @@ def privacy_hint(p):
     if sys.platform == 'darwin':
         return (f'macOS permission not granted for {shown_path(p)}. On this Mac, open System Settings, Privacy & Security, '
                 'Files and Folders, and turn it on for the app that runs Claude Code.')
-    return f'Permission not granted for {shown_path(p)} on this machine.'
+    return f'Permission not granted for {shown_path(p)} on this computer.'
 
 
 def open_privacy_settings(run=subprocess.run):
@@ -6842,7 +6842,7 @@ def rpc(req, now, agents=None):
                 return dict({'ok': True}, **({'note': stop_note_reply(note)} if note else {}))
             if verb == 'stop':
                 if a:
-                    raise RpcError('This session is open in a terminal on that machine. Close it there.')
+                    raise RpcError('This session is open in a terminal on that computer. Close it there.')
                 return {'ok': True, 'note': 'not running'}
             return {'ok': True}
         if verb == 'account_usage':  # Refresh on the apps' usage page: ask Claude Code now, and wait for it
@@ -6860,7 +6860,7 @@ def rpc(req, now, agents=None):
                 **({'retry_s': retry} if isinstance(retry, (int, float)) and retry > 0 else {})}
     except Exception:
         log(f'rpc failed: {traceback.format_exc()}')
-        return {'ok': False, 'error': 'Something went wrong. Check sb.log on that machine.'}
+        return {'ok': False, 'error': 'Something went wrong. Check sb.log on that computer.'}
 
 
 # ---------------------------------------------------------------- Terminal (the hub's `ssh -tt <machine> term <bg_id>`)
@@ -7167,7 +7167,7 @@ def _queue(job, now):
             jp.unlink()
         except OSError:
             return {'ok': True, 'job': job['id']}  # the launcher took it anyway
-        raise RpcError('Could not start the launcher on this machine. Try again in a minute.')
+        raise RpcError('Could not start the launcher on this computer. Try again in a minute.')
     return {'ok': True, 'job': job['id']}
 
 
@@ -7225,8 +7225,8 @@ def rpc_jobs(verb, req, now, get_agents):
             raise ValueError('session folder unknown')
         home = chat_home(tp, meta['cwd'], heal=verb == 'fresh')
         if verb == 'resume' and not in_places(home):  # a resume runs where the chat lives, and that is outside
-            raise ValueError('This chat ran outside the folders this machine shares, so it cannot be resumed. '
-                             'Start fresh carries it on inside the Claude folder.')
+            raise ValueError('This chat ran outside the folders this computer shares, so it cannot be resumed. '
+                             'Start fresh continues it inside the Claude folder.')
         topic, fresh = session_topic(meta, sid)
         job = {'verb': verb, 'sid': sid, 'transcript': tp, 'cwd': home, 'model_was': meta.get('model'), 'name': compose_name(topic, 'copy', name_stamp(now)),
                'close': bool(req.get('close')), 'held': req.get('held') if isinstance(req.get('held'), str) else None,
@@ -7266,7 +7266,7 @@ def rpc_jobs(verb, req, now, get_agents):
         res = _jget(q / f'{jid}.result.json')
         if res:
             if res.get('state') == 'running' and now - res.get('started', now) > JOB_RUNNING_TTL:
-                return dict(res, ok=True, state='error', error='The launch took too long. Check sb.log on that machine.')
+                return dict(res, ok=True, state='error', error='The launch took too long. Check sb.log on that computer.')
             return dict(res, ok=True)
         job = _jget(q / f'{jid}.json')
         if not job:
@@ -7380,7 +7380,7 @@ def check_flags(flags, root=None, known=None, perms=None):
         if seen[name] > FLAG_REPEAT.get(name, 1):
             raise ValueError(f'{name} is given too many times')
         if known is not None and name not in known:
-            raise ValueError(f'Claude Code on this machine has no {name}. Update it there, or leave the flag out.')
+            raise ValueError(f'Claude Code on this computer has no {name}. Update it there, or leave the flag out.')
         spec = START_FLAGS[name]
         if spec is None:
             if len(f) != 1:
@@ -7402,7 +7402,7 @@ def check_flags(flags, root=None, known=None, perms=None):
             raise ValueError(f'{name}: that value is not allowed')
         if name == '--permission-mode' and perms and v not in perms:
             if v not in ASK_MODES:
-                raise ValueError(f'Claude Code on this machine has no {v} permission mode. Update it there, or pick another.')
+                raise ValueError(f'Claude Code on this computer has no {v} permission mode. Update it there, or pick another.')
             v = ask_mode(perms)  # the same mode under the name this build takes
             if not v:
                 continue  # it cannot be told: its own default mode, as before
@@ -8269,8 +8269,8 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         out['skipped_tools'] = skipped
     if dropped:
         out['dropped_flags'] = dropped
-        out['note'] = (f'Started without {", ".join(dropped)}: Claude Code would not start the chat with what it '
-                       'ran with before. Set them again in its flags if you still want them.')
+        out['note'] = (f'Started without {", ".join(dropped)}: Claude Code would not start the chat with the flags it '
+                       'had before. Set them again in its flags if you still want them.')
     return out
 
 
@@ -8910,13 +8910,13 @@ def reap_orphans(agents, min_age_h=ORPHAN_MIN_H, dry_run=False, kill=None, pids=
     for o in due:
         row = {k: o[k] for k in ('pid', 'mb', 'age_h')}
         if o.get('by') != 'claude' and not by_user:
-            failed.append(dict(row, error='It was started outside Switchboard: only a person stops it.'))
+            failed.append(dict(row, error='It was started outside Switchboard, so only you can stop it.'))
             continue
         if dry_run:
             killed.append(row)
             continue
         if not by_user and busy.get(o['pid']) is not False:
-            failed.append(dict(row, error='It is using the processor, or that could not be read: left for now.'))
+            failed.append(dict(row, error='It is using the processor, or that could not be checked, so it is left alone for now.'))
             continue
         try:
             (kill or _kill_orphan)(o)
@@ -9474,7 +9474,7 @@ def set_given_name(sid, name, tp, running):
     with held(np):  # one claim for the three files: a rename, a /clear and a list pass never undo each other
         names, pending, was = _jsafe(np), _jsafe(pp), _jsafe(wp)
         if _unopened(np, pp, wp):
-            raise OSError('The names could not be read just now. Try again.')  # before any of the three is written
+            raise OSError('The names could not be read right now. Try again.')  # before any of the three is written
         if name:
             if sid not in names and sid not in was:
                 was[sid] = transcript_stats(tp, BROWSE_TAIL).get('custom_title') or ''
@@ -10659,20 +10659,20 @@ def hub(method, path, body=None, timeout=20, servers=None):
 
 
 MCP_TOOLS = [
-    {'name': 'machines', 'title': 'Machines',
-     'description': 'List the machines Switchboard can run Claude Code on: whether each is online, what it can do '
+    {'name': 'machines', 'title': 'Computers',
+     'description': 'List the computers Switchboard can run Claude Code on: whether each is online, what it can do '
                     '(iOS, Android, CUDA and so on) and how many chats are working there now.',
      'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
      'annotations': {'readOnlyHint': True}},
-    {'name': 'run_on', 'title': 'Run on another machine',
-     'description': 'Send a task to a new background Claude Code session on another machine. It works there on its '
+    {'name': 'run_on', 'title': 'Run on another computer',
+     'description': 'Send a task to a new background Claude Code session on another computer. It works there on its '
                     'own and ends with a short report. Returns an id for check(). Use machine "auto" to let '
-                    'Switchboard pick the machine that has what the task needs. Write the task so it stands alone: '
+                    'Switchboard pick the computer that has what the task needs. Write the task so it stands alone: '
                     'the other session sees nothing of this chat.',
      'inputSchema': {'type': 'object', 'required': ['machine', 'task'], 'additionalProperties': False, 'properties': {
-         'machine': {'type': 'string', 'description': 'Machine name from machines(), or "auto".'},
+         'machine': {'type': 'string', 'description': 'Computer name from machines(), or "auto".'},
          'task': {'type': 'string', 'description': 'What to do there, complete and self-contained.'},
-         'folder': {'type': 'string', 'description': "Folder under that machine's Claude folder, such as a repo name. Optional."}}},
+         'folder': {'type': 'string', 'description': "Folder under that computer's Claude folder, such as a repo name. Optional."}}},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': True}},  # starts work elsewhere: Claude Code asks
     {'name': 'check', 'title': 'Check a sent task',
      'description': 'How a task sent with run_on is going. Waits up to wait_s seconds (at most 240) for it to finish, '
@@ -10682,13 +10682,13 @@ MCP_TOOLS = [
          'wait_s': {'type': 'integer', 'minimum': 0, 'maximum': CHECK_MAX, 'description': 'How long to wait for it to finish.'}}},
      'annotations': {'readOnlyHint': True}},
     {'name': 'continue_on', 'title': 'Move this chat',
-     'description': 'Move this chat to another machine: Switchboard writes a handoff of it here and starts a new chat '
+     'description': 'Move this chat to another computer: Switchboard writes a handoff of it here and starts a new chat '
                     'with that handoff there. Use it only when the user asks to move or continue elsewhere.',
      'inputSchema': {'type': 'object', 'required': ['machine'], 'additionalProperties': False, 'properties': {
-         'machine': {'type': 'string', 'description': 'Machine name from machines().'}}},
+         'machine': {'type': 'string', 'description': 'Computer name from machines().'}}},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': True}},
     {'name': 'computer_use', 'title': 'Turn on computer use',
-     'description': "Turn on computer use for this chat, so Claude can see and use this machine's screen (Windows-MCP "
+     'description': "Turn on computer use for this chat, so Claude can see and use this computer's screen (Windows-MCP "
                     "on a PC, Claude Code's own computer use on a Mac). Use it when the user wants something done on "
                     'the screen and this chat has no computer-use tools (no mcp__windows-mcp__* or mcp__computer-use__* '
                     'tools). Switchboard turns it on for this folder and restarts this chat with it when this reply '
@@ -10697,12 +10697,12 @@ MCP_TOOLS = [
          'next': {'type': 'string', 'description': 'What to do once computer use is on, in a sentence or two. Optional.'}}},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': False}},  # restarts this chat: Claude Code asks
     {'name': 'publish_tool', 'title': 'Publish a tool to the library',
-     'description': "Publish a folder to Switchboard's tool library as a new version of a tool, so chats on any machine can "
+     'description': "Publish a folder to Switchboard's tool library as a new version of a tool, so chats on any computer can "
                     'use it. The folder is a Claude Code plugin folder (.claude-plugin/plugin.json, skills/<name>/SKILL.md, '
                     '.mcp.json with paths written as ${CLAUDE_PLUGIN_ROOT}/..., files/), or a single skill folder with a '
                     'SKILL.md, which is wrapped into that layout. Secrets are never in the folder: declare their names in '
                     '.claude-plugin/switchboard.json as {"secrets": [{"name": "API_KEY", "about": "..."}]} and read them from '
-                    'the environment. Machines that have the tool get the new version at once.',
+                    'the environment. Computers that have the tool get the new version at once.',
      'inputSchema': {'type': 'object', 'required': ['path'], 'additionalProperties': False, 'properties': {
          'path': {'type': 'string', 'description': "The plugin or skill folder, absolute or relative to this chat's folder."},
          'tool': {'type': 'string', 'description': 'Tool name: lowercase letters, digits and dashes (up to 40). Optional.'},
@@ -10712,7 +10712,7 @@ MCP_TOOLS = [
      'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': True}},
     {'name': 'library', 'title': 'Tool library',
      'description': "List the tools in Switchboard's tool library: name, what each does, its kinds (skill, mcp), latest "
-                    'version, when to use it, the secrets it needs, whether this machine has it, whether this chat loaded it, and '
+                    'version, when to use it, the secrets it needs, whether this computer has it, whether this chat loaded it, and '
                     'whether a newer version is out than the one this chat loaded (a relaunch loads new or updated tools).',
      'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
      'annotations': {'readOnlyHint': True}},
@@ -10722,7 +10722,7 @@ MCP_TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
      'annotations': {'readOnlyHint': True}},
 ]
-USAGE_UNKNOWN = 'Switchboard cannot tell the plan usage right now: its server is not reachable from this machine.'
+USAGE_UNKNOWN = 'Switchboard cannot tell the plan usage right now: its server is not reachable from this computer.'
 
 
 def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, sid=None, cwd=None):
@@ -10742,7 +10742,7 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
         if not isinstance(task, str) or not task.strip():
             return {'error': 'The task is empty.'}, True
         if not isinstance(machine, str) or not machine:
-            return {'error': 'Say which machine, or "auto".'}, True
+            return {'error': 'Say which computer, or "auto".'}, True
         body = {'from': {'machine': me, 'sid': sid if sid is not None else my_session()}, 'machine': machine, 'task': task,
                 'folder': args.get('folder') or '', 'mode': 'normal'}
         r = call('POST', '/api/dispatch', body)
@@ -10773,7 +10773,7 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
         if not mine:
             return {'error': 'Could not tell which chat this is. Use Continue in the Switchboard app instead.'}, True
         if dst == me:
-            return {'error': 'This chat is already on that machine.'}, True
+            return {'error': 'This chat is already on that computer.'}, True
         folder = ''
         try:  # the same repo there, when that machine has it checked out
             here = Path(cwd or os.getcwd()).name.lower()
@@ -10784,7 +10784,7 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
         except RpcError:
             pass
         r = call('POST', '/api/continue', {'machine': me, 'sid': mine, 'to': dst, 'folder': folder})
-        return {'job': r.get('job'), 'folder': folder or "that machine's Claude folder",
+        return {'job': r.get('job'), 'folder': folder or "that computer's Claude folder",
                 'note': 'A handoff of this chat is being written here, then a new chat with it starts there (a minute or '
                         'two). Switchboard sends a notification when it is ready. Stop here: the work continues there.'}, False
     if name == 'computer_use':
@@ -10874,11 +10874,11 @@ def publish_tool(args, call, me, cwd=None):
                 body['done']['when'] = ' '.join(when.split())[:300]
         r = call('POST', '/api/library/publish', body)
     out = {'tool': r.get('tool') or info['name'], 'version': r.get('version'), 'kinds': info['kinds'], 'size': len(data),
-           'note': 'Published. Machines that have this tool get the new version now; chats already running keep theirs.'}
+           'note': 'Published. Computers that have this tool get the new version now; chats already running keep theirs.'}
     if info['secrets']:
         names = [s['name'] for s in info['secrets']]
         out['secrets'] = names
-        out['note'] += (f' Each machine needs {", ".join(names)} in its keychain: Settings > Library > Set key, or '
+        out['note'] += (f' Each computer needs {", ".join(names)} in its keychain: Settings > Library > Set key, or '
                         f'`sb.py secret set {out["tool"]} {names[0]}` there.')
         if info['skill_secrets']:
             out['warning'] = ('This tool has skills and declares secrets. A skill runs its scripts through Bash, so Claude '
@@ -10903,7 +10903,7 @@ def mcp_handle(msg, tool=None):
     if method == 'initialize':
         return ok({'protocolVersion': MCP_PROTOCOL, 'capabilities': {'tools': {'listChanged': False}},
                    'serverInfo': {'name': 'switchboard', 'title': 'Switchboard', 'version': '2'},
-                   'instructions': "Switchboard runs Claude Code on the user's other machines. machines() lists them; "
+                   'instructions': "Switchboard runs Claude Code on the user's other computers. machines() lists them; "
                                    'run_on() sends a task and check() gets its report; continue_on() moves this chat. '
                                    'computer_use() gives this chat computer use when it has no screen tools. '
                                    "library() lists the user's shared tools; publish_tool() adds a folder to them. "
@@ -11424,13 +11424,13 @@ def library_pack(req, now=None):
     if kind == 'skill':
         s = next((s for s in library_sources()['skills'] if source in (s['name'], s['path'])), None)
         if not s:
-            raise ValueError(f'There is no skill {source!r} on this machine.')
+            raise ValueError(f'There is no skill {source!r} on this computer.')
         data, info, skipped = pack_folder(s['path'], tool, desc)
     else:
         scope = req.get('scope')
         c = next((c for n, c, sc, _, _ in _mcp_raw() if n == source and scope in (None, sc)), None)
         if c is None:
-            raise ValueError(f'There is no MCP server {source!r} on this machine.')
+            raise ValueError(f'There is no MCP server {source!r} on this computer.')
         entries, _ = mcp_bundle(source, c, tool, desc)
         data = pack_entries(entries)
         info = bundle_info(data, tool)
@@ -11647,7 +11647,7 @@ def tools_catalog(rec):
             '(ask the user, the conversation carries over).')
     need = ''
     if skipped:
-        need = 'Tools that need a key on this machine: ' + ', '.join(
+        need = 'Tools that need a key on this computer: ' + ', '.join(
             f'{s["tool"]} ({", ".join(str(x) for x in s.get("missing") or [])})' for s in skipped) + '.'
         need = _one_line(need, 400)
     lines, room = [], CATALOG_MAX - len(tail) - len(need) - 60
@@ -11946,7 +11946,7 @@ class MacKeychain:
 
 class FileSecrets:
     """No keychain here: a JSON file only this user can read (mode 600). library_state says so."""
-    kind, warning = 'file', 'No keychain on this machine: secrets are kept in a file only this user can read.'
+    kind, warning = 'file', 'No keychain on this computer: secrets are kept in a file only this user can read.'
 
     def __init__(self, path=None):
         self.path = Path(path) if path else SB_HOME / 'secrets.json'
@@ -12136,7 +12136,7 @@ def tool_run(args, env=None, keys=None, execvpe=None, run=None, err=None):
         else:
             env[name] = v
     if missing:
-        err.write(f'Switchboard: {tool} needs {", ".join(missing)} on this machine. Set it in Settings > Library, '
+        err.write(f'Switchboard: {tool} needs {", ".join(missing)} on this computer. Set it in Settings > Library, '
                   f'or run: sb.py secret set {tool} {missing[0]}\n')
         return 1
     try:

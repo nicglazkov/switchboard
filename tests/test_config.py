@@ -482,7 +482,7 @@ class FlagsDrawerTest(unittest.TestCase):
         # an older Switchboard on that machine: the mode cannot be named, and the change says what it will get
         p = flags.plan(s, {'perm': 'default', 'chrome': True, 'flags': keep}, None, None)
         self.assertFalse([f for f in p['body']['flags'] if f[0] == '--permission-mode'])
-        self.assertEqual(next(c['to'] for c in p['changes'] if c['name'] == '--permission-mode'), 'Machine default')
+        self.assertEqual(next(c['to'] for c in p['changes'] if c['name'] == '--permission-mode'), 'Computer default')
         self.assertEqual(flags.fit_perm([['--permission-mode', 'default'], ['--brief']], 'manual'),
                          [['--permission-mode', 'manual'], ['--brief']])
         self.assertEqual(flags.fit_perm([['--permission-mode', 'manual'], ['--brief']], None), [['--brief']])

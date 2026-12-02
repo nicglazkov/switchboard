@@ -70,9 +70,9 @@ impl Places {
 
     pub fn real() -> Result<Places, String> {
         let env = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
-        let local = env("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
-        let roaming = env("APPDATA").ok_or("APPDATA is not set")?;
-        let desktop = dirs::desktop_dir().ok_or("Windows did not say where the desktop is")?;
+        let local = env("LOCALAPPDATA").ok_or("LOCALAPPDATA isn't set")?;
+        let roaming = env("APPDATA").ok_or("APPDATA isn't set")?;
+        let desktop = dirs::desktop_dir().ok_or("Windows didn't say where the desktop is")?;
         let settings = sb_core::cache::settings_dir().unwrap_or_else(|| roaming.join(NAME));
         let cache = sb_core::cache::default_dir().unwrap_or_else(|| local.join(NAME).join("cache"));
         Ok(Places {
@@ -229,7 +229,7 @@ impl Graphics {
                  Installing the driver for your graphics card fixes that."
             )),
             Graphics::None => Some(format!(
-                "{NAME} draws its window with DirectX 11, and no graphics driver here supports it, so it will not \
+                "{NAME} draws its window with DirectX 11, and no graphics driver here supports it, so it won't \
                  open yet. Install or update the graphics driver from your PC or graphics card maker, then open it."
             )),
         }
@@ -316,7 +316,7 @@ mod real {
             let _ = crate::swap::remove_tree(&dir);
             if let Err(e) = crate::pack::extract(&exe, &dir) {
                 let _ = crate::swap::remove_tree(dir.parent().unwrap_or(&dir));
-                return Err(format!("Could not unpack {NAME} from the installer ({e}). Download it again."));
+                return Err(format!("Couldn't unpack {NAME} from the installer ({e}). Download it again."));
             }
             if let Ok(mut u) = self.unpacked.lock() {
                 *u = Some(dir.clone());
@@ -370,7 +370,7 @@ mod real {
             let mut head = [0u8; 2];
             std::io::Read::read_exact(&mut std::fs::File::open(&exe)?, &mut head)?;
             if &head != b"MZ" {
-                return Err(io::Error::other(format!("{} is not a Windows program", exe.display())));
+                return Err(io::Error::other(format!("{} isn't a Windows program", exe.display())));
             }
             sys::file_version(&exe).map(|_| ()).ok_or_else(|| io::Error::other("it states no version"))
         }

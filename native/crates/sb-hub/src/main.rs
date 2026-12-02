@@ -76,7 +76,7 @@ async fn main() {
     // and again.
     let note = cfg.server_json.with_file_name("home-stepdown.json");
     if note.exists() {
-        log("switchboard-hub: This computer was the home computer until it moved. It is not answering as home.");
+        log("switchboard-hub: This computer was the home computer until it moved. It isn't answering as home.");
         while note.exists() {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }

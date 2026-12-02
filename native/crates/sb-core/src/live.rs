@@ -181,7 +181,7 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
     };
     let detail = match (&stale, kind) {
         (Some(t), _) => t.clone(),
-        (None, LiveKind::Held) => "your message waits to send".into(),
+        (None, LiveKind::Held) => "your message is on hold".into(),
         (None, LiveKind::Wait | LiveKind::Asked) => s
             .ask
             .as_ref()
@@ -191,7 +191,7 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
             .unwrap_or_else(|| "waiting for your answer".into()),
         (None, LiveKind::Parked) => format!("waiting {}", fmt::sago(s.active, now)),
         (None, LiveKind::Run) => String::new(),
-        (None, LiveKind::Stall) => format!("no word for {}", fmt::sago(s.active, now)),
+        (None, LiveKind::Stall) => format!("nothing for {}", fmt::sago(s.active, now)),
         (None, _) => cache_detail,
     };
     let (pill, pill_kind) = match s.activity {

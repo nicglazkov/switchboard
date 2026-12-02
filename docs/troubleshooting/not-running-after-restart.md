@@ -16,7 +16,7 @@ that runs Switchboard itself, and what happens to those services depends on its 
 
 - **Linux**: the system stops your services when you log out, unless lingering is on for your account.
 - **Linux without systemd**: in a container, or in WSL without systemd, there are no services. The installer
-  starts plain background processes, and nothing starts them again.
+  starts plain background processes, and nothing restarts them after the computer restarts.
 - **Windows**: the two parts are logon tasks. They start when you sign in to Windows, not when the PC starts.
 - **macOS**: the services are LaunchAgents. They start when you log in.
 

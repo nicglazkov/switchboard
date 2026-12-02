@@ -417,7 +417,7 @@ impl BoardView {
             );
         let Some(key) = s.map(|s| s.key.clone()) else {
             // Stopped and cleared, or on a machine that is away: it still counts, and there is nothing to open.
-            return row.tooltip(ui::tip("This chat is no longer open on a machine")).into_any_element();
+            return row.tooltip(ui::tip("This chat is no longer open on a computer")).into_any_element();
         };
         ui::focusable(row, &t)
             .cursor_pointer()

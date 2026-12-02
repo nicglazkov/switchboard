@@ -41,7 +41,7 @@ home computer and get a new link, or connect by address."
 
 **Fix:**
 
-1. On the home computer, open **Settings**, select **Devices**, and under **Relay** select **Change**. Refer to
+1. On the home computer, open **Settings**, select **Devices**, and under **Relay** select **Change**. See
    [Run your own relay](../features/run-your-own-relay.md).
 2. Select **Add a device** to get a new code, and scan it.
 
@@ -67,15 +67,15 @@ keeps failing, paste the link instead."
 
 ## A paired phone can't reach home
 
-The app shows the last board it saw, with its age, and keeps trying by itself. To see why, open **Settings** and
+The app shows the last board it saw, with its age, and keeps trying on its own. To see why, open **Settings** and
 select **Home computer**.
 
 | The page says | Cause | Fix |
 |---|---|---|
 | **Can't reach home: it isn't answering.** | The home computer is off, asleep or offline | Check that the home computer is on and online. The phone keeps trying |
-| **Can't reach home: the relay isn't answering.** | The phone can't reach the relay | Check that the home computer is on and online. If it is, check the relay. Refer to [Run your own relay](../features/run-your-own-relay.md#check-that-it-works) |
+| **Can't reach home: the relay isn't answering.** | The phone can't reach the relay | Check that the home computer is on and online. If it is, check the relay. See [Run your own relay](../features/run-your-own-relay.md#check-that-it-works) |
 | **Can't reach home: it no longer lists this phone.** | The phone was removed on the home computer | On the home computer, select **Add a device**, and join again on the phone with the new code |
 | **Can't reach home: no relay is set and it isn't on this network.** | The phone paired without a relay and has left the home network | Join again with a link from the home computer once it has a relay set |
 
-A reply you send in that time waits on the phone for up to a day. Refer to
+A reply you send in that time waits on the phone for up to a day. See
 [Pair a phone](../features/pair-a-phone.md#use-the-app-when-the-home-computer-is-out-of-reach).

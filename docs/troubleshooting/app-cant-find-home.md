@@ -38,5 +38,4 @@ itself. The search fails when:
 Once the app has connected, it keeps every address the home computer has. Open **Settings**, select **Server**,
 then **Server addresses** to see them.
 
-If the app works at home and not elsewhere, refer to
-[The board is out of reach away from home](away-from-home.md).
+If the app works at home but not elsewhere, see [The board is out of reach away from home](away-from-home.md).

@@ -11,26 +11,26 @@ OPTIONS = (
      "Uses your Claude plan to name a new chat from its first message, which goes to Claude.",
      'When off, a new chat is named from its first few words.'),
     ('ai_auto_machine', 'ai', 'Let Claude pick for Auto',
-     'Uses your Claude plan to pick a machine for tasks sent to Auto. The task and each machine\'s tools, '
+     'Uses your Claude plan to pick a computer for tasks sent to Auto. The task and each computer\'s tools, '
      'free memory and repo names go to Claude.',
      'When off, Auto goes by the tools the task needs, then a repo it names, then free memory.'),
-    ('ai_stop_check', 'ai', 'Check before stopping',
-     "Uses your Claude plan to let a small model check before a chat is stopped: is the leftover command that holds "
-     "it still in use, and does a chat with a scheduled task need you. Command lines, the last lines of their "
+    ('ai_stop_check', 'ai', 'Check before putting a chat to sleep',
+     "Uses your Claude plan to have a small model check before Switchboard puts a chat to sleep: whether the leftover command "
+     "holding it is still in use, and whether a chat with a scheduled task needs you. Command lines, the last lines of their "
      "output and the chat's last messages go to Claude, at most once a day for each chat.",
      'When off, a chat held by a leftover command or a scheduled task is left running, and nothing is checked.'),
     ('setup_subagent_rule', 'setup', 'Subagent model rule',
-     'Adds a short rule to ~/.claude/CLAUDE.md on each machine: Haiku for single lookups, Sonnet for search and '
+     'Adds a short rule to ~/.claude/CLAUDE.md on each computer: Haiku for single lookups, Sonnet for search and '
      'reading, and the default model for design and code.',
      'When off, Switchboard removes only the rule it added. Anything you wrote stays.'),
     ('setup_explore_agent', 'setup', 'Explore agent on Sonnet',
-     'Writes ~/.claude/agents/Explore.md on each machine, so the Explore agent runs on Sonnet and only reads. '
+     'Writes ~/.claude/agents/Explore.md on each computer, so the Explore agent runs on Sonnet and only reads. '
      "If you wrote your own Explore.md, it's left alone.",
      'When off, Switchboard deletes the file only if it wrote it.'),
     # {k} and {n} are the value picked in Settings (compact_at), as "300k" and "300000": view() fills them in
     ('setup_compact_window', 'setup', 'Compact long chats at {k} tokens',
-     'Sets CLAUDE_CODE_AUTO_COMPACT_WINDOW={n} in ~/.claude/settings.json on each machine, so long chats '
-     'compact at about {k} tokens. A machine where you set a compact window yourself is left alone.',
+     'Sets CLAUDE_CODE_AUTO_COMPACT_WINDOW={n} in ~/.claude/settings.json on each computer, so long chats '
+     'compact at about {k} tokens. A computer where you set a compact window yourself is left alone.',
      "When off, Switchboard removes the setting only if it's still the value Switchboard set, and Claude Code "
      'compacts where it does by default.'),
 )
@@ -94,10 +94,10 @@ def notify_clean(d):
     return {k: d.get(k) is not False for k in NOTIFY_KEYS}
 
 
-PUSH_ON = ('Notifications go through Apple. The server sends each one (chat names, machine names and short '
+PUSH_ON = ('Notifications go through Apple. The server sends each one (chat names, computer names and short '
            'status lines) to Apple\'s push service, which delivers it to your iPhone.')
 PUSH_OFF = ('This home computer is not set up to send notifications yet. It needs an APNs key and '
-            '~/.config/switchboard/apns.json. After that, each one (chat names, machine names and short status lines) '
+            '~/.config/switchboard/apns.json. After that, each one (chat names, computer names and short status lines) '
             'goes through Apple\'s push service.')
 PUSH_BROKEN = ('Notifications are not being sent. {why} Fix it on the home computer; Switchboard there picks the '
                'change up within a minute.')

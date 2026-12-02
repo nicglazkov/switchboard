@@ -215,7 +215,7 @@ async fn pairing_rules() {
     assert_eq!(v["nodes"][0]["online"], false);
     let (st, v) = lab.http("POST", "/internal/rpc/lab", r#"{"verb":"list"}"#).await;
     assert_eq!(st, 503);
-    assert_eq!(v["error"], "lab is not linked to the hub right now.");
+    assert_eq!(v["error"], "lab isn't linked to the hub right now.");
     let (st, _) = lab.http("POST", "/internal/rpc/nope", r#"{"verb":"list"}"#).await;
     assert_eq!(st, 404);
 }
@@ -334,7 +334,7 @@ async fn rpcs_and_terminals_over_the_link() {
     let mut term = lab.term("c03ef0d9").await;
     let (texts, _, close) = viewer(&mut term, |_, _| false).await;
     assert_eq!(close, Some(1011));
-    assert!(texts[0]["error"].as_str().unwrap().starts_with("Lab box is not linked to the hub right now"));
+    assert!(texts[0]["error"].as_str().unwrap().starts_with("Lab box isn't linked to the hub right now"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -347,7 +347,7 @@ async fn rpc_timeout_replaced_and_unpaired_links() {
     // a node that never answers
     let (st, v) = lab.http("POST", "/internal/rpc/lab?timeout=1", r#"{"verb":"list"}"#).await;
     assert_eq!(st, 504);
-    assert_eq!(v["error"], "Lab box did not answer in 1 s.");
+    assert_eq!(v["error"], "Lab box didn't answer in 1 s.");
     assert!(matches!(from_hub(&mut first).await, Got::Msg(ToNode::Rpc { .. })));
 
     // a second node with the same token takes over; the first is told why
@@ -670,7 +670,7 @@ async fn a_terminal_link_is_not_used_up_while_the_machine_is_not_linked() {
     let mut term = open_with(&lab, &t).await;
     let (texts, _, close) = viewer(&mut term, |_, _| false).await;
     assert_eq!(close, Some(1011));
-    assert!(texts[0]["error"].as_str().unwrap().contains("is not linked to the hub right now"), "{texts:?}");
+    assert!(texts[0]["error"].as_str().unwrap().contains("isn't linked to the hub right now"), "{texts:?}");
     // it links a moment later: the same link opens the terminal
     let mut node = lab.node(&token).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;

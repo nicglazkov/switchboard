@@ -87,8 +87,8 @@ p { margin: 0 0 20px; color: var(--dim); }
 .b { display: inline-block; padding: 10px 18px; border-radius: 9px; background: var(--acc); color: var(--on); font-weight: 600; text-decoration: none; }
 .s { font-size: 14px; }
 </style></head>
-<body><main><img src="/icon.svg" alt=""><h1>Switchboard runs in its apps</h1>
-<p>Use the Switchboard app on your Mac, Windows or Linux computer, or on your iPhone. This server is what they talk to.</p>
+<body><main><img src="/icon.svg" alt=""><h1>This is a Switchboard server</h1>
+<p>Use the Switchboard app on your Mac, Windows or Linux computer, or on your iPhone. The apps connect to this server.</p>
 {{LINK}}</main></body></html>
 """
 
@@ -964,7 +964,7 @@ class App:
                 return self._go(jid)  # it never ended: a command that stays up
             if self.clock() - start > (RELAUNCH_WAIT if only_reply and blind is None else CHILD_WAIT):
                 raise HttpError(409, ('Claude was still replying after 15 minutes' if only_reply else
-                                      f"{b['summary'] or 'Its work was still running.'} That was still so after 4 hours")
+                                      f"{b['summary'] or 'Its work was still running.'} That was still true after 4 hours")
                                 + ", so nothing changed. Try again when it's done, or pick Now.")
             if blind is not None:
                 ends = 'It waits up to 15 minutes for an answer.'
@@ -1364,7 +1364,7 @@ class App:
                 if not isinstance(name, str) or not fleet_mod.NAME_RE.fullmatch(name or ''):
                     raise HttpError(400, 'An id has to be 1 to 32 lowercase letters or digits.')
                 if name in self.fleet.machines:
-                    raise HttpError(409, "There's already a machine with that id.")
+                    raise HttpError(409, "There's already a computer with that id.")
                 if not fleet_mod.valid_target(target) or target.startswith(nodes_mod.PREFIX):
                     raise HttpError(400, "The address is user@host, like you'd type after ssh.")
                 self.fleet.add_machine({'name': name, 'label': body.get('label') or name, 'target': target, 'os': body.get('os') or ''})
@@ -1611,8 +1611,8 @@ class App:
         if moved:
             threading.Thread(target=self._live, args=(jid,), daemon=True).start()
 
-    LIVE_STEPS = {'sent': (0.1, 'Sending'), 'retrying': (0.1, 'Trying to reach the machine'), 'waiting': (0.15, None),
-                  'choosing': (0.15, 'Picking a machine'), 'queued': (0.3, 'Queued on the machine'),
+    LIVE_STEPS = {'sent': (0.1, 'Sending'), 'retrying': (0.1, 'Trying to reach the computer'), 'waiting': (0.15, None),
+                  'choosing': (0.15, 'Picking a computer'), 'queued': (0.3, 'Queued on the computer'),
                   'handoff': (0.4, 'Writing the handoff'), 'gather': (0.2, "Gathering the thread's chats"),
                   'summary': (0.4, 'Writing the summary, about a minute'), 'starting': (0.65, 'Starting the new chat'),
                   'running': (0.7, 'Starting Claude')}
@@ -1705,7 +1705,7 @@ class App:
                     watch.append(jid)
                 else:
                     j.update(state='error', finished=now,
-                             error='Switchboard restarted before this reached the machine. Check the list, then try again.')
+                             error='Switchboard restarted before this reached the computer. Check the list, then try again.')
             self._jobs_save()
         for jid in watch:
             threading.Thread(target=self._rewatch, args=(jid,), daemon=True).start()
@@ -1929,7 +1929,7 @@ class App:
         chats = p['chats']
         pieces = self._pieces(chats, False, jid)
         if len(pieces) < 2:
-            raise HttpError(400, "Fewer than two of the thread's chats could be read. Check that their machines are online.")
+            raise HttpError(400, "Fewer than two of the thread's chats could be read. Check that their computers are online.")
         newest = chats[-1]
         self._set(jid, step='summary')
         req = self.feat.library.ready(newest['machine'], p, {'verb': 'compact', 'sid': newest['sid'], 'pieces': pieces})
@@ -2122,7 +2122,7 @@ class App:
         if m:  # the file browser: ?folder=<folder under the Claude folder>[&name=<file>] (agent: list_files)
             name = self._machine(m.group(1))
             if 'files' not in (self.fleet.state.get(name, {}).get('features') or []):
-                raise HttpError(409, 'Update Switchboard on this machine to browse its files.')
+                raise HttpError(409, 'Update Switchboard on this computer to browse its files.')
             req = {'verb': 'files', 'folder': (query or {}).get('folder', [''])[0]}
             if query and 'name' in query:
                 req['name'] = query['name'][0]
@@ -2179,7 +2179,7 @@ class App:
         if path == '/api/setup_fix':  # a setup problem the machine's agent can repair (sb.py setup_fix)
             name, fix = body.get('machine'), body.get('fix')
             if not isinstance(name, str) or not isinstance(fix, str):
-                return {'ok': False, 'error': 'Say which machine and what to fix.'}
+                return {'ok': False, 'error': 'Say which computer and what to fix.'}
             name = self._machine(name)
             r = self._call(name, {'verb': 'setup_fix', 'fix': fix}, timeout=60)
             if r.get('ok'):
@@ -2357,7 +2357,7 @@ class App:
         if path == '/api/privacy_settings':  # {"machine"}: a folder macOS keeps closed; show the switch on its screen
             name = self._machine(body.get('machine'))
             if 'places' not in (self.fleet.state.get(name, {}).get('features') or []):
-                raise HttpError(409, 'Update Switchboard on this machine first.')
+                raise HttpError(409, 'Update Switchboard on this computer first.')
             return self._call(name, {'verb': 'privacy_settings'}, timeout=20)
         if path == '/api/chrome':  # {"machine", "sid", "chrome_machine": name|null}: one chat's Chrome machine
             name, sid = self._machine(body.get('machine')), body.get('sid')

@@ -145,7 +145,7 @@ pub fn run(args: Args) {
                 cx.on_window_closed(|cx, _| cx.quit()).detach();
             }
             Err(e) => {
-                cannot_open(&format!("Could not open the installer's window ({e:#}). Run it with --quiet instead."));
+                cannot_open(&format!("Couldn't open the installer's window ({e:#}). Run it with --quiet instead."));
                 cx.quit();
             }
         }
@@ -197,7 +197,7 @@ impl Installer {
             v.screen = if v.installed.is_some() {
                 Screen::Uninstall
             } else {
-                Screen::Error(format!("{} is not installed, so there is nothing to uninstall.", crate::brand::NAME))
+                Screen::Error(format!("{} isn't installed, so there's nothing to uninstall.", crate::brand::NAME))
             };
             v.header_from = 76.;
         }
@@ -512,12 +512,12 @@ impl Installer {
             "uninstall" if shot.contains("done") => Screen::Done,
             "uninstall" => Screen::Uninstall,
             "error" => Screen::Error(
-                "Could not put the new app in place (Operation not permitted). The old one was put back.".into(),
+                "Couldn't put the new app in place (Operation not permitted). The old one was put back.".into(),
             ),
             _ => Screen::Welcome,
         };
         if base == "done" && shot.contains("notes") {
-            i.notes = vec!["Skipped Dock: HOME is not this account's home folder, so the Dock was left alone.".into()];
+            i.notes = vec!["Skipped Dock: HOME isn't this account's home folder, so the Dock was left alone.".into()];
         }
         if !i.screen.tall() {
             i.header_from = 76.;
@@ -549,7 +549,7 @@ impl Installer {
                             .is_ok_and(|s| s.success());
                         eprintln!(
                             "sb-shot {} {} (X screen)",
-                            if ok { "saved" } else { "could not save" },
+                            if ok { "saved" } else { "couldn't save" },
                             out.display()
                         );
                     }

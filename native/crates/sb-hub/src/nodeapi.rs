@@ -104,7 +104,7 @@ async fn pair(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<Socket
             log(format!("node {} paired ({})", node.name, node.os));
             // a link still open with the old token belongs to a machine that was just re-paired
             if let Some(old) = hub.links.get(&node.name) {
-                old.close(CLOSE_UNPAIRED, "This machine was paired again; the old token no longer works.");
+                old.close(CLOSE_UNPAIRED, "This computer was paired again; the old token no longer works.");
             }
             ok(json!({"ok": true, "machine": node.name, "label": node.label(), "token": token}))
         }
@@ -126,13 +126,13 @@ async fn internal_unpair(
     match hub.nodes.remove(&machine) {
         Ok(true) => {
             if let Some(l) = hub.links.get(&machine) {
-                l.close(CLOSE_UNPAIRED, "This machine was removed from Switchboard.");
+                l.close(CLOSE_UNPAIRED, "This computer was removed from Switchboard.");
             }
             log(format!("node {machine} unpaired"));
             ok(json!({"ok": true}))
         }
         Ok(false) => err(404, format!("No linked machine is named {machine}.")),
-        Err(e) => err(500, format!("The hub could not save the change ({e}).")),
+        Err(e) => err(500, format!("The hub couldn't save the change ({e}).")),
     }
 }
 
@@ -177,16 +177,16 @@ async fn internal_rpc(
         return err(404, format!("No linked machine is named {machine}."));
     };
     let Ok(req) = serde_json::from_str::<Value>(&body) else {
-        return err(400, "The request is not JSON.");
+        return err(400, "The request isn't JSON.");
     };
     let Some(link) = hub.links.get(&machine) else {
-        return err(503, format!("{} is not linked to the hub right now.", node.label()));
+        return err(503, format!("{} isn't linked to the hub right now.", node.label()));
     };
     let secs = q.timeout.unwrap_or(RPC_TIMEOUT).clamp(1, RPC_TIMEOUT_MAX);
     match link.rpc(req, Duration::from_secs(secs)).await {
         Ok(v) => ok(v),
         Err(RpcError::Gone) => err(503, format!("The link to {} dropped before it answered.", node.label())),
-        Err(RpcError::Timeout) => err(504, format!("{} did not answer in {secs} s.", node.label())),
+        Err(RpcError::Timeout) => err(504, format!("{} didn't answer in {secs} s.", node.label())),
     }
 }
 
@@ -204,14 +204,14 @@ fn bearer(headers: &HeaderMap) -> &str {
 async fn node(ws: WebSocketUpgrade, State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
     // nodes are programs, never pages: a browser always sends Origin
     if headers.contains_key(header::ORIGIN) {
-        return err(403, "Pages cannot link machines.");
+        return err(403, "Pages can't link computers.");
     }
     let Some(n) = hub.nodes.find(bearer(&headers)) else {
         if hub.nodes.unread() {
             // not a 401: a node told its token is unknown stops trying until it is paired again
-            return err(503, "The hub cannot read its list of linked machines right now.");
+            return err(503, "The hub can't read its list of linked computers right now.");
         }
-        return err(401, "This machine is not linked to the hub. Pair it again with a new code.");
+        return err(401, "This computer isn't linked to the hub. Pair it again with a new code.");
     };
     ws.max_message_size(4 << 20).max_frame_size(4 << 20).on_upgrade(move |socket| serve_link(hub, socket, n.name))
 }

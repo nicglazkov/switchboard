@@ -166,9 +166,9 @@ class Terms:
             elif kind == 'interactive' and status not in GONE:
                 return self._need('terminal', f"This chat is open in a terminal on {label}, so it can't be opened here.", about)
             else:
-                return self._need('resume', "This chat isn't running. Resume it to open its terminal.", about)
+                return self._need('resume', "This chat is asleep. It wakes up when you open it.", about)
         if not BG_RE.fullmatch(bg or ''):
-            return self._need('resume', "This chat isn't running. Resume it to open its terminal.", about)
+            return self._need('resume', "This chat is asleep. It wakes up when you open it.", about)
         t = mint(self.key(), name, bg, self.clock())
         out = {'ok': True, 'ws': f'ws://{ws_host(host)}:{self.hub_port}/term?t={t}', 'bg': bg,
                'title': (s or {}).get('title'), 'machine': name, 'label': label}

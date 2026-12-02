@@ -4,6 +4,13 @@ What changed in each version of Switchboard, newest first. The app shows the sam
 About > What's new. Downloads are on the
 [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.9 (2026-12-02)
+
+- The Plan details button is gone from the board. Your plan and usage are still one click away on the Week meter in the title bar, and in Settings under Budget.
+- All the wording was rewritten to sound more like a person: the desktop app, both phone apps, the docs, and what the server and installers say.
+- A chat that Switchboard pauses is now said to sleep, and it wakes up when you open it. Two settings were renamed to match: Put idle chats to sleep, and Put chats with a leftover command to sleep. They work as before.
+- The apps say computer everywhere, where some screens used to say machine.
+
 ## 0.9.8 (2026-12-02)
 
 - History no longer has a Stopped filter or a Stopped word on its rows. A chat that is not running is found under Quiet with the other quiet chats, and its button is Open terminal, which brings it back on the way. Double-clicking a row does the same.

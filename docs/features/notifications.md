@@ -15,9 +15,9 @@ the computer you're at, and the home computer can send them to an iPhone.
 
 ## Benefits
 
-- **You hear about the chat that waits**: a question on a computer in another room reaches the screen in front of
-  you.
-- **No repeats**: a chat that needs you is announced once for each time it starts waiting, not at every update.
+- **You hear about the chat that's waiting**: a question on a computer in another room shows up on the screen in
+  front of you.
+- **No repeats**: you get one notification each time a chat starts waiting, however often it updates.
 - **Each kind has its own switch**: turn off the ones you don't want and keep the rest.
 
 ## Use cases
@@ -27,7 +27,7 @@ the computer you're at, and the home computer can send them to an iPhone.
 
 ## How it works
 
-There are three places a message from Switchboard can show.
+A message from Switchboard can show in three places.
 
 | Where | Who sends it | Needs |
 |---|---|---|
@@ -37,7 +37,7 @@ There are three places a message from Switchboard can show.
 
 The home computer is the one of your computers that runs Switchboard. Desktop notifications never leave your
 computers. An iPhone notification carries a chat's name, a computer's name and a short status line through
-Apple's push service. For more information, refer to [Privacy and security](../privacy.md).
+Apple's push service. See [Privacy and security](../privacy.md).
 
 ### On your computer
 
@@ -46,13 +46,13 @@ The desktop app posts three system notifications.
 | Notification | When it fires |
 |---|---|
 | A chat needs you | A chat starts waiting for you: Claude asked a question or wants a permission, or a message you typed is held. It shows the chat's name, what it's waiting for and its computer |
-| **A task Claude sent is waiting** | A task that one of your chats sent to another computer is stopped at a prompt that only you can answer |
+| **A task Claude sent is waiting** | A task that one of your chats sent to another computer is waiting at a prompt that only you can answer |
 | A task finished | Something you started from the app, such as **Start fresh**, a new chat or **Resume**, finished or failed while you weren't watching it |
 
-None of them shows while a Switchboard window is in front, because the board already shows the same thing. A chat
-is announced once for each time it starts waiting, and the notification is taken back when the chat stops
-waiting. Nothing is announced when the app starts or when a chat goes cold, and a chat that has
-waited for more than a day is parked and stays silent.
+None of them shows while a Switchboard window is in front, because the board already shows the same thing. You
+get one notification each time a chat starts waiting, and Switchboard removes it when the chat stops waiting.
+You don't get one when the app starts or when a chat goes cold, and a chat that has waited for more than a day
+is parked and stays silent.
 
 Click a notification to open the board at that chat.
 
@@ -68,12 +68,12 @@ The home computer sends four kinds, to every iPhone that is signed in to it, eve
 
 | Kind | When it fires |
 |---|---|
-| **Held messages** | A message you typed into a large chat that has gone cold was held. It's sent 20 seconds after the hold, unless you answer first. One for each held message, and not again for the same chat within 30 minutes of your answer |
+| **Held messages** | Switchboard held a message you typed into a large chat that has gone cold. The notification goes out 20 seconds after the hold, unless you answer first. You get one for each held message, and not again for the same chat within 30 minutes of your answer |
 | **Finished tasks** | Something you started from an app finished or failed while no app was showing it. Tasks that a chat sent, and ones you cancelled, don't notify |
-| **Chats not in use** | Chats sit open and use memory without doing anything. At most once a day, and only when there is a new one |
-| **Hard limit** | The hard limit of your budget was reached and stopped chats. Once a day, and not on a day you lifted the limit |
+| **Chats not in use** | Chats are open and using memory without doing anything. At most once a day, and only when there is a new one |
+| **Hard limit** | Your budget's hard limit was reached and stopped chats. Once a day, and not on a day you lifted the limit |
 
-A notification that can't be delivered within a day is dropped, not shown late.
+A notification that can't be delivered within a day is dropped.
 
 ## Use notifications
 
@@ -83,12 +83,12 @@ A notification that can't be delivered within a day is dropped, not shown late.
 ### Allow notifications on your computer
 
 Desktop notifications are on when you install the app. Your system may ask once whether Switchboard may show
-notifications. If you said no, allow it again in your system's notification settings.
+notifications. If you said no, you can allow it in your system's notification settings.
 
 ### Set up iPhone notifications
 
 The home computer needs a push key from an Apple developer account before it can send anything. Until it has
-one, **Settings**, **Notifications** says **iPhone notifications aren't set up**. Refer to
+one, **Settings**, **Notifications** says **iPhone notifications aren't set up**. See
 [The apps](../apps.md#iphone-notifications).
 
 ## Turn off notifications
@@ -110,8 +110,8 @@ Notices inside the app can't be turned off.
 
 ## Limitations
 
-- Desktop notifications come only while the desktop app is open. This is because the app posts them itself.
-- There is one switch for all desktop notifications, not one for each kind.
+- Desktop notifications come only while the desktop app is open, because the app posts them itself.
+- One switch covers all desktop notifications. You can't turn off one kind and keep the others.
 - iPhone notifications need the iPhone app, which isn't available to download today, and a push key on the home
   computer.
 - There are no notifications for Android.
@@ -127,5 +127,5 @@ Notices inside the app can't be turned off.
 
 ### The same chat doesn't notify twice
 
-A chat is announced once each time it starts waiting. It notifies again after it has gone back to work and then
-waits for you again.
+You get one notification each time a chat starts waiting. It notifies again once it has gone back to work and
+then waits for you again.

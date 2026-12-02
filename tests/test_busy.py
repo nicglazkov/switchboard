@@ -334,7 +334,7 @@ class StopIfIdleTest(unittest.TestCase):
             return [user(self.said(ago + 5), 'Keep an eye on it.'), row, dict(self.rows[1], timestamp=self.said(ago))]
         self.write(wake(40 * 60, delaySeconds=3600, reason='the build', prompt='Check the build.'))
         r = self.stop()
-        self.assertEqual((r['ok'], r['error']), (False, 'It is about to wake itself.'))
+        self.assertEqual((r['ok'], r['error']), (False, 'It is about to wake up on its own.'))
         self.write(wake(40 * 60, delaySeconds=900, prompt='Check the build.'))  # due 25 minutes ago and never came
         self.assertTrue(self.stop()['ok'])
         self.stopped.clear()
@@ -402,7 +402,7 @@ class StopIfIdleTest(unittest.TestCase):
         for procs in ({}, {7: {'ppid': 1, 'name': 'launchd', 'age': 99999}}):
             self.procs = procs
             r = self.stop()
-            self.assertEqual((r['ok'], r['error']), (False, 'This machine could not see what is running in it.'), procs)
+            self.assertEqual((r['ok'], r['error']), (False, 'This computer could not tell what is running in it.'), procs)
         self.procs = {500: {'ppid': 1, 'name': 'claude', 'age': 9 * 3600}}
         self.assertFalse(self.stop(pid=None)['ok'])
         self.assertEqual(self.stopped, [])
@@ -438,7 +438,7 @@ class StopIfIdleTest(unittest.TestCase):
         for how in (boom, lambda pids, loose=None: {}):
             self.sb._cmdlines = how
             r = self.stop()
-            self.assertEqual((r['ok'], r['error']), (False, 'This machine could not see what is running in it.'))
+            self.assertEqual((r['ok'], r['error']), (False, 'This computer could not tell what is running in it.'))
         self.procs[600] = {'ppid': 1, 'name': 'claude', 'age': 60}  # a claude process that will not say what it is
         self.sb._cmdlines = lambda pids, loose=None: {500: ['claude', '--bg-worker']}
         self.assertFalse(self.stop()['ok'])
@@ -646,12 +646,12 @@ class StopRulesTest(unittest.TestCase):
         self.procs[502] = {'ppid': 500, 'name': '/bin/zsh', 'age': 29 * 3600}
         r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})
         self.assertFalse(r['ok'])
-        self.assertIn('other commands', r['error'])
+        self.assertIn('different commands', r['error'])
         self.assertEqual((len(self.asked), self.stopped), (1, []))
         self.assertGreater(r['retry_s'], 80000)
         del self.procs[502]
         self.procs[501] = {'ppid': 500, 'name': '/bin/zsh', 'age': 28 * 3600}  # the same pid, another start
-        self.assertIn('other commands', self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})['error'])
+        self.assertIn('different commands', self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})['error'])
         self.shell()
         # the same set, minutes later: the answer stands and is acted on
         seen = []
@@ -736,7 +736,7 @@ class StopRulesTest(unittest.TestCase):
 
     def test_a_stalled_chat_with_anything_going_on_under_it_is_left(self):
         cases = [('a child using the processor', lambda: setattr(self.sb, 'cpu_burning', lambda pids: True), 'using the processor'),
-                 ('processor use not known', lambda: setattr(self.sb, 'cpu_burning', lambda pids: None), 'could not see'),
+                 ('processor use not known', lambda: setattr(self.sb, 'cpu_burning', lambda pids: None), 'could not tell'),
                  ('a subagent', lambda: self.sub('a1', 10), 'subagent'),
                  ('written to an hour ago', lambda: self.age(self.t, 3600), 'written'),
                  ('resumed today', lambda: self.procs[500].update(age=3 * 3600), 'resumed')]
@@ -1082,7 +1082,7 @@ class BusyServerTest(unittest.TestCase):
         t[0] += 3 * 3600 + 60
         j = self.wait(r['job'])
         self.assertEqual(j['state'], 'error')
-        self.assertIn('still so after 4 hours, so nothing changed', j['error'])
+        self.assertIn('still true after 4 hours, so nothing changed', j['error'])
         self.assertIn('1 background command has been running for 3 hours.', j['error'], 'it names what it waited on')
         self.assertEqual(self.verbs('fresh'), [])
 

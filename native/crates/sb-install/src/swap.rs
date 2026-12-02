@@ -66,15 +66,15 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Untouched(Step::Copy, e) => write!(f, "Could not copy the app ({e}). Nothing was changed."),
+            Error::Untouched(Step::Copy, e) => write!(f, "Couldn't copy the app ({e}). Nothing was changed."),
             Error::Untouched(Step::Verify, e) => {
-                write!(f, "The copied app did not pass its check ({e}). Nothing was changed.")
+                write!(f, "The copied app didn't pass its check ({e}). Nothing was changed.")
             }
-            Error::Untouched(_, e) => write!(f, "Could not move the old app aside ({e}). Nothing was changed."),
-            Error::RolledBack(e) => write!(f, "Could not put the new app in place ({e}). The old one was put back."),
+            Error::Untouched(_, e) => write!(f, "Couldn't move the old app aside ({e}). Nothing was changed."),
+            Error::RolledBack(e) => write!(f, "Couldn't put the new app in place ({e}). The old one was put back."),
             Error::Stranded { err, backup } => write!(
                 f,
-                "Could not put the new app in place ({err}), and the old one could not be moved back. It is at {}.",
+                "Couldn't put the new app in place ({err}), and the old one couldn't be moved back. It's at {}.",
                 backup.display()
             ),
         }

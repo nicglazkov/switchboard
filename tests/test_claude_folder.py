@@ -86,7 +86,7 @@ class LaunchConfinedTest(RpcBase):
         self.transcript(sid, str(outside), NOW - 100)
         r = self.sb.rpc({'verb': 'resume', 'sid': sid}, NOW, agents=[])
         self.assertFalse(r['ok'])
-        self.assertIn('Start fresh carries it on inside', r['error'])
+        self.assertIn('Start fresh continues it inside', r['error'])
         os.symlink(outside, self.root / 'link-out')  # a symlink in the Claude folder that points out is outside too
         self.assertTrue(self.sb.outside_root(str(self.root / 'link-out')))
         self.assertFalse(self.sb.outside_root(str(self.root / 'proj')))

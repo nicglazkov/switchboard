@@ -209,7 +209,7 @@ def readiness(mode, machines, devices, direct, now, days=READY_DAYS, home=None, 
     blockers = []
     block = lambda kind, text, **more: blockers.append(dict({'kind': kind, 'text': text}, **more))
     if settings_lost:
-        block('settings', 'server.json could not be read, so this home computer answers itself only for now. '
+        block('settings', 'server.json could not be read, so for now this home computer only answers itself. '
                           'Put a good server.json back before changing how computers connect.')
     if mode == OFF:
         block('mode', f'Keys are off, so no computer connects with a key yet. Run "{cmd("keys on")}" on this '
@@ -259,7 +259,7 @@ def readiness(mode, machines, devices, direct, now, days=READY_DAYS, home=None, 
     if watched < days * 86400:
         n = int(watched // 86400)
         block('watching', f'Connections by address have been watched for {n} of {days} days. '
-                          'Until then nobody can say that none is still in use.', watched_days=n)
+                          'Until then, there is no way to know that none is still in use.', watched_days=n)
     recent = []
     for kind in KINDS:
         last = (direct.get('seen') or {}).get(kind)
@@ -369,7 +369,7 @@ def _row(m, now):
     if m.get('home'):
         return f'  {label}  this home computer'
     if m.get('removed'):
-        return f'  {label}  removed, so it is not waited for'
+        return f'  {label}  removed, so it does not count'
     if not m.get('paired'):
         return f'  {label}  not paired'
     seen = m.get('seen')
@@ -419,7 +419,7 @@ def _set(path, want, server, force):
         ready = r is not None and r.get('ready') is True
         if not ready and not force:
             if r is None:
-                print(f'{why}, so nobody can say what keys only would cut off.')
+                print(f'{why}, so there is no way to tell what keys only would cut off.')
             else:
                 print('Not yet: switching to keys only now would cut something off.')
                 print(_blockers(r))
@@ -427,9 +427,9 @@ def _set(path, want, server, force):
             return 1
         if not ready:
             if r is None:
-                print(f'Warning: switching to keys only although nobody can say what it cuts off. {why}.')
+                print(f'Warning: switching to keys only without knowing what it cuts off. {why}.')
             else:
-                print('Warning: switching to keys only although something may be cut off:')
+                print('Warning: switching to keys only even though something may be cut off:')
                 print(_blockers(r))
             print(f'To go back: {cmd("keys on")}')
     try:

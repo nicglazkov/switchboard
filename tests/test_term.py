@@ -78,7 +78,7 @@ class TicketTest(unittest.TestCase):
         for k in 'cd':
             r = self.ticket({'machine': 'desk', 'sid': SID[k]})
             self.assertEqual((r['ok'], r['need']), (False, 'resume'), k)
-            self.assertIn('Resume', r['error'])
+            self.assertIn('asleep', r['error'])
         self.t.down.add('tower')
         self.fleet.poll()
         r = self.ticket({'machine': 'tower', 'sid': SID['f']})

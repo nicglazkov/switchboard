@@ -21,5 +21,5 @@ program and leaves the logon task alone.
    helper of version 0.8.19 or newer. In the app, open **Settings**, select **Server**, then **Update server**.
 2. On the PC, open Windows Security, select **Virus & threat protection**, then **Protection history**. If
    `switchboard-node.exe` is listed, allow it.
-3. Add the PC again with a new code. Refer to [Add your computers](../machines.md#add-a-computer-with-a-code).
+3. Add the PC again with a new code. See [Add your computers](../machines.md#add-a-computer-with-a-code).
 4. On the PC, run `switchboard-node status` to check that it is linked.

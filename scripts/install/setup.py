@@ -68,14 +68,14 @@ def candidates(lan=lan_ip, ts=tailscale, hostname=socket.gethostname, mac=sys.pl
     out = []
     add = lambda a, note: a and a not in [x for x, _ in out] and out.append((a, note))
     ip = lan()
-    add(ip, 'this machine on your network')
+    add(ip, 'this computer on your network')
     ips, dns = ts()
     add(dns, 'Tailscale name (works away from home)')
     for x in ips:
         add(x, 'Tailscale address')
     host = (hostname() or '').split('.')[0].lower()
     if host and host != 'localhost':
-        add(f'{host}.local' if mac else host, 'this machine\'s name')
+        add(f'{host}.local' if mac else host, 'this computer\'s name')
     return out
 
 
@@ -120,7 +120,7 @@ class Api:
                 msg = None
             raise RuntimeError(msg or f'the server answered {e.code}')
         except (urllib.error.URLError, OSError) as e:
-            raise RuntimeError(f'the server on this machine is not answering ({getattr(e, "reason", e)})')
+            raise RuntimeError(f'the server on this computer is not answering ({getattr(e, "reason", e)})')
 
     def machines(self):
         return self.call('GET', '/api/machines').get('machines') or []
@@ -209,7 +209,7 @@ class Ask:
 # ---------------------------------------------------------------- steps
 def step_address(api, ask, given=None):
     ask.out('\nStep 1 of 3: the server\'s address')
-    ask.out('Your phone, your browser and your other machines reach Switchboard at this address.')
+    ask.out('Your phone, your browser and your other computers reach Switchboard at this address.')
     found = candidates()
     try:  # the address picked last time comes first
         before = json.loads((CFG / 'setup.json').read_text()).get('address')
@@ -220,7 +220,7 @@ def step_address(api, ask, given=None):
     if given:
         address = given
     elif not found:
-        address = ask.line('Type this machine\'s address (an IP or a name)')
+        address = ask.line('Type this computer\'s address (an IP or a name)')
     else:
         i = ask.choose('Which one should they use?',
                        [f'{a}  ({note})' for a, note in found] + ['Another address'])
@@ -281,7 +281,7 @@ def wait_new(api, before, ask, minutes=10):
             time.sleep(2)
     except KeyboardInterrupt:
         ask.out('')
-    ask.out('It hasn\'t linked yet. When it has, it shows up in Settings, Machines.')
+    ask.out('It hasn\'t linked yet. When it has, it shows up in Settings, Computers.')
     return []
 
 
@@ -289,7 +289,7 @@ def link_code(api, address, ask):
     """Add a machine with a code (the hub links it; no ssh)."""
     r = api.call('POST', '/api/pair', {})
     lines = link_lines(address, r['code'])
-    ask.out(f'\nCode {r["code"]} works once, for 10 minutes. On the new machine, paste the line for its system:')
+    ask.out(f'\nCode {r["code"]} works once, for 10 minutes. On the new computer, paste the line for its system:')
     for k, v in lines.items():
         ask.out(f'\n  {k}:\n    {v}')
     ask.out('')
@@ -395,17 +395,17 @@ def step_folder(api, name, ask, given=None):
 
 
 def step_machines(api, address, ask):
-    ask.out('\nStep 2 of 3: your machines')
-    ask.out('Each machine that runs Claude Code gets a small agent. A machine can link with a code (nothing to open')
+    ask.out('\nStep 2 of 3: your computers')
+    ask.out('Each computer that runs Claude Code gets a small agent. A computer can link with a code (nothing to open')
     ask.out('on it) or be reached over ssh.')
     added = []
     while True:
         have = api.machines()
         if have:
-            ask.out('Machines now: ' + ', '.join(f'{m["label"]} ({"online" if m.get("online") else "not answering yet"})' for m in have))
-        opts = ['Add a machine with a code', 'Add a machine over ssh', 'Done']
+            ask.out('Computers now: ' + ', '.join(f'{m["label"]} ({"online" if m.get("online") else "not answering yet"})' for m in have))
+        opts = ['Add a computer with a code', 'Add a computer over ssh', 'Done']
         if not hub_up():
-            opts[0] = 'Add a machine with a code (needs the hub, which is not running)'
+            opts[0] = 'Add a computer with a code (needs the hub, which is not running)'
         i = ask.choose('Pick one', opts, default=3 if have else 1)
         if i == 2:
             return added
@@ -416,7 +416,7 @@ def step_machines(api, address, ask):
                 names = wait_new(api, before, ask)
             else:
                 pub = ssh_key()
-                ask.out('\nOn that machine, paste the line for its system. It installs the agent and lets this server in:')
+                ask.out('\nOn that computer, paste the line for its system. It installs the agent and lets this server in:')
                 for k, v in ssh_lines(address, pub).items():
                     ask.out(f'\n  {k}:\n    {v}')
                 target = ask.line('\nThen type how this server reaches it, as after ssh (user@host)')
@@ -435,9 +435,9 @@ def step_machines(api, address, ask):
 def main(argv=None):
     p = argparse.ArgumentParser(description='First-run setup for a Switchboard server.')
     p.add_argument('--address', help='the address devices use for this server')
-    p.add_argument('--code', action='store_true', help='print a code and the lines that link a machine, then stop')
-    p.add_argument('--ssh', action='append', default=[], metavar='ID=USER@HOST', help='add a machine reached over ssh')
-    p.add_argument('--root', action='append', default=[], metavar='ID=FOLDER', help="set a machine's Claude folder")
+    p.add_argument('--code', action='store_true', help='print a code and the lines that link a computer, then stop')
+    p.add_argument('--ssh', action='append', default=[], metavar='ID=USER@HOST', help='add a computer reached over ssh')
+    p.add_argument('--root', action='append', default=[], metavar='ID=FOLDER', help="set a computer's Claude folder")
     p.add_argument('--ssh-key', action='store_true', help="print this server's ssh public key (made the first time)")
     p.add_argument('--yes', '-y', action='store_true', help='take the suggested answer everywhere')
     p.add_argument('--json', action='store_true', help='with --code: print JSON')
@@ -485,7 +485,7 @@ def main(argv=None):
     address = step_address(api, ask, a.address)
     api.host = address
     if ask.yes:
-        ask.out('\nStep 2 of 3: your machines (skipped; add them with: switchboard setup)')
+        ask.out('\nStep 2 of 3: your computers (skipped; add them with: switchboard setup)')
         added = []
     else:
         added = step_machines(api, address, ask)
@@ -493,12 +493,12 @@ def main(argv=None):
     have = api.machines()
     todo = [m for m in have if m['name'] in added or not m.get('root')]
     if not have:
-        ask.out('No machines yet. Add them any time with: switchboard setup')
+        ask.out('No computers yet. Add them any time with: switchboard setup')
     elif not todo:
-        ask.out('Every machine has its Claude folder already.')
+        ask.out('Every computer has its Claude folder already.')
     for m in todo:
         if not m.get('online'):
-            ask.out(f'{m["label"]} is not answering yet; set its folder later in Settings, Machines.')
+            ask.out(f'{m["label"]} is not answering yet; set its folder later in Settings, Computers.')
             continue
         try:
             step_folder(api, m['name'], ask)

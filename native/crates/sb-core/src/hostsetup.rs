@@ -875,7 +875,7 @@ pub fn awake_tip(os: Os, laptop: bool) -> (String, Option<(&'static str, &'stati
 
 /// How phones and the other machines find the new server.
 pub fn find_tip(os: Os) -> String {
-    let mut s = "Your phone and your other computers on this network find it by themselves: open Switchboard there \
+    let mut s = "Your phone and your other computers on this network find it on their own: open Switchboard there \
                  and it shows up while it searches. To run chats on another machine, use Add a machine in Settings."
         .to_string();
     if os == Os::Mac {

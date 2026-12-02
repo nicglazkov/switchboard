@@ -311,7 +311,7 @@ fn this_app() -> Result<PathBuf, String> {
 /// "Version 0.9.0 didn't start on this computer, so the one before it was put back."
 pub fn rolled_back_words(version: &str) -> String {
     let what = if version.is_empty() { "The new version".to_string() } else { format!("Version {version}") };
-    format!("{what} didn't start on this computer, so the one before it was put back.")
+    format!("{what} didn't start on this computer, so Switchboard went back to the one before it.")
 }
 
 /// Whether the update can go where `app` is: the new build is unpacked beside it and renamed over it, so its
@@ -689,7 +689,7 @@ pub fn status_line(app: &AppState) -> String {
     if let (Some(v), None) = (&app.rolled_back, &app.update) {
         let last = if app.update_busy { " Checking now." } else { "" };
         return format!(
-            "{} It won't be offered again until you choose Try it again; a later version still will be.{last}",
+            "{} Switchboard won't offer it again until you choose Try it again, but it will still offer later versions.{last}",
             rolled_back_words(v)
         );
     }

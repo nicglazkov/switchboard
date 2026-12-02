@@ -56,7 +56,7 @@ impl Section {
             Section::Terminal => ("Terminal", "term"),
             Section::NewSessions => ("Chats", "send"),
             Section::Context => ("Context window", "mem"),
-            Section::Machines => ("Machines", "mac"),
+            Section::Machines => ("Computers", "mac"),
             Section::Devices => ("Devices", "key"),
             Section::Library => ("Library", "cube"),
             Section::Notifications => ("Notifications", "bolt"),
@@ -77,7 +77,7 @@ const NAV: [(&str, &[Section]); 5] = [
     ("Chats", &[Section::NewSessions, Section::Context, Section::Terminal, Section::Budget]),
     ("Claude", &[Section::Library, Section::Chrome, Section::Privacy]),
     ("Home computer", &[Section::Devices, Section::Server]),
-    ("Machines", &[Section::Machines]),
+    ("Computers", &[Section::Machines]),
 ];
 
 /// The sidebar's width: its longest line, "AI and your Claude setup", fits in the bold it takes when selected.
@@ -117,13 +117,13 @@ const NAV_FOOT: [Section; 1] = [Section::Updates];
 /// Stop idle chats: the waits offered, in hours (0 is never). The wait counts from when the chat's cache went cold.
 pub(crate) const IDLE_STOP_CHOICES: [(f64, &str); 5] =
     [(0., "Never"), (0.5, "30 minutes"), (2., "2 hours"), (6., "6 hours"), (24., "1 day")];
-const IDLE_STOP_NOTE: &str = "Every computer. A chat that has finished and gone cold is put to rest after this long, and comes back when you open it. Never one that is working, starred, set to Keep running or in the tab in front.";
+const IDLE_STOP_NOTE: &str = "Every computer. A finished chat that has gone cold sleeps after this long, and wakes up when you open it. Chats that are working, starred, set to Keep running or in the tab in front don't sleep.";
 
 /// Stop chats held by a leftover command: the waits offered, in hours (0 is never). The server's default is a day.
 pub(crate) const CMD_STOP_CHOICES: [(f64, &str); 5] =
     [(0., "Never"), (6., "6 hours"), (24., "1 day"), (72., "3 days"), (168., "1 week")];
-const CMD_STOP_NOTE: &str = "Every computer. A chat kept up only by a command it left running, such as a dev server, is put to rest after this long. A small check runs first, and a command that is still doing something keeps its chat.";
-const CLAUDE_PROCS_NOTE: &str = "Every computer. Helpers Claude left behind are cleaned up by themselves. On: they show on the cleanup card first. Sessions you started outside Switchboard always show.";
+const CMD_STOP_NOTE: &str = "Every computer. A chat kept up only by a command it left running, such as a dev server, sleeps after this long. Switchboard checks first and skips a chat whose command is still busy.";
+const CLAUDE_PROCS_NOTE: &str = "Every computer. Switchboard cleans up helpers Claude left behind. Turn on to see them on the cleanup card first. Sessions you started outside Switchboard always show.";
 
 /// The choice a saved wait lights up: its own, or none for a wait set elsewhere to something not offered.
 pub(crate) fn wait_choice(choices: &[(f64, &str)], hours: f64) -> Option<usize> {
@@ -959,7 +959,7 @@ impl SettingsView {
                 }),
             ));
         }
-        let mut rows = vec![Self::crow_under(t, "Stop idle chats", IDLE_STOP_NOTE, seg.into_any_element())];
+        let mut rows = vec![Self::crow_under(t, "Put idle chats to sleep", IDLE_STOP_NOTE, seg.into_any_element())];
         // The two below are newer: a server that does not send them does not do them, so they are not shown.
         if let Some(cmd_hours) = cmd_hours {
             let mut seg = ui::seg_box(t);
@@ -978,7 +978,7 @@ impl SettingsView {
             }
             rows.push(Self::crow_under(
                 t,
-                "Stop chats held by a leftover command",
+                "Put chats with a leftover command to sleep",
                 CMD_STOP_NOTE,
                 seg.into_any_element(),
             ));
@@ -1136,14 +1136,14 @@ impl SettingsView {
         if let Some(m) = self.machine.as_deref().and_then(|n| self.row_of(n)) {
             return self.machine_page(t, m, window, cx);
         }
-        let mut body = div().child(Self::head(t, "Machines", "Every machine Switchboard watches, in board order. Open one to set its Claude folder, or to see what it can do and its MCP servers."));
+        let mut body = div().child(Self::head(t, "Computers", "Every computer Switchboard watches, in board order. Open one to set its Claude folder, or to see what it can do and its MCP servers."));
         let list = match &self.machines {
             None => {
-                return body.child(ui::loading(t, "st-m-load", "Loading the machines")).into_any_element();
+                return body.child(ui::loading(t, "st-m-load", "Loading the computers")).into_any_element();
             }
             Some(Err(e)) => {
                 return body
-                    .child(ui::wrap(format!("Couldn't load the machines. {e}")).text_size(px(13.)).text_color(t.bad))
+                    .child(ui::wrap(format!("Couldn't load the computers. {e}")).text_size(px(13.)).text_color(t.bad))
                     .into_any_element();
             }
             Some(Ok(m)) => m.machines.clone(),
@@ -1310,7 +1310,7 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child("Add a machine over SSH"))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child("Add a computer over SSH"))
                     .child(ui::wrap("Switchboard connects the way you would, over ssh with your keys already set up. Then you pick its Claude folder.").text_size(px(12.5)).text_color(t.dim))
                     .child(
                         div()
@@ -1346,7 +1346,7 @@ impl SettingsView {
                             .px(px(14.))
                             .text_size(px(13.))
                             .child(ui::icon("plus", 14., t.on_accent))
-                            .child("Add a machine")
+                            .child("Add a computer")
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| crate::files::open_pair(cx))),
                     )
                     .child(
@@ -1368,7 +1368,7 @@ impl SettingsView {
     /// Remove, and a field to type one more.
     fn server_group(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         use gpui::AnimationExt;
-        let sub = "This computer only. How this app finds the computer that runs Switchboard. Learned addresses come from the server, so it still connects when you're away from home. The last one that worked gets tried first.";
+        let sub = "This computer only. How this app finds the computer that runs Switchboard. Learned addresses come from the server, so it still connects when you're away from home. The app tries the last one that worked first.";
         let app = self.app.read(cx);
         let saved = &app.settings.saved;
         let in_use = app.core.server().map(|u| sb_core::servers::key(&u));
@@ -1497,7 +1497,7 @@ impl SettingsView {
         let name = m.name.clone();
         let focused = self.field.focus_handle(cx).is_focused(window);
         let os = Self::os_name(m.os.as_deref());
-        let back = ui::ghost(t, "st-back", Some("All machines"), Some("back"))
+        let back = ui::ghost(t, "st-back", Some("All computers"), Some("back"))
             .h(px(28.))
             .px(px(8.))
             .text_size(px(13.))
@@ -1557,7 +1557,7 @@ impl SettingsView {
         };
         body = body.child(Self::group(
             t,
-            "About this machine",
+            "About this computer",
             None,
             vec![
                 Self::crow(
@@ -1600,7 +1600,7 @@ impl SettingsView {
                     if v.agent.is_none() {
                         Some(unknown.into())
                     } else {
-                        Some("The build running there, to compare machines.".into())
+                        Some("The build running there, to compare computers.".into())
                     },
                     v.agent.clone().map(|c| {
                         div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element()
@@ -1628,7 +1628,7 @@ impl SettingsView {
             None,
             vec![Self::crow(
                 t,
-                "Remove this machine",
+                "Remove this computer",
                 Some("Switchboard stops watching it. Its chats and files stay on it, and you can add it again.".into()),
                 Some(
                     ui::line_btn(t, "st-rm", 30.)
@@ -1724,7 +1724,7 @@ impl SettingsView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(3.))
-                                    .child(ui::wrap("Where does Claude work on this machine?").text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
+                                    .child(ui::wrap("Where does Claude work on this computer?").text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
                                     .child(ui::wrap(format!("No Claude folder is picked yet, so chats start in its home folder. {sug} looks right.")).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.dim)),
                             ),
                     )
@@ -1798,7 +1798,7 @@ impl SettingsView {
             t,
             "Claude folder",
             Some(
-                "Every chat on this machine starts in this folder or one inside it. Nothing you give a chat can point outside it.",
+                "Every chat on this computer starts in this folder or one inside it. Nothing you give a chat can point outside it.",
             ),
             rows,
         )
@@ -1940,14 +1940,14 @@ impl SettingsView {
 
     fn caps_group(&self, t: &Theme, m: &ApiMachineRow, window: &Window, cx: &Context<Self>) -> AnyElement {
         let name = m.name.clone();
-        let sub = "What Switchboard found on this machine. The Auto machine pick only counts what's switched on here, plus anything you add.";
+        let sub = "What Switchboard found on this computer. The Auto computer pick only counts what's switched on here, plus anything you add.";
         let c = match self.caps.get(&name) {
             None => {
                 return Self::group(
                     t,
                     "Capabilities",
                     Some(sub),
-                    vec![ui::loading(t, "st-caps-load", "Asking the machine").into_any_element()],
+                    vec![ui::loading(t, "st-caps-load", "Asking the computer").into_any_element()],
                 );
             }
             Some(Err(e)) => {
@@ -1974,7 +1974,7 @@ impl SettingsView {
             Some(if on {
                 c.can.clone().map(|x| format!("Auto sees: {x}")).unwrap_or_else(|| "Auto counts it in.".into())
             } else {
-                "Auto leaves this machine out.".into()
+                "Auto leaves this computer out.".into()
             }),
             Some(
                 ui::switch(t, "st-auto", on, false)
@@ -1991,8 +1991,8 @@ impl SettingsView {
                 Some(
                     c.error
                         .clone()
-                        .map(|e| format!("The machine didn't answer: {e}"))
-                        .unwrap_or_else(|| "Shows up once the machine answers.".into()),
+                        .map(|e| format!("The computer didn't answer: {e}"))
+                        .unwrap_or_else(|| "Shows up once the computer answers.".into()),
                 ),
                 None,
             )),
@@ -2033,7 +2033,7 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().text_size(px(13.5)).text_color(t.ink).child("This machine can also do"))
+                .child(div().text_size(px(13.5)).text_color(t.ink).child("This computer can also do"))
                 .child(
                     ui::wrap("Anything detection missed, in your own words. Auto reads these too.")
                         .text_size(px(12.5))
@@ -2098,11 +2098,11 @@ impl SettingsView {
     }
 
     fn mcp_group(&self, t: &Theme, m: &ApiMachineRow, cx: &Context<Self>) -> AnyElement {
-        let sub = "Read from Claude Code's settings on this machine: your own, this Claude folder's, and plugins'. Only names and commands show here, and secrets never leave the machine. Add to library makes one a tool any chat can use.";
+        let sub = "Read from Claude Code's settings on this computer: your own, this Claude folder's, and plugins'. Only names and commands show here, and secrets never leave the computer. Add to library makes one a tool any chat can use.";
         let app = self.app.read(cx);
         let lib = app.lib();
         let rows: Vec<AnyElement> = match self.mcp.get(&m.name) {
-            None => vec![ui::loading(t, "st-mcp-load", "Asking the machine").into_any_element()],
+            None => vec![ui::loading(t, "st-mcp-load", "Asking the computer").into_any_element()],
             Some(Err(e)) => vec![
                 ui::wrap(e.clone())
                     .text_size(px(13.))
@@ -2273,7 +2273,7 @@ impl SettingsView {
             ));
         }
         div()
-            .child(Self::head(t, "Chats", "What new chats start with, who writes the summary when a chat starts fresh or a thread is compacted, and when an idle chat is stopped."))
+            .child(Self::head(t, "Chats", "What new chats start with, who writes the summary when a chat starts fresh or a thread is compacted, and when an idle chat goes to sleep."))
             .child(Self::group(t, "Summaries", None, vec![Self::crow(
                 t,
                 "Who writes them",
@@ -2290,7 +2290,7 @@ impl SettingsView {
         let mac = Self::crow(
             t,
             "When a chat needs you",
-            Some("A plain notification with the chat's name and the machine. Click it to open the board.".into()),
+            Some("A plain notification with the chat's name and the computer. Click it to open the board.".into()),
             Some(
                 ui::switch(t, "st-notify", on, false)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2353,7 +2353,7 @@ impl SettingsView {
             .child(Self::group(
                 t,
                 if ui::MAC { "On this Mac" } else { "On this computer" },
-                Some("Shown by this app, while it is open."),
+                Some("This app shows them while it's open."),
                 vec![mac],
             ))
             .child(Self::group(
@@ -2437,7 +2437,7 @@ impl SettingsView {
                     t,
                     "info",
                     "This server has no switches yet",
-                    "Update the server to choose what Switchboard sends to Claude and what it changes on each machine.",
+                    "Update the server to choose what Switchboard sends to Claude and what it changes on each computer.",
                     None,
                 )
                 .into_any_element()
@@ -2469,7 +2469,7 @@ impl SettingsView {
                 })
                 .collect();
             if kind == "setup" && prefs.option("setup_compact_window").is_some() {
-                let note = "Also written to each machine's Claude Code settings. It has its own page: Context window.";
+                let note = "Also written to each computer's Claude Code settings. It has its own page: Context window.";
                 rows.push(Self::crow(t, "Where long chats are compacted", Some(note.into()), None));
             }
             (!rows.is_empty()).then(|| Self::group(t, title, None, rows))
@@ -2477,7 +2477,7 @@ impl SettingsView {
         div()
             .child(head)
             .children(group("ai", "Sends chat text to Claude"))
-            .children(group("setup", "Changes to each machine's Claude setup"))
+            .children(group("setup", "Changes to each computer's Claude setup"))
             .child(Self::group(
                 t,
                 "iPhone notifications",
@@ -2575,7 +2575,7 @@ impl SettingsView {
         // A plan that reports no 5-hour window gives a 5-hour cap nothing to check: say so, or it would never fire
         // without a word.
         let five_help = if app.snap.plan.five_unreported(AppState::now()) {
-            "Your plan reports no 5-hour window right now, so this cannot be checked."
+            "Your plan reports no 5-hour window right now, so this can't be checked."
         } else {
             "Percent of the 5-hour window. Off unless you set one."
         };
@@ -2723,7 +2723,7 @@ impl SettingsView {
         let mut hard_rows = vec![Self::crow(
             t,
             "Hard limit",
-            Some("Hard limit: blocks new messages and stops running background chats. You can resume them.".into()),
+            Some("Blocks new messages and stops running background chats. You can resume them.".into()),
             Some(
                 ui::switch(t, "bud-hard-sw", hard_on, busy)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2806,7 +2806,7 @@ impl SettingsView {
                 t,
                 "globe",
                 "Claude in Chrome isn't set up",
-                "None of your machines has the Claude in Chrome extension. Install it in Chrome on a machine, and that machine shows up here.",
+                "None of your computers has the Claude in Chrome extension. Install it in Chrome on a computer, and that computer shows up here.",
                 Some(
                     ui::setup_btn(t, "st-chrome-guide", "Open the guide")
                         .on_click(|_, _, cx| crate::state::open_link(cx, &sb_core::brand::docs("settings/#chrome-machine")))
@@ -2815,7 +2815,7 @@ impl SettingsView {
             ))
         });
         div()
-            .child(Self::head(t, "Chrome", "Each chat picks its own Chrome machine: in the New sheet's Chrome line, or in the chat's details. Start fresh and Continue keep it."))
+            .child(Self::head(t, "Chrome", "Each chat picks its own Chrome computer: in the New sheet's Chrome line, or in the chat's details. Start fresh and Continue keep it."))
             .children(card)
             .child(list)
             .into_any_element()
@@ -3169,7 +3169,7 @@ mod tests {
         assert_eq!(c.map(|(_, l)| l), ["Never", "30 minutes", "2 hours", "6 hours", "1 day"]);
         // the note says the new rule in plain words
         let n = super::IDLE_STOP_NOTE;
-        assert!(n.contains("gone cold") && n.contains("comes back when you open it"));
+        assert!(n.contains("gone cold") && n.contains("wakes up when you open it"));
         assert!(n.len() <= 200, "two lines at most, not a wall of text");
         assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
         // 0.9.6: a tab behind others no longer keeps a chat up, and a chat that asked is stopped with its question
@@ -3191,9 +3191,9 @@ mod tests {
         for n in [super::CMD_STOP_NOTE, super::CLAUDE_PROCS_NOTE] {
             assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
         }
-        assert!(super::CMD_STOP_NOTE.contains("A small check runs first"));
+        assert!(super::CMD_STOP_NOTE.contains("Switchboard checks first"));
         assert!(super::CMD_STOP_NOTE.len() <= 210 && super::CLAUDE_PROCS_NOTE.len() <= 170, "two lines at most");
-        assert!(super::CLAUDE_PROCS_NOTE.contains("cleaned up by themselves"));
+        assert!(super::CLAUDE_PROCS_NOTE.contains("cleans up helpers"));
     }
 
     use super::*;
@@ -3227,7 +3227,7 @@ mod tests {
     #[test]
     fn the_machines_come_last_so_no_page_sits_under_a_list_that_grows() {
         let (name, last) = NAV[NAV.len() - 1];
-        assert_eq!((name, last), ("Machines", &[Section::Machines][..]));
+        assert_eq!((name, last), ("Computers", &[Section::Machines][..]));
     }
 
     #[test]

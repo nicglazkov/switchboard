@@ -279,7 +279,7 @@ async fn link_for(
     let host = if cfg.hub.is_empty() { "127.0.0.1" } else { cfg.hub.as_str() };
     let mut req = format!("ws://{host}/node").into_client_request().map_err(|e| Err(e.to_string()))?;
     let auth =
-        format!("Bearer {}", cfg.token).parse().map_err(|_| Err("the saved token is not valid text".to_string()))?;
+        format!("Bearer {}", cfg.token).parse().map_err(|_| Err("the saved token isn't valid text".to_string()))?;
     req.headers_mut().insert("Authorization", auth);
     let dialer = Dialer::pick(cfg, keys);
     let connect = async {
@@ -294,7 +294,7 @@ async fn link_for(
     let ws = match tokio::time::timeout(Duration::from_secs(15), connect).await {
         Err(_) => return Err(Err("timed out".into())),
         Ok(Err(tungstenite::Error::Http(r))) if r.status() == 401 => {
-            let why = "The hub does not know this machine's token any more.".to_string();
+            let why = "The hub doesn't know this machine's token any more.".to_string();
             return Err(Ok(Stop::Unpaired { why, linked: false }));
         }
         Ok(Err(tungstenite::Error::Http(r))) => return Err(Err(format!("the hub answered {}", r.status()))),
@@ -552,7 +552,7 @@ async fn rpc_capped(cfg: &NodeConfig, req: &Value, timeout: u64, output_max: usi
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: never flash a console on the desktop
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return json!({"ok": false, "error": format!("could not run sb.py ({e})")}),
+        Err(e) => return json!({"ok": false, "error": format!("couldn't run sb.py ({e})")}),
     };
     // The request is written while the answer is read, and both under the one timeout: a request larger than the
     // pipe holds, sent to an sb.py that is stuck before it reads, would otherwise wait here for good.
@@ -579,7 +579,7 @@ async fn rpc_capped(cfg: &NodeConfig, req: &Value, timeout: u64, output_max: usi
     };
     // (on a timeout the child goes with `work`: kill_on_drop)
     let (status, stdout, stderr) = match tokio::time::timeout(Duration::from_secs(timeout.max(1)), work).await {
-        Err(_) => return json!({"ok": false, "error": format!("sb.py did not answer in {timeout} s")}),
+        Err(_) => return json!({"ok": false, "error": format!("sb.py didn't answer in {timeout} s")}),
         Ok(Err(e)) => return json!({"ok": false, "error": format!("sb.py failed ({e})")}),
         Ok(Ok(None)) => {
             let mb = output_max as f64 / (1 << 20) as f64;
@@ -625,7 +625,7 @@ async fn open_term(
         });
     };
     if !sb_hub::ticket::valid_bg(bg) {
-        say_and_exit("Switchboard: that is not a background session id.\r\n".into(), 2);
+        say_and_exit("Switchboard: that isn't a background session id.\r\n".into(), 2);
         return None;
     }
     let argv = vec![cfg.python(), cfg.sb(), "rpc".into()];
@@ -652,11 +652,11 @@ async fn open_term(
         Ok(Ok(x)) => x,
         Ok(Err(e)) => {
             log(format!("terminal {ch}: could not start sb.py: {e}"));
-            say_and_exit(format!("Switchboard: could not start Claude Code here ({e}).\r\n"), 127);
+            say_and_exit(format!("Switchboard: couldn't start Claude Code here ({e}).\r\n"), 127);
             return None;
         }
         Err(e) => {
-            say_and_exit(format!("Switchboard: could not start Claude Code here ({e}).\r\n"), 127);
+            say_and_exit(format!("Switchboard: couldn't start Claude Code here ({e}).\r\n"), 127);
             return None;
         }
     };
@@ -711,7 +711,7 @@ mod tests {
         let req = json!({"verb": "x", "pad": "p".repeat(2 << 20)});
         let began = Instant::now();
         let res = tokio::time::timeout(Duration::from_secs(20), rpc(&cfg, &req, 1)).await.expect("rpc never came back");
-        assert_eq!(res, json!({"ok": false, "error": "sb.py did not answer in 1 s"}));
+        assert_eq!(res, json!({"ok": false, "error": "sb.py didn't answer in 1 s"}));
         assert!(began.elapsed() < Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(sb.parent().unwrap());
     }

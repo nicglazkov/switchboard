@@ -175,7 +175,7 @@ chmod 755 "$OUT/get-server.sh"
 echo "Server kit ${VERSION:-} in $OUT"
 echo "  $(cut -d ' ' -f 1 <"$KIT.sha256")  switchboard-server-kit.tar.gz ($(($(wc -c <"$KIT") / 1024)) KB)"
 if [ -n "$BASE" ]; then
-  echo "Serve that folder at $BASE, then on the new server machine:"
+  echo "Serve that folder at $BASE, then on the new server computer:"
   echo "  curl -fsSL $BASE/get-server.sh | bash"
 else
   echo "No --base given, so get-server.sh downloads the kit from the newest public release. For this kit:"

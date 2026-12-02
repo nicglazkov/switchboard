@@ -6,12 +6,10 @@ description: Add each computer where you use Claude Code to your home computer, 
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Adding a computer puts the helper on it and links it to your home computer, the one of your computers that runs
-Switchboard itself. The helper is two small programs: `sb.py`, which reports each chat from inside Claude Code,
+Adding a computer puts the helper on it and links it to your home computer, the computer that runs Switchboard
+itself. The helper is two small programs: `sb.py`, which reports each chat from inside Claude Code,
 and `switchboard-node`, which keeps a link open to the home computer. Once a computer is added, its chats show
 on the board.
-
-Switchboard's own screens and commands say "machine" for a computer.
 
 ## Two ways to add a computer
 
@@ -29,7 +27,7 @@ is reached the other way.</figcaption>
 | **The home computer needs** | The hub. A Mac or Linux home computer has it | Nothing more. Works on a Windows home computer too |
 
 Use a code unless your home computer runs Windows. Before version 0.9.0 a Windows home computer had no hub.
-Since 0.9.0 the installer puts one there too. Refer to [Install Switchboard](install.md#a-windows-server).
+Since 0.9.0 the installer puts one there too. See [Install Switchboard](install.md#a-windows-server).
 
 ## Add a computer with a code
 
@@ -41,21 +39,21 @@ To add a computer with a code:
 
 ### Prerequisites
 
-Before you can add a computer with a code, you must:
+Before you add a computer with a code, you need to:
 
-- Have a home computer with the hub that is running. Today that is a Mac or Linux home computer. Refer to
+- Have a home computer with the hub that is running. Today that is a Mac or Linux home computer. See
   [Install Switchboard](install.md).
 - Have Python 3.9 or newer on the computer you are adding.
-- Have Claude Code installed there. The installer warns when it isn't, and carries on.
+- Have Claude Code installed there. If it isn't, the installer warns you and carries on.
 
 ### Get a code
 
 Get a code in any of these places:
 
-- **In the app**: open **Settings**, select **Machines**, then **Add a machine**. The command palette and Files
-  have **Add a machine** too.
-- **On the home computer**: run `switchboard setup` and choose **Add a machine with a code**.
-- **On the home computer, with nothing else asked**: run this command.
+- **In the app**: open **Settings**, select **Computers**, then **Add a computer**. The command palette and Files
+  have **Add a computer** too.
+- **On the home computer**: run `switchboard setup` and choose **Add a computer with a code**.
+- **On the home computer, without any other questions**: run this command.
 
 ```sh
 switchboard setup --code
@@ -109,28 +107,28 @@ has none.
 
 !!! note ""
     To read the installer before you run it, download `http://192.0.2.10:8131/install-agent.sh`, or
-    `install-agent.ps1` for Windows, and run the file yourself. Refer to
+    `install-agent.ps1` for Windows, and run the file yourself. See
     [Commands](commands.md#install-agentsh-and-install-agentps1).
 
 ### Pick its Claude folder
 
 Each computer has a Claude folder, where new chats and the folder picker start. Setup asks for it once the
-computer is linked. In the app, open **Settings**, select **Machines**, open the computer, and use **Choose**
+computer is linked. In the app, open **Settings**, select **Computers**, open the computer, and use **Choose**
 or **Type a path**.
 
-For more information, refer to [Places and folders](concepts/places-and-folders.md).
+See [Places and folders](concepts/places-and-folders.md).
 
 ### The home computer itself
 
 Installing Switchboard doesn't add the home computer to its own board. If you use Claude Code there too, paste
-the line there like on any other computer. Since version 0.9.0, the installer does this for you, and
+the line there as you would on any other computer. Since version 0.9.0, the installer does this for you, and
 `switchboard link` does it at any time.
 
 ### When the address changes
 
 A computer added with a code keeps the one address from the line you pasted. If your home computer's address
 changes, or the computer moves to a network where that address doesn't lead home, add it again with a new code.
-For a laptop that leaves home, use an address that works everywhere. Refer to
+For a laptop that leaves home, use an address that works everywhere. See
 [Install Switchboard](install.md#away-from-home).
 
 ## Add a computer over ssh {#over-ssh}
@@ -139,7 +137,7 @@ Over ssh, the home computer logs in to the computer with a key that can run the 
 
 ### Prerequisites
 
-Before you can add a computer over ssh, you must have an ssh server running on it:
+Before you add a computer over ssh, you need an ssh server running on it:
 
 - **macOS**: open System Settings, select **General**, then **Sharing**, and turn on **Remote Login**.
 - **Linux**: install `openssh-server`.
@@ -147,7 +145,7 @@ Before you can add a computer over ssh, you must have an ssh server running on i
 
 ### Add it in setup
 
-1. On the home computer, run `switchboard setup` and choose **Add a machine over ssh**.
+1. On the home computer, run `switchboard setup` and choose **Add a computer over ssh**.
 2. Paste the line setup shows on the computer you are adding. It installs the helper and adds the home
    computer's key to the computer's `authorized_keys`.
 3. Back in setup, type the computer's ssh address, such as `me@example-mac.local`.
@@ -194,7 +192,7 @@ your home computer** the first time the app starts.
 
 A phone pairs with the same code, by scanning it. The phone apps that pair are not released yet.
 
-For more information, refer to [Pair a computer](features/pair-a-computer.md),
+See [Pair a computer](features/pair-a-computer.md),
 [Pair a phone](features/pair-a-phone.md) and [Install Switchboard](install.md#with-device-keys).
 
 ## What the board shows for a computer
@@ -210,11 +208,11 @@ Each computer is one row on the board. The label at the left of its row shows:
 
 A computer that hasn't reported for 45 seconds shows its chats in gray, with a note such as "As of 2m ago".
 
-For more information, refer to [The board](board.md#a-computers-row).
+See [The board](board.md#a-computers-row).
 
 ## Rename a computer
 
-1. Open **Settings** and select **Machines**.
+1. Open **Settings** and select **Computers**.
 2. Open the computer.
 3. Select **Rename** and type the new name.
 
@@ -227,9 +225,9 @@ Removing a computer takes two steps: one in the app, and one on the computer.
 
 ### Remove it from the board
 
-1. Open **Settings** and select **Machines**.
+1. Open **Settings** and select **Computers**.
 2. Open the computer.
-3. Select **Remove this machine**, and select it again to confirm.
+3. Select **Remove this computer**, and select it again to confirm.
 
 Switchboard stops watching the computer. Its chats and files stay on it. A computer that only lost its link is
 not removed: it stays in the list, offline, with its settings, until you remove it or add it again.
@@ -251,7 +249,7 @@ switchboard-node uninstall
 
 This stops it and removes its login item, the program and its settings, then prints what it removed.
 
-Since version 0.9.0, `switchboard uninstall` does both at once. Refer to
+Since version 0.9.0, `switchboard uninstall` does both at once. See
 [Install Switchboard](install.md#uninstalling).
 
 ## Ask the helper how it is connected
@@ -273,7 +271,7 @@ A computer that was never linked says so, and tells you to get a code.
 
 Since version 0.9.0, the same command also says whether keys are on, which home computer this one is paired
 with, whether the connection is direct or through a relay, and one line that starts with `Problem:` for each
-thing that is wrong. Refer to [Pair a computer](features/pair-a-computer.md#troubleshooting).
+thing that is wrong. See [Pair a computer](features/pair-a-computer.md#troubleshooting).
 
 ## Limitations
 
@@ -286,5 +284,5 @@ thing that is wrong. Refer to [Pair a computer](features/pair-a-computer.md#trou
 
 ## Troubleshooting
 
-For a computer that doesn't show up, goes offline or stops connecting, refer to
+For a computer that doesn't show up, goes offline or stops connecting, see
 [Troubleshooting](troubleshooting.md#computers).

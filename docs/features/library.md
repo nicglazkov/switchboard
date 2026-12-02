@@ -19,10 +19,10 @@ there when a chat runs on the laptop, and copying it by hand leaves you with ver
 
 - **One copy to maintain**: the library holds every version of every tool, and each computer gets the one marked
   latest.
-- **Keys stay where they're used**: a tool's keys are kept in each computer's own keychain. Only the names of
-  the keys travel.
-- **Nothing is written into your Claude setup**: a chat gets a tool only because Switchboard started it with that
-  tool. Your own Claude Code settings and skills folders aren't changed.
+- **Keys stay where they're used**: each computer keeps a tool's keys in its own keychain. Only the names of
+  the keys are shared.
+- **Your Claude setup isn't touched**: a chat gets a tool because Switchboard started it with that tool.
+  Switchboard doesn't change your own Claude Code settings or skills folders.
 - **Chats can add tools themselves**: a chat can build a tool, test it and publish it to the library.
 
 ## Use cases
@@ -33,8 +33,8 @@ there when a chat runs on the laptop, and copying it by hand leaves you with ver
 
 ## How it works
 
-The library is kept on the home computer, which is the one of your computers that runs Switchboard. Each of your
-computers holds copies of the tools it uses.
+The library lives on the home computer, the one of your computers that runs Switchboard. Each of your computers
+holds copies of the tools it uses.
 
 <figure class="sb-fig" markdown="0">
 --8<-- "docs/diagrams/library-three-computers.svg"
@@ -57,9 +57,9 @@ A chat gets a tool in one of three ways:
 - **You attached it**: you picked the tool when you started the chat, or attached it later in the chat's
   details. Attaching to a running chat restarts it, and the chat reads its context again.
 
-The figure doesn't draw the keys themselves. A key's value is saved on the computer that uses it: in the macOS
-Keychain, in Windows Credential Manager, or on Linux in the system keyring, or in a file only you can read
-when there is none. The value never goes to the home computer.
+The figure doesn't show the keys. A key's value is saved on the computer that uses it: in the macOS Keychain, in
+Windows Credential Manager, or on Linux in the system keyring (or, when there is none, in a file only you can
+read). The value never goes to the home computer.
 
 ## Use the library
 
@@ -69,13 +69,13 @@ when there is none. The value never goes to the home computer.
 
 ### Prerequisites
 
-Before you can add a tool, you must:
+Before you can add a tool, you need to:
 
-- Have at least one computer online. This is because a tool is packed, or built, on one of your computers.
+- Have at least one computer online, because a tool is packed or built on one of your computers.
 
 ### Add a tool
 
-Open **Settings** and select **Library**. There are three ways in.
+Open **Settings** and select **Library**. You can add a tool in three ways.
 
 - **Import...**: pick a computer, then a skill or an MCP server it already has, and select **Add**. A skill
   brings its whole folder. An MCP server keeps its command, but the values in its settings stay behind, and each
@@ -83,7 +83,7 @@ Open **Settings** and select **Library**. There are three ways in.
 - **New tool...**: type a **Name** and **What it should do**, pick a computer under **Build it on**, and select
   **Start building**. A chat on that computer builds the tool, tests it and publishes it. You can follow that
   chat on the board.
-- **Add to library**: on a computer's page under **Machines**, next to one of its **MCP servers**.
+- **Add to library**: on a computer's page under **Computers**, next to one of its **MCP servers**.
 
 A tool's name is 1 to 40 lowercase letters, digits and dashes. Importing or publishing under a name that already
 exists adds a new version of that tool.
@@ -97,7 +97,7 @@ Each tool in the library has its own card.
 | **On for every new chat** | New chats on every computer start with the tool | Off |
 | **Include in Auto** | Chats that start with Auto tools get the tool | On |
 | **When to use** | One line that tells Claude when to reach for the tool. Without it, Claude goes by the description | Not set |
-| **Machines** | Puts the tool on a computer, or takes it off | Off for each computer |
+| **Computers** | Puts the tool on a computer, or takes it off | Off for each computer |
 | **Versions** | Lists every version. **Make latest** goes back to an older one | The newest is **Latest** |
 
 To give a tool to one chat only, pick it under **Tools** when you start the chat, or select **Attach tool...**
@@ -105,7 +105,7 @@ in a chat's details. A chat can have up to 32 tools.
 
 ### Set its keys on each computer
 
-**Keys it needs** on a tool's card lists the names of its keys. Under **Machines**, a computer that lacks one
+**Keys it needs** on a tool's card lists the names of its keys. Under **Computers**, a computer that lacks one
 says **needs** followed by the key's name.
 
 1. Select **Set key...** beside the computer.
@@ -123,7 +123,7 @@ says **needs** followed by the key's name.
 
 ## Turn off or delete a tool
 
-To take a tool away from one computer, turn it off for that computer under **Machines** on the tool's card. To
+To take a tool away from one computer, turn it off for that computer under **Computers** on the tool's card. To
 stop giving it to new chats, turn off **On for every new chat** and **Include in Auto**.
 
 **Delete** takes the tool off every computer and out of every chat, and removes all its versions. It asks you to
@@ -133,9 +133,8 @@ click again first.
 
 - A tool can be up to 25 MB packed.
 - A chat can have up to 32 tools.
-- A tool that reaches a running chat needs the chat to restart before the chat can use it.
-- Keys can be saved from the app only into the keychain of the Mac you're at. Every other computer needs the
-  command.
+- A running chat has to restart before it can use a tool you attach to it.
+- The app can save a key only into the keychain of the Mac you're at. Every other computer needs the command.
 - A skill runs its scripts through Claude's own shell, so Claude can read a key that a skill uses. The library
   says so on such a tool. Make it an MCP server to keep the key hidden.
 

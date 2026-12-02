@@ -104,8 +104,8 @@ impl JobKind {
             }
             JobKind::Auto if label == AUTO => {
                 vec![
-                    "Claude picks the machine".into(),
-                    "Sent to that machine".into(),
+                    "Claude picks the computer".into(),
+                    "Sent to that computer".into(),
                     "Naming and starting it".into(),
                     "Ready".into(),
                 ]
@@ -375,7 +375,7 @@ impl Job {
         }
         if self.label == AUTO {
             return (!self.state.finished())
-                .then(|| ("Auto".to_string(), "Claude is reading what each machine can do.".to_string()));
+                .then(|| ("Auto".to_string(), "Claude is reading what each computer can do.".to_string()));
         }
         let who = if self.by.as_deref() == Some("rules") { "Picked by the rules" } else { "Claude picked" };
         let what = match &self.why {
@@ -406,8 +406,8 @@ impl Job {
             },
             JobState::Error => self.error.clone().unwrap_or_else(|| "Something went wrong.".into()),
             JobState::Done if self.kind == JobKind::Stop => match self.source_topic() {
-                Some(t) => format!("{t}, on {}. Resume it any time.", self.label),
-                None => format!("On {}. Resume it any time.", self.label),
+                Some(t) => format!("{t}, on {}. It wakes up when you open it.", self.label),
+                None => format!("On {}. It wakes up when you open it.", self.label),
             },
             JobState::Done => {
                 let topic = self.name.as_deref().map(|n| names::split(n).0);
@@ -544,7 +544,7 @@ mod tests {
         let mut kept = j.clone();
         j.update(&ApiJob { state: Some("done".into()), ..Default::default() }, 1050.0);
         assert_eq!(j.headline(), "Stopped");
-        assert_eq!(j.detail(1050.0), "Soap, on Studio. Resume it any time.");
+        assert_eq!(j.detail(1050.0), "Soap, on Studio. It wakes up when you open it.");
         kept.call_off(1010.0);
         assert!(kept.cancelled);
         assert_eq!(kept.headline(), "Kept running");
@@ -599,8 +599,8 @@ mod tests {
     #[test]
     fn auto_job_follows_the_pick() {
         let mut j = Job::new("s-2", JobKind::Auto, None, AUTO, AUTO, None, Some("Topic".into()), 0.0);
-        assert_eq!(j.detail(1.0), "Claude picks the machine");
-        assert_eq!(j.pick(), Some(("Auto".into(), "Claude is reading what each machine can do.".into())));
+        assert_eq!(j.detail(1.0), "Claude picks the computer");
+        assert_eq!(j.pick(), Some(("Auto".into(), "Claude is reading what each computer can do.".into())));
         j.update(
             &ApiJob {
                 state: Some("queued".into()),

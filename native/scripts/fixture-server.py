@@ -694,7 +694,7 @@ def shown_of(folder):
 def files_view(name, folder, file=None):
     """GET /api/files with places: the listing, or (code, error) the way the agent words it."""
     if outside(folder) and folder[0] == '~' and not ROAM.get(name):
-        return 400, 'This machine keeps chats in its Claude folder. Settings can let them start anywhere in home.'
+        return 400, 'This computer keeps chats in its Claude folder. Settings can let them start anywhere in home.'
     if folder.startswith('@Archive'):
         return 400, 'folder does not exist'
     base = {'ok': True, 'root': '/Users/you/Desktop/Claude', 'folder': folder, 'shown': shown_of(folder), 'trust': trust_of(folder), 'more': False}
@@ -934,9 +934,9 @@ def away_board(d):
         if name not in showing:
             why[name] = 'needs_update' if (AWAY == 'update' and name == 'mini') else (
                 'refused' if AWAY == 'stale' else 'unreachable')
-    says = {'is_home': 'The home computer is away.', 'unreachable': '{} cannot be reached just now.',
+    says = {'is_home': 'The home computer is away.', 'unreachable': "{} can't be reached right now.",
             'needs_update': '{} needs an update before it can answer while the home computer is away.',
-            'refused': '{} does not answer this device.'}
+            'refused': "{} isn't answering this device."}
     machines, missing = [], []
     for name in order:
         m = rows[name]

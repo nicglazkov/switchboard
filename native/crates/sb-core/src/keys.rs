@@ -216,10 +216,11 @@ impl HeldDevice {
 }
 
 pub const HELD_TITLE: &str = "While the home computer is away";
-pub const HELD_NONE: &str = "This computer holds no list of devices yet. It comes from the home computer the first time this computer reaches it.";
-pub const HELD_STALE: &str = "The home computer's list of devices is more than 7 days old, so no device is answered by this computer until it reaches the home computer again.";
+pub const HELD_NONE: &str =
+    "This computer doesn't have a list of devices yet. It gets one the first time it reaches the home computer.";
+pub const HELD_STALE: &str = "The home computer's list of devices is more than 7 days old, so this computer won't answer any device until it reaches the home computer again.";
 /// Under the rows: what Block does and does not do.
-pub const BLOCK_EXPLAINS: &str = "Block stops this computer answering a device, here only, until the home computer's list changes. To remove a device everywhere, remove it on the home computer.";
+pub const BLOCK_EXPLAINS: &str = "Block stops this computer from answering a device. It applies only here, and only until the home computer's list changes. To remove a device everywhere, remove it on the home computer.";
 
 /// The card's sentence: how old this computer's copy of the list is.
 pub fn held_line(list: &HeldList, now: f64) -> String {
@@ -690,7 +691,7 @@ pub fn read_answer(status: u16, raw: &[u8]) -> Result<Value, NodeError> {
     let v: Option<Value> = serde_json::from_slice(raw).ok().filter(Value::is_object);
     let refused = v.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(false);
     if (200..300).contains(&status) && !refused {
-        return v.ok_or_else(|| NodeError::Bad("The node's answer could not be read.".into()));
+        return v.ok_or_else(|| NodeError::Bad("The node's answer couldn't be read.".into()));
     }
     // 404 with no JSON: something else holds the port, or a node from before this route.
     let Some(v) = v else {
@@ -734,7 +735,7 @@ impl NodeControl for HttpNode {
 
     fn devices(&self) -> Result<Vec<Device>, NodeError> {
         let v = self.call("GET", "/devices", None, CALL_WAIT)?;
-        read_devices(&v).ok_or_else(|| NodeError::Bad("The node's answer could not be read.".into()))
+        read_devices(&v).ok_or_else(|| NodeError::Bad("The node's answer couldn't be read.".into()))
     }
 
     fn remove_device(&self, id: &str) -> Result<(), NodeError> {
@@ -743,7 +744,7 @@ impl NodeControl for HttpNode {
 
     fn pair_new(&self) -> Result<PairOffer, NodeError> {
         let v = self.call("POST", "/pair/new", None, CALL_WAIT)?;
-        read_offer(&v).ok_or_else(|| NodeError::Bad("The node's answer could not be read.".into()))
+        read_offer(&v).ok_or_else(|| NodeError::Bad("The node's answer couldn't be read.".into()))
     }
 
     fn set_relay(&self, url: &str) -> Result<(), NodeError> {
@@ -877,7 +878,7 @@ impl NodeControl for FakeNode {
         s.offer.clone().ok_or_else(|| NodeError::Said {
             status: 502,
             kind: None,
-            message: "This computer is not a home computer.".into(),
+            message: "This computer isn't a home computer.".into(),
         })
     }
 
@@ -899,12 +900,12 @@ impl NodeControl for FakeNode {
                 Ok(())
             }
             Some(_) => {
-                Err(NodeError::Said { status: 409, kind: None, message: "The home computer cannot be blocked.".into() })
+                Err(NodeError::Said { status: 409, kind: None, message: "The home computer can't be blocked.".into() })
             }
             None => Err(NodeError::Said {
                 status: 409,
                 kind: None,
-                message: "No such device is on the home computer's list.".into(),
+                message: "That device isn't on the home computer's list.".into(),
             }),
         }
     }
@@ -983,10 +984,11 @@ impl Keys {
 
 /// Under the Devices heading: what the page lists, or while keys are off, what it will list once they are on.
 pub const DEVICES_INTRO: &str = "The computers and phones paired with your home computer. Each one has its own key, so it connects from any network without an address.";
-pub const DEVICES_INTRO_OFF: &str = "Keys are off, so nothing is paired yet. Once they are on, the computers and phones you pair with your home computer are listed here.";
+pub const DEVICES_INTRO_OFF: &str = "Keys are off, so nothing is paired yet. Once they're on, the computers and phones you pair with your home computer are listed here.";
 
 /// Under the heading on a computer that joined a home, while the home computer cannot be asked for its list.
-pub const DEVICES_INTRO_AWAY: &str = "The home computer keeps the list of devices, and it is not answering just now. What this computer holds of it is below.";
+pub const DEVICES_INTRO_AWAY: &str =
+    "The home computer keeps the list of devices, and it isn't answering right now. This computer's copy is below.";
 
 /// The line under the Devices heading.
 pub fn devices_intro(keys_on: bool) -> &'static str {
@@ -1060,7 +1062,7 @@ pub struct RelayLine {
 
 /// What Change is for, under its field.
 pub const RELAY_HINT: &str =
-    "The relay cannot read anything sent through it. Leave the field empty to use none of your own.";
+    "The relay can't read anything sent through it. Leave the field empty if you don't have a relay of your own.";
 /// What a relay is for: the card's first line, with a relay and without one.
 pub const RELAY_LABEL: &str = "The relay helps computers on other networks find this one.";
 pub const RELAY_LABEL_NONE: &str = "A relay helps computers on other networks find this one.";
@@ -1091,7 +1093,7 @@ pub fn relay_line(n: &NodeStatus) -> Option<RelayLine> {
     };
     let from = match source {
         "settings" => "Set on this computer",
-        "environment" => "Set where Switchboard starts, so it is changed there",
+        "environment" => "Set where Switchboard starts, so change it there",
         "built in" => "The one Switchboard comes with",
         "home" => "From the home computer",
         _ => "",
@@ -1144,7 +1146,7 @@ pub fn address_input(typed: &str) -> Result<String, String> {
     match t.parse::<std::net::SocketAddr>() {
         Ok(a) if a.port() != 0 => Ok(a.to_string()),
         _ if t.is_empty() => {
-            Err("Type your home computer's address. It is shown there, in Settings, under Devices.".into())
+            Err("Type your home computer's address. It's shown there, in Settings, under Devices.".into())
         }
         _ => Err("That isn't an address with a port. It looks like 192.0.2.20:41641".into()),
     }
@@ -1228,11 +1230,11 @@ pub fn remove_explains(row: &DeviceRow) -> String {
         row.name
     );
     if row.here {
-        format!("{base} This is the computer you are using, so this app disconnects too.")
+        format!("{base} This is the computer you're using, so this app disconnects too.")
     } else if row.phone {
         base
     } else {
-        format!("{base} Chats running on it are not stopped.")
+        format!("{base} Chats running on it aren't stopped.")
     }
 }
 
@@ -1451,11 +1453,11 @@ pub const NO_CODE: &str = "Short codes need a relay, and this home computer has 
 /// What to do about macOS keeping the node off the local network (amendment 1).
 pub const LOCAL_NETWORK_FIX: &str = "macOS is blocking Switchboard from the local network on this Mac. Open System \
                                      Settings > Privacy & Security > Local Network and turn on switchboard-node. It \
-                                     reconnects by itself.";
+                                     reconnects on its own.";
 
 /// The same steps, for under a line that has already said what is blocked.
 pub const LOCAL_NETWORK_STEPS: &str = "Open System Settings > Privacy & Security > Local Network and turn on \
-                                       switchboard-node. It reconnects by itself.";
+                                       switchboard-node. It reconnects on its own.";
 
 impl JoinProblem {
     pub fn says(&self) -> String {
@@ -1469,7 +1471,7 @@ impl JoinProblem {
             JoinProblem::TriesUsedUp => "That code was tried too many times and no longer works. On your home \
                                          computer, choose Add a device to get a new one."
                 .into(),
-            JoinProblem::HomeUnreachable => "Couldn't reach your home computer. Check that it is on and online, then \
+            JoinProblem::HomeUnreachable => "Couldn't reach your home computer. Check that it's on and online, then \
                                              try again. If the code keeps failing, paste the link instead."
                 .into(),
             JoinProblem::Busy => "Another device is pairing with that code right now. Try again in a moment.".into(),
@@ -1478,7 +1480,7 @@ impl JoinProblem {
                                        none set. Paste the link instead."
                 .into(),
             JoinProblem::NeedsAddress => "That link has no relay in it, so this computer needs your home computer's \
-                                          address as well. It is shown on the home computer, in Settings, under Devices."
+                                          address as well. It's shown on the home computer, in Settings, under Devices."
                 .into(),
             JoinProblem::NoNode => "The Switchboard node on this computer isn't running, so it can't join with a \
                                     code. Restart this computer, or connect by address."
@@ -1786,7 +1788,7 @@ pub struct Moving {
 /// What the button that closes the network port does, said next to it.
 pub const CLOSE_EXPLAINS: &str = "Closing the network port means this home computer answers paired devices only. \
                                   Connecting by address stops working, and so does the board in a browser on other \
-                                  devices. Paired devices are not interrupted.";
+                                  devices. Paired devices aren't interrupted.";
 
 /// THE SWITCH THAT CLOSES THE NETWORK PORT, and the one that turns keys on. The server route that sets "keys":
 /// `POST /api/keys/mode {"keys": "off" | "both" | "only"}` (server.py `keys_mode`). A server says it has the route
@@ -1995,7 +1997,7 @@ mod tests {
     #[test]
     fn readiness_is_read_as_the_server_writes_it() {
         let v = json!({"ok": true, "keys": "both", "ready": false, "days": 7, "blockers": [
-            {"kind": "machine", "text": "Tower is not paired with this home computer.", "machine": "tower",
+            {"kind": "machine", "text": "Tower isn't paired with this home computer.", "machine": "tower",
              "label": "Tower", "paired": false},
             {"kind": "direct", "text": "The iPhone app connected by address 2 hours ago.", "client": "iPhone",
              "last": NOW - 7200.},
@@ -2075,7 +2077,7 @@ mod tests {
         // A Mac that keeps the node off the local network, in the node's own words.
         let blocked = read_status(&json!({"ok": true, "role": "member", "id": "aa11",
             "home": {"id": "h1", "name": "Studio", "connected": false, "path": "direct", "rtt_ms": null, "error": "No route to host (os error 65)"},
-            "problems": ["This Mac is not letting switchboard-node use the local network. Turn it on in System Settings, Privacy & Security, Local Network."]}));
+            "problems": ["This Mac isn't letting switchboard-node use the local network. Turn it on in System Settings, Privacy & Security, Local Network."]}));
         let line = home_line(&blocked).unwrap();
         assert_eq!(line.tone, Tone::Bad, "a path left over from before it dropped is not a connection");
         assert_eq!(line.fix.as_deref(), Some(LOCAL_NETWORK_STEPS));
@@ -2088,7 +2090,7 @@ mod tests {
 
     #[test]
     fn keys_not_running_is_a_node_that_can_join() {
-        let off = read_answer(503, br#"{"ok": false, "error": "Keys are not running on this computer yet."}"#);
+        let off = read_answer(503, br#"{"ok": false, "error": "Keys aren't running on this computer yet."}"#);
         let s = status_from(off).unwrap();
         assert!(s.keys && s.role == Role::Alone && s.home.is_none());
         let k = Keys { server: None, node: Some(s.clone()) };
@@ -2110,10 +2112,10 @@ mod tests {
             JoinProblem::Busy
         );
         assert_eq!(said("Pairing took too long. Try again."), JoinProblem::HomeUnreachable);
-        assert_eq!(said("Cannot reach the home computer (timed out)."), JoinProblem::HomeUnreachable);
+        assert_eq!(said("Can't reach the home computer (timed out)."), JoinProblem::HomeUnreachable);
         assert_eq!(
             said(
-                "This Mac is not letting switchboard-node use the local network. Turn it on in System Settings, Privacy & Security, Local Network."
+                "This Mac isn't letting switchboard-node use the local network. Turn it on in System Settings, Privacy & Security, Local Network."
             ),
             JoinProblem::LocalNetwork
         );
@@ -2262,7 +2264,7 @@ mod tests {
         assert!(here.starts_with("Removing Netbook turns its key off."));
         assert!(here.contains("this app disconnects too"));
         let other = remove_explains(&device_rows(&devices, NOW, None)[0]);
-        assert!(other.ends_with("Chats running on it are not stopped."));
+        assert!(other.ends_with("Chats running on it aren't stopped."));
         let phone = remove_explains(&rows[1]);
         assert!(phone.ends_with("needs a new code to come back."), "{phone}");
         assert_eq!(device_count(0), "No devices yet");
@@ -2461,8 +2463,8 @@ mod tests {
         assert_eq!(join_problem(&said(None, "Pairing took too long. Try again.")), JoinProblem::HomeUnreachable);
         assert_eq!(join_problem(&said(None, "That code was tried too many times.")), JoinProblem::TriesUsedUp);
         assert_eq!(
-            join_problem(&said(None, "The other computer could not add this device (the list is full).")),
-            JoinProblem::Other("The other computer could not add this device (the list is full).".into())
+            join_problem(&said(None, "The other computer couldn't add this device (the list is full).")),
+            JoinProblem::Other("The other computer couldn't add this device (the list is full).".into())
         );
         assert_eq!(join_problem(&NodeError::Absent), JoinProblem::NoNode);
         assert_eq!(join_problem(&NodeError::Timeout), JoinProblem::HomeUnreachable);
@@ -2720,33 +2722,33 @@ mod tests {
         // Not ready: the lead once, and every blocker.
         let r = read_mode_answer(
             409,
-            br#"{"ok": false, "error": "Not yet: switching to keys only now would cut something off. Tower is not paired.",
-                "blockers": [{"kind": "machine", "text": "Tower is not paired."}, {"kind": "watching", "text": "Watched for 2 of 7 days."}]}"#,
+            br#"{"ok": false, "error": "Not yet: switching to keys only now would cut something off. Tower isn't paired.",
+                "blockers": [{"kind": "machine", "text": "Tower isn't paired."}, {"kind": "watching", "text": "Watched for 2 of 7 days."}]}"#,
         );
         assert_eq!(
             r,
             Some(Err(ModeRefusal {
                 text: "Not yet: switching to keys only now would cut something off.".into(),
                 command: None,
-                blockers: vec!["Tower is not paired.".into(), "Watched for 2 of 7 days.".into()],
+                blockers: vec!["Tower isn't paired.".into(), "Watched for 2 of 7 days.".into()],
             }))
         );
         // It cannot restart itself: its sentence, and the command apart.
         let r = read_mode_answer(
             409,
-            br#"{"ok": false, "error": "Nothing was changed. This server was started by hand from a copy of the code, so it cannot restart itself. To turn keys on, run this on the home computer, then start the server again: python3 /srv/switchboard/server/keys.py on", "command": "python3 /srv/switchboard/server/keys.py on"}"#,
+            br#"{"ok": false, "error": "Nothing was changed. This server was started by hand from a copy of the code, so it can't restart itself. To turn keys on, run this on the home computer, then start the server again: python3 /srv/switchboard/server/keys.py on", "command": "python3 /srv/switchboard/server/keys.py on"}"#,
         )
         .unwrap()
         .unwrap_err();
         assert_eq!(r.command.as_deref(), Some("python3 /srv/switchboard/server/keys.py on"));
         assert_eq!(
             r.text,
-            "Nothing was changed. This server was started by hand from a copy of the code, so it cannot restart itself. To turn keys on, run this on the home computer, then start the server again:"
+            "Nothing was changed. This server was started by hand from a copy of the code, so it can't restart itself. To turn keys on, run this on the home computer, then start the server again:"
         );
         // A server on Windows: the PowerShell line, with its quotes and backslashes.
         let win = read_mode_answer(
             409,
-            br#"{"ok": false, "error": "Nothing was changed. On Windows the server cannot restart itself from the app. To turn keys on, run this in PowerShell on the home computer: & \"$env:LOCALAPPDATA\\Switchboard\\switchboard.ps1\" keys on", "command": "& \"$env:LOCALAPPDATA\\Switchboard\\switchboard.ps1\" keys on"}"#,
+            br#"{"ok": false, "error": "Nothing was changed. On Windows the server can't restart itself from the app. To turn keys on, run this in PowerShell on the home computer: & \"$env:LOCALAPPDATA\\Switchboard\\switchboard.ps1\" keys on", "command": "& \"$env:LOCALAPPDATA\\Switchboard\\switchboard.ps1\" keys on"}"#,
         )
         .unwrap()
         .unwrap_err();
@@ -2755,7 +2757,7 @@ mod tests {
         // The earlier sentence, from a server not yet updated.
         let was = read_mode_answer(
             409,
-            br#"{"ok": false, "error": "This server cannot restart itself from here. It was started by hand. To change this, run on the home computer: switchboard keys on", "command": "switchboard keys on"}"#,
+            br#"{"ok": false, "error": "This server can't restart itself from here. It was started by hand. To change this, run on the home computer: switchboard keys on", "command": "switchboard keys on"}"#,
         )
         .unwrap()
         .unwrap_err();
@@ -2763,16 +2765,16 @@ mod tests {
         // The same from a server that sent no "command".
         let old = read_mode_answer(
             409,
-            br#"{"ok": false, "error": "This server cannot restart itself from here. To change this, run on the home computer: switchboard keys only"}"#,
+            br#"{"ok": false, "error": "This server can't restart itself from here. To change this, run on the home computer: switchboard keys only"}"#,
         )
         .unwrap()
         .unwrap_err();
         assert_eq!(old.command.as_deref(), Some("switchboard keys only"));
         // A refusal with nothing to run.
-        let plain = read_mode_answer(409, br#"{"ok": false, "error": "The settings file cannot be written."}"#);
+        let plain = read_mode_answer(409, br#"{"ok": false, "error": "The settings file can't be written."}"#);
         assert_eq!(
             plain.unwrap().unwrap_err(),
-            ModeRefusal { text: "The settings file cannot be written.".into(), ..Default::default() }
+            ModeRefusal { text: "The settings file can't be written.".into(), ..Default::default() }
         );
         // Anything else is not this route's answer.
         assert_eq!(read_mode_answer(404, b"Not Found"), None);
@@ -2804,7 +2806,7 @@ mod tests {
         let l = relay_line(&home(Some("http://10.0.0.5:3340"), "environment", None)).unwrap();
         assert!(!l.can_change && l.value == "10.0.0.5:3340");
         // Set where Switchboard starts: no Change here, and the line says where it is changed.
-        assert_eq!(l.note, "Set where Switchboard starts, so it is changed there");
+        assert_eq!(l.note, "Set where Switchboard starts, so change it there");
         let none = relay_line(&home(None, "none", Some(false))).unwrap();
         assert_eq!((none.value.as_str(), none.tone, none.can_change), ("None set", Tone::Quiet, true));
         assert_eq!(none.label, "A relay helps computers on other networks find this one.");
@@ -2920,10 +2922,10 @@ mod tests {
 
         let why = home_line(&member(
             vec![],
-            vec![Problem { kind: None, text: "The relay at relay.example did not answer".into() }],
+            vec![Problem { kind: None, text: "The relay at relay.example didn't answer".into() }],
         ))
         .unwrap();
-        assert_eq!(why.text, "Can't reach home: The relay at relay.example did not answer.");
+        assert_eq!(why.text, "Can't reach home: The relay at relay.example didn't answer.");
         assert_eq!(why.tone, Tone::Bad);
         assert_eq!(why.fix, None);
 

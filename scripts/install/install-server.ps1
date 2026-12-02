@@ -3,7 +3,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\install\install-server.ps1      (from a copy of the repository)
 #
-# The hub (terminals, and linking machines with a code) and switchboard-node come ready-made: native\dist\ in the
+# The hub (terminals, and linking computers with a code) and switchboard-node come ready-made: native\dist\ in the
 # copy this runs from carries switchboard-hub.exe and switchboard-node.exe when it was packed with them. Nothing is
 # built here. Without a hub the server reaches machines over ssh only.
 #
@@ -197,7 +197,7 @@ if (-not $Py) {
     exit 1
 }
 Say "Python at $Py"
-if (Get-Command ssh -ErrorAction SilentlyContinue) { Say 'ssh is here (machines are added over ssh)' }
+if (Get-Command ssh -ErrorAction SilentlyContinue) { Say 'ssh is here (computers are added over ssh)' }
 else { Die 'the OpenSSH client is missing. Turn it on in Settings, System, Optional features, OpenSSH Client, then run this again.' }
 $Tz = try { [TimeZoneInfo]::Local.Id } catch { 'UTC' }
 # Windows names its zones its own way; Python wants IANA names. .NET 6+ converts, Windows PowerShell 5 does not.
@@ -212,11 +212,11 @@ if (-not $NoHub) {
         $HubSrc = (Resolve-Path $HubBinary).Path
     } elseif (Test-Path (Join-Path $Repo 'native\dist\switchboard-hub.exe')) { $HubSrc = Join-Path $Repo 'native\dist\switchboard-hub.exe' }
 }
-if ($HubSrc) { Say 'The hub is here (terminals, and linking machines with a code)' }
-elseif ($NoHub) { Say 'The hub is skipped (-NoHub): no terminals, and machines are added over ssh' }
+if ($HubSrc) { Say 'The hub is here (terminals, and linking computers with a code)' }
+elseif ($NoHub) { Say 'The hub is skipped (-NoHub): no terminals, and computers are added over ssh' }
 elseif (Test-Path $HubExe) { Say 'This copy has no switchboard-hub.exe, so the hub that is installed stays as it is' }
 else {
-    Say 'This copy has no switchboard-hub.exe (native\dist), so there is no hub: no terminals, and machines are added'
+    Say 'This copy has no switchboard-hub.exe (native\dist), so there is no hub: no terminals, and computers are added'
     Say 'over ssh. To add it later, run this again with -HubBinary PATH.'
 }
 
@@ -308,7 +308,7 @@ Set-Content -Path (Join-Path $Dl 'node\SHA256SUMS') -Value $sums -Encoding ascii
 Say 'ready: sb.py and the install scripts'
 foreach ($f in $NodeNames) {
     if (Test-Path (Join-Path $Dl "node\$f")) { Say "ready: $f" }
-    elseif ($HasHub) { Say "missing: $f (Add a machine can't link that kind of machine with a code yet; see docs/install.md)" }
+    elseif ($HasHub) { Say "missing: $f (Add a computer can't link that kind of computer with a code yet; see docs/install.md)" }
 }
 
 # ---------------------------------------------------------------- logon tasks
@@ -411,5 +411,5 @@ if (-not $NoSetup -and [Environment]::UserInteractive -and -not [Console]::IsInp
     & $Py (Join-Path $App 'install\setup.py')
 } else {
     Say ''
-    Say "Next: run  powershell -File `"$Ctl`" setup  to pick the server's address and add your machines."
+    Say "Next: run  powershell -File `"$Ctl`" setup  to pick the server's address and add your computers."
 }

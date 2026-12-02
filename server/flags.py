@@ -83,7 +83,7 @@ def check_folder(v):
     if v.startswith(('/', '\\')) or re.match(r'^[A-Za-z]:', v) or not (head or parts) or len(parts) > 12 or \
             not all(NAME_PART_RE.fullmatch(p) and p == p.strip() and p != '..' for p in parts) or \
             (head and any(p.startswith('.') for p in parts)):  # outside the Claude folder, dot folders are private
-        raise FlagError('--add-dir takes a folder on that machine (pick it in the folder browser)')
+        raise FlagError('--add-dir takes a folder on that computer (pick it in the folder browser)')
     return '/'.join(head + parts)
 
 
@@ -379,7 +379,7 @@ def plan(s, want, root=None, ask=None):
     asks = perm in ASK_MODES
     if perm != old_perm and not (asks and old_perm in ASK_MODES):
         # a machine that cannot be told to ask first starts in its own default mode: say that, not "Asks first"
-        change('--permission-mode', PERM_WORD.get(old_perm), PERM_WORD.get(perm) if ask or not asks else 'Machine default',
+        change('--permission-mode', PERM_WORD.get(old_perm), PERM_WORD.get(perm) if ask or not asks else 'Computer default',
                'live' if perm == 'plan' else 'relaunch', '/plan' if perm == 'plan' else None)
     if chrome != ('--chrome' in have):
         change('--chrome', 'Off' if chrome else 'On', 'On' if chrome else 'Off', 'relaunch')

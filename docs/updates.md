@@ -6,17 +6,17 @@ description: How each part of Switchboard updates, the app, the home computer an
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Updates let you move each part of Switchboard to a new release. The app offers a new version by itself and
-installs it when you say so. You update the home computer, the one of your computers that runs Switchboard
+Each part of Switchboard updates separately. The app tells you when a new version is out and installs it when
+you say so. You update the home computer, the one of your computers that runs Switchboard
 itself, with one button in the app, and the helper on each computer with one command.
 
 ## Benefits
 
-- **Nothing installs by itself**: the app tells you a new version is ready, and you choose when it goes in.
+- **Nothing installs on its own**: the app tells you a new version is ready, and you choose when to install it.
 - **A release can't be swapped**: the app checks every release against a key built into it, so nothing between
   the release and your computer can change what you install.
-- **A bad update undoes itself**: when a new version of the app or of the home computer doesn't start, the
-  version before it is put back.
+- **A bad update undoes itself**: when a new version of the app or of the home computer doesn't start,
+  Switchboard puts the previous version back.
 - **Your setup stays**: an update never changes your settings, your computers or your history.
 
 ## How it works
@@ -61,7 +61,7 @@ update key, is built into the app. The app uses it in three checks:
 3. **The file**: the app compares the downloaded file's size and SHA-256 with the signed list, and deletes the
    file if either is wrong.
 
-This means neither your home computer nor GitHub can change what the app installs. The home computer's own update
+So neither your home computer nor GitHub can change what the app installs. The home computer's own update
 relies on the same check: the app reads the expected SHA-256 from the signed list, and the home computer installs
 the download only if it matches.
 
@@ -71,7 +71,7 @@ A build of the app that was made without an update key can't check that a new ve
 offers one. **Settings**, **Updates** says "Updates are off in this build" and shows **How builds get updates**
 in place of **Check now**. A development build, which has no build number to compare, says the same.
 
-The apps on the releases page have the key. If you build the app yourself, refer to
+The apps on the releases page have the key. If you build the app yourself, see
 [Building and releasing](building.md#updates).
 
 ## Update the app
@@ -83,7 +83,7 @@ To update the app:
 
 ### Prerequisites
 
-Before you can update the app, you must:
+Before you can update the app, you need to:
 
 - Run an app that has an update key. The apps on the releases page do.
 - Have the app connected to your home computer, and the home computer able to reach GitHub.
@@ -101,13 +101,13 @@ Click **Update ready**, then pick one:
 
 - **Restart to update**: downloads the new version, installs it and opens Switchboard again.
 - **Install on quit**: downloads the new version now and installs it the next time you quit.
-- **Later**: closes the panel. Nothing is downloaded.
+- **Later**: closes the panel without downloading anything.
 
 **What's new** in the same panel opens the release's notes. While the update is in progress, the label at the top
 of the window says **Downloading** with a percentage, **Installing** or **Installs on quit**. A download that was
 interrupted continues from where it stopped. **Don't install** cancels an update that is waiting for you to quit.
 
-Your chats keep running during an update. This is because they run on their own computers, not in the app.
+Your chats keep running during an update, because they run on their own computers and not in the app.
 
 ## Update the home computer {#the-server}
 
@@ -116,7 +116,7 @@ software, the **Updates** group says **Version 0.9.0 is ready**, with the real v
 **Update server**.
 
 The page shows four steps: **Download**, **Check**, **Install** and **Restart**. Your chats keep running, and the
-app reconnects by itself when the home computer is back. **What's new** opens the release's notes.
+app reconnects automatically when the home computer is back. **What's new** opens the release's notes.
 
 !!! note ""
     A home computer on Windows, one you start by hand from a copy of the code, and one older than version 0.8.11
@@ -155,7 +155,7 @@ After the home computer is updated, the files it hands to computers you add are 
 
 ## Update the helper on a computer
 
-The helper on each computer doesn't update by itself. The installer keeps a helper that is already there unless
+The helper on each computer doesn't update automatically. The installer keeps a helper that is already there unless
 you add `--update`.
 
 === "macOS and Linux"
@@ -179,26 +179,27 @@ Replace `192.0.2.10` with your home computer's address.
 This replaces `sb.py` with the one your home computer hands out and sets it up in Claude Code again. To replace
 `switchboard-node` as well, get a new code with `switchboard setup --code` on the home computer and add
 `--code` and the code (`-Code` in PowerShell) to the same line. If you gave the computer a name with `--name` when
-you added it, pass the same name again. For more information, refer to [Add your computers](machines.md).
+you added it, pass the same name again. See [Add your computers](machines.md).
 
 ## Rolling back
 
-Switchboard puts the old version back by itself when a new one doesn't start. There is no button that goes back
-to an older release.
+Switchboard puts the old version back automatically when a new one doesn't start. There is no button that goes
+back to an older release.
 
-- **The app**: the old version is kept until the new one has run for 20 seconds. If the new one crashes or won't
-  start before then, the next launch puts the old one back and opens it. The app tells you once, and it doesn't
-  offer that build again by itself. To try it anyway, open **Settings**, select **Updates**, and click
+- **The app**: Switchboard keeps the old version until the new one has run for 20 seconds. If the new one
+  crashes or won't start before then, the next launch puts the old one back and opens it. The app tells you once,
+  and it doesn't offer that build again on its own. To try it anyway, open **Settings**, select **Updates**, and click
   **Try it again**.
-- **The home computer**: the old version is kept until the new one answers. If the new one hasn't answered after
-  a minute, the old one is put back and started again, and **Settings**, **Server** says what happened.
+- **The home computer**: Switchboard keeps the old version until the new one answers. If the new one hasn't
+  answered after a minute, it puts the old one back and starts it again, and **Settings**, **Server** says what
+  happened.
   **Update server** tries again.
 
-An update replaces only the program. Your settings aren't touched, so a version that was put back finds them as
-they were.
+An update replaces only the program and leaves your settings alone, so a version that was put back finds them
+as they were.
 
-To go back to an older version of the app on purpose, uninstall the app and install the older release. This is
-because the installer refuses to replace a newer version with an older one.
+To go back to an older version of the app on purpose, uninstall the app and install the older release. The
+installer refuses to replace a newer version with an older one.
 
 ## Change where updates come from
 
@@ -211,8 +212,7 @@ home computer:
   The home computer then reads `latest.json` and `latest.json.sig` from that page instead of GitHub.
 
 Replace `192.0.2.10/app` with the address of your page. The app still accepts only a list that is signed with its
-own update key, wherever the list comes from. For more information, refer to
-[Building and releasing](building.md#updates).
+own update key, wherever the list comes from. See [Building and releasing](building.md#updates).
 
 ## Limitations
 
@@ -245,9 +245,9 @@ The download or the install didn't finish, and the version you had is still in p
 
 The new version crashed or didn't open in its first 20 seconds, so Switchboard went back to the old one.
 
-1. Keep using the version you have. The next release is offered as usual.
+1. Keep using the version you have. The app offers the next release as usual.
 2. To try the same version once more, open **Settings**, select **Updates**, and click **Try it again**.
-3. If it fails again, report it. Refer to [Get help](support.md).
+3. If it fails again, report it. See [Get help](support.md).
 
 ### Update server isn't offered
 

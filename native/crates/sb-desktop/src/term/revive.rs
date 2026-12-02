@@ -235,7 +235,7 @@ mod tests {
             ("nothing", b""),
         ];
         for (what, bytes) in keys {
-            assert!(!is_text(bytes, false, false), "{what} does not bring a chat back");
+            assert!(!is_text(bytes, false, false), "{what} doesn't bring a chat back");
         }
         assert!(!is_text(b"c", true, false), "a control chord, however it is encoded");
         assert!(!is_text(b"b", false, true));

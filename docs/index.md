@@ -87,7 +87,7 @@ which chats need you, answer them, open their terminals and start new ones, on w
 
 -   [Tidy up](features/tidy-up.md)
 
-    Stop idle chats, dismiss what you are done with, and keep what matters running.
+    Let idle chats sleep, dismiss what you're done with, and keep the ones that matter running.
 
 </div>
 
@@ -113,7 +113,7 @@ which chats need you, answer them, open their terminals and start new ones, on w
 
 -   [Usage and budget](usage.md)
 
-    Where your plan stands, and a daily budget that holds you to it.
+    Where your plan stands, and a daily budget to keep you within it.
 
 -   [Notifications](features/notifications.md)
 

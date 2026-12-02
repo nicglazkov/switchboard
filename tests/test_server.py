@@ -289,7 +289,7 @@ class HttpTest(unittest.TestCase):
     def test_the_web_is_a_page_that_points_to_the_apps(self):
         st, b = self.req('/')
         self.assertEqual(st, 200)
-        self.assertIn(b'Switchboard runs in its apps', b)
+        self.assertIn(b'This is a Switchboard server', b)
         self.assertNotIn(b'app.js', b)
         self.assertNotIn('web', json.loads(self.req('/api/sessions')[1]))  # no page build id: no pages to reload
 

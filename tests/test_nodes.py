@@ -132,7 +132,7 @@ class NodesTest(unittest.TestCase):
         asked = len(self.hub.seen)
         self.fleet.poll()
         nodes.sync(self.fleet, hub=self.hub.url)
-        self.assertIn('Link it again from Add a machine', self.fleet.snapshot()['machines'][0]['error'])
+        self.assertIn('Link it again from Add a computer', self.fleet.snapshot()['machines'][0]['error'])
         self.assertEqual(told, ['lab'])
         self.assertEqual([p for _, p, _ in self.hub.seen[asked:] if 'rpc/lab' in p], [], 'nobody there to ask')
 

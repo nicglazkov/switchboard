@@ -22,7 +22,7 @@ There are three kinds of part:
 - **The home computer**: the one of your computers that runs Switchboard itself. It keeps the board, your
   settings, the history and the library. Pick a computer that stays on.
 - **The helper**: a small part of Switchboard on every computer where you use Claude Code. It reports that
-  computer's chats, starts and stops them, and keeps a connection open to the home computer.
+  computer's chats, opens and closes them, and keeps a connection open to the home computer.
 - **The apps**: the desktop app and the phone apps. They show the board and send your answers.
 
 The home computer is an ordinary computer of yours. It can run chats too, and it has a helper of its own.
@@ -33,8 +33,8 @@ A chat lives on the computer it runs on. Claude Code keeps the chat's text there
 works with that computer's folders and tools.
 
 The home computer keeps what the board needs to show: each chat's name, its state, and what a reply would cost.
-When you open a chat's terminal from another computer, you look at the terminal on the chat's own computer. The
-chat doesn't move.
+When you open a chat's terminal from another computer, you're looking at the terminal on the chat's own
+computer. The chat doesn't move.
 
 Think of a hotel's front desk. The desk knows which room every guest is in and passes messages along, but the
 guests and their luggage stay in their rooms.
@@ -74,15 +74,14 @@ does the helper's part.
 With keys on, a program on any of your computers talks only to the helper on that same computer. The helper
 carries the traffic to the home computer, so the app and Claude Code's hooks need no address at all.
 
-For more information, refer to [Device keys and pairing](device-keys-and-pairing.md) and
-[Connections](connections.md).
+See [Device keys and pairing](device-keys-and-pairing.md) and [Connections](connections.md).
 
 ## What leaves your devices
 
 Switchboard has no account and no service of its own in the cloud. Your chats, your files and your history stay
 on your computers.
 
-A few things do leave, and each is yours to turn off or to host yourself:
+A few things do leave, and you can turn each one off or host it yourself:
 
 - **Checks for updates**: the home computer asks GitHub for the newest release.
 - **Phone notifications**: these pass through Apple's push service once you set them up.
@@ -92,4 +91,4 @@ A few things do leave, and each is yours to turn off or to host yourself:
 Your chats themselves go to Claude, the same as they do without Switchboard. Switchboard doesn't change how
 Claude Code talks to Claude.
 
-For more information, refer to [Privacy and security](../privacy.md).
+See [Privacy and security](../privacy.md).

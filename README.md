@@ -7,7 +7,7 @@
 **One board for the Claude Code chats on all your computers.**
 
 See which chats need you, answer them, open their terminals and start new ones, on whichever computer you pick.
-It runs on your own machines, with no account and no cloud service.
+It runs on your own computers, with no account and no cloud service.
 
 [![CI](https://github.com/nicglazkov/switchboard/actions/workflows/ci.yml/badge.svg)](https://github.com/nicglazkov/switchboard/actions/workflows/ci.yml)
 [![Docs](https://github.com/nicglazkov/switchboard/actions/workflows/docs.yml/badge.svg)](https://nicglazkov.github.io/switchboard/)
@@ -32,7 +32,8 @@ It runs on your own machines, with no account and no cloud service.
 ## What it does
 
 You run Claude Code on a desktop, a laptop and a box in the closet. Each chat lives in its own terminal on its own
-computer, and the one waiting for you is never the one in front of you. Switchboard puts them all on one board.
+computer, and the one waiting for you is usually on a computer you're not sitting at. Switchboard puts them all on
+one board.
 
 - **Every chat, sorted by what it needs.** Each computer gets a row; each chat sits in **Needs you**, **Working**,
   **Warm now**, **Gone cold** or **Quiet**. Answer a question right from its card.
@@ -79,7 +80,7 @@ where you use Claude Code.
 | **Windows** | [`Switchboard-Setup-<version>.exe`](https://github.com/nicglazkov/switchboard/releases/latest), installs without administrator rights |
 | **Linux** | [`Switchboard-linux-x86_64.tar.gz`](https://github.com/nicglazkov/switchboard/releases/latest) |
 
-On your home network the app finds the server by itself. Updates come through your server from this repository's
+On your home network the app finds the server automatically. Updates come through your server from this repository's
 releases, signed, and install only when you say so.
 
 You need [Claude Code](https://claude.com/claude-code) on each computer that runs chats, and Python 3.9 or newer
@@ -89,13 +90,13 @@ covers a Windows server, other options and uninstalling.
 ### What works today
 
 - **Only a laptop.** It can be the server, the helper and the app at once. While it sleeps or its lid is closed
-  the server is off, so no other device can reach the board until it wakes. Nothing keeps it awake for you.
-- **Only Windows.** The app and the helper run on Windows. The server runs there with less: no terminals,
+  the server is off, so no other device can reach the board until it wakes. Switchboard doesn't keep it awake.
+- **Only Windows.** The app and the helper run on Windows. The server runs there with fewer features: no terminals,
   no linking with a code, and every computer, that PC included, is added over ssh. It installs from a copy of
   this repository, not from the one line above.
   [A Windows server](https://nicglazkov.github.io/switchboard/install/#a-windows-server)
 - **Away from home.** The app reaches the server from another network only over a VPN such as
-  [Tailscale](https://tailscale.com), installed on the server and on the device. There is no other way today.
+  [Tailscale](https://tailscale.com), installed on the server and on the device. That's the only way for now.
   [Away from home](https://nicglazkov.github.io/switchboard/install/#away-from-home)
 - **Phones.** There is no phone app to download: nothing on the App Store, TestFlight or Google Play. An iPhone
   app exists, but its source isn't in this repository yet, and there is no Android app.
@@ -120,7 +121,7 @@ if you set them up, and the AI features you turn on, which use your own Claude p
 There is no password: anyone who can reach the server's ports can see and run your chats. Keep it on a network only
 you can reach, like your home network or a VPN such as Tailscale.
 [Privacy and security](https://nicglazkov.github.io/switchboard/privacy/) has the details, and
-[SECURITY.md](SECURITY.md) how to report a problem.
+[SECURITY.md](SECURITY.md) explains how to report a problem.
 
 ## Contributing
 

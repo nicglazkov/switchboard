@@ -3615,7 +3615,7 @@ impl BoardView {
                         };
                         let waiting = j.label == sb_core::jobs::AUTO;
                         let what = if waiting && rules_only {
-                            "Auto is checking what each machine can do.".to_string()
+                            "Auto is checking what each computer can do.".to_string()
                         } else {
                             what
                         };

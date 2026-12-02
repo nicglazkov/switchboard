@@ -40,10 +40,10 @@ To set up Switchboard and answer your first chat:
 
 ### Prerequisites
 
-Before you can set up Switchboard, you must:
+Before you set up Switchboard, you need to:
 
-- Pick a home computer: a Mac or a Linux computer that stays on, such as a desktop that never sleeps. With one
-  computer only, that computer is the home computer too.
+- Pick a home computer: a Mac or a Linux computer that stays on, such as a desktop that never sleeps. If you
+  have only one computer, it's the home computer too.
 - Have Python 3.9 or newer on the home computer and on each computer you add.
 - Have Claude Code installed and signed in on each computer where you want chats.
 - Have all of them on the same home network, or on Tailscale, a private network between your own devices.
@@ -77,12 +77,12 @@ systems come with it. On Windows, run `winget install -e --id Python.Python.3.12
 
 === "Windows"
 
-    A Windows PC can be the home computer, but with less today: it has no chat terminals, and it adds computers
-    over ssh only. For this quickstart, use a Mac or a Linux computer as the home computer and add your Windows PC in
-    a later step. To use Windows anyway, refer to [Install Switchboard](install.md#a-windows-server).
+    A Windows PC can be the home computer, but it does less today: it has no chat terminals, and it adds
+    computers only over ssh. For this quickstart, use a Mac or a Linux computer as the home computer and add your Windows PC in
+    a later step. To use Windows anyway, see [Install Switchboard](install.md#a-windows-server).
 
-The installer checks the computer, installs Switchboard for your account only, and starts it. It needs no
-administrator password. When it is done, it starts first-run setup in the same window.
+The installer checks the computer, installs Switchboard for your account only, and starts it. It doesn't need an
+administrator password. When it's done, it starts first-run setup in the same window.
 
 ### Pick the home computer's address
 
@@ -95,9 +95,9 @@ reach the board away from home.
 
 ### Add your computers
 
-Setup's second question is **your machines**. A machine is what setup calls a computer.
+Setup's second question is **your computers**.
 
-1. Choose **Add a machine with a code**. Setup prints a code and one line for each system, then waits.
+1. Choose **Add a computer with a code**. Setup prints a code and one line for each system, then waits.
 2. On the computer you are adding, paste the line for its system.
 
     === "macOS"
@@ -128,9 +128,9 @@ Setup's second question is **your machines**. A machine is what setup calls a co
     `192.0.2.10` and a real code in place of `ABC234`.
 
 3. Wait for setup to say **Linked**, with the computer's name.
-4. Choose **Add a machine with a code** again for the next computer, or **Done**.
+4. Choose **Add a computer with a code** again for the next computer, or **Done**.
 
-A code works once, for 10 minutes. This is because the code is all a computer needs to join.
+A code works once, for 10 minutes, because the code is all a computer needs to join.
 
 If you use Claude Code on the home computer itself, add it the same way. Open a second terminal window there and
 paste the line.
@@ -156,16 +156,16 @@ Download the app for the computer in front of you from the
     Run `Switchboard-Setup-<version>.exe`. If Windows says **Windows protected your PC**, select **More info**,
     then **Run anyway**.
 
-On the same network as the home computer, the app finds it and connects by itself. If it doesn't, choose **Type
+On the same network as the home computer, the app finds it and connects automatically. If it doesn't, choose **Type
 an address** and enter the address you picked in setup, such as `http://192.0.2.10:8130`. Replace `192.0.2.10`
 with your home computer's address.
 
-For more information, refer to [The apps](apps.md).
+See [The apps](apps.md).
 
 ### Start a chat and answer it
 
 1. Press ++n++ on the board to open **New chat**.
-2. Under **Machine**, pick a computer other than the one in front of you.
+2. Under **Computer**, pick a computer other than the one in front of you.
 3. Write a first message that makes Claude ask something, such as "Ask me which language to use, then write
    hello world in it."
 4. Select **Start**.
@@ -174,12 +174,12 @@ The chat shows on the board in <span class="sb-pill run">Working</span>. When Cl
 moves to <span class="sb-pill need">Needs you</span>. Select the button on its card to answer. Your answer goes
 to the chat on the other computer, and the chat moves back to **Working**.
 
-For more information, refer to [Answer from the board](features/answer-from-the-board.md).
+See [Answer from the board](features/answer-from-the-board.md).
 
 ## Next steps
 
-- **Learn the board**: refer to [The board](board.md).
-- **Know what a reply costs**: refer to [Chats and what they cost](chats.md).
-- **Open a chat's terminal**: refer to [Terminals](terminals.md).
-- **Reach the board away from home**: refer to [Install Switchboard](install.md#away-from-home).
-- **Fix a problem**: refer to [Troubleshooting](troubleshooting.md).
+- **Learn the board**: see [The board](board.md).
+- **Know what a reply costs**: see [Chats and what they cost](chats.md).
+- **Open a chat's terminal**: see [Terminals](terminals.md).
+- **Reach the board away from home**: see [Install Switchboard](install.md#away-from-home).
+- **Fix a problem**: see [Troubleshooting](troubleshooting.md).

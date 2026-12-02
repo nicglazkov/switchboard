@@ -445,7 +445,7 @@ pub fn top_view(u: Option<&ApiUsage>, limit: usize) -> TopView {
         return if machines == 0 {
             TopView::Hidden
         } else if able == 0 {
-            TopView::Note("Shows once a machine runs the current Switchboard helper.".into())
+            TopView::Note("Shows once a computer runs the current Switchboard helper.".into())
         } else if top.since.is_none() {
             TopView::Note("Shows once a chat has replied, so the week's reset is known.".into())
         } else if pending > 0 {
@@ -481,9 +481,9 @@ pub fn top_view(u: Option<&ApiUsage>, limit: usize) -> TopView {
     let mut foot = "Estimated from each chat's tokens. Chats outside Switchboard aren't counted.".to_string();
     let behind = machines - able;
     if behind == 1 {
-        foot.push_str(" 1 machine isn't counted until it runs the current Switchboard helper.");
+        foot.push_str(" 1 computer isn't counted until it runs the current Switchboard helper.");
     } else if behind > 1 {
-        foot.push_str(&format!(" {behind} machines aren't counted until they run the current Switchboard helper."));
+        foot.push_str(&format!(" {behind} computers aren't counted until they run the current Switchboard helper."));
     }
     TopView::Rows { rows, rest, foot }
 }
@@ -527,16 +527,16 @@ pub fn account_note(u: Option<&ApiUsage>, now: f64) -> Option<(String, Tone)> {
         return Some(if u.account_support.is_none() {
             ("Per-model limits, extra usage and usage by product need a newer Switchboard server.".into(), Tone::Ok)
         } else if count(sup.machines) == 0 {
-            ("Add a machine to see your plan's limits.".into(), Tone::Ok)
+            ("Add a computer to see your plan's limits.".into(), Tone::Ok)
         } else if count(sup.able) == 0 {
-            ("Per-model limits, extra usage and usage by product show once one machine runs the current Switchboard helper.".into(), Tone::Ok)
+            ("Per-model limits, extra usage and usage by product show once one computer runs the current Switchboard helper.".into(), Tone::Ok)
         } else if count(sup.online) == 0 {
-            ("No machine that can ask Claude Code is online, so plan details will show when one is.".into(), Tone::Ok)
+            ("No computer that can ask Claude Code is online, so plan details will show when one is.".into(), Tone::Ok)
         } else {
             ("Asking Claude Code for your plan's details. This takes a few seconds.".into(), Tone::Ok)
         });
     };
-    let who = a.machine.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("a machine");
+    let who = a.machine.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("a computer");
     let why = a.error.as_deref().map(str::trim).filter(|e| !e.is_empty());
     match (a.at, why) {
         (None, Some(e)) => {
@@ -553,7 +553,10 @@ pub fn account_note(u: Option<&ApiUsage>, now: f64) -> Option<(String, Tone)> {
         )),
         (Some(at), None) if now - at >= ACCOUNT_STALE => Some((
             if count(sup.online) == 0 {
-                format!("Plan details are from {}: no machine that can ask Claude Code is online.", age_words(now - at))
+                format!(
+                    "Plan details are from {}: no computer that can ask Claude Code is online.",
+                    age_words(now - at)
+                )
             } else {
                 format!("Plan details are from {}. Refresh to ask {who} again.", age_words(now - at))
             },
@@ -1038,10 +1041,10 @@ mod tests {
         let mut u = top(vec![top_row("a", "One", 5.0)], 5.0, 1.0);
         u.top.as_mut().unwrap().machines = Some(3.0);
         let TopView::Rows { foot, .. } = top_view(Some(&u), 5) else { panic!("no rows") };
-        assert!(foot.ends_with("1 machine isn't counted until it runs the current Switchboard helper."));
+        assert!(foot.ends_with("1 computer isn't counted until it runs the current Switchboard helper."));
         u.top.as_mut().unwrap().machines = Some(4.0);
         let TopView::Rows { foot, .. } = top_view(Some(&u), 5) else { panic!("no rows") };
-        assert!(foot.ends_with("2 machines aren't counted until they run the current Switchboard helper."));
+        assert!(foot.ends_with("2 computers aren't counted until they run the current Switchboard helper."));
     }
 
     #[test]
@@ -1120,7 +1123,7 @@ mod tests {
         u.account_support = sup(1.0, 1.0, 3.0);
         assert_eq!(note(&u).unwrap().0, "Plan details are from 4 hr ago. Refresh to ask studio again.");
         u.account_support = sup(1.0, 0.0, 3.0);
-        assert!(note(&u).unwrap().0.ends_with("no machine that can ask Claude Code is online."));
+        assert!(note(&u).unwrap().0.ends_with("no computer that can ask Claude Code is online."));
         u.account = Some(ApiAccount { at: Some(now), available: Some(false), ..Default::default() });
         assert!(note(&u).unwrap().0.contains("isn't signed in with a Claude plan"));
         assert_eq!(account_note(None, now), None);

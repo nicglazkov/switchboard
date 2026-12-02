@@ -143,7 +143,7 @@ pub fn plan(p: &Places) -> Vec<Step> {
         }
     }
     if p.os == Os::Windows && p.running_from_program {
-        let why = "it is the program doing this, and Windows will not delete a program while it runs. Delete it \
+        let why = "it's the program doing this, and Windows won't delete a program while it runs. Delete it \
                    yourself now";
         steps.push(Step::Leave { path: p.program.clone(), why });
     } else {
@@ -249,7 +249,7 @@ pub fn carry_out_saying(steps: &[Step], sh: Sh, patience: Duration, say: &mut dy
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     failed = true;
-                    say(format!("Could not remove {what}, {} ({e}).", path.display()));
+                    say(format!("Couldn't remove {what}, {} ({e}).", path.display()));
                 }
             },
             Step::Leave { path, why } => {
@@ -519,7 +519,7 @@ mod tests {
         // something that will not go is said, and counts as not done (a folder where the file should be)
         std::fs::create_dir_all(&p.config).unwrap();
         let (said, failed) = carry_out(&plan(&p), &|_, _| Err("no".into()), Duration::ZERO);
-        assert!(failed && said.len() == 1 && said[0].starts_with("Could not remove its settings"), "{said:?}");
+        assert!(failed && said.len() == 1 && said[0].starts_with("Couldn't remove its settings"), "{said:?}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -581,7 +581,7 @@ mod tests {
         // with no patience it is reported as not removed, as it was
         let let_go = held(&path);
         let (said, failed) = carry_out(&step, &nothing, Duration::ZERO);
-        assert!(failed && said[0].starts_with("Could not remove the program"), "{said:?}");
+        assert!(failed && said[0].starts_with("Couldn't remove the program"), "{said:?}");
         let_go.join().unwrap();
         std::fs::remove_file(&path).unwrap();
         // with it, the file goes once it is let go, well inside the two seconds

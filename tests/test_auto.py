@@ -57,7 +57,7 @@ class Rules(unittest.TestCase):
     def test_a_need_nobody_has_says_so(self):
         name, _, why = self.pick('Fix the iOS app', cands=[('tower', 'Tower', PC)])
         self.assertEqual(name, 'tower')
-        self.assertEqual(why, 'No online machine has Xcode. This one has the most free memory.')
+        self.assertEqual(why, 'No online computer has Xcode. This one has the most free memory.')
 
     def test_words_inside_other_words_do_not_count(self):
         self.assertEqual(self.pick('Restrain the logging, it is too verbose')[0], 'tower')  # "train" inside "Restrain"
@@ -244,7 +244,7 @@ class AutoServer(unittest.TestCase):
         app.fleet.poll()
         r = app.post('/api/route', {'prompt': 'pytorch training', 'rules': True})
         self.assertEqual(r['machine'], 'desk')
-        self.assertEqual(r['why'], 'No online machine has CUDA. This one has the most free memory.')
+        self.assertEqual(r['why'], 'No online computer has CUDA. This one has the most free memory.')
 
     def test_new_session_on_auto(self):
         app = self.make()
@@ -286,7 +286,7 @@ class AutoServer(unittest.TestCase):
         app.fleet.poll()
         with self.assertRaises(server.HttpError) as e:
             app.post('/api/new', {'machine': 'auto', 'prompt': 'x'})
-        self.assertEqual(str(e.exception), 'No machine Auto can use is online right now.')
+        self.assertEqual(str(e.exception), 'No computer Auto can use is online right now.')
 
     def test_an_auto_job_that_cannot_pick_fails_with_the_reason(self):
         app = self.make()
@@ -299,7 +299,7 @@ class AutoServer(unittest.TestCase):
         r = app.post('/api/new', {'machine': 'auto', 'prompt': 'x'})
         j = self.wait(r['job'])
         self.assertEqual((j['state'], j['machine']), ('error', 'auto'))
-        self.assertEqual(j['error'], 'No machine Auto can use is online right now.')
+        self.assertEqual(j['error'], 'No computer Auto can use is online right now.')
         self.assertEqual(self.f.verbs('start'), [])
 
 

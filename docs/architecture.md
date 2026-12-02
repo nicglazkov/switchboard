@@ -88,7 +88,7 @@ The server sends four kinds of iPhone push, and each one can be turned off in Se
 |---|---|---|
 | `held` | The guard held a message typed into a big chat that went cold | One per held message; a newer one replaces it |
 | `jobs` | Something started from an app finished or failed while no app showed it | Grouped as tasks |
-| `cleanup` | Chats that do nothing are taking memory, and are not ones that stop by themselves | At most once a day |
+| `cleanup` | Chats that do nothing are taking memory and won't stop on their own | At most once a day |
 | `budget` | The daily budget stopped new chats | Once a day |
 
 Only a prompt typed by a person is held. Task notifications, agent messages (with or without the plain line
@@ -118,7 +118,7 @@ under [Device keys and the tunnel](#device-keys-and-the-tunnel).
 ## Device keys and the tunnel
 
 !!! note ""
-    This section describes what arrived with version 0.9.0. Keys are off until
+    This section describes what came with version 0.9.0. Keys are off until
     `switchboard keys on` turns them on.
 
 With keys on, a paired computer reaches home by its key, not by an address. Nothing in the app, the server or
@@ -252,14 +252,14 @@ server announces itself in `server/bonjour.py`). Each server is listed as it ans
 name. At the same time the app asks `http://127.0.0.1:8130/api/summary`, and the addresses that summary lists mark
 which entry is this computer's own server, so it is not shown twice. When the search ends:
 
-- one server: the app connects to it by itself;
+- one server: the app connects to it automatically;
 - several: the user picks one;
 - none: "No Switchboard server on this network", with "Run the server on this computer" and "Type an address";
 - the search could not run (on a Mac, Local Network access turned off): the same two choices, with the reason.
 
 The state is plain code in `sb-core/src/firstrun.rs`; the screens are `sb-desktop/src/firstrun.rs`. The resolver's
-own Bonjour step (`Resolver::set_discovery`) is off in the desktop app, so it never picks one of several servers by
-itself; the board's search decides. "Search again" is also on the screen for a saved address that does not answer.
+own Bonjour step (`Resolver::set_discovery`) is off in the desktop app, so it never picks one of several servers on
+its own; the board's search decides. "Search again" is also on the screen for a saved address that does not answer.
 The Mac app lists `_switchboard._tcp` in `NSBonjourServices`, which macOS needs before it lets the app browse.
 
 **Running the server here.** "Run the server on this computer" opens a guided sheet (`sb-desktop/src/serversetup.rs`;
@@ -272,7 +272,7 @@ the installer from the app's server kit as the user, never with sudo:
 stdout piped. Each `== <step>` line the installer prints moves the progress list on; a failure shows its last lines
 and "Try again". When it is done the app saves `http://localhost:8130`, and the last page says how to keep the
 computer awake (it opens the Energy or Battery settings and never changes them itself) and how phones and other
-machines find it.
+computers find it.
 
 The server kit is the server, `agent/sb.py`, the installer and, when the build has them, the hub and the node
 binary, in the repository's own layout so `install-server.sh` finds them two folders up from itself
@@ -318,7 +318,7 @@ never on the board, only in the tab row, and it is not saved with the tabs for t
   with the same code: a reader thread sends the output, a writer thread takes the keys and sizes, and a waiter sends
   the exit code and then a normal close.
 - **The tab.** The title is what the shell sets (OSC 0 or 2), else the profile's name, with "This Mac" or "This PC"
-  where a chat's tab shows its machine. A clean exit closes the tab; an error keeps the last output with Restart.
+  where a chat's tab shows its computer. A clean exit closes the tab; an error keeps the last output with Restart.
   Closing the tab ends the shell, and asks first when another program is in front (the PTY's foreground process
   group is not the shell's; Windows cannot tell, so it never asks). A dropped file types its path at the cursor.
 - **Opening one.** Cmd+T (Ctrl+Shift+T on Windows and Linux) opens the default shell. The command palette (Cmd+K)
@@ -370,7 +370,7 @@ it out. The log folder is `~/Library/Logs/Switchboard` on macOS, `%LOCALAPPDATA%
   The default is `info`.
 - Lines never hold the home folder (it is written as `~`) or a token in a URL, and the app does not log chat text.
 - A panic (`src/panics.rs`) goes to the log and to `crash-<time>.txt` in the same folder, the 10 newest kept, and
-  then ends the process as before. To read its backtrace, refer to
+  then ends the process as before. To read its backtrace, see
   [Building and releasing](building.md).
 - About has Show log (opens the folder), Copy diagnostics (version, build, OS and the last 200 log lines, without the
   server address) and Open source licenses.
@@ -411,4 +411,4 @@ app's color tokens from `sb-desktop/src/theme.rs` and uses its fonts and icons.
 | 8136 | Since version 0.9.0: the hub's tunnel listener, on `127.0.0.1` only, while keys are on |
 | 8137 | Since version 0.9.0: the node's control API, on `127.0.0.1` only |
 
-None of them has a password. Refer to [Privacy and security](privacy.md).
+None of them has a password. See [Privacy and security](privacy.md).

@@ -85,7 +85,7 @@ class Readiness:
 
 BLOCKED = {'ok': True, 'keys': 'both', 'ready': False, 'days': 7, 'now': NOW, 'blockers': [
     {'kind': 'machine', 'text': 'Tower is not paired with this home computer. Pair it with a code first, or it loses its connection.'},
-    {'kind': 'watching', 'text': 'Connections by address have been watched for 2 of 7 days. Until then nobody can say that none is still in use.'}],
+    {'kind': 'watching', 'text': 'Connections by address have been watched for 2 of 7 days. Until then, there is no way to know that none is still in use.'}],
     'machines': [{'name': 'studio', 'label': 'Studio', 'home': True, 'paired': False, 'seen': None, 'path': None},
                  {'name': 'lab', 'label': 'Lab', 'home': False, 'paired': True, 'seen': NOW - 60, 'path': 'relay'},
                  {'name': 'tower', 'label': 'Tower', 'home': False, 'paired': False, 'seen': None, 'path': None}],
@@ -127,7 +127,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(self.mode(), 'both')
         self.assertEqual(out, '''Not yet: switching to keys only now would cut something off.
   Tower is not paired with this home computer. Pair it with a code first, or it loses its connection.
-  Connections by address have been watched for 2 of 7 days. Until then nobody can say that none is still in use.
+  Connections by address have been watched for 2 of 7 days. Until then, there is no way to know that none is still in use.
 Nothing was changed. To switch anyway: switchboard keys only --force
 ''')
         self.srv.report = READY
@@ -140,9 +140,9 @@ Nothing was changed. To switch anyway: switchboard keys only --force
         code, out = self.run_cmd('only', '--force')
         self.assertEqual(code, 0)
         self.assertEqual(self.mode(), 'only')
-        self.assertEqual(out, '''Warning: switching to keys only although something may be cut off:
+        self.assertEqual(out, '''Warning: switching to keys only even though something may be cut off:
   Tower is not paired with this home computer. Pair it with a code first, or it loses its connection.
-  Connections by address have been watched for 2 of 7 days. Until then nobody can say that none is still in use.
+  Connections by address have been watched for 2 of 7 days. Until then, there is no way to know that none is still in use.
 To go back: switchboard keys on
 ''')
 
@@ -170,7 +170,7 @@ To turn keys on: switchboard keys on
   Tower  not paired
 Not ready for keys only yet:
   Tower is not paired with this home computer. Pair it with a code first, or it loses its connection.
-  Connections by address have been watched for 2 of 7 days. Until then nobody can say that none is still in use.
+  Connections by address have been watched for 2 of 7 days. Until then, there is no way to know that none is still in use.
 To pair a computer: switchboard code
 ''')
         self.srv.report = READY

@@ -283,8 +283,8 @@ impl PairError {
             PairError::WrongCode => "That code is wrong. Check it and try again.".into(),
             PairError::Gone => "That code has expired or was already used. Make a new one.".into(),
             PairError::Busy => "Another device is pairing with that code right now. Try again in a moment.".into(),
-            PairError::Refused(why) if why.is_empty() => "The other computer could not add this device.".into(),
-            PairError::Refused(why) => format!("The other computer could not add this device ({why})."),
+            PairError::Refused(why) if why.is_empty() => "The other computer couldn't add this device.".into(),
+            PairError::Refused(why) => format!("The other computer couldn't add this device ({why})."),
             PairError::WrongHome => "The computer that answered is not the one the link names.".into(),
             PairError::OtherHome => "This device is paired with another home computer already, so nothing was \
                                      changed. To pair it with this one instead, say to replace the old one."

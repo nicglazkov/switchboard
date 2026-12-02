@@ -185,7 +185,7 @@ impl SettingsView {
             Ok("relay") => self.dev.relay_open = true,
             Ok("byhand") => {
                 self.dev.turn_no = Some(ModeRefusal {
-                    text: "Nothing was changed. This server was started by hand from a copy of the code, so it cannot \
+                    text: "Nothing was changed. This server was started by hand from a copy of the code, so it can't \
                            restart itself. To turn keys on, run this on the home computer, then start the server \
                            again:"
                         .into(),
@@ -1111,8 +1111,7 @@ impl SettingsView {
                 t,
                 "laptop",
                 "This computer connects by address",
-                "Pair it and it reaches your home computer with its own key, from any network. Nothing to type: \
-                 Switchboard gets a code and uses it here.",
+                "Pair it and it reaches your home computer with its own key, from any network. You don't need to type anything: Switchboard gets a code and uses it here.",
                 Some(action.into_any_element()),
             ))
             .into_any_element()

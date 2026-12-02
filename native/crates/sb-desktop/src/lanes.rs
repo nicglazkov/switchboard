@@ -142,7 +142,7 @@ impl BoardView {
             }
             if app.live {
                 // Connected, and the server has no machines yet (a server just set up here).
-                let add = ui::setup_btn(&t, "board-add-machine", "Add a machine")
+                let add = ui::setup_btn(&t, "board-add-machine", "Add a computer")
                     .on_click(|_: &ClickEvent, _, cx| crate::files::open_pair(cx));
                 return div()
                     .flex_1()
@@ -156,7 +156,7 @@ impl BoardView {
                     .child(div().w_full().max_w(px(540.)).child(ui::setup_card(
                         &t,
                         "plus",
-                        "No machines yet",
+                        "No computers yet",
                         "Switchboard is running. Add the computers where Claude Code runs, this one too, and their \
                          chats show up here.",
                         Some(add.into_any_element()),
@@ -277,7 +277,7 @@ impl BoardView {
             .into_any_element()
     }
 
-    /// The status line: the server's note (or a calm word) and its one action.
+    /// The status line: the server's note (or a calm word), and a button when the note is about one chat.
     fn sub_bar(&self, c: &Ctx, g: Geo) -> AnyElement {
         let t = c.t;
         let cx = c.cx;
@@ -299,12 +299,10 @@ impl BoardView {
             None => (t.idle, "Nothing needs you right now.".to_string()),
         };
         let key = note.as_ref().and_then(|n| n.key()).filter(|k| c.app.snap.session(k).is_some());
+        // A note about the plan has no button here: the Week meter in the title bar opens the details.
         let act: Option<(&str, String)> = match (&note, key) {
             (Some(n), Some(k)) if n.kind == "need" => Some(("Open", k)),
             (Some(_), Some(k)) => Some(("Reply now", k)),
-            (Some(n), None) if matches!(n.kind.as_str(), "week" | "five" | "burn" | "pace") => {
-                Some(("Plan details", String::new()))
-            }
             _ => None,
         };
         div()
@@ -331,11 +329,7 @@ impl BoardView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(label.to_string())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if k.is_empty() {
-                            this.open_plan(cx);
-                        } else {
-                            this.open_terminal(k.clone(), false, cx);
-                        }
+                        this.open_terminal(k.clone(), false, cx);
                     }))
                     .into_any_element()
             }))
@@ -610,7 +604,7 @@ impl BoardView {
                         // (the home computer is away: why this one's chats are not among those showing)
                         why.sentence()
                     } else if n > 0 {
-                        format!("{name} is offline. Its {} will show here when it is back.", plural(n, "chat"))
+                        format!("{name} is offline. Its {} will show here when it's back.", plural(n, "chat"))
                     } else {
                         format!("{name} is offline.")
                     })
@@ -1386,11 +1380,11 @@ fn spare_words(n: usize, chats: usize) -> (String, &'static str) {
     let left = n.saturating_sub(chats);
     if chats > 0 && left > 0 {
         let head = format!(
-            "{chats} {} and {left} leftover Claude {} are not in use.",
+            "{chats} {} and {left} leftover Claude {} aren't in use.",
             if chats == 1 { "chat" } else { "chats" },
             if left == 1 { "session" } else { "sessions" }
         );
-        return (head, "Stopping one frees its memory. A chat comes back when you open it.");
+        return (head, "Stopping one frees its memory. A chat wakes up when you open it.");
     }
     if chats == 0 {
         return if n == 1 {
@@ -1404,7 +1398,7 @@ fn spare_words(n: usize, chats: usize) -> (String, &'static str) {
     } else {
         format!("{n} chats are open but not in use.")
     };
-    (head, "Stopping one frees its memory, and it comes back when you open it.")
+    (head, "Stopping one frees its memory, and it wakes up when you open it.")
 }
 
 /// A cleanup row's reason after its computer's name: ", not used for over an hour", and a reason that is a
@@ -1469,14 +1463,14 @@ mod tests {
     fn the_cleanup_card_does_not_call_a_leftover_session_a_chat() {
         assert_eq!(spare_words(1, 0).0, "1 leftover Claude session is still running.");
         assert!(spare_words(3, 0).0.starts_with("3 leftover Claude sessions"));
-        assert!(!spare_words(2, 0).1.contains("comes back"));
+        assert!(!spare_words(2, 0).1.contains("wakes up"));
         assert_eq!(spare_words(1, 1).0, "1 chat is open but not in use.");
         assert_eq!(spare_words(3, 3).0, "3 chats are open but not in use.");
-        assert!(spare_words(3, 3).1.contains("it comes back when you open it"));
+        assert!(spare_words(3, 3).1.contains("it wakes up when you open it"));
         // a mix names both, and only the chat is said to come back
-        assert_eq!(spare_words(2, 1).0, "1 chat and 1 leftover Claude session are not in use.");
-        assert_eq!(spare_words(5, 3).0, "3 chats and 2 leftover Claude sessions are not in use.");
-        assert_eq!(spare_words(4, 2).1, "Stopping one frees its memory. A chat comes back when you open it.");
+        assert_eq!(spare_words(2, 1).0, "1 chat and 1 leftover Claude session aren't in use.");
+        assert_eq!(spare_words(5, 3).0, "3 chats and 2 leftover Claude sessions aren't in use.");
+        assert_eq!(spare_words(4, 2).1, "Stopping one frees its memory. A chat wakes up when you open it.");
     }
 
     #[test]

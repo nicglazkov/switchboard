@@ -76,7 +76,7 @@ fn make_setup(args: &[String]) -> Result<String, String> {
     let mut list: Vec<(String, &std::path::Path)> = vec![];
     for f in files {
         let p = std::path::Path::new(f);
-        let name = p.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{f} is not a file"))?;
+        let name = p.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{f} isn't a file"))?;
         list.push((name.to_string(), p));
     }
     let uninstaller = platform::windows::uninstaller_name();

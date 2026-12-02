@@ -88,12 +88,12 @@ pub fn find_payload(given: Option<&Path>) -> Result<PathBuf, String> {
         return if p.join("Contents").is_dir() {
             Ok(p.to_path_buf())
         } else {
-            Err(format!("{} is not an app bundle.", p.display()))
+            Err(format!("{} isn't an app bundle.", p.display()))
         };
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     payload_near(&exe).into_iter().find(|p| p.join("Contents").is_dir()).ok_or_else(|| {
-        format!("Could not find {} next to the installer. Open the installer from the disk image.", bundle())
+        format!("Couldn't find {} next to the installer. Open the installer from the disk image.", bundle())
     })
 }
 
@@ -152,7 +152,7 @@ pub fn prepare(p: &dyn Platform, opts: &Opts) -> Result<Setup, String> {
         // Said now, before the running app is asked to quit for an update that then cannot be copied in.
         Some((dir, app)) if !writable(&dir.path) => {
             return Err(format!(
-                "{NAME} is installed at {}, and this account cannot change that folder, so it cannot update it. \
+                "{NAME} is installed at {}, and this account can't change that folder, so it can't update it. \
                  Run this installer from an account that can, or remove that copy first. Nothing was changed.",
                 app.display()
             ));
@@ -197,7 +197,7 @@ fn pick_dir(dirs: &[Dir]) -> Result<(Dir, Option<String>), String> {
         }
     }
     Err(format!(
-        "There is no folder this account can install {NAME} into ({}).",
+        "There's no folder this account can install {NAME} into ({}).",
         dirs.iter().map(|d| d.path.display().to_string()).collect::<Vec<_>>().join(", ")
     ))
 }
@@ -278,7 +278,7 @@ fn quit_running(
         }
         p.force_quit(app);
         if !wait_gone(p, app, Duration::from_secs(5)) {
-            return Err(format!("{NAME} could not be stopped. Nothing was changed."));
+            return Err(format!("{NAME} couldn't be stopped. Nothing was changed."));
         }
         ev(Event::Done(Task::Quit, "stopped without asking".into()));
         return Ok(());
@@ -351,7 +351,7 @@ pub fn install(
     let left = swap::run(&plan, &fs, &mut progress).map_err(|e| e.to_string())?;
     ev(Event::Done(Task::Swap, s.dest.display().to_string()));
     if let Some(l) = left {
-        out.notes.push(format!("The old copy could not be removed. It is at {}; you can delete it.", l.display()));
+        out.notes.push(format!("The old copy couldn't be removed. It's at {}; you can delete it.", l.display()));
     }
     if p.registers() {
         // The app is in place by now, so a failure here is said, not undone.
@@ -359,7 +359,7 @@ pub fn install(
         match p.register(&s.dest, &s.version.to_string()) {
             Ok(d) => ev(Event::Done(Task::Register, d)),
             Err(e) => {
-                out.notes.push(format!("Could not add the Start menu shortcut or the Settings > Apps entry: {e}."));
+                out.notes.push(format!("Couldn't add the Start menu shortcut or the Settings > Apps entry: {e}."));
                 ev(Event::Done(Task::Register, "failed".into()));
             }
         }
@@ -394,13 +394,13 @@ pub fn install(
             }
             Err(e) => {
                 said.push(format!("{what} failed"));
-                out.notes.push(format!("Could not set {what}: {e}."));
+                out.notes.push(format!("Couldn't set {what}: {e}."));
             }
         }
     }
     // Saved even when every choice is off, so a later install does not ask again.
     if let Err(e) = record::save(&settings, c, &s.version.to_string(), record::now()) {
-        out.notes.push(format!("Could not save your choices in {}: {e}.", settings.display()));
+        out.notes.push(format!("Couldn't save your choices in {}: {e}.", settings.display()));
     }
     ev(Event::Done(Task::Choices, said.join(", ")));
     Ok(out)
@@ -445,7 +445,7 @@ pub fn uninstall(
             match res {
                 Ok(Applied::Done) => {}
                 Ok(Applied::Skipped(why)) => out.notes.push(format!("Left {}: {why}.", lowercase_first(what.label()))),
-                Err(e) => return Err(format!("Could not remove {}: {e}.", i.path.display())),
+                Err(e) => return Err(format!("Couldn't remove {}: {e}.", i.path.display())),
             }
         }
         let detail = items.iter().map(|i| i.path.display().to_string()).collect::<Vec<_>>().join(", ");
@@ -476,9 +476,9 @@ fn remove_node(node: &Path) -> std::io::Result<Applied> {
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
             let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it gave no reason").trim();
-            Ok(Applied::Skipped(format!("switchboard-node could not remove itself ({last})")))
+            Ok(Applied::Skipped(format!("switchboard-node couldn't remove itself ({last})")))
         }
-        Err(e) => Ok(Applied::Skipped(format!("switchboard-node could not be run ({e})"))),
+        Err(e) => Ok(Applied::Skipped(format!("switchboard-node couldn't be run ({e})"))),
     }
 }
 
@@ -636,7 +636,7 @@ mod tests {
         let said = prepare(&t, &opts(&t, "0.9.0")).map(|s| s.dir.label);
         lock(0o755);
         let no = said.unwrap_err();
-        assert!(no.contains("this account cannot change that folder"), "{no}");
+        assert!(no.contains("this account can't change that folder"), "{no}");
         assert!(no.contains("Applications/Switchboard.app") && no.ends_with("Nothing was changed."), "{no}");
         // (and no second copy went into the home folder)
         assert!(!t.root.join("home/Applications/Switchboard.app").exists());
@@ -738,7 +738,7 @@ mod tests {
         assert!(node.exists() && t.root.join("home/node.json").exists(), "not half removed");
         assert_eq!(
             out.notes,
-            ["Left this computer's link to the server: switchboard-node could not remove itself (usage: \
+            ["Left this computer's link to the server: switchboard-node couldn't remove itself (usage: \
               switchboard-node pair <hub> <code>)."]
         );
     }
@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn missing_payload_says_where_to_open_from() {
         let e = find_payload(Some(Path::new("/nowhere/Switchboard.app"))).unwrap_err();
-        assert!(e.contains("not an app bundle"));
+        assert!(e.contains("isn't an app bundle"));
     }
 
     /// Answers like Windows: registers every install, offers a desktop shortcut instead of the Dock, and keeps a

@@ -108,13 +108,13 @@ impl BoardView {
         ));
         out.push(row(
             "Files",
-            Some("The Claude folder on each machine".into()),
+            Some("The Claude folder on each computer".into()),
             PalIcon::Icon("folder".into()),
             None,
             PalRun::Files,
         ));
         out.push(row(
-            "Add a machine",
+            "Add a computer",
             Some("A code and one line to paste".into()),
             PalIcon::Icon("plus".into()),
             None,
@@ -299,7 +299,7 @@ impl BoardView {
                     let how = if s.background() && s.alive {
                         ""
                     } else if s.alive {
-                        ", open on its machine"
+                        ", open on its computer"
                     } else {
                         ", resumes first"
                     };
@@ -592,8 +592,8 @@ fn pal_empty(q: &str, chats: bool) -> String {
     match (q.is_empty(), chats) {
         (true, true) => "No chats to open yet. Press N on the board to start one.".into(),
         (true, false) => "Nothing to show yet.".into(),
-        (false, true) => format!("No chat matches \"{q}\". Try part of its name, its folder or its machine."),
-        (false, false) => format!("Nothing matches \"{q}\". Try part of a chat's name, a machine or a command."),
+        (false, true) => format!("No chat matches \"{q}\". Try part of its name, its folder or its computer."),
+        (false, false) => format!("Nothing matches \"{q}\". Try part of a chat's name, a computer or a command."),
     }
 }
 

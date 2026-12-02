@@ -6,19 +6,19 @@ description: Start a Claude Code chat on any of your computers from New chat. Pi
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-**New chat** lets you start a Claude Code chat on any of your computers without sitting at it. You pick the
-computer and the folder, or let Switchboard pick the computer, and say what the chat should work on.
+**New chat** starts a Claude Code chat on any of your computers, and you don't have to be sitting at it. You
+pick the computer and the folder, or let Switchboard pick the computer, and say what the chat should work on.
 
-The chat runs in the background on that computer. It shows on the board at once, and you can open its terminal
-from any device.
+The chat runs in the background on that computer. It shows up on the board right away, and you can open its
+terminal from any device.
 
 ## Benefits
 
 - **Any computer from one place**: start work on the computer in the closet from the laptop on the couch.
-- **Auto finds the right computer**: Switchboard sends an iOS task to the computer with Xcode.
+- **Auto finds the right computer**: for example, Switchboard sends an iOS task to the computer with Xcode.
 - **The same choices as the command line**: model, effort, permissions, extra folders and other Claude Code
   flags.
-- **Saved setups**: keep a combination you use often and bring it back in one click.
+- **Saved setups**: save a combination you use often and pick it again with one click.
 
 ## Use cases
 
@@ -30,7 +30,7 @@ from any device.
 ## How it works
 
 Switchboard sends your choices to the helper on the computer you picked. The helper starts Claude Code there,
-in the folder you chose, with your first message. Nothing runs on the device you are holding.
+in the folder you chose, with your first message. Nothing runs on the device you're using.
 
 When you pick **Auto** instead of a computer, Switchboard compares the computers that are online and picks one
 for you.
@@ -41,7 +41,7 @@ for you.
 it.</figcaption>
 </figure>
 
-Auto goes by these rules, in order:
+Auto applies these rules, in order:
 
 1. **What the task needs**: words in your message point to a tool. iOS words need Xcode, Android words need
    the Android SDK (software development kit), training and GPU (graphics card) words need CUDA, and Windows
@@ -52,11 +52,11 @@ Auto goes by these rules, in order:
 4. **Free memory**: otherwise, the computer with the most free memory.
 
 A chat that uses Claude in Chrome goes to its Chrome computer. Only computers that share what they can do take
-part in Auto. You choose which ones in **Settings**, under **Machines**. Refer to
-[Settings](../settings.md#machines).
+part in Auto. You choose which ones in **Settings**, under **Computers**. See
+[Settings](../settings.md#computers).
 
 With **Let Claude pick for Auto** turned on in Settings, Claude makes the pick from your message and each
-computer's tools, free memory and repository names. If Claude can't answer, the rules pick. This option uses
+computer's tools, free memory and repository names. If Claude can't answer, the rules above decide. This option uses
 your plan and sends the message to Claude.
 
 ## Start a chat
@@ -71,10 +71,10 @@ To start a chat:
 
 ### Prerequisites
 
-Before you can start a chat, you must:
+Before you can start a chat, you need to:
 
-- Have Switchboard set up. Refer to [Install Switchboard](../install.md).
-- Have at least one computer online. Refer to [Add your computers](../machines.md).
+- Have Switchboard set up. See [Install Switchboard](../install.md).
+- Have at least one computer online. See [Add your computers](../machines.md).
 
 ### Open New chat
 
@@ -83,14 +83,14 @@ The command palette has **New chat** too.
 
 ### Pick the computer and the folder
 
-Under **Machine**, pick a computer that is online, or **Auto**.
+Under **Computer**, pick a computer that is online, or **Auto**.
 
 Under **Folder**, pick where Claude works. The recent folders of that computer are one click away.
 **Choose…** opens that computer's folders so you can browse to any of them, and typing a name in **New
 folder** makes one. With **Auto**, the folder is optional: type a repository's name and Auto finds the computer
 that has it.
 
-For more information, refer to [Places and folders](../concepts/places-and-folders.md).
+See [Places and folders](../concepts/places-and-folders.md).
 
 ### Pick the mode and the model
 
@@ -105,18 +105,18 @@ choice to Claude Code on that computer.
 
 ### Set the options
 
-Each option can stay as it is. They are:
+You can leave any of these options as it is:
 
 | Option | Choices |
 |---|---|
 | **Browser** | **Claude in Chrome**, on or off |
 | **Tools** | **Auto**, or **Pick** to choose tools from your library |
-| **Permissions** | **Machine default**, **Asks first**, **Accept edits**, **Plan**, **Auto**, **Bypass**, **Never asks** |
+| **Permissions** | **Computer default**, **Asks first**, **Accept edits**, **Plan**, **Auto**, **Bypass**, **Never asks** |
 | **Effort** | **Default**, **Low**, **Medium**, **High**, **Extra high** |
 | **Folders** | Up to 8 more folders Claude may also use |
 | **Other flags** | More Claude Code flags, typed as on the command line |
 
-**Machine default** starts the chat in whatever mode that computer's own Claude Code settings say, which may
+**Computer default** starts the chat in whatever mode that computer's own Claude Code settings say, which may
 not be one that asks first. **Asks first** makes Claude ask before each change.
 
 **Max effort** and **UltraCode** set the effort themselves, so **Effort** is locked while one is picked.
@@ -147,8 +147,8 @@ Switchboard keeps an unsent first message as a draft for a week.
 A setup is a named combination of these choices. To save one, set the choices, select **Save setup**, name it
 and select **Save**.
 
-Above the form, **Defaults** clears every choice, **Last used** brings back what you started the last chat
-with, and each saved setup has its own button. To remove a setup, open **Settings**, then **Chats**, and find
+Above the form, **Defaults** clears every choice, **Last used** fills in what you started the last chat with,
+and each saved setup has its own button. To remove a setup, open **Settings**, then **Chats**, and find
 it under **Saved setups**.
 
 ## Start in a folder Claude hasn't worked in
@@ -159,12 +159,12 @@ work in** followed by the folder's name. This is the same question Claude Code a
 If you say yes, Claude can read and change the files in that folder and the folders inside it, and run
 commands there. If you select **Not now**, the chat isn't started.
 
-New chat tells you ahead of time. Under the folder it says **Claude hasn't worked here yet. Start asks you
+New chat warns you ahead of time. Under the folder it says **Claude hasn't worked here yet. Start asks you
 first.**
 
 ## Limitations
 
-- **The computer must be online.** A chat can't be queued for a computer that is asleep or off.
+- **The computer has to be online.** You can't queue a chat for a computer that is asleep or off.
 - **Auto needs something to go by.** With an empty first message it falls back to free memory.
 - **Some flags aren't passed on.** **Other flags** takes the flags Switchboard knows how to pass to Claude
   Code, and says so when a flag isn't one of them.
@@ -173,11 +173,11 @@ first.**
 
 ## Troubleshooting
 
-### Auto says no machine is online
+### Auto says no computer is online
 
-New chat says **No machine is online for Auto to pick** when none of the computers Auto may use is online. The
-server answers **Auto is off: no machine shares what it can do yet** when no computer shares what it can do.
-Pick a computer by name, or turn sharing on in **Settings**, under **Machines**.
+New chat says **No computer is online for Auto to pick** when none of the computers Auto may use is online. The
+server answers **Auto is off: no computer shares what it can do yet** when no computer shares what it can do.
+Pick a computer by name, or turn sharing on in **Settings**, under **Computers**.
 
 ### The chat didn't start
 

@@ -349,9 +349,9 @@ node_part() {
 }
 node_lines() {  # what became of the node, one line each
   case "$NODE_GONE" in
-    1) printf '%s\n' "This machine was linked to its own server with switchboard-node, which was removed too:"
+    1) printf '%s\n' "This computer was linked to its own server with switchboard-node, which was removed too:"
        printf '%s\n' "$NODE_SAID" | sed 's/^/  /' ;;
-    2) printf '%s\n' "This machine is linked to its own server with switchboard-node, which could not remove itself:"
+    2) printf '%s\n' "This computer is linked to its own server with switchboard-node, which could not remove itself:"
        printf '%s\n' "$NODE_SAID" | sed 's/^/  /'
        printf '%s\n' "It is still installed. Update it and run: switchboard-node uninstall" ;;
     3) printf '%s\n' "This computer is still linked to a Switchboard server as one of its computers: switchboard-node"
@@ -380,7 +380,7 @@ uninstall() {
 if [ "$UNINSTALL" = 1 ]; then
   if [ "$FANCY" = 0 ]; then
     uninstall
-    say "Switchboard is removed from this machine. Your settings ($CFG) and history ($SHARE) are still there;"
+    say "Switchboard is removed from this computer. Your settings ($CFG) and history ($SHARE) are still there;"
     say "delete those two folders too if you don't want them."
     node_lines
     exit 0
@@ -505,11 +505,11 @@ if [ "$FANCY" = 0 ]; then
     [ -z "$PY_NOTE" ] || say "(${PY_NOTE}, so this computer's own is used.)"
     say "Python $(py_ver) at $PY"
   fi
-  if command -v ssh >/dev/null; then say "ssh is here (for machines added over ssh)"; else say "No ssh client: machines can still link with a code, but not be added over ssh."; fi
+  if command -v ssh >/dev/null; then say "ssh is here (for computers added over ssh)"; else say "No ssh client: computers can still link with a code, but not be added over ssh."; fi
   say "Time zone $TZNAME"
 else
   header "server installer"
-  section "Checking this machine"
+  section "Checking this computer"
   NOTES=""
   note() {  # a line under the table; a line that starts with a glyph starts a new note
     case "$*" in *"$G_WARN$R  "*|*"$G_INFO$R  "*) [ -n "$NOTES" ] && NOTES="$NOTES"$'\n' ;; esac
@@ -617,7 +617,7 @@ PY
     row warn "Power" "runs on a battery: this looks like a laptop"
     note "${D}${G_INFO}${R}  That works. The server is happiest on a computer that stays on, though:"
     note "   while this one sleeps or has its lid closed, your phone and other"
-    note "   machines can't reach the board."
+    note "   computers can't reach the board."
   else row ok "Power" "no battery, so it can stay on"; fi
 
   # The hub
@@ -628,14 +628,14 @@ PY
     *) if [ "$NO_HUB" = 1 ]; then row info "Hub" "skipped (--no-hub)"
        else
          row warn "Hub" "no Rust and no ready-made hub"
-         note "${YEL}${G_WARN}${R}  Without the hub there are no terminals, and machines can't link with a"
+         note "${YEL}${G_WARN}${R}  Without the hub there are no terminals, and computers can't link with a"
          note "   code (ssh only). To add it later, install Rust from ${ACC}https://rustup.rs${R}"
          note "   and run this again."
        fi ;;
   esac
 
-  if command -v ssh >/dev/null; then row ok "ssh" "here, for machines added over ssh"
-  else row info "ssh" "not here: machines link with a code instead"; fi
+  if command -v ssh >/dev/null; then row ok "ssh" "here, for computers added over ssh"
+  else row info "ssh" "not here: computers link with a code instead"; fi
   row info "Time zone" "$TZNAME"
 
   if [ -n "$NOTES" ]; then printf '\n' >&3; printf '%s' "$NOTES" | sed 's/^/  /' >&3; fi
@@ -693,7 +693,7 @@ s_hub() {
   fi
   if [ -n "$HUB_BIN" ]; then
     [ -f "$HUB_BIN" ] || die "there is no hub at $HUB_BIN."
-    "$HUB_BIN" --version >/dev/null 2>&1 || die "$HUB_BIN does not run on this machine (is it built for another system?)."
+    "$HUB_BIN" --version >/dev/null 2>&1 || die "$HUB_BIN does not run on this computer (is it built for another system?)."
     install -m 755 "$HUB_BIN" "$BIN/switchboard-hub.new"
     if [ "$SWAPPED" = 1 ] && [ -f "$BIN/switchboard-hub" ]; then cp -p "$BIN/switchboard-hub" "$BIN/switchboard-hub.old"; fi
     mv -f "$BIN/switchboard-hub.new" "$BIN/switchboard-hub"
@@ -702,9 +702,9 @@ s_hub() {
   else
     NO_HUB=1
     say "Rust is not installed, so the hub can't be built here, and there is no ready-made one."
-    say "Switchboard works without it, but with no terminals and no linking machines with a code (ssh only)."
+    say "Switchboard works without it, but with no terminals and no linking computers with a code (ssh only)."
     say "To add it later: install Rust from https://rustup.rs, then run this script again."
-    warn "Skipped, so machines are added over ssh"
+    warn "Skipped, so computers are added over ssh"
   fi
 }
 
@@ -718,7 +718,7 @@ s_downloads() {
   done
   own="switchboard-node-$OSN"
   if [ ! -s "$DL.new/$own" ] && [ "$NO_HUB" = 0 ] && [ -n "$CARGO" ]; then
-    say "Building switchboard-node for this machine's kind ($OSN)..."
+    say "Building switchboard-node for this computer's kind ($OSN)..."
     b=$(build sb-node switchboard-node) && cp "$b" "$DL.new/$own"
   fi
   chmod 644 "$DL.new"/*
@@ -749,7 +749,7 @@ s_downloads() {
   for f in install-agent.sh install-agent.ps1; do [ -f "$HERE/$f" ] && install -m 644 "$HERE/$f" "$SHARE/downloads/$f"; done
   local ready="" missing=""
   for f in switchboard-node-mac switchboard-node-linux switchboard-node.exe; do
-    if [ -s "$DL/$f" ]; then say "  ready: $f"; else say "  missing: $f (Add a machine can't link that kind of machine with a code yet; see docs/install.md)"; fi
+    if [ -s "$DL/$f" ]; then say "  ready: $f"; else say "  missing: $f (Add a computer can't link that kind of computer with a code yet; see docs/install.md)"; fi
     case "$f" in *mac) k=Mac ;; *linux) k=Linux ;; *) k=Windows ;; esac
     if [ -s "$DL/$f" ]; then ready="$ready${ready:+, }$k"; else missing="$missing${missing:+, }$k"; fi
   done
@@ -932,7 +932,7 @@ run_step "Putting the server in place" "Server in place" "Copying the server" s_
 if [ "$NO_HUB" = 0 ]; then
   run_step "The hub" "The hub" "${hub_says:-}" s_hub
 fi
-run_step "Downloads for Add a machine" "Downloads for Add a machine" "Getting the downloads ready" s_downloads
+run_step "Downloads for Add a machine" "Downloads for Add a computer" "Getting the downloads ready" s_downloads
 
 if [ "$FANCY" = 0 ]; then
   step "Running it ($MODE)"
@@ -969,7 +969,7 @@ if [ "$NO_START" = 0 ] && [ "$NO_SETUP" = 0 ] && [ "$YES" = 0 ] && [ -t 0 ]; the
   fi
 elif [ "$FANCY" = 0 ]; then
   say ""
-  say "Next: run 'switchboard setup' to pick the server's address and add your machines."
+  say "Next: run 'switchboard setup' to pick the server's address and add your computers."
 fi
 [ "$FANCY" = 1 ] || exit 0
 
@@ -987,7 +987,7 @@ try:
     add(json.load(open(sys.argv[2])).get('address'), 'picked in setup')
 except Exception:
     pass
-add(setup.lan_ip(), 'this machine on your network')
+add(setup.lan_ip(), 'this computer on your network')
 host = (socket.gethostname() or '').split('.')[0].lower()
 avahi = sys.argv[3] == 'mac' or subprocess.run(['sh', '-c', 'pgrep -x avahi-daemon'], capture_output=True).returncode == 0
 if host and host != 'localhost':
@@ -1050,10 +1050,10 @@ if [ -n "$ADDRS" ]; then
 fi
 cl "${B}Phones and the Mac app$R"
 if [ "$BONJOUR" = 1 ]; then
-  cl "   On this network they find the server by themselves (Bonjour)."
+  cl "   On this network they find the server on their own (Bonjour)."
   cl "   Away from home, type the Tailscale name in Settings, Server."
 else
-  cl "   They find a server by themselves through Bonjour, which needs"
+  cl "   They find a server on their own through Bonjour, which needs"
   cl "   ${ACC}avahi-utils$R or ${ACC}python3-zeroconf$R here. Until then, type the"
   cl "   address in Settings, Server."
 fi
@@ -1063,9 +1063,9 @@ cl "   ${ACC}switchboard status$R    ${D}is everything running?$R"
 cl "   ${ACC}switchboard logs$R      ${D}the last lines of each part's log$R"
 cl "   ${ACC}switchboard stop$R      ${D}stop it; switchboard start runs it again$R"
 if [ "$SETUP_RAN" = 0 ]; then
-  cl "   ${ACC}switchboard setup$R     next: pick the address, add your machines"
+  cl "   ${ACC}switchboard setup$R     next: pick the address, add your computers"
 else
-  cl "   ${ACC}switchboard setup$R     ${D}change the address, machines and folders$R"
+  cl "   ${ACC}switchboard setup$R     ${D}change the address, computers and folders$R"
 fi
 case ":$PATH:" in *":$BIN:"*) ;; *)
   cl ""
