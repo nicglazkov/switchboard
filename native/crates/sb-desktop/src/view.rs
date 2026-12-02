@@ -992,6 +992,8 @@ impl BoardView {
                     self.open.insert(machine);
                 }
                 self.board_scroll.scroll_to_item(li);
+                // ...and out from under the details panel, which floats over the board's right side.
+                self.reveal_col(col.index(), cx);
             }
         }
         self.sel = key;
@@ -2846,21 +2848,20 @@ impl Render for BoardView {
         let now = AppState::now();
         let selected =
             self.sel.as_ref().filter(|k| app.snap.session(k).is_some() || app.snap.replaced_row(k).is_some()).cloned();
-        let sheet_w = if w >= 1280. { 452. } else { 400. };
-        // Details dock beside the board when the five columns still fit next to them (a wide window), at the width
-        // their drag handle left; otherwise the sheet floats over the board's right side and the columns keep the
-        // whole width.
-        let ins_w = app.settings.inspector_w.unwrap_or(sheet_w).clamp(INS_MIN, INS_MAX);
-        let shows_details = term_tab.is_none() && self.main == Main::Board && self.detached.is_none();
-        let dock_w = w - ins_w - INS_HANDLE;
-        let docked = shows_details
-            && selected.is_some()
-            && !crate::lanes::Geo::at(dock_w, self.solo.is_some(), 0.).scrolls(dock_w);
-        let bw = if docked { dock_w } else { w };
-        let g = crate::lanes::Geo::at(bw, self.solo.is_some(), 0.);
+        // Details float in a panel over the board's right side, at the width their drag handle left. The board is
+        // laid out for the whole window whether the panel is open or not: opening it, closing it or dragging it
+        // wider moves no column and no card. What it covers can be scrolled out from under it (the tail).
+        let sheet_w = crate::lanes::panel_w(w, app.settings.inspector_w);
+        let sheet_open =
+            term_tab.is_none() && self.main == Main::Board && self.detached.is_none() && selected.is_some();
+        let g = crate::lanes::Geo::at(w, self.solo.is_some(), 0.);
+        let tail = g.tail(if sheet_open { sheet_w } else { 0. });
+        // Nothing to scroll sideways (the panel is shut and the columns fit): the board is back at its start.
+        if tail == 0. && !g.scrolls(w) && self.lanes_x.offset().x != px(0.) {
+            self.lanes_x.set_offset(gpui::point(px(0.), px(0.)));
+        }
         // The board's geometry, worked out once: a Quiet row puts its time under the name when the column is narrow.
-        let grid_w = (g.board_w(bw) - g.pad * 2.).max(g.grid_min);
-        let card_w = ((grid_w - g.label - 50.) / 4.85 - 16.).max(80.);
+        let card_w = ((g.grid_w(w) - g.label - 50.) / 4.85 - 16.).max(80.);
         let c = Ctx { t, app, now, cx, card_w };
 
         let mut root = div()
@@ -2935,11 +2936,10 @@ impl Render for BoardView {
             .on_action(cx.listener(|this, _: &Tab9, _, cx| this.tab_key(9, cx)))
             .on_action(cx.listener(|this, _: &PalNext, _, cx| this.pal_move(1, cx)))
             .on_action(cx.listener(|this, _: &PalPrev, _, cx| this.pal_move(-1, cx)))
-            // The docked details' drag handle: the panel follows the pointer, and the width is saved on release.
+            // The details panel's drag handle: the panel follows the pointer, and the width is saved on release.
             .on_drag_move(cx.listener(|this, e: &gpui::DragMoveEvent<InsResize>, window, cx| {
                 let w = f32::from(window.viewport_size().width);
-                let x = f32::from(e.event.position.x);
-                let nw = (w - x - INS_HANDLE / 2.).clamp(INS_MIN, INS_MAX);
+                let nw = crate::lanes::panel_w_dragged(w, f32::from(e.event.position.x));
                 this.app.update(cx, |s, cx| {
                     if s.settings.inspector_w != Some(nw) {
                         s.settings.inspector_w = Some(nw);
@@ -2959,45 +2959,22 @@ impl Render for BoardView {
             .font_family(UI)
             .text_size(px(13.))
             .child(self.titlebar(&c, decorations, active, maxed));
-        let on_board = term_tab.is_none();
         root = match term_tab {
             Some(tab) => root.child(div().flex_1().min_h_0().flex().flex_col().child(tab)),
             None if self.main == Main::History => root.child(self.history_view(&c, w)).child(self.statusbar(&c, w)),
-            None if docked => root
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .child(div().flex_1().min_w_0().flex().flex_col().child(self.board_area(&c, g, bw)))
-                        .child(self.ins_handle(&c))
-                        .child(
-                            div()
-                                .id("detail-dock")
-                                .flex_none()
-                                .w(px(ins_w))
-                                .h_full()
-                                .min_h_0()
-                                .bg(t.panel)
-                                .child(self.inspector_panel(&c, selected.as_deref(), true)),
-                        ),
-                )
-                .child(self.statusbar(&c, w)),
             None => root
-                .child(div().flex_1().min_h_0().flex().flex_col().child(self.board_area(&c, g, w)))
+                .child(div().flex_1().min_h_0().flex().flex_col().child(self.board_area(&c, g, w, tail)))
                 .child(self.statusbar(&c, w)),
         };
-        // Narrow windows: details float in a sheet over the board, which stays usable underneath; popped out, they
-        // live in their own window.
-        let sheet_open =
-            on_board && !docked && self.main == Main::Board && self.detached.is_none() && selected.is_some();
+        // The details float in a panel over the board, which stays usable underneath; popped out, they live in
+        // their own window. The panel comes in once, when it opens: another card swaps what it shows in place.
         if sheet_open && let Some(k) = &selected {
             root = root.child(
                 div()
                     .id("detail-sheet")
                     .absolute()
                     .top(px(ui::header() + 56.))
-                    .right(px(12.))
+                    .right(px(crate::lanes::INS_GAP))
                     .bottom(px(ui::FOOTER + 12.))
                     .w(px(sheet_w))
                     .rounded(px(ui::R_SHEET))
@@ -3007,9 +2984,10 @@ impl Render for BoardView {
                     .shadow(t.drop())
                     .overflow_hidden()
                     .occlude()
-                    .child(self.inspector_panel(&c, Some(k), false))
+                    .child(self.inspector_panel(&c, k))
+                    .child(self.ins_handle(&c))
                     .with_animation(
-                        SharedString::from(format!("sheet-in-{k}")),
+                        "sheet-in",
                         gpui::Animation::new(ui::FADE).with_easing(gpui::ease_out_quint()),
                         |d, e| d.opacity(e).mr(px(-28. * (1. - e))),
                     ),
@@ -3070,12 +3048,10 @@ impl Render for BoardView {
             root = root.child(self.setup_box(&c, s));
         }
         // Jobs and toasts stay above every layer, so an error from the New sheet is readable while it stays open.
-        // ...and beside whatever holds the right side (the flags drawer, docked details, the details sheet), never on
-        // top of its bottom, where they would hide each other. A window too narrow for both keeps them on screen.
+        // ...and beside whatever holds the right side (the flags drawer, the details panel), never on top of its
+        // bottom, where they would hide each other. A window too narrow for both keeps them on screen.
         let beside = if self.flags.is_some() {
             crate::flagsui::FLAGS_W + 24.
-        } else if docked {
-            ins_w + INS_HANDLE + 12.
         } else if sheet_open {
             sheet_w + 24.
         } else {
@@ -3092,33 +3068,43 @@ impl Render for BoardView {
     }
 }
 
-/// The docked details panel: its narrowest and widest, and its drag handle's width.
-const INS_MIN: f32 = 320.;
-const INS_MAX: f32 = 640.;
-const INS_HANDLE: f32 = 7.;
-
-/// What the docked details' handle drags (the width follows the pointer; see the root's on_drag_move).
+/// What the details panel's handle drags (the width follows the pointer; see the root's on_drag_move).
 #[derive(Clone, Copy)]
 pub struct InsResize;
 
 impl BoardView {
-    /// The line between the board and the docked details: drag it to make them wider or narrower.
+    /// The details panel's left edge: drag it to make the panel wider or narrower. It lies over the panel's own
+    /// padding, clear of the rounded corners, and shows a line only under the pointer. The board is not resized.
     fn ins_handle(&self, c: &Ctx) -> impl IntoElement {
-        let t = c.t;
-        let (rule, accent) = (t.rule, t.accent);
+        let accent = c.t.accent;
         div()
             .id("ins-handle")
-            .flex_none()
-            .w(px(INS_HANDLE))
-            .h_full()
+            .absolute()
+            .left_0()
+            .top(px(ui::R_SHEET))
+            .bottom(px(ui::R_SHEET))
+            .w(px(crate::lanes::INS_HANDLE))
             .flex()
-            .justify_center()
             .cursor_col_resize()
             .group("ins-handle")
-            .child(
-                div().w(px(1.)).h_full().bg(rule).group_hover("ins-handle", move |s| s.w(px(3.)).bg(accent.alpha(0.6))),
-            )
+            .child(div().w(px(3.)).h_full().group_hover("ins-handle", move |s| s.bg(accent.alpha(0.6))))
             .on_drag(InsResize, |_, _, _, cx| cx.new(|_| gpui::EmptyView))
+    }
+
+    /// The board is scrolled sideways, as little as it takes, so state column `col` shows beside the details panel
+    /// instead of under it. The columns keep their widths: the whole grid moves as one piece.
+    fn reveal_col(&mut self, col: usize, cx: &App) {
+        if self.detached.is_some() || self.main != Main::Board {
+            return;
+        }
+        let w = self.win_w;
+        let g = crate::lanes::Geo::at(w, self.solo.is_some(), 0.);
+        let tail = g.tail(crate::lanes::panel_w(w, self.app.read(cx).settings.inspector_w));
+        let at = -f32::from(self.lanes_x.offset().x);
+        let to = crate::lanes::reveal(g.col_span(w, col), at, w - g.pad * 2., tail, g.grid_w(w));
+        if to != at {
+            self.lanes_x.set_offset(gpui::point(px(-to), px(0.)));
+        }
     }
 
     // ---------- popover, scrim, confirm, toasts ----------

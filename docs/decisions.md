@@ -260,3 +260,7 @@ usage that will expire unused protects nothing.
 - 2026-12-01: When a stop returns no note for a chat that had asked, the server keeps the question from the
   row it had before the stop. A note is dropped when a resume, fresh start, handoff, move or relaunch of that
   chat finishes.
+- 2026-12-02: The details panel always floats over the board's right side and never docks beside it (this
+  replaces the 2026-10-16 docking rule). The board is laid out for the whole window, so opening, closing or
+  resizing the panel moves no column. A selected card under the panel is brought out by scrolling the whole
+  board sideways. Mockups of the five options weighed: `docs/plans/board-panel-mockups.html`.

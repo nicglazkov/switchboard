@@ -403,6 +403,10 @@ class App:
             fleet.on_change = self._machine_changed
         self.feat = features_mod.Features(self, self.cfg_dir, HttpError)  # v2: reaper, threads, auto, dispatch
         self._recover_jobs()
+        try:
+            self.feat.started.backfill()  # start jobs still on record say who started their chats
+        except Exception:
+            log('started: ' + traceback.format_exc(limit=2))
         self._terms_setup(clock)
 
     # ---- helpers
@@ -564,13 +568,23 @@ class App:
         view = self.fleet.spend_view()
         if not view['reports']:
             return fleet_mod.top_chats(view)
+        hide = self.feat.started.hider()  # a chat the lists leave out is not named here; the week's total still has it
+        reports = {}
+        for name, r in view['reports'].items():
+            chats = [c for c in r['chats'] if not hide(f'{name}/{c["sid"]}')]
+            reports[name] = dict(r, chats=chats, n=r['n'] - (len(r['chats']) - len(chats)))
+        view = dict(view, reports=reports)
         snap = self.sessions()
         listed = {f'{m["name"]}/{s.get("sid")}': s for m in snap['machines'] for s in m['sessions']}
         chats, _, roots, _ = self.feat.threads.graph()
         return fleet_mod.top_chats(view, listed, chats, roots, {m['name']: m.get('label') for m in snap['machines']},
                                    sent=lambda k: bool(self.feat.dispatch.origin(k)))
 
-    def sessions(self):
+    def sessions(self, all=False):
+        """GET /api/sessions: every computer and its chats. Each chat says who started it (started_by: "you" or
+        "claude"). Chats Claude started are left out, with everything counted from them, unless the setting "Show
+        all chats" is on (prefs show_all_chats) or the caller asks for all (?all=1, for a chat opened by its link).
+        One that waits at a prompt only the person can answer stays in either way."""
         snap = self.fleet.snapshot()
         names, chrome = self.names(), self.chrome_machines()
         known = set()
@@ -589,16 +603,20 @@ class App:
         if known:
             self.forget_names(known)
         self._apply_overlay(snap)
+        prefs = self.prefs()
+        try:  # first: what is hidden is in nothing that follows (the counts, the top line, the cleanup card)
+            self.feat.started.apply(snap, show=all or prefs['show_all_chats'])
+        except Exception:
+            log('started failed: ' + traceback.format_exc())
         snap['summary'] = self.fleet.summary()
         snap['summary']['note'] = self.note(snap['machines'], snap['summary'])
         if self.addresses:
             snap['summary']['addresses'] = self.addresses.get()
         snap['v'] = self.version
-        prefs = self.prefs()
         snap['prefs'] = dict({'chrome_machine': prefs.get('chrome_machine'), 'appearance': prefs['appearance'],
                               'summary_model': prefs['summary_model'], 'auto_stop_h': prefs['auto_stop_h'],
                               'cmd_stop_h': prefs['cmd_stop_h'], 'show_claude_procs': prefs['show_claude_procs'],
-                              'compact_at': prefs['compact_at']},
+                              'show_all_chats': prefs['show_all_chats'], 'compact_at': prefs['compact_at']},
                              **options_mod.clean(prefs))
         return self.feat.decorate(snap)
 
@@ -614,6 +632,10 @@ class App:
     def summary(self):
         snap = self.fleet.snapshot()
         self._apply_overlay(snap)
+        try:
+            self.feat.started.apply(snap)  # the top line never names a chat the lists leave out
+        except Exception:
+            log('started failed: ' + traceback.format_exc())
         sm = self.fleet.summary()
         sm['note'] = self.note(snap['machines'], sm)
         if self.addresses:
@@ -1448,6 +1470,7 @@ class App:
                      'auto_stop_h': features_mod.auto_hours(d.get('auto_stop_h')),
                      'cmd_stop_h': features_mod.cmd_hours(d.get('cmd_stop_h')),
                      'show_claude_procs': d.get('show_claude_procs') is True,
+                     'show_all_chats': d.get('show_all_chats') is True,  # also the chats Claude started (features.Started)
                      'notify': options_mod.notify_clean(d.get('notify')),
                      'compact_at': options_mod.compact_at(d.get('compact_at'))}, **options_mod.clean(d))
 
@@ -1552,6 +1575,10 @@ class App:
             if not isinstance(body['show_claude_procs'], bool):
                 raise HttpError(400, 'show_claude_procs is true or false')
             d['show_claude_procs'] = body['show_claude_procs']
+        if 'show_all_chats' in body:  # Show all chats: the lists include the chats Claude started
+            if not isinstance(body['show_all_chats'], bool):
+                raise HttpError(400, 'show_all_chats is true or false')
+            d['show_all_chats'] = body['show_all_chats']
         if 'notify' in body:  # {kind: bool} for the kinds given; the others stay as they were
             n = body['notify']
             if not isinstance(n, dict) or any(k not in options_mod.NOTIFY_KEYS or not isinstance(v, bool) for k, v in n.items()):
@@ -1987,6 +2014,13 @@ class App:
             return
         if (j.get('plan') or {}).get('sent'):  # a task a chat sent (run_on): the chat hears how it went, not the phone
             return
+        try:  # nor a chat Claude started some other way, or anything done to one, while such chats are hidden
+            hide, about = self.feat.started.hider(), ((j.get('plan') or {}).get('req') or {}).get('sid') or j.get('sid')
+            if (self.feat.started.job_by(j) == 'claude' and not self.feat.started.show_all()) or \
+                    (isinstance(about, str) and hide(f'{j["machine"]}/{about}')):
+                return
+        except Exception:
+            log('started failed: ' + traceback.format_exc(limit=2))
         where, what = self._label(j['machine']), j.get('name') or j.get('title') or 'The chat'
         if state == 'done':
             title = DONE_TITLES[j['kind']].format(where=where)
@@ -2058,7 +2092,7 @@ class App:
         if r is not None:
             return r
         if path == '/api/sessions':
-            return self.sessions()
+            return self.sessions(all=(query or {}).get('all', [''])[0] == '1')
         if path == '/api/machines':
             return self.machines_view()
         if path == '/api/prefs':
@@ -2280,6 +2314,11 @@ class App:
                     raise HttpError(400, f'The {k} is set twice ({v} and {fl[k]} in Other flags).')
             model, effort = fl['model'] or model, fl['effort'] or effort
             req = {'verb': 'start', 'folder': folder, 'prompt': body.get('prompt') or '', 'mode': mode, 'origin': origin}
+            # Who started it: the apps name themselves (User-Agent), so a call that names no app is a script or an
+            # assistant. `by` says it outright, for a tool that starts a chat on a person's own word.
+            by = body.get('by', 'you' if origin in features_mod.APP_ORIGINS else 'claude')
+            if by not in features_mod.STARTED_BY:
+                raise HttpError(400, 'by is "you" or "claude"')
             if body.get('trust') is True:  # the user said yes to Claude working in this folder (check_folder)
                 req['trust'] = True
             elif not auto and not body.get('create'):
@@ -2311,11 +2350,11 @@ class App:
             if auto:
                 if not self.feat.auto.candidates()[0] and not (req.get('chrome') and self.feat.auto.chrome_pick(want=cm)):
                     raise HttpError(400, self.feat.auto.none_reason())
-                r = self._submit('start', 'auto', {'req': req, 'auto': {'folder': folder}, 'chrome_machine': cm, 'tools': tools},
-                                 'New session')
+                r = self._submit('start', 'auto', {'req': req, 'auto': {'folder': folder}, 'chrome_machine': cm, 'tools': tools,
+                                                   'by': by}, 'New session')
             else:
                 r = self._submit('start', name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': cm,
-                                                 'tools': tools}, 'New session')
+                                                 'tools': tools, 'by': by}, 'New session')
             self._remember(body)
             return dict(r, note=note) if note else r
         if path == '/api/continue':

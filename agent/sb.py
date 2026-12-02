@@ -97,7 +97,8 @@ def _read_tail_lines(path, nbytes=TAIL_BYTES):
 def transcript_stats(path, nbytes=TAIL_BYTES):
     out = {'last_prompt': None, 'ctx_tokens': 0, 'last_assistant_ts': None, 'model': None, 'title': None, 'cwd': None, 'bridge': None,
            'custom_title': None, 'entrypoint': None, 'effort': None, 'speed': None, 'perm': None, 'chrome_used': False,
-           'chrome_loaded': None, 'mcp_ts': None, 'ultra': None, 'compacted_ts': None, 'last_ts': None, 'archived_ts': None}
+           'chrome_loaded': None, 'mcp_ts': None, 'ultra': None, 'compacted_ts': None, 'last_ts': None, 'archived_ts': None,
+           'cache_ts': None, 'cache_ttl': None}
     try:
         lines = _read_tail_lines(path, nbytes)
     except OSError:
@@ -159,6 +160,15 @@ def transcript_stats(path, nbytes=TAIL_BYTES):
         if ctx:
             out['ctx_tokens'] = ctx
         out['last_assistant_ts'] = _ts(d.get('timestamp')) or out['last_assistant_ts']
+        if ctx and not str(m.get('model') or '').startswith('<'):
+            # Only a reply the API really gave touches the prompt cache. Claude Code's own error records
+            # ('<synthetic>', no usage) are replies in the transcript and used to make a cold chat read warm.
+            out['cache_ts'] = _ts(d.get('timestamp')) or out['cache_ts']
+            made = u.get('cache_creation') if isinstance(u.get('cache_creation'), dict) else {}
+            if (made.get('ephemeral_1h_input_tokens') or 0) > 0:
+                out['cache_ttl'] = CACHE_TTLS[1]
+            elif (made.get('ephemeral_5m_input_tokens') or 0) > 0:
+                out['cache_ttl'] = CACHE_TTLS[0]
         if isinstance(m.get('model'), str) and m['model'] and not m['model'].startswith('<'):
             out['model'] = m['model']  # never '<synthetic>': Claude Code writes that on its own error records
         out['effort'] = d.get('effort') if isinstance(d.get('effort'), str) else out['effort']
@@ -446,7 +456,10 @@ def run_claude_opus(stdin_text, system_prompt, cwd=None, model='opus', timeout=6
                 tmp.unlink()
             except OSError:
                 pass
-    d = json.loads(r.stdout or '{}')
+    try:
+        d = json.loads(r.stdout or '{}')
+    except ValueError:  # it printed words, not JSON: they say why (the summary reads them for a folder it was kept out of)
+        raise ValueError(f'claude -p wrote no JSON rc={r.returncode} err={(r.stderr or "")[-300:]!r} out={(r.stdout or "")[-300:]!r}')
     if r.returncode != 0 or d.get('is_error') or not d.get('result'):
         raise RuntimeError(f'claude -p failed rc={r.returncode} err={r.stderr[-300:]!r} res={str(d.get("result"))[:200]!r}')
     if meter is not None:
@@ -770,9 +783,20 @@ def _generate_handoff(transcript_path, session_id, runner=None, meter=None):
     meter = {} if meter is None else meter  # what the summary run used, kept beside the note (summary_cost)
     model = summary_model()
     if runner is None:  # Claude tells the model its working folder; make that the session's, not the launcher's
+        # The run uses no tools, so it needs nothing from that folder: on a Mac whose privacy settings keep this
+        # process out of it, the summary is written from the home folder instead, and never fails over the folder.
+        home = str(Path.home())
         cwd = transcript_stats(transcript_path).get('cwd')
-        cwd = cwd if cwd and os.path.isdir(cwd) else str(Path.home())
-        runner = lambda text, prompt: run_claude_opus(text, prompt, cwd=cwd, model=model, meter=meter)
+        cwd = cwd if cwd and os.path.isdir(cwd) and (not IS_MAC or can_read(cwd)) else home
+
+        def runner(text, prompt):
+            try:
+                return run_claude_opus(text, prompt, cwd=cwd, model=model, meter=meter)
+            except Exception as e:
+                if not IS_MAC or cwd == home or not blind_text(e):
+                    raise
+                log(f'handoff for {session_id}: Claude Code could not read {cwd}; writing the summary from the home folder')
+                return run_claude_opus(text, prompt, cwd=home, model=model, meter=meter)
     c = condense(transcript_path)
     when = _dt.datetime.now().strftime('%Y-%m-%d %H:%M')
     head = f'# Handoff: {c["title"] or "untitled session"} ({when})\n\n'
@@ -1524,6 +1548,7 @@ import socket
 
 
 CACHE_TTLS = (300, 3600)  # Claude Code's prompt cache lives 5 minutes or an hour after a request
+CACHE_SLACK = 120          # seconds a reported expiry may run past the last reply plus an hour (the reply's own length)
 TTL_FILE = 'ttl.json'
 
 
@@ -1543,9 +1568,10 @@ def cache_expiry(cur, stats, ttl=None):
     run since the last reply, else the chat's measured lifetime after the last reply, else None (not known; never
     a guess)."""
     exp = cur.get('cache_expires_at') if isinstance(cur, dict) else None
-    if isinstance(exp, (int, float)) and exp > 0:
-        return float(exp)
-    last = stats.get('last_assistant_ts')
+    last = stats.get('cache_ts') or stats.get('last_assistant_ts')
+    ttl = stats.get('cache_ttl') or ttl  # what the last replies wrote, over what a status line once said
+    if isinstance(exp, (int, float)) and exp > 0 and not (last and exp > float(last) + CACHE_TTLS[1] + CACHE_SLACK):
+        return float(exp)  # a cache cannot outlive its last real reply by more than an hour, whatever was reported
     if ttl and last:
         return float(last) + ttl
     return None
@@ -1557,7 +1583,7 @@ def is_cold(state, stats, now, ttl=None):
     exp = cache_expiry(state, stats, ttl)
     if exp:
         return now > exp
-    last = stats.get('last_assistant_ts')
+    last = stats.get('cache_ts') or stats.get('last_assistant_ts')
     return bool(last) and now - last >= GUARD_IDLE
 
 
@@ -1580,6 +1606,22 @@ def is_injected(prompt):
     if PASTE_START_RE.match(prompt or ''):
         return False
     return bool(INJECTED_RE.match(prompt or ''))
+
+
+# When a chat wakes up, Claude Code may tell it that one of its watchers did not survive the restart (measured
+# 2026-12-02: <task-type>artifact-watch-lifecycle</task-type>, "This is for the user"). Nothing finished and nothing
+# is asked of the model, but the notice runs a turn, and in a big cold chat that turn rewrites the whole prompt cache
+# (105k tokens that day) just because the chat was opened. The guard shows such a notice instead of running it.
+LIFECYCLE_RE = re.compile(r'\s*<task-notification>\s*<task-type>[\w-]*lifecycle</task-type>(.*?)</task-notification>\s*\Z', re.S)
+
+
+def lifecycle_notice(prompt):
+    """The words of a restart notice (may be ''), or None when the prompt is anything else."""
+    m = LIFECYCLE_RE.match(prompt or '')
+    if not m:
+        return None
+    s = re.search(r'<summary>(.*?)</summary>', m.group(1), re.S)
+    return ' '.join(s.group(1).split())[:400] if s else ''
 
 
 # A prompt fired by a schedule (a cron task, a loop's wake-up) is the task's own plain words, with no tag, and the
@@ -2730,6 +2772,14 @@ def _handle_hook(inp, now, claude_pid, spawn=None, notify=None):
                 return _ctx_out('UserPromptSubmit', _fresh_context(text, None, path, said))
             if said:
                 return _ctx_out('UserPromptSubmit', said.strip())
+    if ev == 'UserPromptSubmit' and sid and tp and not inp.get('agent_id'):
+        note = lifecycle_notice(inp.get('prompt'))
+        if note is not None:
+            stats = transcript_stats(tp)
+            cold = is_cold({}, stats, now, _jdict(paths()['state'] / TTL_FILE).get(sid))
+            if cold and now - children_active_ts(sid) >= GUARD_IDLE:  # any size: the notice is shown either way
+                log(f'guard: kept a restart notice from running a turn in cold chat {sid[:8]} ({stats["ctx_tokens"]} tokens)')
+                return {'decision': 'block', 'reason': note or 'A background helper of this chat stopped when the chat restarted.'}
     if ev == 'UserPromptSubmit' and sid and tp and (is_injected(inp.get('prompt')) or inp.get('agent_id')):
         p = (inp.get('prompt') or '').lstrip()
         log(f'guard: let through an injected prompt for {sid[:8]}: {p[:40]!r} (keys {sorted(inp)})')
@@ -4647,6 +4697,23 @@ def _auto_key(r):
     return (_repo_key(r['c'].get('cwd')), lead) if lead else None
 
 
+def spawned_how(c, title=None):
+    """Why a chat was evidently not started by a person, for the server's "who started it" (features.Started): 'sdk',
+    a headless run (claude -p, the Agent SDK, a scheduled job: the transcript's own entrypoint says so), or 'wake',
+    this helper's promptless chat that wakes the launcher. None: nothing says so for sure, and the chat is taken for
+    a person's. Launch flags and parent processes are left out on purpose: a person's own chat can have either."""
+    if str(c.get('entrypoint') or '').startswith('sdk'):
+        return 'sdk'
+    if ' '.join(str(title or c.get('custom_title') or '').split()) == WAKE_NAME:
+        return 'wake'
+    try:
+        if c.get('cwd') and Path(c['cwd']).resolve() == (SB_HOME / 'wake').resolve():
+            return 'wake'
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def settle_hidden(rows, hidden, live):
     """Every chat that steps aside has to point, step by step, at one that is shown. A chat never steps aside for
     itself, and a ring (copies of a copy, two rules pointing at each other) keeps its newest chat, so a topic can
@@ -5506,6 +5573,9 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             'handoff_of': c.get('handoff_of'),
             'last_ts': c.get('last_ts'), 'archived': c.get('archived_ts'),
         }
+        how = spawned_how(c, r['title'])
+        if how:
+            s['spawn'] = how  # not a person's chat for sure: the server keeps it off the board unless asked
         dirs = [x[1] for x in (full.get(sid) or {}).get('flags') or [] if x[0] == '--add-dir' and len(x) > 1]
         if dirs:
             s['flags']['dirs'] = dirs  # the extra folders it was launched with, as the picker names them
@@ -5580,7 +5650,8 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
                                  'how': r['how'], 'by': by or None, 'kind': r['a'].get('kind'), 'status': r['a'].get('status'),
                                  'url': session_url(r['c'].get('bridge')), 'bg_id': r['a'].get('id'),
                                  'state': r['a'].get('state'), 'mtime': r['mtime'], 'ctx': r['c'].get('ctx_tokens') or 0,
-                                 'started': r['c'].get('first_ts'), 'cwd': r['c'].get('cwd'), 'handoff_of': r['c'].get('handoff_of')})
+                                 'started': r['c'].get('first_ts'), 'cwd': r['c'].get('cwd'), 'handoff_of': r['c'].get('handoff_of'),
+                                 **({'spawn': spawned_how(r['c'], r['title'])} if spawned_how(r['c'], r['title']) else {})})
     return out
 
 
@@ -6610,8 +6681,8 @@ def own_derive(s, now, skew=0.0, held=False, hook=None, updated=None):
         activity = 'stalled' if progress and now - progress > OWN_STALLED else 'working'
     else:
         activity = 'quiet'
-    if hook and _own_num(hook.get('cold_at')):
-        cold_at = hook['cold_at']
+    if hook and _own_num(hook.get('cold_at')) and not (_own_num(hook.get('at')) and hook['cold_at'] - hook['at'] > 3720):
+        cold_at = hook['cold_at']  # never more than an hour (and a reply's length) past the ping itself
     elif 'cache_expires_at' in s:
         cold_at = t(s.get('cache_expires_at'))
     elif _own_num(s.get('cache_left')) and _own_num(updated):
@@ -6714,6 +6785,10 @@ def rpc(req, now, agents=None):
                         spawn_account_refresh(now)
                 except Exception:
                     log(f'account usage failed to start: {traceback.format_exc(limit=2)}')
+            try:  # macOS: a launcher that cannot see into folders is replaced before anyone starts a chat
+                tend_launcher()
+            except Exception:
+                log(f'launcher check failed: {traceback.format_exc(limit=2)}')
             replaced, ags = [], get_agents()
             try:
                 procs = claude_procs()
@@ -7113,7 +7188,8 @@ def trigger_launcher():
     if IS_WIN:
         subprocess.run(['schtasks', '/run', '/tn', WIN_TASK], capture_output=True, timeout=20)
     elif not launcher_status(time.time())['alive']:  # macOS: the resident launcher polls; wake it if it is gone
-        _detach([sys.executable, str(Path(__file__).resolve()), 'wake'])
+        if not tend_launcher():  # (the node's helper starts one itself, with the node's own access to folders)
+            _detach([sys.executable, str(Path(__file__).resolve()), 'wake'])
 
 
 def _detach(argv):
@@ -7272,7 +7348,27 @@ def rpc_jobs(verb, req, now, get_agents):
         if not job:
             raise ValueError('unknown job')
         waiting = now - job.get('created', now)
+        handed = IS_MAC and isinstance(job, dict) and bool(job.get('blind'))  # a launcher could not read its folder and put it back
+        if IS_MAC:
+            try:
+                started = tend_launcher()  # the node's helper: starts a launcher that can, or says what to do
+            except Exception:
+                started = False
+                log(f'launcher check failed: {traceback.format_exc(limit=2)}')
+            res = _jget(q / f'{jid}.result.json')
+            if res:
+                return dict(res, ok=True)
+            if handed and not started and not launcher_status(time.time())['alive'] and not (q / '.waking').exists() \
+                    and lock_take(q / '.rewake', time.time(), REWAKE_EVERY, mine=False):
+                try:  # no node here: Claude Code's background service is asked for a launcher once more
+                    trigger_launcher()
+                except Exception:
+                    log(f'launcher trigger failed: {traceback.format_exc(limit=2)}')
+        if handed and isinstance(job.get('blind_at'), (int, float)):
+            waiting = min(waiting, max(0, now - job['blind_at']))  # its replacement gets the same time to come up
         if not IS_WIN and waiting > 75 and not launcher_status(time.time())['alive'] and not (q / '.waking').exists():
+            if handed:
+                return _expire_job(q, jid, blind_fail(job, job_folder(job) or job.get('cwd'), now), now)
             return _expire_job(q, jid, 'Could not reach Claude on this Mac. Open any Claude Code session there once, then try again.', now)
         if waiting > JOB_QUEUED_TTL:
             return _expire_job(q, jid, 'Nothing picked this up. Make sure someone is signed in on that PC.' if IS_WIN else
@@ -8183,6 +8279,10 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         t0 = time.monotonic()
         rc, out = runner(launch_argv(launch), cwd, claude_env(internal=False))
         bg = parse_bg_id(out)
+        if rc != 0 and not bg and IS_MAC and blind_text(out):
+            # macOS kept this launcher out of the folder. That is the launcher's trouble, not the job's: the job
+            # goes back in the queue for a launcher that can read the folder (launch_queue).
+            return {'state': 'blind', 'folder': cwd}
         if rc != 0 and not bg and carried and not launch.get('bare') and time.monotonic() - t0 < CARRY_RETRY_S \
                 and 'not trusted' not in ANSI_RE.sub('', out):
             # Claude Code refused to start, at once, and named no chat: nothing is running. A flag the old chat
@@ -8195,6 +8295,8 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
             carried = []
             rc, out = runner(launch_argv(launch), cwd, claude_env(internal=False))
             bg = parse_bg_id(out)
+            if rc != 0 and not bg and IS_MAC and blind_text(out):
+                return {'state': 'blind', 'folder': cwd}
         if rc != 0 or not bg:
             msg = ' '.join(ANSI_RE.sub('', out).split())[-300:] or f'claude exited {rc}'
             if 'not trusted' in msg and attempt == 1 and not _is_home(cwd) and Path(cwd).is_dir():
@@ -8297,14 +8399,49 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
         return 0
     gate, slots, running = threading.Lock(), threading.BoundedSemaphore(max(1, SUMMARY_PARALLEL)), []
     owned = time.monotonic()
+    blind = []  # macOS: folders this process found it cannot read. Once there is one, it takes no more jobs.
 
-    def work(job, rp, t):
+    def hand_back(job, jp, folder, t, claimed=None):
+        """macOS keeps this launcher out of a job's folder. The job is not failed for that: it goes back in the
+        queue as it was, with a count, for a launcher that can read the folder, and this one stops (launcher_daemon
+        ends when it finds its name on the mark left here). None when it went back; after BLIND_MAX times, the
+        sentence that says what to do."""
+        if not blind:
+            log(f'launcher {os.getpid()} cannot read {folder}: macOS is keeping it out, so it stops for one that can')
+            try:
+                _jput(q / '.blind', {'pid': os.getpid(), 'folder': str(folder), 'ts': time.time()})
+            except OSError:
+                pass
+        blind.append(str(folder))
+        n = job['blind'] if isinstance(job.get('blind'), int) else 0
+        if n >= BLIND_MAX:
+            return blind_fail(job, folder, t)
+        back = dict(job, blind=n + 1, blind_at=t)  # everything it carried stays, the user's held message too
+        if claimed is not None:
+            _jput(claimed, back)
+            os.replace(claimed, jp)  # vs _expire_job, as when it was taken
+        else:
+            _jput(jp, back)
+        log(f'job {job.get("id")}: handed back ({n + 1} of {BLIND_MAX}), this launcher cannot read {folder}')
+        return None
+
+    def work(job, rp, t, jp):
         try:
             res = _run_job(job, runner, find_url, make_handoff, t, live,
                            progress=lambda d: _jput(rp, dict(d, state='running', started=t)), gate=gate, slots=slots)
         except Exception as e:
             log(f'job {job.get("id")} failed: {traceback.format_exc()}')
             res = {'state': 'error', 'error': f"Couldn't launch it: {e}"}
+        if res.get('state') == 'blind':  # Claude Code itself said it cannot read the folder
+            try:
+                msg = hand_back(job, jp, res.get('folder'), t)
+                if msg is None:
+                    rp.unlink()  # queued again: whoever asked sees it waiting, not failed
+                    return
+            except OSError:
+                log(f'job {job.get("id")}: could not be handed back: {traceback.format_exc(limit=2)}')
+                msg = blind_guidance(res.get('folder'))
+            res = {'state': 'error', 'error': msg}
         try:
             _jput(rp, dict(res, finished=time.time()))
         except Exception:
@@ -8339,10 +8476,12 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
                 pass
         while True:
             running = [th for th in running if th.is_alive()]
-            jobs = waiting()[:max(0, JOBS_PARALLEL - len(running))]
+            jobs = [] if blind else waiting()[:max(0, JOBS_PARALLEL - len(running))]
             if not jobs and not running:
                 return 0
             for jp in jobs:
+                if blind:
+                    break
                 claimed = jp.with_name(jp.stem + '.claimed')
                 try:
                     os.replace(jp, claimed)  # vs _expire_job: whichever rename lands first decides
@@ -8368,9 +8507,16 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
                                'finished': time.time()})
                     unclaim()
                     continue
+                folder = job_folder(job) if IS_MAC else None
+                if folder and not can_read(folder):  # never run blind: Claude Code would fail in that folder
+                    msg = hand_back(job, jp, folder, t, claimed)
+                    if msg is not None:
+                        _jput(rp, {'state': 'error', 'error': msg, 'finished': time.time()})
+                        unclaim()
+                    continue
                 _jput(rp, {'state': 'running', 'started': t})
                 unclaim()  # only now: a launcher that dies before this line leaves the claim for the next one to answer
-                th = threading.Thread(target=work, args=(job, rp, t), name=f'job-{job["id"]}', daemon=True)
+                th = threading.Thread(target=work, args=(job, rp, t, jp), name=f'job-{job["id"]}', daemon=True)
                 th.start()
                 running.append(th)
             if running:
@@ -8521,6 +8667,23 @@ def launcher_daemon(me=None, sleep=time.sleep):
     except OSError:
         return 0
     mine, stop = os.getpid(), threading.Event()
+    q = beat.parent
+    if IS_MAC and not _launcher_may_start(q, mine):
+        return 0
+    sight = {'sees': None, 'at': 0.0}  # macOS: whether this process can read the Claude folder, looked at now and then
+
+    def body():
+        d = {'pid': mine, 'ts': time.time()}
+        if IS_MAC:
+            if d['ts'] - sight['at'] >= SIGHT_EVERY:
+                root = machine_root()
+                sees = can_read(root)
+                if sees != sight['sees'] and not (sees and sight['sees'] is None):
+                    log(f'launcher {mine} ' + ('can read' if sees else 'cannot read') + f' {root}'
+                        + ('' if sees else ': macOS is keeping it out'))
+                sight.update(sees=sees, at=d['ts'])
+            d['sees'] = sight['sees']  # the node's helper reads this, and replaces a launcher that cannot see
+        return json.dumps(d)
 
     def rival():
         d = _jdict(beat)
@@ -8529,9 +8692,9 @@ def launcher_daemon(me=None, sleep=time.sleep):
     def pulse():  # the opening beat is written below, so a racing launcher's beat is never overwritten at start
         while not stop.wait(LAUNCHER_BEAT):
             if not rival():
-                _jput_text(beat, json.dumps({'pid': mine, 'ts': time.time()}))
+                _jput_text(beat, body())
 
-    _jput_text(beat, json.dumps({'pid': mine, 'ts': time.time()}))
+    _jput_text(beat, body())
     try:
         sweep_tmp()
     except Exception:
@@ -8541,7 +8704,12 @@ def launcher_daemon(me=None, sleep=time.sleep):
     threading.Thread(target=ask_worker, args=(stop,), daemon=True).start()  # v2: questions for Claude (auto machine)
     try:
         while not rival():  # two hooks started launchers at once: the later beat wins, the other leaves
+            if IS_MAC and _jdict(q / '.retire').get('pid') == mine:  # read between drains only: never in the middle of a job
+                log(f'launcher {mine} leaves: the node\'s helper asked, it can read the Claude folder and this one cannot')
+                break
             launch_queue()
+            if IS_MAC and _jdict(q / '.blind').get('pid') == mine:
+                break  # it handed a job back (launch_queue said why): one that can read the folder takes over
             try:
                 if me.stat().st_mtime != born:  # deployed: exit, the next hook starts the new version
                     break
@@ -8557,6 +8725,184 @@ def launcher_daemon(me=None, sleep=time.sleep):
             except OSError:
                 pass
     return 0
+
+
+# ---------------------------------------------------------------- macOS: a launcher that cannot see into a folder
+# A launcher has the privacy grants (Desktop, Documents, Downloads, iCloud) of whatever started it. One started from
+# a context without them fails every chat in such a folder with Claude Code's "Can't read the current directory
+# (EPERM)", for as long as it lives. So a launcher looks before it runs a job (can_read), puts back a job whose
+# folder it cannot read and leaves; the helper the node runs, which has the node's own grants, starts the next one
+# and replaces an idle launcher whose beat says it cannot see (tend_launcher). Only when nothing on the Mac can read
+# the folder does the job fail, with a sentence that says what to do. Windows and Linux: none of this runs.
+IS_MAC = sys.platform == 'darwin'
+BLIND_MAX = 2        # times one job is handed back before it fails with what to do
+BLIND_HOLD = 60      # a launcher that cannot read the folder another just left over stays out this long
+SIGHT_EVERY = 180    # how often a launcher looks at the Claude folder again
+SPAWN_EVERY = 10     # the node's helper starts at most one launcher in this long
+RETIRE_EVERY = 300   # and asks at most one to leave in this long
+REWAKE_EVERY = 60    # with no node: one more ask of Claude Code's background service in this long
+
+
+def can_read(folder):
+    """False only when this process is refused the folder's listing (macOS privacy, or plain permissions). A folder
+    that is not there, or anything else that goes wrong, is not blindness."""
+    try:
+        with os.scandir(folder) as it:
+            next(it, None)
+        return True
+    except PermissionError:
+        return False
+    except (OSError, TypeError, ValueError):
+        return True
+
+
+def blind_text(out):
+    """Claude Code's own words for a working folder it was not allowed to read."""
+    t = ANSI_RE.sub('', str(out or '')).lower().replace('\u2019', "'")
+    if "can't read the current directory" in t or 'cannot read the current directory' in t:
+        return True
+    return ('eperm' in t or 'operation not permitted' in t) and \
+        any(w in t for w in ('current directory', 'working directory', 'cwd'))
+
+
+def job_folder(job):
+    """The folder a queued job will start Claude Code in (as _do_job picks it, without making anything): None for a
+    job that only writes a summary, which needs no folder."""
+    try:
+        verb, cwd = job.get('verb'), job.get('cwd')
+        if verb == 'handoff' or not isinstance(cwd, str) or not cwd:
+            return None
+        if verb == 'resume':
+            return cwd
+        root, home = machine_root(), user_home()
+        if not in_places(cwd):
+            return str(root)
+        if not _is_home(cwd):
+            return cwd
+        return str(root if root != home else home / home_standin())
+    except Exception:
+        return None
+
+
+def privacy_area(p):
+    """The folder macOS asks about, as people read it: ~/Desktop for anything on the Desktop."""
+    try:
+        p, home = Path(p), user_home()
+        for rel in (('Desktop',), ('Documents',), ('Downloads',), ICLOUD_REL):
+            base = home.joinpath(*rel)
+            if p == base or base in p.parents:
+                return 'iCloud Drive' if rel == ICLOUD_REL else shown_path(base)
+        return shown_path(p)
+    except (OSError, TypeError, ValueError):
+        return str(p)
+
+
+def node_paired():
+    try:
+        return Path(os.environ.get('SB_NODE_JSON') or Path.home() / '.config' / 'switchboard' / 'node.json').is_file()
+    except OSError:
+        return False
+
+
+def blind_guidance(folder):
+    who = 'switchboard-node' if node_paired() else 'the app that runs Claude Code'
+    return (f"macOS isn't letting Switchboard into {privacy_area(folder)}. On this Mac, open System Settings > Privacy & "
+            f'Security > Files and Folders and turn it on for {who}, then try again.')
+
+
+def blind_fail(job, folder, now):
+    """A job that nothing on this Mac could read the folder for: what to tell whoever asked. The message the user
+    typed for a fresh start stays held for the next try."""
+    try:
+        if job.get('verb') == 'fresh' and isinstance(job.get('held'), str) and job['held'].strip() \
+                and isinstance(job.get('sid'), str) and not held_get(job['sid']):
+            held_set(job['sid'], job['held'], now)
+    except Exception:
+        log(f'held message not kept: {traceback.format_exc(limit=2)}')
+    n = job.get('blind') if isinstance(job.get('blind'), int) else 0
+    log(f'job {job.get("id")}: failed for privacy after {n} hand-back{"" if n == 1 else "s"}: nothing here can read {folder}')
+    return blind_guidance(folder)
+
+
+def under_node(environ=None):
+    """True in the helper the node runs on a Mac (`sb.py rpc` under switchboard-node, which has the node's own
+    privacy grants). Over SSH it is False: a launcher started from there would see less, not more."""
+    e = os.environ if environ is None else environ
+    return IS_MAC and not any(e.get(k) for k in ('SSH_ORIGINAL_COMMAND', 'SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY'))
+
+
+def _scratch():
+    """A test's or a second copy's own folders: never leave a resident launcher behind for them (ensure_launcher)."""
+    return bool(os.environ.get('SB_ROOT') or os.environ.get('SB_HOME'))
+
+
+def _launcher_may_start(q, mine):
+    """A launcher's first look. Another launcher has just left because it could not read a folder: one that cannot
+    read it either stays out for a moment, so the next one comes from somewhere that can. False: do not start."""
+    try:
+        m = _jdict(q / '.blind')
+        if m and m.get('pid') != mine:
+            folder, ts = m.get('folder'), m.get('ts')
+            fresh = isinstance(ts, (int, float)) and 0 <= time.time() - ts < BLIND_HOLD
+            if isinstance(folder, str) and fresh and not can_read(folder):
+                log(f'launcher {mine} does not start: it cannot read {folder} either')
+                return False
+            (q / '.blind').unlink()
+    except OSError:
+        pass
+    try:
+        if (q / '.retire').exists() and _jdict(q / '.retire').get('pid') != mine:
+            (q / '.retire').unlink()
+    except OSError:
+        pass
+    return True
+
+
+def tend_launcher(spawn=None):
+    """The node's helper looks after the launcher, on every poll and every question about a job. It has the node's
+    own access to folders, so a launcher it starts has it too. True when one was started (right now or a moment ago).
+    - A live launcher whose beat says it cannot read the Claude folder, while this process can: asked to leave (it
+      reads the mark between jobs, never in the middle of one), and replaced on a later call.
+    - No launcher, and a job waits or one left a mark: started from here, when this process can read the folder.
+    - A job a launcher handed back whose folder this process cannot read either: failed with what to do."""
+    if not under_node() or (spawn is None and _scratch()):
+        return False
+    q, t = paths_q()['queue'], time.time()
+    beat = _jdict(q / '.launcher')
+    if launcher_status(t)['alive']:
+        if beat.get('sees') is False and _jdict(q / '.retire').get('pid') != beat.get('pid') and can_read(machine_root()) \
+                and lock_take(q / '.retiring', t, RETIRE_EVERY, mine=False):
+            _jput(q / '.retire', {'pid': beat.get('pid'), 'ts': t})
+            log(f'launcher {beat.get("pid")} cannot read the Claude folder and the node\'s helper can: asked it to leave')
+        return False
+    jobs = []
+    for p in q.glob('*.json'):
+        if not p.name.endswith('.result.json'):
+            j = _jget(p)
+            if isinstance(j, dict):
+                jobs.append((p, j))
+    sees = []
+    for p, j in jobs:
+        folder = job_folder(j)
+        ok = folder is None or can_read(folder)
+        sees.append(ok)
+        if not ok and j.get('blind'):  # a launcher could not read it, and neither can this: nothing better is coming
+            _expire_job(q, p.stem, blind_fail(j, folder, t), t)
+    mark = _jdict(q / '.blind')
+    if mark and isinstance(mark.get('folder'), str) and not can_read(mark['folder']):
+        try:  # no launcher from here would do better: any launcher may start again, for the other folders
+            (q / '.blind').unlink()
+        except OSError:
+            pass
+        mark = {}
+    need = bool(jobs) or bool(mark) or (q / '.retire').exists()
+    if not need or not (any(sees) if jobs else can_read(machine_root())):
+        return False
+    if not lock_take(q / '.spawning', t, SPAWN_EVERY, mine=False):
+        return True  # one was started a moment ago
+    (spawn or _spawn_launcher)()
+    log(f'launcher started by the node\'s helper ({len(jobs)} waiting' + (', the last one could not read a folder' if mark else '') + ')')
+    return True
 
 
 def _spawn_launcher():

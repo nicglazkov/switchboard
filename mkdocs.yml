@@ -182,6 +182,7 @@ nav:
           - A Windows computer doesn't come back after a restart: troubleshooting/windows-after-restart.md
           - The home computer refuses a computer: troubleshooting/hub-refused-computer.md
           - A chat says cold sooner than you expect: troubleshooting/chat-cold-too-soon.md
+          - macOS isn't letting Switchboard into a folder: troubleshooting/mac-folder-privacy.md
       - Questions: faq.md
       - Updates: updates.md
       - Privacy and security: privacy.md

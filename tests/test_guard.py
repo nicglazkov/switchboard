@@ -33,7 +33,12 @@ class GuardTest(unittest.TestCase):
 
     def test_is_cold_prefers_statusline_expiry(self):
         self.assertTrue(self.sb.is_cold({'cache_expires_at': 9_000}, {'last_assistant_ts': 9_999}, 10_000))
-        self.assertFalse(self.sb.is_cold({'cache_expires_at': 11_000}, {'last_assistant_ts': 1}, 10_000))
+        self.assertFalse(self.sb.is_cold({'cache_expires_at': 11_000}, {'last_assistant_ts': 9_000}, 10_000))
+        # 2026-12-02: a reported expiry more than an hour past the last real reply is not believed
+        self.assertTrue(self.sb.is_cold({'cache_expires_at': 11_000}, {'last_assistant_ts': 1}, 10_000))
+        # warmth follows the last reply the API gave and what it wrote, not a later error record or an old reading
+        self.assertTrue(self.sb.is_cold({}, {'last_assistant_ts': 9_990, 'cache_ts': 9_000, 'cache_ttl': 300}, 10_000, 3600))
+        self.assertFalse(self.sb.is_cold({}, {'last_assistant_ts': 9_990, 'cache_ts': 9_000, 'cache_ttl': 3600}, 10_000, 300))
         self.assertTrue(self.sb.is_cold({}, {'last_assistant_ts': 10_000 - 3600}, 10_000))
         self.assertFalse(self.sb.is_cold({}, {'last_assistant_ts': 10_000 - 3599}, 10_000))
         self.assertFalse(self.sb.is_cold({}, {'last_assistant_ts': None}, 10_000))

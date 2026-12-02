@@ -99,6 +99,11 @@ The label at the left of a row shows:
 Under a row, the line **Sent by Claude** holds the chats that Claude started there from another chat. They stay
 out of the columns. See [Chats sent by Claude](features/chats-sent-by-claude.md).
 
+The board shows the chats you started. A chat that Claude started, from another chat or from a script that
+calls the server, stays off the board, the phone lists, the counts and the notifications. It still runs, and it
+appears when it stops at a prompt that needs you. To see every chat, turn on **Show all chats**. The setting
+is kept on the home computer, so every device follows it.
+
 ## Use the board
 
 Before you can use the board, you need to:

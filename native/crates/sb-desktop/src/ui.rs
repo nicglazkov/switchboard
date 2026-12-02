@@ -582,7 +582,7 @@ pub fn check_chip(
     ic: &str,
     label: &str,
 ) -> gpui::Stateful<Div> {
-    let (hover, accent, line2, on_accent, press) = (t.hover, t.accent, t.line2, t.on_accent, t.press);
+    let (hover, accent, press) = (t.hover, t.accent, t.press);
     let b = div().id(id.into());
     if locked { b } else { focusable(b, t).active(move |s| s.bg(press)) }
         .flex_none()
@@ -600,20 +600,45 @@ pub fn check_chip(
         .when(locked, |d| d.opacity(0.7))
         .text_size(px(12.5))
         .text_color(if on { t.ink } else { t.ink2 })
-        .child(
-            div()
-                .flex_none()
-                .size(px(14.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(R_MIN))
-                .when(on, |d| d.bg(accent))
-                .when(!on, |d| d.shadow(vec![Theme::ring(line2)]))
-                .when(on, |d| d.child(icon(if locked { "lock" } else { "check" }, 10., on_accent))),
-        )
+        .child(check_mark(t, on, locked))
         .child(icon(ic, 13., if on { accent } else { t.dim }))
         .child(label.to_string())
+}
+
+/// The check box itself, 14 px whether it is on or off: filled with a tick when on (a lock when it is not this
+/// place's to change), an outline when off.
+pub fn check_mark(t: &Theme, on: bool, locked: bool) -> Div {
+    div()
+        .flex_none()
+        .size(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(R_MIN))
+        .when(on, |d| d.bg(t.accent))
+        .when(!on, |d| d.shadow(vec![Theme::ring(t.line2)]))
+        .when(on, |d| d.child(icon(if locked { "lock" } else { "check" }, 10., t.on_accent)))
+}
+
+/// A plain check box with its label on one line (the board's "Show all chats"): the same box as `check_chip`, with
+/// no chip around it. On and off draw at the same size, so nothing beside it moves when it is clicked.
+pub fn check_line(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, label: &str) -> gpui::Stateful<Div> {
+    let (hover, press) = (t.hover, t.press);
+    focusable(div().id(id.into()), t)
+        .flex_none()
+        .h(px(24.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .rounded(px(R_CTRL))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press))
+        .text_size(px(12.5))
+        .text_color(t.ink2)
+        .child(check_mark(t, on, false))
+        .child(div().whitespace_nowrap().child(label.to_string()))
 }
 
 /// A library tool by name, as a quiet chip with the tool mark.

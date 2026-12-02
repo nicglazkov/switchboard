@@ -37,6 +37,8 @@ class Sent(unittest.TestCase):
         app._refresh_soon = lambda *a, **k: None
         app.fleet.poll()
         app.feat.dispatch._poll_soon = lambda name: app.fleet.poll_one(name)
+        # These are about the chats Claude sent, which are listed only with Show all chats on (tests/test_started.py).
+        app.post('/api/prefs', {'show_all_chats': True})
         self.app = app
         return app
 

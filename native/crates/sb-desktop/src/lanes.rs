@@ -68,6 +68,66 @@ impl Geo {
     pub fn scrolls(&self, w: f32) -> bool {
         self.board_w(w) - self.pad * 2. < self.grid_min
     }
+
+    /// The grid's width in a window `w` wide: what the window leaves it, and never less than `grid_min`. The details
+    /// panel is no part of this: it floats over the board, so open, shut or dragged wider it changes no column.
+    pub fn grid_w(&self, w: f32) -> f32 {
+        (self.board_w(w) - self.pad * 2.).max(self.grid_min)
+    }
+
+    /// The room added after the grid's last column while the details panel (`panel` wide, 0 when shut) floats over
+    /// the board's right side: enough to scroll that column out from under the panel, with a gap between them.
+    pub fn tail(&self, panel: f32) -> f32 {
+        if panel > 0. { (panel + INS_GAP * 2. - self.pad).max(0.) } else { 0. }
+    }
+
+    /// Where state column `col` (0 to 4) starts and ends inside the grid, as view::grid_row shares the row out. The
+    /// first one counts from the grid's left edge, so the computer's name is shown along with it.
+    pub fn col_span(&self, w: f32, col: usize) -> (f32, f32) {
+        let (lead, gaps) = if self.label > 0. { (self.label + COL_GAP, 5. * COL_GAP) } else { (0., 4. * COL_GAP) };
+        let unit = (self.grid_w(w) - self.label - gaps) / (4. + QUIET_SHARE);
+        let x0 = lead + col as f32 * (unit + COL_GAP);
+        let x1 = x0 + if col == 4 { unit * QUIET_SHARE } else { unit };
+        (if col == 0 { 0. } else { x0 }, x1)
+    }
+}
+
+/// The gap between two of the grid's columns, and the share of a column's width that Quiet takes (view::grid_row).
+pub const COL_GAP: f32 = 10.;
+pub const QUIET_SHARE: f32 = 0.82;
+
+/// The details panel: its narrowest and widest, the width of the drag handle on its left edge, and the gap it keeps
+/// from the window's right edge.
+pub const INS_MIN: f32 = 320.;
+pub const INS_MAX: f32 = 640.;
+pub const INS_HANDLE: f32 = 7.;
+pub const INS_GAP: f32 = 12.;
+
+/// How wide the details panel is in a window `win_w` wide: the width its handle was dragged to (`saved`), else a
+/// default for the window, and never so wide that it leaves the window.
+pub fn panel_w(win_w: f32, saved: Option<f32>) -> f32 {
+    let default = if win_w >= 1280. { 452. } else { 400. };
+    saved.unwrap_or(default).clamp(INS_MIN, INS_MAX).min(win_w - INS_GAP * 2.).max(240.)
+}
+
+/// The panel's width with its handle dragged to `x` in a window `win_w` wide (the handle sits on its left edge).
+pub fn panel_w_dragged(win_w: f32, x: f32) -> f32 {
+    (win_w - INS_GAP - x + INS_HANDLE / 2.).clamp(INS_MIN, INS_MAX)
+}
+
+/// How far along the board has to be scrolled (0 at its start) for `span` to show beside the details panel, moving
+/// it as little as possible from `at`. `view` is the width the grid shows in, `grid` the grid's own width and `tail`
+/// the room the panel covers (Geo::tail). A span wider than the room keeps its left edge in view.
+pub fn reveal(span: (f32, f32), at: f32, view: f32, tail: f32, grid: f32) -> f32 {
+    let room = (view - tail).max(0.);
+    let mut to = at;
+    if span.1 > to + room {
+        to = span.1 - room;
+    }
+    if span.0 < to {
+        to = span.0;
+    }
+    to.clamp(0., (grid + tail - view).max(0.))
 }
 
 /// The machine column's narrowest width that still fits a name beside its two buttons.
@@ -119,7 +179,9 @@ pub fn quiet_rows<'a>(
 }
 
 impl BoardView {
-    pub fn board_area(&self, c: &Ctx, g: Geo, w: f32) -> AnyElement {
+    /// `tail`: the room the floating details panel covers at the right (Geo::tail; 0 when it is shut). The grid
+    /// keeps its width either way; with a tail it can be scrolled sideways to bring the covered columns out.
+    pub fn board_area(&self, c: &Ctx, g: Geo, w: f32, tail: f32) -> AnyElement {
         let t = c.t;
         let app = c.app;
         if app.snap.machines.is_empty() {
@@ -191,7 +253,7 @@ impl BoardView {
                 self.machine_row(c, lane, g, shut)
             })
             .collect();
-        let head = crate::view::grid_row((g.label > 0.).then(|| div().w(px(g.label)).into_any_element()), heads)
+        let head = crate::view::grid_row((g.label > 0.).then(|| self.show_all_cell(c, g)), heads)
             .border_b_1()
             .border_color(t.line);
         let lanes = div()
@@ -216,12 +278,13 @@ impl BoardView {
             });
         let lanes =
             div().flex_1().min_h_0().relative().flex().flex_col().child(lanes).child(ui::scrollbar(&self.board_scroll));
-        // Next to the detail sheet the columns share what is left; when that is too little for five columns,
-        // the heads and rows scroll sideways together rather than slide under the sheet.
-        let grid = if g.scrolls(w) {
+        // The columns share the window's width whether or not the details panel is open. When that is too little
+        // for five columns, or the panel covers some of them, the heads and rows scroll sideways together.
+        let grid_w = g.grid_w(w);
+        let grid = if g.scrolls(w) || tail > 0. {
             // A column cut by the window's edge fades out there, so it reads as "more this way" and never as
             // text that was simply chopped. The fade leaves an end once the board is scrolled all the way to it.
-            let (left, right) = x_fades(g.grid_min, g.board_w(w) - g.pad * 2., f32::from(self.lanes_x.offset().x));
+            let (left, right) = x_fades(grid_w + tail, g.board_w(w) - g.pad * 2., f32::from(self.lanes_x.offset().x));
             let bg = t.bg;
             let fade = |at_left: bool| {
                 let (from, to) = if at_left { (bg, bg.opacity(0.)) } else { (bg.opacity(0.), bg) };
@@ -242,8 +305,10 @@ impl BoardView {
                 .px(px(g.pad))
                 .child(
                     div().id("lanes-x").size_full().overflow_x_scroll().track_scroll(&self.lanes_x).child(
+                        // (the tail is padding: the columns keep `grid_w` between them)
                         div()
-                            .w(px(g.grid_min))
+                            .w(px(grid_w + tail))
+                            .pr(px(tail))
                             .h_full()
                             .flex()
                             .flex_col()
@@ -275,6 +340,34 @@ impl BoardView {
             .children(self.spare_strip(c, g).map(|s| div().pr(px(g.sheet)).child(s)))
             .child(div().flex_1().min_h_0().min_w_0().flex().flex_col().pr(px(g.sheet)).child(grid))
             .into_any_element()
+    }
+
+    /// The board's top-left corner, over the machine column and beside the column heads: "Show all chats". The
+    /// cell is as wide as the machine column and as tall as a column head whatever is in it, and the box is the
+    /// same size on and off, so checking it (or the chats it brings) moves nothing. Empty until the server says
+    /// it has the setting.
+    fn show_all_cell(&self, c: &Ctx, g: Geo) -> AnyElement {
+        let t = c.t;
+        let cell = div().flex_none().w(px(g.label)).h(px(38.)).flex().items_center().overflow_hidden();
+        let Some(on) = c.app.show_all_chats() else {
+            return cell.into_any_element();
+        };
+        // The box lines up with the machines' dots under it.
+        let b = ui::check_line(&t, "show-all-chats", on, SHOW_ALL).ml(px(-2.));
+        let b = match c.app.away_reason() {
+            // The home computer keeps this setting: nothing to change while it is away.
+            Some(why) => b.opacity(ui::OFF).tooltip(ui::tip_text(why)),
+            None => b.tooltip(ui::tip(SHOW_ALL_HINT)).on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.app.update(cx, |s, cx| s.set_show_all_chats(!on, None, cx))
+            })),
+        };
+        cell.child(b).into_any_element()
+    }
+
+    /// A chat Claude started gets its quiet "Claude" tag: only while all chats show (then the two kinds are mixed),
+    /// and not on a sent task, whose own mark already says "Sent by Claude".
+    fn marks_claude(&self, c: &Ctx, s: &Session) -> bool {
+        s.by_claude && !s.is_sent() && c.app.show_all_chats() == Some(true)
     }
 
     /// The status line: the server's note (or a calm word), and a button when the note is about one chat.
@@ -1061,6 +1154,11 @@ impl BoardView {
         // instead, so it keeps the badge).
         let costed = col == Column::Cold && !s.asked_cold(now);
         let cost = live.expensive.clone().filter(|_| job.is_none() && !costed);
+        // Started by Claude, while all chats show: a quiet tag on the state line, where the size was. The line is
+        // 24 px with or without it, and a state too long to sit beside it is cut rather than wrapped, so the tag
+        // never makes a card taller.
+        let by_claude = self.marks_claude(c, s);
+        let tag_room = if by_claude { CLAUDE_TAG_W } else { 0. };
         // A sent task's own mark says more than its "for Studio" name tag.
         let tag = s.tag.as_ref().filter(|_| s.tag_kind.is_some_and(|k| k.on_card()) && !s.is_sent());
         let from = s.sent.as_ref().map(|x| cap(&x.from_line()));
@@ -1090,6 +1188,7 @@ impl BoardView {
         }
         let quick = ask.as_ref().map(|a| self.card_quick(c, s, a, if parked { t.dim } else { t.ink2 }));
         let state_len = state.to_string();
+        let state_cut = by_claude && !claude_fits(c.card_w, &state_len, stale && job.is_none());
         div()
             .id(SharedString::from(format!("card-{}", s.key)))
             .relative()
@@ -1187,7 +1286,7 @@ impl BoardView {
                     // The state wraps rather than push the flags button out of a narrow card.
                     .when(stale && job.is_none(), |d| d.child(ui::icon("clock", 11., t.faint).flex_none()))
                     .child(
-                        ui::wrap(state)
+                        if state_cut { ui::line(state) } else { ui::wrap(state) }
                             .flex_shrink(1.)
                             .min_w_0()
                             .text_color(state_c)
@@ -1195,13 +1294,14 @@ impl BoardView {
                     )
                     // The context size goes on narrow windows (the state line says what matters), as in the design.
                     // A big chat's badge takes its place: it names the cost the size stands for.
-                    .when_some(cost.clone().filter(|e| cost_fits(c.card_w, &state_len, e, stale)), |d, e| {
+                    .when_some(cost.clone().filter(|e| cost_fits(c.card_w - tag_room, &state_len, e, stale)), |d, e| {
                         d.child(crate::chrome::cost_badge(&t, &e, stale))
                     })
-                    .when(cost.is_none() && !costed && s.ctx > 0 && c.card_w >= 190., |d| {
+                    .when(cost.is_none() && !costed && !by_claude && s.ctx > 0 && c.card_w >= 190., |d| {
                         d.child(div().whitespace_nowrap().child(s.ctx_label()))
                     })
                     .child(ui::spacer())
+                    .when(by_claude, |d| d.child(ui::tag(&t, CLAUDE_TAG)))
                     .child(div().flex_none().child(self.flags_btn(c, s))),
             )
             .when_some(quick, |d, q| d.child(div().mt(px(2.)).child(q)))
@@ -1287,6 +1387,8 @@ impl BoardView {
                 d.child(ui::state_pill(&t, p, pill_c).flex_none())
             })
             .when(check.is_some(), |d| d.child(ui::state_pill(&t, "check", t.accent).flex_none()))
+            // Started by Claude, while all chats show: the same quiet tag as on a card. The row is one 26 px line.
+            .when(self.marks_claude(c, s), |d| d.child(ui::tag(&t, CLAUDE_TAG)))
             .child(div().flex_none().text_size(px(12.)).text_color(t.faint).child(age))
             .into_any_element()
     }
@@ -1448,9 +1550,42 @@ fn cost_fits(card_w: f32, state: &str, badge: &str, stale: bool) -> bool {
     card_w >= 170. && clock + text(state, 6.6) + text(badge, 6.2) + 26. + 12. + 24. <= card_w - 14.
 }
 
+/// The board's check box that also lists the chats Claude started, and what its tooltip says.
+const SHOW_ALL: &str = "Show all chats";
+const SHOW_ALL_HINT: &str = "Including chats started by Claude";
+
+/// The tag on a chat Claude started, and the width it takes on a card's state line with the gap before it.
+const CLAUDE_TAG: &str = "Claude";
+const CLAUDE_TAG_W: f32 = 58.;
+
+/// Whether the "Claude" tag fits on a card's state line beside the whole state. Where it does not, the state is
+/// cut to one line instead of wrapping under it. The same estimates as `cost_fits`.
+fn claude_fits(card_w: f32, state: &str, stale: bool) -> bool {
+    let clock = if stale { 17. } else { 0. };
+    // the state, the tag and its gap, and the flags button at the right edge
+    clock + state.chars().count() as f32 * 6.6 + CLAUDE_TAG_W + 24. <= card_w - 14.
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Geo, check_text, cost_fits, quiet_pill, quiet_tip, spare_words, why_joined, x_fades};
+    use super::{
+        Geo, INS_GAP, INS_MAX, INS_MIN, check_text, claude_fits, cost_fits, panel_w, panel_w_dragged, quiet_pill,
+        quiet_tip, reveal, spare_words, why_joined, x_fades,
+    };
+
+    #[test]
+    fn the_claude_tag_never_wraps_a_cards_state_line() {
+        // A 1280 window's card: a short state keeps the tag beside it; a long one is cut to its one line.
+        assert!(claude_fits(194., "Working", false));
+        assert!(claude_fits(194., "Waiting 10m", false));
+        assert!(!claude_fits(194., "Resume 120k, fresh 30k", false));
+        assert!(!claude_fits(194., "As of 35s ago", true), "the clock takes room too");
+        // A wide window has room for the whole line.
+        assert!(claude_fits(300., "Resume 120k, fresh 30k", false));
+        // With the tag there, the cost badge shows only where all three fit.
+        assert!(!cost_fits(194. - super::CLAUDE_TAG_W, "Working", "expensive", false));
+        assert!(cost_fits(300. - super::CLAUDE_TAG_W, "Working", "expensive", false));
+    }
 
     #[test]
     fn a_quiet_row_has_no_cold_pill() {
@@ -1527,6 +1662,72 @@ mod tests {
             let g = Geo::at(w, false, 0.);
             assert_eq!(g.scrolls(w), g.grid_min > w - g.pad * 2., "{w}");
         }
+    }
+
+    #[test]
+    fn the_details_panel_never_changes_the_boards_columns() {
+        // The grid's width and every column's place come from the window alone: no panel width goes into them.
+        for w in [900., 1280., 1440., 1920.] {
+            let g = Geo::at(w, false, 0.);
+            assert_eq!(g.sheet, 0.);
+            assert_eq!(g.board_w(w), w, "{w}");
+            assert_eq!(g.grid_w(w), (w - g.pad * 2.).max(g.grid_min), "{w}");
+            // Five columns and their gaps fill the grid exactly, Quiet a little narrower than the rest.
+            let spans: Vec<(f32, f32)> = (0..5).map(|i| g.col_span(w, i)).collect();
+            assert_eq!(spans[0].0, 0.);
+            assert!((spans[4].1 - g.grid_w(w)).abs() < 0.01, "{w}: {spans:?}");
+            for i in 1..5 {
+                assert!((spans[i].0 - spans[i - 1].1 - 10.).abs() < 0.01, "{w}: {spans:?}");
+            }
+            let wide = spans[1].1 - spans[1].0;
+            assert!((spans[4].1 - spans[4].0 - wide * 0.82).abs() < 0.01);
+            // Shut, the panel adds no room; open, just enough to bring the last column out from under it.
+            assert_eq!(g.tail(0.), 0.);
+            assert_eq!(g.tail(452.), 452. + 2. * INS_GAP - g.pad);
+        }
+        // A lane in its own window has no computer column: the first state column starts at the edge.
+        let solo = Geo::at(1280., true, 0.);
+        assert_eq!(solo.col_span(1280., 0).0, 0.);
+        assert!((solo.col_span(1280., 4).1 - solo.grid_w(1280.)).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_panel_keeps_to_its_limits_and_to_the_window() {
+        assert_eq!(panel_w(1440., None), 452.);
+        assert_eq!(panel_w(1100., None), 400.);
+        assert_eq!(panel_w(1440., Some(100.)), INS_MIN);
+        assert_eq!(panel_w(1440., Some(2000.)), INS_MAX);
+        assert_eq!(panel_w(1440., Some(500.)), 500.);
+        // A window narrower than the saved width: the panel stays inside it.
+        assert_eq!(panel_w(500., Some(600.)), 500. - 2. * INS_GAP);
+        // The handle is on the panel's left edge: dragging it left makes the panel wider, within the limits.
+        assert_eq!(panel_w_dragged(1440., 1440. - INS_GAP - 500. + 3.5), 500.);
+        assert_eq!(panel_w_dragged(1440., 1400.), INS_MIN);
+        assert_eq!(panel_w_dragged(1440., 10.), INS_MAX);
+    }
+
+    #[test]
+    fn a_card_under_the_panel_is_scrolled_out_beside_it() {
+        let w = 1440.;
+        let g = Geo::at(w, false, 0.);
+        let (view, grid, tail) = (w - g.pad * 2., g.grid_w(w), g.tail(452.));
+        let room = view - tail;
+        // A column already clear of the panel: the board stays where it is.
+        assert_eq!(reveal(g.col_span(w, 0), 0., view, tail, grid), 0.);
+        assert_eq!(reveal(g.col_span(w, 1), 0., view, tail, grid), 0.);
+        // Quiet, the last column, sits under the panel: the board moves just far enough to show all of it.
+        let quiet = g.col_span(w, 4);
+        let to = reveal(quiet, 0., view, tail, grid);
+        assert!(to > 0. && (quiet.1 - to - room).abs() < 0.01, "{to}");
+        assert!((to - (grid + tail - view)).abs() < 0.01, "that is the end of the scroll range");
+        // From there, a column still in view moves nothing; one cut off at the left comes back, name and all.
+        assert_eq!(reveal(g.col_span(w, 3), to, view, tail, grid), to);
+        assert_eq!(reveal(g.col_span(w, 0), to, view, tail, grid), 0.);
+        // Never past either end.
+        assert_eq!(reveal((0., 100.), -50., view, tail, grid), 0.);
+        assert_eq!(reveal((5000., 5200.), 0., view, tail, grid), grid + tail - view);
+        // With the panel shut and a grid that fits, there is nowhere to scroll.
+        assert_eq!(reveal(quiet, 0., view, 0., grid), 0.);
     }
 
     #[test]

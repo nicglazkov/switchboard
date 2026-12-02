@@ -151,21 +151,9 @@ impl BoardView {
         div().size_full().min_h_0().flex().flex_col().bg(t.panel).rounded(px(o.radius)).child(body).into_any_element()
     }
 
-    /// The docked panel or the floating card's content. Only drawn with a selection.
-    pub fn inspector_panel(&self, c: &Ctx, key: Option<&str>, docked: bool) -> AnyElement {
-        let t = c.t;
-        let Some(key) = key else { return div().into_any_element() };
-        let inner = self.inspector(
-            c,
-            key,
-            InsOpts { close: true, radius: if docked { 0. } else { ui::R_SHEET - 1. }, detached: false },
-        );
-        if docked {
-            // beside the board on a wide window: the dock (view.rs) sizes it and draws the handle on its left
-            div().size_full().min_h_0().bg(t.panel).child(inner).into_any_element()
-        } else {
-            inner
-        }
+    /// The floating panel's content (view.rs sizes the panel and draws the handle on its left edge).
+    pub fn inspector_panel(&self, c: &Ctx, key: &str) -> AnyElement {
+        self.inspector(c, key, InsOpts { close: true, radius: ui::R_SHEET - 1., detached: false })
     }
 
     /// `star`: the chat's key and whether it is starred (a replaced, older chat has no star button).

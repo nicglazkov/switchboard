@@ -3,6 +3,24 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.12 (2026-12-02)
+
+### Changed
+
+- A chat's details now open in a panel that floats over the right side of the board. Opening, closing or resizing it no longer moves or resizes the board's columns and cards.
+- Chats started by Claude are hidden from the board and the phone lists unless Show all chats is on. One that stops at a prompt that needs you still appears.
+
+### Fixed
+
+- Opening a chat that had gone cold could run a turn by itself and rebuild its whole cache, because Claude Code sent it a restart notice. The notice is now shown without running a turn.
+- A chat could read as warm when its cache had gone cold. Warm now follows the last reply Claude really gave and the cache lifetime that reply used.
+
+## 0.9.11 (2026-12-02)
+
+### Fixed
+
+- macOS: fixed chats failing to open with "Can't read the current directory" after an update. The helper that starts chats now notices when macOS is not letting it into a folder and replaces itself.
+
 ## 0.9.10 (2026-12-02)
 
 ### Changed

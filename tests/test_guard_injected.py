@@ -43,6 +43,38 @@ class GuardInjectedTest(unittest.TestCase):
             self.assertIsNone(self.run_hook(p), p)
         self.assert_untouched()
 
+    NOTICE = ('<task-notification>\n<task-type>artifact-watch-lifecycle</task-type>\n<summary>Replies to comments on '
+              'https://example.com/a stopped at the restart; open the session and publish again to resume them.</summary>\n'
+              '<event>This is for the user.</event>\n</task-notification>')
+
+    def test_a_restart_notice_does_not_run_a_turn_in_a_cold_chat(self):
+        # 2026-12-02: opening a chat that had slept nine hours ran this notice as a turn and rewrote 105k tokens.
+        out = self.run_hook(self.NOTICE)
+        self.assertEqual(out['decision'], 'block')
+        self.assertIn('stopped at the restart', out['reason'])
+        self.assertNotIn('<', out['reason'])
+        self.assert_untouched()
+
+    def test_a_restart_notice_runs_in_a_warm_chat_and_other_notifications_always_run(self):
+        self.assertIsNone(self.run_hook(self.NOTICE, now=self.now - 9 * 3600 + 120))  # two minutes after the last reply
+        done = '<task-notification>\n<task-id>b1</task-id>\n<task-type>shell</task-type>\n<status>completed</status>\n</task-notification>'
+        self.assertIsNone(self.sb.lifecycle_notice(done))
+        self.assertIsNone(self.run_hook(done))
+        self.assertIsNone(self.sb.lifecycle_notice('artifact-watch-lifecycle is a word I typed'))
+        self.assert_untouched()
+
+    def test_an_error_record_after_the_last_reply_does_not_make_the_chat_warm(self):
+        real = {'input_tokens': 1, 'cache_read_input_tokens': 90_000, 'cache_creation_input_tokens': 500, 'output_tokens': 1,
+                'cache_creation': {'ephemeral_5m_input_tokens': 0, 'ephemeral_1h_input_tokens': 500}}
+        err = assistant('2026-10-10T09:59:00Z', 'API Error', usage={'input_tokens': 0, 'output_tokens': 0})
+        err['message']['model'] = '<synthetic>'
+        t = write_transcript(self.tmp, [user('2026-10-10T01:00:00Z', 'hi'), assistant('2026-10-10T01:00:05Z', 'ok', usage=real), err])
+        st = self.sb.transcript_stats(t)
+        self.assertEqual(st['cache_ttl'], 3600)
+        self.assertLess(st['cache_ts'], st['last_assistant_ts'])
+        self.assertTrue(self.sb.is_cold({}, st, self.now))
+        self.assertLess(self.sb.cache_expiry({}, st), self.now)
+
     def test_a_subagents_prompt_passes(self):
         inp = {'hook_event_name': 'UserPromptSubmit', 'session_id': 'S1', 'transcript_path': self.t,
                'prompt': 'look at the logs', 'cwd': '/w', 'agent_id': 'a12'}

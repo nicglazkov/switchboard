@@ -54,6 +54,7 @@ It says which home computer that computer is linked to.
 ## Chats
 
 - [A chat says cold sooner than you expect](troubleshooting/chat-cold-too-soon.md)
+- [macOS isn't letting Switchboard into a folder](troubleshooting/mac-folder-privacy.md)
 - [A message was held](features/cold-chat-guard.md#troubleshooting)
 - [A chat can't be answered from the board](features/answer-from-the-board.md#troubleshooting)
 - [A new chat doesn't start](features/start-a-chat.md#troubleshooting)

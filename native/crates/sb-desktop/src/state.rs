@@ -306,7 +306,7 @@ pub struct Settings {
     /// Where the board window was and how big, so it reopens the same way.
     #[serde(default)]
     pub window: Option<SavedWindow>,
-    /// The docked details panel's width, as its drag handle left it (absent: the default for the window's width).
+    /// The details panel's width, as its drag handle left it (absent: the default for the window's width).
     #[serde(default)]
     pub inspector_w: Option<f32>,
     /// The board window's terminal tabs (chat keys, in order) and which one showed (0: the board), reopened on launch.
@@ -2478,6 +2478,43 @@ impl AppState {
         );
     }
 
+    /// Show all chats, as the server last said (or as it was just set here): None until the prefs are read, and
+    /// from a server that does not hide the chats Claude started.
+    pub fn show_all_chats(&self) -> Option<bool> {
+        self.prefs.as_ref().and_then(|p| p.show_all_chats)
+    }
+
+    /// Show all chats on or off (the board's check box, and its row in Settings). The box changes at once; the
+    /// server saves it for every device, and the board is read again with or without the chats Claude started.
+    /// A save that fails puts the box back.
+    pub fn set_show_all_chats(&mut self, on: bool, ok: Option<String>, cx: &mut Context<Self>) {
+        let was = self.show_all_chats();
+        let body = show_all_step(&mut self.prefs, on);
+        cx.notify();
+        self.call(
+            cx,
+            move |core| core.set_prefs(&body),
+            move |st, res, cx| {
+                match res {
+                    Ok(()) => {
+                        if let Some(t) = ok {
+                            st.toast(t, None, false, cx);
+                        }
+                        st.load_prefs(|_, _| {}, cx);
+                        st.refresh_in(Duration::from_millis(200), cx);
+                    }
+                    Err(e) => {
+                        if let (Some(p), Some(was)) = (st.prefs.as_mut(), was) {
+                            p.show_all_chats = Some(was);
+                        }
+                        st.toast(e.to_string(), None, true, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
     /// One chat's own Chrome machine (None clears it). Only that chat: there is no Chrome machine for all.
     pub fn set_chat_chrome(
         &mut self,
@@ -3271,10 +3308,57 @@ fn look_step(at_start: u64, now: u64, sent: u64) -> LookStep {
     }
 }
 
+/// Show all chats, set here: the copy of the prefs this app holds changes at once (when it has one), and the
+/// POST /api/prefs body that saves it is returned: `{"show_all_chats": true|false}`, nothing else.
+fn show_all_step(prefs: &mut Option<ApiPrefs>, on: bool) -> serde_json::Value {
+    if let Some(p) = prefs.as_mut() {
+        p.show_all_chats = Some(on);
+    }
+    serde_json::json!({ "show_all_chats": on })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{JOB_READY_WAITS, LookStep, job_ready_at, look_step};
     use std::time::Duration;
+
+    #[test]
+    fn show_all_chats_changes_here_at_once_and_posts_only_itself() {
+        use super::show_all_step;
+        use sb_core::api::ApiPrefs;
+        // As GET /api/prefs sends it; other settings ride along untouched.
+        let mut prefs: Option<ApiPrefs> =
+            Some(serde_json::from_str(r#"{"show_all_chats": false, "auto_stop_h": 6}"#).unwrap());
+        assert_eq!(prefs.as_ref().unwrap().show_all_chats, Some(false));
+        let body = show_all_step(&mut prefs, true);
+        assert_eq!(body, serde_json::json!({"show_all_chats": true}));
+        assert_eq!(prefs.as_ref().unwrap().show_all_chats, Some(true), "the box is checked before the server answers");
+        assert_eq!(prefs.as_ref().unwrap().auto_stop_h, Some(6.0));
+        assert_eq!(show_all_step(&mut prefs, false).to_string(), r#"{"show_all_chats":false}"#);
+        assert_eq!(prefs.as_ref().unwrap().show_all_chats, Some(false));
+        // The prefs are not read yet: the POST still goes, and there is nothing here to change.
+        let mut none: Option<ApiPrefs> = None;
+        assert_eq!(show_all_step(&mut none, true), serde_json::json!({"show_all_chats": true}));
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn a_chat_row_says_who_started_it_and_an_older_servers_does_not() {
+        let raw: sb_core::api::ApiSessions = serde_json::from_str(
+            r#"{"prefs": {"show_all_chats": true}, "machines": [{"name": "studio", "online": true, "sessions": [
+                {"sid": "a", "title": "Mine", "started_by": "you"},
+                {"sid": "b", "title": "Its", "started_by": "claude"},
+                {"sid": "c", "title": "Old"},
+                {"sid": "d", "title": "Odd", "started_by": 3}]}]}"#,
+        )
+        .unwrap();
+        let rows = &raw.machines[0].sessions;
+        let by: Vec<Option<&str>> = rows.iter().map(|s| s.started_by.as_deref()).collect();
+        assert_eq!(by, [Some("you"), Some("claude"), None, None], "an odd value keeps its row, unmarked");
+        let snap = sb_core::model::normalize(&raw, 1_791_782_300.0);
+        let marked: Vec<&str> = snap.sessions().iter().filter(|s| s.by_claude).map(|s| s.sid.as_str()).collect();
+        assert_eq!(marked, ["b"]);
+    }
 
     #[test]
     fn a_chat_is_brought_back_once_however_often_it_is_clicked() {

@@ -586,7 +586,7 @@ class Reaper:
                            and (self.key(d) not in used or now - used[self.key(d)] >= acfg[d['reason'] + '_h'] * 3600)]
         if not pick(self.app.fleet.snapshot()['machines']):
             return []  # the usual answer, and a cheap one
-        snap = self.app.sessions()  # as the apps see them: held messages, hook pings newer than the list, stars
+        snap = self.app.sessions(all=True)  # as the apps see them (held messages, hook pings, stars), hidden chats too
         rows = {}
         for m in snap['machines']:
             for r in (m.get('replaced') or []) + (m.get('sessions') or []):
@@ -763,7 +763,9 @@ class Reaper:
                 checks[k] = c
                 jsave(self.checks_path, checks)
             log(f'cleanup: looked at the scheduled task of {k}: {action}')
-            if tell and not had:  # one notification for one thing to hear; a chat still saying it is not pushed again
+            if tell and not had and self.app.feat.started.hider()(k):
+                log(f'cleanup: no notification for {k}: Claude started it and such chats are hidden')
+            elif tell and not had:  # one notification for one thing to hear; a chat still saying it is not pushed again
                 self.app._push((str(title or '').strip() or 'A scheduled chat')[:80], text, f'/s/{name}/{sid}', 'jobs', f'check-{sid}')
             if tell != had:
                 self.app.bump()
@@ -969,9 +971,15 @@ class Reaper:
         live ={(m['name'], s.get('sid')): s for m in self.app.fleet.snapshot()['machines']
                 for s in (m.get('sessions') or []) + (m.get('replaced') or [])}
         stopped, shown = [], set()
+        try:  # a chat Claude started that the lists leave out is not named here either
+            hide = self.app.feat.started.hider()
+        except Exception:
+            hide = lambda k, s=None: False
         for r in reversed(self.entries()):
             k = (r.get('machine'), r.get('sid'))
             if r.get('error') or r.get('dry_run') or not r.get('sid') or k in shown or now - (r.get('at') or 0) > STOPPED_SHOW:
+                continue
+            if hide(f'{r.get("machine")}/{r.get("sid")}'):
                 continue
             shown.add(k)
             s = live.get(k) or {}
@@ -2613,7 +2621,8 @@ class Browse:
         """GET /api/browse: q, machine, folder, from, to, state, by (claude: tasks a chat sent; you: the rest),
         thread=1 (group), offset, limit."""
         one = lambda k, d='': (q.get(k) or [d])[0]
-        rows = self.rows()
+        hide = self.app.feat.started.hider()  # chats Claude started are in History only with "Show all chats"
+        rows = [r for r in self.rows() if not hide(r['key'], r)]
         text = query_words(one('q'))
         machine, folder, state, by = one('machine'), one('folder').strip('/').lower(), one('state'), one('by')
         try:
@@ -2679,8 +2688,241 @@ class Browse:
                            'states': facets['states'], 'sent': facets['sent']}, 'index': status}
 
 
+# ---- who started a chat
+STARTED_BY = ('you', 'claude')
+STARTED_KEEP = 6000       # chats whose starter is remembered (far past the chats the computers still list)
+STARTED_FIRM = ('mark', 'job')  # the person's own word, or the request that started the chat: a thread follows these
+STARTED_RACE = 30         # a chat born this long before a start request was written down may still be the one it starts
+APP_ORIGINS = ('iPhone', 'Android', 'desktop')  # the apps name themselves; anything else on /api/new is a script
+WAKE_TITLE = 'switchboard-wake'  # the helper's own promptless chat that wakes the Mac launcher
+
+
+def needs_person(s):
+    """A chat Claude started surfaces only while it is stopped at a prompt that only the person can answer (a
+    permission, a question in the middle of a turn) or holds a message the person sent it. A question at the end
+    of its reply is for whoever started it, as with a task a chat sent (notes.py)."""
+    return bool(s.get('held')) or s.get('status') == 'waiting' or s.get('activity') == 'held'
+
+
+class Started:
+    """Who started each chat: 'you' (a person, in a Switchboard app, a terminal or the Claude app) or 'claude' (a
+    script or an assistant: a bare API call, run_on from another chat, a headless run, the helper's own chats).
+    Decided when the chat is first seen and kept in started.json: {"machine/sid": {by, src, at, why?}}.
+
+    src says how firm the answer is. 'mark': the person said so. 'job': the request that started it said so.
+    'thread': it carries on a chat that had this answer (Start fresh, Resume, Continue, compact). 'seen': worked
+    out from what its computer reports. A firm answer anywhere up a chat's thread decides for the chats after it;
+    a guess counts only for the chat it was made for, and is replaced once something firmer is known.
+
+    With "Show all chats" off (prefs show_all_chats), apply() takes Claude's chats out of the list the apps get, so
+    nothing counts or names them. They keep running, and one that needs the person is left in."""
+
+    def __init__(self, app, threads, dispatch):
+        self.app, self.threads, self.dispatch = app, threads, dispatch
+        self.path = app.state_dir / 'started.json'
+        self.lock = threading.Lock()
+        self.d = jload(self.path, {})
+        self._dirty = False
+
+    # ---- stored answers
+    def _save(self):  # caller holds lock
+        if len(self.d) > STARTED_KEEP:
+            self.d = dict(sorted(self.d.items(), key=lambda kv: -((kv[1] or {}).get('at') or 0))[:STARTED_KEEP - 500])
+        self._dirty = False
+        try:
+            jsave(self.path, self.d)
+        except OSError:
+            log('could not save started.json')
+
+    def put(self, k, by, src, why=None, save=True):
+        """Write an answer down. A guess never replaces a firmer one. True when something changed."""
+        if by not in STARTED_BY:
+            return False
+        with self.lock:
+            was = self.d.get(k) or {}
+            rank = lambda x: STARTED_FIRM.index(x) if x in STARTED_FIRM else len(STARTED_FIRM)
+            if rank(src) > rank(was.get('src')):
+                return False  # the person's word stands over a start request, and either over a guess
+            if was.get('by') == by and was.get('src') == src:
+                return False
+            rec = {'by': by, 'src': src, 'at': self.app.clock()}
+            if why:
+                rec['why'] = str(why)[:40]
+            self.d[k] = rec
+            if save:
+                self._save()
+            else:
+                self._dirty = True
+        return True
+
+    def flush(self):
+        if self._dirty:
+            with self.lock:
+                self._save()
+
+    def show_all(self):
+        try:
+            return self.app.prefs().get('show_all_chats') is True
+        except Exception:
+            return True  # the setting cannot be read: nothing is hidden on a guess
+
+    # ---- what a start request says
+    @staticmethod
+    def job_by(job):
+        """Who a start job's chat is started by, or None when the job does not say."""
+        plan = job.get('plan') or {}
+        if job.get('kind') != 'start':
+            return None
+        if plan.get('by') in STARTED_BY:
+            return plan['by']
+        if plan.get('sent'):  # run_on from another chat
+            return 'claude'
+        origin = (plan.get('req') or {}).get('origin')
+        if origin in APP_ORIGINS:
+            return 'you'
+        return 'claude' if origin == 'web' else None  # no app named itself: a bare API call (on record before 0.9.12 too)
+
+    def job_done(self, job):
+        by = self.job_by(job)
+        if (job.get('plan') or {}).get('sent'):
+            return  # run_on: the task's origin says it (and "This is my chat now" takes it back)
+        if by and job.get('state') == 'done' and isinstance(job.get('sid'), str) and isinstance(job.get('machine'), str):
+            if self.put(ck(job['machine'], job['sid']), by, 'job', 'api' if by == 'claude' else 'app'):
+                self.app.bump()
+
+    def backfill(self):
+        """Start jobs still on record from before answers were kept (the server remembers a job for an hour)."""
+        with self.app.jobs_lock:
+            jobs = [dict(j) for j in self.app.jobs.values() if isinstance(j, dict)]
+        for j in jobs:
+            by = self.job_by(j)
+            if (by and not (j.get('plan') or {}).get('sent') and j.get('state') == 'done' and isinstance(j.get('sid'), str)
+                    and isinstance(j.get('machine'), str) and ck(j['machine'], j['sid']) not in self.d):
+                self.put(ck(j['machine'], j['sid']), by, 'job', 'api' if by == 'claude' else 'app', save=False)
+        self.flush()
+
+    def _starting(self, name, s):
+        """A start that Claude asked for is on its way to this computer and this chat appeared since: very likely its
+        chat. Held back as Claude's, and not written down, until the job says which chat it made."""
+        try:
+            with self.app.jobs_lock:
+                jobs = [dict(j) for j in self.app.jobs.values() if j.get('kind') == 'start' and j.get('state') not in ('done', 'error')
+                        and j.get('machine') in (name, 'auto')]
+        except Exception:
+            return False
+        born = s.get('started') or s.get('mtime') or 0
+        return any(self.job_by(j) == 'claude' and born >= (j.get('created') or 0) - STARTED_RACE for j in jobs)
+
+    # ---- the answer for one chat
+    @staticmethod
+    def guess(s):
+        """(by, why) from what a chat's computer reports about it. Only signs that leave no doubt say 'claude': hiding
+        a person's own chat is the worse mistake."""
+        spawn = s.get('spawn')
+        if isinstance(spawn, str) and spawn:
+            return 'claude', spawn  # the helper saw a headless run, its own wake chat or a subagent's transcript
+        if s.get('script') is True:
+            return 'claude', 'sdk'
+        if ' '.join(str(s.get('title') or '').split()) == WAKE_TITLE:
+            return 'claude', 'wake'
+        if s.get('sent'):  # named "(for <a computer>)" by run_on before origins were kept
+            return 'claude', 'sent'
+        return 'you', None
+
+    def _threads(self):
+        parents = self.dispatch._parents()
+        with self.dispatch.lock:
+            return parents, dict(self.dispatch.o)
+
+    def resolve(self, k, s=None, ctx=None, keep=True):
+        """'you' or 'claude' for the chat with key k. s: its row, when there is one. ctx: _threads(), when the caller
+        asks about many chats. keep: write a new answer down (flush() saves it)."""
+        parents, origins = ctx or self._threads()
+        d = self.d
+        seen, cur = set(), k
+        while True:
+            seen.add(cur)
+            rec = d.get(cur) or {}
+            if rec.get('src') in STARTED_FIRM and rec.get('by') in STARTED_BY:
+                return self._kept(k, cur, rec['by'], keep)
+            o = origins.get(cur)
+            if o:  # a task a chat sent, unless the person took it over
+                return self._kept(k, cur, 'you' if o.get('mine') else 'claude', keep)
+            up = parents.get(cur)
+            if not up or up[1] not in ORIGIN_LINKS or up[0] in seen:
+                break
+            cur = up[0]
+        rec = d.get(cur) or {}
+        if cur != k:  # the first chat of its thread decides, by what was worked out for it
+            by = rec.get('by') if rec.get('by') in STARTED_BY else self.guess(self.threads.chats.get(cur) or {})[0]
+            return self._kept(k, cur, by, keep)
+        by, why = self.guess(s or self.threads.chats.get(k) or {})
+        if rec.get('by') in STARTED_BY and not (rec.get('src') == 'seen' and rec['by'] == 'you' and by == 'claude'):
+            return rec['by']  # decided before; a guess of 'you' still yields to a sure sign that came later
+        if by == 'you' and s is not None and self._starting(k.split('/', 1)[0], s):
+            return 'claude'
+        if keep and s is not None:
+            self.put(k, by, 'seen', why, save=False)
+        return by
+
+    def _kept(self, k, at, by, keep):
+        """An answer that came from further up the thread stays with the chat, should the thread be forgotten."""
+        if keep and at != k:
+            self.put(k, by, 'thread', save=False)
+        return by
+
+    def mark(self, k, by):
+        """The person says who started this chat. The chats it carries on from say the same from here on."""
+        if by not in STARTED_BY:
+            raise ValueError('by is "you" or "claude"')
+        parents = self.dispatch._parents()
+        seen, cur = set(), k
+        while cur not in seen:
+            seen.add(cur)
+            self.put(cur, by, 'mark', save=False)
+            up = parents.get(cur)
+            if not up or up[1] not in ORIGIN_LINKS:
+                break
+            cur = up[0]
+        self.flush()
+        return by
+
+    # ---- the list the apps get
+    def hider(self, show=None):
+        """hide(key, row=None): is this chat left out of everything the apps list? Never one that needs the person.
+        One look at the setting and the threads for as many chats as are asked about."""
+        if self.show_all() if show is None else show:
+            return lambda k, s=None: False
+        ctx = self._threads()
+        held = lambda k: self.app.guard.held(*k.split('/', 1))  # the guard's word: a list not yet overlaid lacks it
+        return lambda k, s=None: (self.resolve(k, s, ctx, keep=False) == 'claude'
+                                  and not (s is not None and (needs_person(s) or held(k))))
+
+    def apply(self, snap, show=None):
+        """Every row says who started it (started_by). Unless all chats are shown, Claude's leave the list here,
+        before anything is counted or decorated from it; one that needs the person stays."""
+        show = self.show_all() if show is None else show
+        try:
+            self.dispatch.mark(snap['machines'])  # the old "(for <a computer>)" names count as sent
+        except Exception:
+            log('started: could not mark sent tasks: ' + traceback.format_exc(limit=1))
+        ctx = self._threads()
+        for m in snap['machines']:
+            for part in ('sessions', 'replaced'):
+                rows = []
+                for s in m.get(part) or []:
+                    if isinstance(s.get('sid'), str):
+                        s['started_by'] = self.resolve(ck(m['name'], s['sid']), s, ctx)
+                    if show or s.get('started_by') != 'claude' or (part == 'sessions' and needs_person(s)):
+                        rows.append(s)
+                if part in m:
+                    m[part] = rows
+        self.flush()
+        return snap
+
+
 class Features:
-    ACTIONS = ('keep', 'link', 'unlink', 'rename', 'star', 'adopt')
+    ACTIONS = ('keep', 'link', 'unlink', 'rename', 'star', 'adopt', 'mark')
 
     def __init__(self, app, cfg_dir, http_error):
         self.app, self.cfg_dir, self.HttpError = app, Path(cfg_dir), http_error
@@ -2689,6 +2931,9 @@ class Features:
         self.auto = Auto(app, self.cfg_dir / 'caps.json', http_error)
         self.dispatch = Dispatch(app, self.auto, http_error)
         self.dispatch.threads, self.dispatch.reaper = self.threads, self.reaper
+        self.started = Started(app, self.threads, self.dispatch)
+        if hasattr(app.fleet, 'hider'):
+            app.fleet.hider = self.started.hider  # the counts on the widgets and the top line leave hidden chats out
         self.browse = Browse(app, self.threads)
         self.library = library_mod.Library(app, http_error)
         self.stars = Stars(self.cfg_dir / 'stars.json', self.threads)
@@ -2702,6 +2947,10 @@ class Features:
             self.threads.observe(self.app.fleet.snapshot()['machines'])
         except Exception:
             log('threads failed: ' + traceback.format_exc())
+        try:  # who started each chat is decided when it is first listed, whether or not an app is looking
+            self.started.apply(self.app.fleet.snapshot(), show=True)
+        except Exception:
+            log('started failed: ' + traceback.format_exc())
         self.reaper.run()
         try:
             self.auto.refresh(self.app.fleet.snapshot()['machines'])
@@ -2752,7 +3001,9 @@ class Features:
             return r
         if path == '/api/chats':
             ex = (query.get('exclude') or [''])[0]
-            return {'ok': True, 'chats': self.threads.search((query.get('q') or [''])[0][:200], ex or None)}
+            hide = self.started.hider()
+            found = self.threads.search((query.get('q') or [''])[0][:200], ex or None, limit=200)
+            return {'ok': True, 'chats': [c for c in found if not hide(ck(c['machine'], c['sid']))][:40]}
         if path == '/api/caps':
             return self.auto.all()
         if path == '/api/browse':
@@ -2865,6 +3116,13 @@ class Features:
         if verb == 'keep':
             on = body.get('on')
             return {'ok': True, 'keep': self.reaper.set_keep(name, sid, on if isinstance(on, bool) else None)}
+        if verb == 'mark':  # who started this chat, when Switchboard guessed wrong: {by: "you" | "claude"}
+            try:
+                by = self.started.mark(k, body.get('by'))
+            except ValueError as e:
+                raise self.HttpError(400, str(e))
+            self.app.bump()
+            return {'ok': True, 'started_by': by}
         if verb == 'adopt':  # a task a chat sent becomes the person's own chat (on), or goes back (off)
             return {'ok': True, 'mine': self.dispatch.adopt(k, body.get('on') is not False)}
         if verb == 'star':  # a favorite: the chat and every later part of its thread
@@ -2906,6 +3164,10 @@ class Features:
         try:
             if jid:
                 self.dispatch.launched(jid, job)
+        except Exception:
+            log('job_done failed: ' + traceback.format_exc())
+        try:
+            self.started.job_done(job)
         except Exception:
             log('job_done failed: ' + traceback.format_exc())
         try:

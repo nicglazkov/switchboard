@@ -502,6 +502,10 @@ pub struct ApiPrefs {
     /// cleaned up by themselves either way). None from a server that does not know the setting.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub show_claude_procs: Option<bool>,
+    /// Show all chats: the lists also hold the chats Claude started (off: only yours). None from a server
+    /// that does not hide them.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub show_all_chats: Option<bool>,
     /// The opt-in switches (server/options.py): features that send chat text to Claude, and changes to each
     /// machine's own Claude setup. All off for a new server. Shown as the server words them.
     #[serde(default, deserialize_with = "lenient_vec")]
@@ -1105,6 +1109,9 @@ pub struct ApiSession {
     /// Launched with Claude in Chrome, but Claude Code started it without the connection.
     #[serde(default)]
     pub chrome_missing: Option<bool>,
+    /// Who started the chat: "you" or "claude". Missing from an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub started_by: Option<String>,
     /// The tab group its thread is in (an id from `groups`).
     #[serde(default, deserialize_with = "lenient_opt")]
     pub group: Option<String>,
@@ -2617,6 +2624,11 @@ mod options_tests {
         assert_eq!((new.cmd_stop_h, new.show_claude_procs), (Some(24.0), Some(false)));
         let odd: ApiPrefs = serde_json::from_str(r#"{"cmd_stop_h": "soon", "show_claude_procs": 3}"#).unwrap();
         assert_eq!((odd.cmd_stop_h, odd.show_claude_procs), (None, None), "an odd value hides the row, nothing more");
+        assert_eq!((old.show_all_chats, odd.show_all_chats), (None, None), "nor Show all chats");
+        let all: ApiPrefs = serde_json::from_str(r#"{"show_all_chats": true}"#).unwrap();
+        assert_eq!(all.show_all_chats, Some(true));
+        let odd: ApiPrefs = serde_json::from_str(r#"{"show_all_chats": "yes"}"#).unwrap();
+        assert_eq!(odd.show_all_chats, None);
         let ai: Vec<&str> = p.options_of("ai").map(|o| o.key.as_str()).collect();
         assert_eq!(ai, ["ai_ask_cards", "ai_auto_machine"]);
         assert_eq!(p.options_of("setup").count(), 1);

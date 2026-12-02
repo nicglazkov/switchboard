@@ -280,9 +280,11 @@ class GlanceFieldsTest(RpcBase):
         self.assertEqual((lim['five_hour_reset'], lim['seven_day_reset']), (NOW + 3600, NOW + 86400))
 
     def test_session_reports_cache_time_left(self):
-        self.transcript(SID_A, str(self.root), NOW - 60)
-        self.sb.write_state({'session_id': SID_A, 'prompt_cache': {'expires_at': NOW + 1800}}, NOW)
-        s = self.sb.rpc({'verb': 'list'}, NOW, agents=[])['sessions'][0]
+        import datetime
+        at = datetime.datetime(2026, 10, 1, 0, 0, 5, tzinfo=datetime.timezone.utc).timestamp() + 60  # a minute after the reply
+        self.transcript(SID_A, str(self.root), at - 60)
+        self.sb.write_state({'session_id': SID_A, 'prompt_cache': {'expires_at': at + 1800}}, at)
+        s = self.sb.rpc({'verb': 'list'}, at, agents=[])['sessions'][0]
         self.assertEqual(s['cache_left'], 1800)
         self.assertFalse(s['cold'])
 
@@ -293,7 +295,11 @@ class ActivityTest(RpcBase):
         import datetime
         last = datetime.datetime(2026, 10, 1, 0, 0, 5, tzinfo=datetime.timezone.utc).timestamp()
         self.transcript(SID_A, str(self.root), NOW - 60)
-        self.sb.write_state({'session_id': SID_A, 'prompt_cache': {'expires_at': NOW + 600}}, last + 10)
-        s = self.sb.rpc({'verb': 'list'}, NOW, agents=[])['sessions'][0]
+        self.sb.write_state({'session_id': SID_A, 'prompt_cache': {'expires_at': last + 3000}}, last + 10)
+        s = self.sb.rpc({'verb': 'list'}, last + 2400, agents=[])['sessions'][0]
         self.assertEqual(s['active'], last)
         self.assertEqual(s['cache_left'], 600)
+        # 2026-12-02: an expiry reported for long after the last reply is not believed
+        self.sb.write_state({'session_id': SID_A, 'prompt_cache': {'expires_at': NOW + 600}}, last + 10)
+        s = self.sb.rpc({'verb': 'list'}, NOW, agents=[])['sessions'][0]
+        self.assertEqual(s['cache_left'], 0)

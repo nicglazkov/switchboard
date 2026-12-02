@@ -284,8 +284,8 @@ def derive(s, now, skew=0.0, held=False, hook=None, updated=None):
         activity = 'stalled' if progress and now - progress > STALLED else 'working'
     else:
         activity = 'quiet'
-    if hook and _num(hook.get('cold_at')):
-        cold_at = hook['cold_at']
+    if hook and _num(hook.get('cold_at')) and not (_num(hook.get('at')) and hook['cold_at'] - hook['at'] > 3720):
+        cold_at = hook['cold_at']  # never more than an hour (and a reply's length) past the ping itself
     elif 'cache_expires_at' in s:
         cold_at = t(s.get('cache_expires_at'))
     elif _num(s.get('cache_left')) and _num(updated):  # an older agent: its seconds left when it answered
@@ -354,6 +354,7 @@ class Fleet:
         self.port = 8130   # the server's own port, for that address
         self.budget_view = None  # set by the server: the usage budget's status, sent with every poll (budget.py)
         self.options = None  # set by the server: the opt-in settings, sent with every poll (options.py)
+        self.hider = None  # set by the server: makes hide(key, row), true for a chat the lists leave out (features.Started)
         self.compact_at = None  # ... and the compact window that goes with setup_compact_window
         self._digest = {}
         self._late = {}  # machine: polls in a row that reached it and got no answer in time (_slow)
@@ -875,7 +876,12 @@ class Fleet:
         snap = self.snapshot()['machines']
         now = self.clock()
         newest = self.limits(now, snap)
-        live = {m['name']: [s for s in m['sessions'] if not s['stale']] for m in snap}
+        try:  # chats Claude started count nowhere unless "Show all chats" is on
+            hide = self.hider() if self.hider else None
+        except Exception:
+            hide = None
+        live = {m['name']: [s for s in m['sessions'] if not s['stale'] and not (hide and hide(f'{m["name"]}/{s.get("sid")}', s))]
+                for m in snap}
         sessions = [s for m in snap for s in live[m['name']]]
         week, reset = newest.get('seven_day'), newest.get('seven_day_reset')
         daily, trace = self.history.view(week, reset, now) if self.history is not None else ([], [])

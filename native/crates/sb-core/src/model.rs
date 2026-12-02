@@ -303,6 +303,9 @@ pub struct Session {
     /// Asked for Claude in Chrome, but Claude Code started the chat without it.
     #[serde(default)]
     pub chrome_missing: bool,
+    /// Claude started this chat (the server's `started_by`), not you. False from a server that does not say.
+    #[serde(default)]
+    pub by_claude: bool,
     /// The tab group its thread is in (an id of `Snapshot::groups`). Kept in step with `groups` by `Snapshot::regroup`.
     #[serde(default)]
     pub group: Option<String>,
@@ -1561,6 +1564,7 @@ pub fn session_at(
         star: s.star.unwrap_or(false),
         cut: cut_by_restart(alive(s.kind.as_deref(), status), active, local(m.boot)),
         chrome_missing: s.chrome_missing.unwrap_or(false),
+        by_claude: s.started_by.as_deref() == Some("claude"),
         group: s.group.clone().filter(|g| !g.is_empty()),
         reaped: Reaped::from_api(s.reaped.as_ref()),
         thread: s.thread.clone().filter(|t| !t.is_empty()),
@@ -2044,6 +2048,26 @@ mod tests {
         ))
         .unwrap();
         normalize(&raw, NOW)
+    }
+
+    #[test]
+    fn a_chat_says_who_started_it_when_the_server_does() {
+        let row = |sid: &str, extra: &str| {
+            format!(r#"{{"sid":"{sid}","title":"Notes","kind":"interactive","status":"idle","active":{NOW}{extra}}}"#)
+        };
+        let rows = [
+            row("mine", r#","started_by":"you""#),
+            row("its", r#","started_by":"claude""#),
+            row("old", ""),
+            row("odd", r#","started_by":7"#),
+            row("null", r#","started_by":null"#),
+        ]
+        .join(",");
+        let snap = fleet(&rows, true);
+        let by = |sid: &str| snap.session(&format!("studio:{sid}")).unwrap().by_claude;
+        assert!(by("its"));
+        assert!(!by("mine") && !by("old"), "yours, and an older server's, carry no mark");
+        assert!(!by("odd") && !by("null"), "a value of another kind keeps the chat on the board, unmarked");
     }
 
     const FROM: &str =
