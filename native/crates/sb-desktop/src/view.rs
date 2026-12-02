@@ -1382,7 +1382,10 @@ impl BoardView {
             tab.update(cx, |t, cx| {
                 // asked for by the person: a tab whose chat was stopped again may bring it back again
                 t.asked_for(cx);
-                if t.ended() {
+                if t.parked() && !resume {
+                    // it let go of its connection while off screen: back at once, the screen kept
+                    t.unpark(cx);
+                } else if t.ended() {
                     if resume { t.resume(cx) } else { t.connect(cx) }
                 }
             });
@@ -1493,7 +1496,7 @@ impl BoardView {
     fn hide_others(&self, cx: &mut Context<Self>) {
         let shown = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i));
         for t in self.tabs.iter().filter(|t| Some(*t) != shown) {
-            t.update(cx, |t, _| t.hide());
+            t.update(cx, |t, cx| t.hide(cx));
         }
     }
 
@@ -1683,7 +1686,7 @@ impl BoardView {
             if !seen.insert(key.clone()) {
                 continue;
             }
-            let known = self.app.read(cx).snap.session(key).map(|s| (s.alive, s.star || s.cut));
+            let known = self.app.read(cx).snap.session(key).map(|s| (s.alive, tab_stays(s)));
             match reopen(known, live) {
                 Reopen::Wait => {
                     self.restore_left.push(key.clone());
@@ -1734,7 +1737,7 @@ impl BoardView {
         // board loses its tab, unless its terminal is attached after all.
         for key in std::mem::take(&mut self.restore_check) {
             let key = self.app.read(cx).snap.latest_key(&key);
-            let known = self.app.read(cx).snap.session(&key).map(|s| (s.alive, s.star || s.cut));
+            let known = self.app.read(cx).snap.session(&key).map(|s| (s.alive, tab_stays(s)));
             let Some(i) = self.tabs.iter().position(|t| t.read(cx).key.as_deref() == Some(key.as_str())) else {
                 continue;
             };
@@ -1775,7 +1778,7 @@ impl BoardView {
                 continue;
             }
             let (alive, star) =
-                self.app.read(cx).snap.session(&key).map(|s| (s.alive, s.star || s.cut)).unwrap_or_default();
+                self.app.read(cx).snap.session(&key).map(|s| (s.alive, tab_stays(s))).unwrap_or_default();
             let start = if alive {
                 Start::Chat(key)
             } else if star {
@@ -4026,7 +4029,20 @@ enum Reopen {
     Wait,
 }
 
-/// `known`: the chat as the board has it (running; starred or cut off by a restart), or None when it is not there.
+/// A chat that is not running keeps its tab over a relaunch when it is starred, was cut off when its machine
+/// restarted, or was stopped by Switchboard itself (nobody chose that stop, so it takes no tab away). The tab comes
+/// back as a stopped one: it resumes the chat only by the usual rules (in front, on the server's own list), never
+/// on the saved list alone.
+fn stopped_tab_stays(star: bool, cut: bool, auto_stopped: bool) -> bool {
+    star || cut || auto_stopped
+}
+
+fn tab_stays(s: &sb_core::Session) -> bool {
+    stopped_tab_stays(s.star, s.cut, s.auto_stopped())
+}
+
+/// `known`: the chat as the board has it (running; its tab stays when it is not, `tab_stays`), or None when it is
+/// not there.
 /// `live`: the board is the server's own, not the snapshot saved by the last launch.
 fn reopen(known: Option<(bool, bool)>, live: bool) -> Reopen {
     match known {
@@ -4219,6 +4235,23 @@ mod tests {
         assert!(!keeps_tab(Some((false, false)), false));
         assert!(!keeps_tab(None, false), "left the board");
         assert!(keeps_tab(Some((false, false)), true), "attached after all: the snapshot is behind, not the tab");
+    }
+
+    #[test]
+    fn a_chat_switchboard_stopped_by_itself_keeps_its_tab_over_a_relaunch() {
+        // not starred, not cut off: stopped to free memory while its tab sat behind others
+        let stays = super::stopped_tab_stays(false, false, true);
+        assert!(stays);
+        // as a stopped tab, from the saved list or the server's: never opened (that would bring it back unasked)
+        assert_eq!(reopen(Some((false, stays)), false), Reopen::Stopped);
+        assert_eq!(reopen(Some((false, stays)), true), Reopen::Stopped);
+        assert!(keeps_tab(Some((false, stays)), false), "and it stays once the server has answered");
+        // a chat the person stopped, or that ended, still loses its tab
+        assert!(!super::stopped_tab_stays(false, false, false));
+        assert_eq!(reopen(Some((false, super::stopped_tab_stays(false, false, false))), true), Reopen::Skip);
+        assert!(super::stopped_tab_stays(true, false, false) && super::stopped_tab_stays(false, true, false));
+        // the saved list alone resumes nothing (term/revive.rs `confirmed`)
+        assert!(!crate::term::revive::confirmed(false, Some((false, false)), false));
     }
 
     #[test]

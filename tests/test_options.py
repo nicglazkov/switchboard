@@ -11,7 +11,8 @@ from tests.test_week_history import MACH
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, options, server  # noqa: E402
 
-KEYS = ('ai_ask_cards', 'ai_chat_names', 'ai_auto_machine', 'setup_subagent_rule', 'setup_explore_agent', 'setup_compact_window')
+KEYS = ('ai_ask_cards', 'ai_chat_names', 'ai_auto_machine', 'ai_stop_check', 'setup_subagent_rule', 'setup_explore_agent',
+        'setup_compact_window')
 
 
 def app_at(state, cfg=None):
@@ -38,6 +39,17 @@ class ServerOptionsTest(unittest.TestCase):
         again = app_at(state)  # a restart: the migration never runs twice
         self.assertFalse(again.options()['ai_chat_names'])
         self.assertTrue(again.options()['ai_ask_cards'])
+
+    def test_an_option_that_came_later_is_on_only_where_claude_already_reads_chats(self):
+        # "Check before stopping" (0.9.6) sends command lines and messages to Claude, like the other Claude options
+        for stored, want in (({'ai_ask_cards': True}, True), ({'ai_chat_names': False, 'setup_explore_agent': True}, False)):
+            state = Path(mkdtemp())
+            (state / 'prefs.json').write_text(json.dumps(dict(stored, migrations=[options.MIGRATION])))  # a 0.9.5 server
+            app = app_at(state)
+            self.assertEqual(app.options()['ai_stop_check'], want, stored)
+            self.assertEqual(app.prefs()['migrations'], list(options.MIGRATIONS))
+            app.post('/api/prefs', {'ai_stop_check': not want})
+            self.assertEqual(app_at(state).options()['ai_stop_check'], not want, 'once: what the user set stays')
 
     def test_a_machine_list_counts_as_running_before(self):
         cfg = Path(mkdtemp())

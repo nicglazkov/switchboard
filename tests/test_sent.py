@@ -175,7 +175,6 @@ class Sent(unittest.TestCase):
     def test_a_task_someone_has_a_use_for_is_not_stopped(self):
         for why, setup in (
                 ('marked Keep running', lambda app: app.post('/api/action', {'verb': 'keep', 'machine': 'desk', 'sid': CHILD, 'on': True})),
-                ('open in a tab', lambda app: app.feat.reaper.set_tabs('mac-1', [f'desk:{CHILD}'])),
                 ('taken over', lambda app: app.post('/api/action', {'verb': 'adopt', 'machine': 'desk', 'sid': CHILD})),
                 ('open in a terminal', lambda app: self.f.row.update(kind='interactive')),
                 ('stopped at a prompt', lambda app: self.f.row.update(status='waiting')),

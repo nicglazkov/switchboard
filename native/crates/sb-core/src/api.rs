@@ -408,6 +408,57 @@ pub struct ApiCleanItem {
     pub why: Option<String>,
     #[serde(default)]
     pub mb: Option<f64>,
+    /// A leftover process: who started it. "claude" (a helper Claude started and left behind) or "outside"
+    /// (Claude started by hand, outside Switchboard). Missing on a chat and from an older server.
+    #[serde(default, deserialize_with = "lenient_opt", skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// A leftover process's command line (120 characters at most, the home folder shortened to ~).
+    #[serde(default, deserialize_with = "lenient_opt", skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+    /// The server stops this one by itself: nothing to click.
+    #[serde(default, deserialize_with = "lenient_opt", skip_serializing_if = "Option::is_none")]
+    pub auto: Option<bool>,
+}
+
+impl ApiCleanItem {
+    /// A leftover process Claude started outside Switchboard (by hand, in a terminal that is gone).
+    pub fn outside(&self) -> bool {
+        self.by.as_deref() == Some("outside")
+    }
+    /// A helper Claude started by itself and left behind.
+    pub fn helper(&self) -> bool {
+        self.by.as_deref() == Some("claude")
+    }
+    /// The server stops it by itself, so its row asks for no click.
+    pub fn stops_itself(&self) -> bool {
+        self.helper() && self.auto == Some(true)
+    }
+    /// The row's title: the server's own for a chat or an older server's process, ours for a labelled process.
+    pub fn row_title(&self) -> String {
+        if self.outside() {
+            "Claude started outside Switchboard".into()
+        } else if self.helper() {
+            "Leftover Claude helper".into()
+        } else {
+            self.title.clone().unwrap_or_else(|| "Chat".into())
+        }
+    }
+    /// The row's second line: why it is listed. A helper the server stops by itself says so.
+    pub fn row_why(&self) -> String {
+        let why = self.why.clone().unwrap_or_default();
+        if !self.stops_itself() {
+            return why;
+        }
+        match why.trim().trim_end_matches('.') {
+            "" => "Switchboard stops it by itself.".into(),
+            w => format!("{w}. Switchboard stops it by itself."),
+        }
+    }
+    /// The command line, for a labelled process that has one.
+    pub fn row_cmd(&self) -> Option<String> {
+        self.by.as_ref()?;
+        self.cmd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -448,6 +499,14 @@ pub struct ApiPrefs {
     /// from a server that does not do this.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub auto_stop_h: Option<f64>,
+    /// Stop chats held by a leftover command: hours a chat that only a command it started keeps up is left
+    /// alone; 0 is never. None from a server that does not do this.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub cmd_stop_h: Option<f64>,
+    /// Show sessions started by Claude: list the helpers Claude left behind on the cleanup card (they are
+    /// cleaned up by themselves either way). None from a server that does not know the setting.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub show_claude_procs: Option<bool>,
     /// The opt-in switches (server/options.py): features that send chat text to Claude, and changes to each
     /// machine's own Claude setup. All off for a new server. Shown as the server words them.
     #[serde(default, deserialize_with = "lenient_vec")]
@@ -951,6 +1010,24 @@ pub struct ApiReaped {
     pub reason: Option<String>,
     #[serde(default)]
     pub idle_h: Option<f64>,
+    /// "auto" (Switchboard stopped it by itself) or "user" (a click on the cleanup card). Missing on older servers.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub by: Option<String>,
+}
+
+/// A note the server keeps about a chat: what it was at when Switchboard stopped it (`stop_note`: kind "asked",
+/// "working" or "command"), or what its daily scheduled-task check found (`check`: kind "schedule"). Every
+/// field is optional and an odd one is dropped.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiChatNote {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub at: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub text: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub last: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1065,6 +1142,13 @@ pub struct ApiSession {
     /// A chat started this one (run_on): who sent it. Missing on a person's chat and on older servers.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub sent: Option<ApiSent>,
+    /// What the chat was at when Switchboard stopped it by itself (a question it had asked, work in the middle,
+    /// a command left running). Dropped once it runs again and has a newer message. Missing on older servers.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub stop_note: Option<ApiChatNote>,
+    /// A running chat with a scheduled task: its daily check says the person is needed, in a sentence or two.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub check: Option<ApiChatNote>,
 }
 
 /// The `ask` object on a session row, as the agent builds it. Every field is optional and an odd one is dropped, so
@@ -2529,6 +2613,12 @@ mod options_tests {
         assert_eq!(p.auto_stop_h, Some(6.0));
         let old: ApiPrefs = serde_json::from_str(r#"{"ok": true}"#).unwrap();
         assert_eq!(old.auto_stop_h, None, "an older server: the setting is not shown");
+        assert_eq!((old.cmd_stop_h, old.show_claude_procs), (None, None), "nor the 0.9.6 ones");
+        let new: ApiPrefs =
+            serde_json::from_str(r#"{"auto_stop_h": 6, "cmd_stop_h": 24, "show_claude_procs": false}"#).unwrap();
+        assert_eq!((new.cmd_stop_h, new.show_claude_procs), (Some(24.0), Some(false)));
+        let odd: ApiPrefs = serde_json::from_str(r#"{"cmd_stop_h": "soon", "show_claude_procs": 3}"#).unwrap();
+        assert_eq!((odd.cmd_stop_h, odd.show_claude_procs), (None, None), "an odd value hides the row, nothing more");
         let ai: Vec<&str> = p.options_of("ai").map(|o| o.key.as_str()).collect();
         assert_eq!(ai, ["ai_ask_cards", "ai_auto_machine"]);
         assert_eq!(p.options_of("setup").count(), 1);
@@ -2540,6 +2630,36 @@ mod options_tests {
         let push = p.push.as_ref().unwrap();
         assert!(!push.ready);
         assert_eq!(push.setup.as_deref(), Some("~/.config/switchboard/apns.json"));
+    }
+
+    #[test]
+    fn a_leftover_process_is_labelled_by_who_started_it() {
+        let item = |extra: &str| -> ApiCleanItem {
+            serde_json::from_str(&format!(
+                r#"{{"machine": "studio", "pid": 4242, "title": "Claude process", "why": "Its terminal is gone. Started 9h ago", "mb": 310{extra}}}"#
+            ))
+            .unwrap()
+        };
+        // an older server: as before
+        let old = item("");
+        assert_eq!((old.row_title().as_str(), old.row_cmd()), ("Claude process", None));
+        assert_eq!(old.row_why(), "Its terminal is gone. Started 9h ago");
+        assert!(!old.stops_itself());
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"by\""), "sent back to Stop as it came");
+        let out = item(r#", "by": "outside", "cmd": " claude --resume ~/code/site ""#);
+        assert_eq!(out.row_title(), "Claude started outside Switchboard");
+        assert_eq!(out.row_cmd().as_deref(), Some("claude --resume ~/code/site"));
+        assert_eq!(out.row_why(), "Its terminal is gone. Started 9h ago", "the server's own words");
+        assert!(!out.stops_itself(), "never without a click");
+        let helper = item(r#", "by": "claude", "cmd": "claude -p summarize", "auto": true"#);
+        assert_eq!(helper.row_title(), "Leftover Claude helper");
+        assert!(helper.stops_itself());
+        assert_eq!(helper.row_why(), "Its terminal is gone. Started 9h ago. Switchboard stops it by itself.");
+        assert!(!item(r#", "by": "claude""#).stops_itself(), "listed without auto: a click still stops it");
+        assert!(!item(r#", "by": "outside", "auto": true"#).stops_itself());
+        // odd values are dropped, the row stays
+        let odd = item(r#", "by": 3, "cmd": ["x"], "auto": "yes""#);
+        assert_eq!((odd.by, odd.cmd, odd.auto), (None, None, None));
     }
 
     #[test]

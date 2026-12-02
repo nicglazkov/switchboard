@@ -4,7 +4,7 @@ description: For developers. The judgment calls made while building Switchboard,
 
 # Decisions
 
-<p class="sb-meta">Last validated: Nov 23, 2026</p>
+<p class="sb-meta">Last validated: Dec 1, 2026</p>
 
 One line per judgment call, newest last. Older history lives with the private working copy.
 
@@ -219,3 +219,44 @@ usage that will expire unused protects nothing.
   stopped chat back by itself when it is opened or replied to, since a plain resume costs no tokens. What still
   never stops by itself: a chat with anything running under it, one that asked a question, one about to wake
   itself, one with a scheduled task, a starred or kept one, and one open in a tab.
+- 2026-12-01: The owner's six rules for what stops by itself (0.9.6). One: a tab in an app no longer keeps a chat
+  up, only a terminal attached to it does. Two: a chat that asked something and went cold is stopped too; its
+  computer saves the question first, the stopped row keeps showing it, and a resume is told it. Three: a chat held
+  only by a leftover command is stopped after `cmd_stop_h` hours (24 by default) once a small model on its
+  computer finds the command not in use; any doubt counts as in use, and the model is asked at most once a day
+  for each chat. Four: a chat that says it is working is stopped after a day in which nothing was written and no
+  process of it used the processor. Five: a leftover process that Claude started is cleaned up without a click
+  and hidden unless `show_claude_procs` is on; one that a person started outside Switchboard is named as that and
+  never stopped without a click, and the helper refuses it unless the request says a person asked. Six: a chat
+  with a scheduled task is never stopped; once a day a small model reads what the task did, and the user gets
+  one notification when they are needed.
+- 2026-12-01: The two model checks have one switch, **Check before stopping** (`ai_stop_check`). It is on for a
+  server that already lets Claude read chat text for something else, and off for a new server and for one with
+  every such setting off, because it sends command lines and messages to Claude. When it is off, a chat with a
+  leftover command or a scheduled task is left running.
+- 2026-12-01: An older helper is asked exactly what it was asked before. The server sends the new stop
+  parameters only to a computer that says it saves stop notes, so a chat that asked something or looks stuck
+  stays up there.
+- 2026-12-01: A scheduled task holds its chat until the chat deletes the task. The daily look never releases
+  the chat: when the model finds the tasks finished, the user is told and decides. A wrong release would stop
+  the chat and drop the task for good. What the model reads gives raw times and says "may" where the helper
+  only guesses, such as a task that may have expired or a chat that may have been restarted. The look runs
+  whether **Stop idle chats** is on or off, because it stops nothing.
+- 2026-12-01: A leftover process counts as Claude's own only on proof: it names itself as a Claude Code
+  background helper, it has the exact option `--bg-pty-host` or `--bg-spare`, its environment has the mark
+  Switchboard sets for its own runs, or it has every option of Switchboard's own headless run. Any other
+  process, such as `claude -p` from a person, a LaunchAgent, a systemd unit or Task Scheduler, is the user's
+  and is never stopped without a click. A process under such a one is judged the same. Options count only when
+  the helper read the real argument list, because a word of a prompt can look like an option in a line of text.
+  One of Claude's own is left while it or anything under it uses the processor, or when that can't be read.
+- 2026-12-01: Claude Code reports a chat as busy, and often as blocked, for as long as a background shell runs
+  under it. A busy chat whose turn is over with nothing replying is therefore a chat held by a leftover
+  command (`reason: command`), never a stalled one. It waits `cmd_stop_h` from its last message. The blocked
+  state alone is no question there; a real question is saved first. The stalled rule leaves any chat with a
+  shell under it, and counts a missing processor reading as unknown.
+- 2026-12-01: The verdict on a leftover command belongs to the set of commands it looked at, by process id and
+  start time. Output written during the wait means in use with no model call. A "not in use" older than an hour
+  is acted on only after the processor is sampled again. The model is asked once a day for each chat at most.
+- 2026-12-01: When a stop returns no note for a chat that had asked, the server keeps the question from the
+  row it had before the stop. A note is dropped when a resume, fresh start, handoff, move or relaunch of that
+  chat finishes.

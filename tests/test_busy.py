@@ -4,7 +4,7 @@ import json, os, sys, tempfile, threading, time, unittest
 import unittest.mock
 from pathlib import Path
 from tempfile import mkdtemp
-from tests.helpers import fresh_sb, user, assistant, entry, write_transcript
+from tests.helpers import fresh_sb, sb_options, user, assistant, entry, write_transcript
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, server  # noqa: E402
@@ -464,6 +464,429 @@ class StopIfIdleTest(unittest.TestCase):
         agents = [{'sessionId': SID, 'kind': 'background', 'status': 'busy', 'pid': 500, 'id': 'aaaaaaaa'}]
         self.assertEqual(self.sb.rpc({'verb': 'stop', 'sid': SID}, self.now, agents=agents), {'ok': True})
         self.assertEqual(self.stopped, ['aaaaaaaa'])
+
+
+class StopRulesTest(unittest.TestCase):
+    """0.9.6: what a newer server may also stop, each with a note of what the chat was at saved first. A chat that
+    asked something, one that says it is working with nothing happening, one held only by a leftover command that a
+    small model finds not in use. And the day's look at a chat with a scheduled task."""
+
+    chat, age, sub, tearDown = BusyReportTest.chat, BusyReportTest.age, BusyReportTest.sub, BusyReportTest.tearDown
+    write, tool = StopIfIdleTest.write, StopIfIdleTest.tool
+
+    def setUp(self):
+        StopIfIdleTest.setUp(self)
+        sb_options(self.sb, ai_stop_check=True)
+        self.asked = []
+        self.answer = '{"in_use": true, "why": "It serves a page."}'
+
+        def ask(prompt, system, now):
+            self.asked.append(prompt)
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+        self.sb.ask_small = ask
+        self.sb.cmd_evidence = lambda *a, **k: ('what runs under it', ['npm run dev'])
+        self.sb.cpu_burning = lambda pids: False
+
+    def stop(self, status='idle', more=None, **kw):
+        self.agent = dict({'sessionId': SID, 'kind': 'background', 'status': status, 'pid': 500, 'id': 'aaaaaaaa'}, **kw)
+        return self.sb.rpc(dict({'verb': 'stop', 'sid': SID, 'if_idle': True, 'idle_s': 1800}, **(more or {})), self.now, agents=[self.agent])
+
+    def needs(self, text):
+        d = Path(self.tmp) / 'claude' / 'jobs' / 'aaaaaaaa'
+        d.mkdir(parents=True, exist_ok=True)
+        (d / 'state.json').write_text(json.dumps({'needs': text}))
+
+    def hook(self, event, **kw):
+        inp = dict({'hook_event_name': event, 'session_id': SID, 'transcript_path': self.t}, **kw)
+        return json.dumps(self.sb.stop_note_hook(None, inp, self.now + 600, 500, procs={500: {'age': 0}}) or {})
+
+    def test_the_helper_says_what_it_can_do(self):
+        for f in ('stop_notes', 'proc_by', 'sched_check'):
+            self.assertIn(f, self.sb.AGENT_FEATURES)
+        self.assertIn('ai_stop_check', self.sb.OPTION_KEYS)
+
+    def test_a_chat_that_asked_stops_only_when_the_server_says_it_may_and_keeps_its_question(self):
+        self.needs('Which of the two databases should I migrate?')
+        r = self.stop('waiting')
+        self.assertEqual((r['ok'], r['error'], self.stopped), (False, 'It is not idle.', []), 'an older server: as before')
+        r = self.stop('waiting', {'asked_ok': True})
+        self.assertTrue(r['ok'])
+        self.assertEqual(self.stopped, ['aaaaaaaa'])
+        n = r['note']
+        self.assertEqual((n['kind'], n['text'], n['needs'], n['at']), ('asked', 'Which of the two databases should I migrate?',
+                                                                      'Which of the two databases should I migrate?', self.now))
+        self.assertIsInstance(n['ask'], dict)
+        self.assertEqual(self.sb.stop_note_get(SID)['kind'], 'asked', 'kept on this machine too')
+        # a resume is told the question once, before the user wrote anything; their message then drops the note
+        self.assertEqual(self.hook('SessionStart', source='startup'), '{}')
+        said = self.hook('SessionStart', source='resume')
+        self.assertIn('Which of the two databases should I migrate?', said)
+        self.assertIn('SessionStart', said)
+        self.assertEqual(self.hook('SessionStart', source='resume'), '{}', 'once')
+        self.assertEqual(self.hook('UserPromptSubmit', prompt='the first one'), '{}', 'it was told at the resume')
+        self.assertIsNone(self.sb.stop_note_get(SID))
+
+    def test_a_chat_blocked_on_a_question_keeps_it_too(self):
+        self.needs('Shall I push it?')
+        r = self.stop('idle', {'asked_ok': True}, state='blocked')
+        self.assertEqual((r['ok'], r['note']['kind'], r['note']['text']), (True, 'asked', 'Shall I push it?'))
+        # its resume never fired the hook: the question rides with the first message instead
+        said = self.hook('UserPromptSubmit', prompt='yes')
+        self.assertIn('Shall I push it?', said)
+        self.assertIsNone(self.sb.stop_note_get(SID))
+
+    def test_a_note_is_never_told_to_a_chat_that_did_not_stop_or_went_on(self):
+        self.needs('Shall I push it?')
+        self.stop('waiting', {'asked_ok': True})
+        inp = {'hook_event_name': 'UserPromptSubmit', 'session_id': SID, 'transcript_path': self.t, 'prompt': 'hello'}
+        self.assertIsNone(self.sb.stop_note_hook(None, inp, self.now + 600, 500, procs={500: {'age': 9 * 3600}}),
+                          'the same process as before the stop')
+        self.assertIsNone(self.sb.stop_note_get(SID))
+        self.stop('waiting', {'asked_ok': True})
+        later = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now + 300))
+        self.write(self.rows + [user(later, 'the first one'), assistant(later, 'Migrating it now.')])
+        self.assertEqual(self.hook('SessionStart', source='resume'), '{}', 'a newer message: the note is behind it')
+        self.assertIsNone(self.sb.stop_note_get(SID))
+
+    def test_a_plain_idle_stop_carries_no_note(self):
+        self.assertEqual(self.stop('idle', {'asked_ok': True, 'cmd_s': 86400, 'stalled_s': 86400}), {'ok': True})
+        self.assertIsNone(self.sb.stop_note_get(SID))
+
+    def shell(self, age_h=30):
+        self.procs[501] = {'ppid': 500, 'name': '/bin/zsh', 'age': age_h * 3600}
+
+    def test_a_leftover_command_in_use_is_left_and_not_looked_at_again_for_a_day(self):
+        self.shell()
+        r = self.stop()
+        self.assertFalse(r['ok'])
+        self.assertNotIn('retry_s', r)
+        self.assertEqual(self.asked, [], 'an older server: nothing is asked of any model')
+        r = self.stop(more={'cmd_s': 86400})
+        self.assertFalse(r['ok'])
+        self.assertIn('It serves a page.', r['error'])
+        self.assertEqual((r['retry_s'], self.asked), (86400, ['what runs under it']))
+        self.now += 3600
+        self.answer = '{"in_use": false, "why": "idle"}'
+        r = self.stop(more={'cmd_s': 86400})
+        self.assertEqual((r['ok'], r['retry_s'], len(self.asked)), (False, 86400 - 3600, 1), 'the first answer stands for the day')
+        self.assertEqual(self.stopped, [])
+
+    def busy_shape(self):
+        """As the owner's machine reports a chat a leftover command holds: Claude Code calls it busy for as long as
+        the shell runs, and blocked, though its turn ended long ago."""
+        self.shell()
+        self.procs[500]['age'] = 40 * 3600
+        self.age(self.t, 30 * 3600)
+        self.answer = '{"in_use": false, "why": "Nothing was written for two days."}'
+
+    def test_a_chat_claude_code_calls_busy_only_for_its_leftover_command_goes_the_same_way(self):
+        self.busy_shape()
+        for more in ({}, {'stalled_s': 86400}, {'asked_ok': True}):
+            r = self.stop('busy', more, state='blocked')
+            self.assertFalse(r['ok'], more)
+            self.assertEqual((self.asked, self.stopped), ([], []), more)
+        r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400}, state='blocked')
+        self.assertEqual((r['ok'], r['note']['kind'], r['note']['text'], self.stopped), (True, 'command', 'npm run dev', ['aaaaaaaa']))
+
+    def test_with_a_real_question_open_the_question_is_what_the_note_keeps(self):
+        self.busy_shape()
+        self.needs('Shall I restart the server?')
+        r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400, 'asked_ok': True}, state='blocked')
+        self.assertEqual((r['ok'], r['note']['kind'], r['note']['text']), (True, 'asked', 'Shall I restart the server?'))
+
+    def test_a_busy_chat_whose_turn_is_not_over_is_not_a_leftover_command(self):
+        self.busy_shape()
+        self.write([self.rows[0], self.tool('Bash')])  # mid-turn: a tool call with no answer yet
+        self.age(self.t, 30 * 3600)
+        r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})
+        self.assertEqual((r['ok'], self.asked, self.stopped), (False, [], []))
+        self.setUp()
+        self.age(self.t, 30 * 3600)
+        r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})  # busy with no command under it: a reply
+        self.assertEqual((r['ok'], self.asked, self.stopped), (False, [], []))
+
+    def test_output_written_inside_the_wait_is_use_and_no_model_is_asked(self):
+        self.busy_shape()
+        d = Path(self.tmp) / 'claude' / 'projects' / '-w' / SID / 'subagents'
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / 'agent-old.jsonl'
+        f.write_text('{}\n')
+        self.age(f, 8 * 3600)
+        r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})
+        self.assertFalse(r['ok'])
+        self.assertIn('wrote output a short while ago', r['error'])
+        self.assertEqual((self.asked, self.stopped), ([], []))
+        self.age(f, 30 * 3600)
+        self.assertTrue(self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})['ok'])
+
+    def test_what_is_cheap_to_see_is_looked_at_before_the_model_is_asked(self):
+        cases = [('a terminal attached', lambda: (self.procs.update({600: {'ppid': 1, 'name': 'claude', 'age': 60}}),
+                                                  self.args.update({600: ['claude', 'attach', 'aaaaaaaa']})), 'open in a terminal'),
+                 ('a scheduled task', lambda: (self.write([self.rows[0], self.tool('CronCreate'), self.rows[1]]), self.age(self.t, 30 * 3600)),
+                  'scheduled task'),
+                 ('a held message', lambda: setattr(self.sb, 'held_get', lambda sid: {'ts': self.now - 60}), 'held')]
+        for why, setup, word in cases:
+            self.setUp()
+            self.busy_shape()
+            setup()
+            r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})
+            self.assertFalse(r['ok'], why)
+            self.assertIn(word, r['error'], why)
+            self.assertEqual((self.asked, self.stopped), ([], []), why)
+
+    def test_a_verdict_is_about_the_commands_it_looked_at(self):
+        self.busy_shape()
+        self.sb.stop_bg = lambda bg: (_ for _ in ()).throw(RuntimeError('claude stop failed'))
+        r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})
+        self.assertEqual((r['ok'], len(self.asked)), (False, 1), 'found not in use, but the stop itself failed')
+        self.sb.stop_bg = lambda bg: self.stopped.append(bg)
+        # another command under it inside the day: nothing is known of it, and the model is not asked twice a day
+        self.procs[502] = {'ppid': 500, 'name': '/bin/zsh', 'age': 29 * 3600}
+        r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})
+        self.assertFalse(r['ok'])
+        self.assertIn('other commands', r['error'])
+        self.assertEqual((len(self.asked), self.stopped), (1, []))
+        self.assertGreater(r['retry_s'], 80000)
+        del self.procs[502]
+        self.procs[501] = {'ppid': 500, 'name': '/bin/zsh', 'age': 28 * 3600}  # the same pid, another start
+        self.assertIn('other commands', self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})['error'])
+        self.shell()
+        # the same set, minutes later: the answer stands and is acted on
+        seen = []
+        self.sb.cpu_burning = lambda pids: seen.append(list(pids)) or False
+        self.now += 600
+        r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})
+        self.assertEqual((r['ok'], r['note']['kind'], len(self.asked), seen), (True, 'command', 1, []))
+
+    def test_an_old_not_in_use_is_acted_on_only_if_nothing_is_at_work_now(self):
+        self.busy_shape()
+        self.sb.stop_bg = lambda bg: (_ for _ in ()).throw(RuntimeError('claude stop failed'))
+        self.assertFalse(self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})['ok'])
+        self.sb.stop_bg = lambda bg: self.stopped.append(bg)
+        self.now += 2 * 3600
+        for burn in (True, None):
+            self.sb.cpu_burning = lambda pids, burn=burn: burn
+            r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})
+            self.assertFalse(r['ok'], burn)
+            self.assertIn('using the processor', r['error'])
+        seen = []
+        self.sb.cpu_burning = lambda pids: seen.append(list(pids)) or False
+        r = self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})
+        self.assertEqual((r['ok'], len(self.asked), seen, self.stopped), (True, 1, [[500, 501]], ['aaaaaaaa']))
+
+    def test_the_evidence_says_when_processes_were_left_out(self):
+        sb = self.sb = fresh_sb(self.tmp)
+        procs = {500: {'ppid': 1, 'name': 'claude', 'age': 9 * 3600}, 501: {'ppid': 500, 'name': '/bin/zsh', 'age': 30 * 3600}}
+        procs.update({600 + n: {'ppid': 501, 'name': 'node', 'age': 30 * 3600} for n in range(30)})
+        sb._cmdlines = lambda pids, loose=None: {p: ['zsh', '-c', 'npm run dev'] if p == 501 else ['node', f'w{p}.js'] for p in pids}
+        sb.cpu_sample = lambda pids: {p: 0.0 for p in pids}
+        sb._listening = lambda pids: {600: ['*:3000']}
+        text, cmds = sb.cmd_evidence(SID, {'pid': 500, 'id': 'aaaaaaaa'}, procs, self.now, 86400, self.now - 90000)
+        self.assertEqual(cmds, ['zsh -c npm run dev'])
+        self.assertIn('and 7 more processes under it that are not listed here', text)
+        self.assertIn('listening on *:3000', text)
+        del procs[629], procs[628], procs[627], procs[626], procs[625], procs[624], procs[623]
+        self.assertNotIn('not listed', sb.cmd_evidence(SID, {'pid': 500, 'id': 'aaaaaaaa'}, procs, self.now, 86400, None)[0])
+
+    def test_a_leftover_command_not_in_use_goes_with_the_chat_and_is_named(self):
+        self.shell()
+        self.answer = 'Here you go:\n{"in_use": false, "why": "Nothing was written for two days."}'
+        r = self.stop(more={'cmd_s': 86400})
+        self.assertEqual((r['ok'], r['note']['kind'], r['note']['text'], self.stopped), (True, 'command', 'npm run dev', ['aaaaaaaa']))
+        self.assertIn('npm run dev', self.sb.stop_note_context(self.sb.stop_note_get(SID)))
+
+    def test_any_doubt_about_a_leftover_command_leaves_it(self):
+        cases = [('no answer', lambda: setattr(self, 'answer', OSError('claude did not answer'))),
+                 ('not an answer', lambda: setattr(self, 'answer', 'It looks idle to me.')),
+                 ('nothing to show', lambda: setattr(self.sb, 'cmd_evidence', lambda *a, **k: None)),
+                 ('a command started today', lambda: self.shell(3)),
+                 ('a subagent too', lambda: self.sub('a1', 10)),
+                 ('the check is off', lambda: sb_options(self.sb, ai_stop_check=False))]
+        for why, setup in cases:
+            self.setUp()
+            self.shell()
+            self.answer = '{"in_use": false, "why": "idle"}'
+            setup()
+            r = self.stop(more={'cmd_s': 86400})
+            self.assertFalse(r['ok'], why)
+            self.assertEqual(self.stopped, [], why)
+        # said a short while ago: its last message is younger than the wait
+        self.setUp()
+        self.shell()
+        self.answer = '{"in_use": false, "why": "idle"}'
+        t = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now - 7200))
+        self.write([user(t, 'Start the server.'), dict(assistant(t, 'Done.'), message={'role': 'assistant', 'content': [], 'stop_reason': 'end_turn'})])
+        self.age(self.t, 7200)
+        self.assertFalse(self.stop(more={'cmd_s': 86400})['ok'])
+        self.assertEqual(self.asked, [])
+
+    def stalled(self):
+        self.procs[500]['age'] = 30 * 3600
+        self.age(self.t, 30 * 3600)
+
+    def test_a_chat_that_says_it_is_working_with_nothing_happening_for_a_day_stops(self):
+        self.stalled()
+        r = self.stop('busy')
+        self.assertEqual((r['ok'], r['error']), (False, 'It is not idle.'), 'an older server: as before')
+        r = self.stop('busy', {'stalled_s': 86400})
+        self.assertEqual((r['ok'], r['note']['kind'], self.stopped), (True, 'working', ['aaaaaaaa']))
+        self.assertIn('cut off', self.sb.stop_note_context(self.sb.stop_note_get(SID)))
+
+    def test_a_stalled_chat_with_anything_going_on_under_it_is_left(self):
+        cases = [('a child using the processor', lambda: setattr(self.sb, 'cpu_burning', lambda pids: True), 'using the processor'),
+                 ('processor use not known', lambda: setattr(self.sb, 'cpu_burning', lambda pids: None), 'could not see'),
+                 ('a subagent', lambda: self.sub('a1', 10), 'subagent'),
+                 ('written to an hour ago', lambda: self.age(self.t, 3600), 'written'),
+                 ('resumed today', lambda: self.procs[500].update(age=3 * 3600), 'resumed')]
+        for why, setup, word in cases:
+            self.setUp()
+            self.stalled()
+            setup()
+            r = self.stop('busy', {'stalled_s': 86400})
+            self.assertFalse(r['ok'], why)
+            self.assertIn(word, r['error'], why)
+            self.assertEqual(self.stopped, [], why)
+        self.setUp()
+        self.stalled()
+        seen = []
+        self.procs[501] = {'ppid': 500, 'name': 'node', 'age': 9 * 3600}
+        self.procs[502] = {'ppid': 501, 'name': 'node', 'age': 9 * 3600}
+        self.sb.cpu_burning = lambda pids: seen.append(list(pids)) or True
+        self.assertFalse(self.stop('busy', {'stalled_s': 3600})['ok'])
+        self.assertEqual(seen, [[500, 501, 502]], 'the chat and everything under it')
+        self.age(self.t, 20 * 3600)
+        self.sb.cpu_burning = lambda pids: False
+        self.assertIn('written', self.stop('busy', {'stalled_s': 3600})['error'], 'never under a day, whatever is sent')
+
+    def test_a_stalled_chat_with_a_shell_anywhere_under_it_is_left(self):
+        for procs in ({501: {'ppid': 500, 'name': '/bin/zsh', 'age': 40 * 3600}},
+                      {501: {'ppid': 500, 'name': 'node', 'age': 40 * 3600}, 502: {'ppid': 501, 'name': 'bash', 'age': 40 * 3600}}):
+            self.setUp()
+            self.stalled()
+            self.procs.update(procs)
+            self.sb.cpu_burning = lambda pids: self.fail('not a case for this rule: nothing is sampled')
+            r = self.stop('busy', {'stalled_s': 86400})
+            self.assertFalse(r['ok'], procs)
+            self.assertIn('command', r['error'])
+            self.assertEqual((self.stopped, self.asked), ([], []))
+
+    def test_processor_use_is_two_readings(self):
+        sb = self.sb = fresh_sb(self.tmp)
+        times = iter([{500: 10.0, 501: 3.0}, {500: 10.1, 501: 5.0}])
+        sb._cpu_times = lambda pids: next(times)
+        got = sb.cpu_sample([500, 501], wait=2.0, sleep=lambda s: None)
+        self.assertEqual((round(got[500], 3), got[501]), (0.05, 1.0))
+        sb._cpu_times = lambda pids: {}
+        self.assertIsNone(sb.cpu_burning([500]))
+
+    def test_at_work_means_one_of_them_or_all_together_and_a_missing_reading_is_not_known(self):
+        b = self.sb._burning
+        self.assertIs(b({500: 0.0, 501: 0.02}, [500, 501]), False)
+        self.assertIs(b({500: 0.0, 501: 0.2}, [500, 501]), True)
+        self.assertIs(b({500: 0.04, 501: 0.04, 502: 0.04}, [500, 501, 502]), True, 'together they are at work')
+        self.assertIsNone(b({500: 0.0}, [500, 501]), 'one of them ended, or would not say')
+        self.assertIsNone(b({501: 0.9}, [500, 501]))
+        self.assertIsNone(b(None, [500]))
+        self.assertIsNone(b({}, []))
+        sb = self.sb = fresh_sb(self.tmp)
+        sb.cpu_sample = lambda pids: {500: 0.0}
+        self.assertIsNone(sb.cpu_burning([500, 501]))
+        self.assertIs(sb.cpu_burning([500, 500]), False)
+
+    def test_reading_processor_time(self):
+        sb = self.sb
+        ps = '  500   0:00.19\n  501  12:34.50\n 502 01:02:03\n  503 2-03:04:05\n  504 1:02,5\n junk\n 505 x:y\n'
+        self.assertEqual(sb._cpu_ps(ps), {500: 0.19, 501: 754.5, 502: 3723.0, 503: 2 * 86400 + 11045.0, 504: 62.5})
+        stat = '4242 (node (dev) server) S 1 4242 4242 0 -1 4194560 1520 0 0 0 250 50 0 0 20 0 11 0 100 1000 200'
+        self.assertEqual(sb._cpu_stat(stat, 100), 3.0)
+        self.assertIsNone(sb._cpu_stat('4242 (x) S 1', 100))
+        self.assertIsNone(sb._cpu_stat('', 100))
+        self.assertEqual(sb._cpu_win('500 1250\r\n501 \r\n502 abc\r\n503 0\r\n'), {500: 1.25, 503: 0.0},
+                         'a time Windows would not give is not a zero')
+        import unittest.mock as mock
+        with mock.patch.object(sb.sys, 'platform', 'darwin'), mock.patch.object(sb, 'IS_WIN', False), \
+                mock.patch.object(sb.subprocess, 'run', lambda *a, **k: mock.Mock(stdout=ps)):
+            self.assertEqual(sb._cpu_times([500, 501, 999])[501], 754.5)
+            self.assertNotIn(999, sb._cpu_times([500, 999]))
+
+    def sched_check(self):
+        return self.sb.rpc({'verb': 'sched_check', 'sid': SID}, self.now, agents=[dict(sessionId=SID, kind='background', status='idle', pid=500, id='aaaaaaaa')])
+
+    def test_a_chat_with_a_scheduled_task_is_looked_at_once_a_day(self):
+        self.write([self.rows[0], self.tool('CronCreate'), self.rows[1]])
+        self.assertEqual(self.stop()['error'], 'It has a scheduled task.')
+        self.answer = '{"action": "tell_user", "text": "The nightly check has failed three times: the token expired."}'
+        r = self.sched_check()
+        self.assertEqual((r['ok'], r['action'], r['text']), (True, 'tell_user', 'The nightly check has failed three times: the token expired.'))
+        self.assertIn('0 9 * * *', self.asked[0])
+        self.now += 3600
+        self.answer = '{"action": "none", "text": ""}'
+        self.assertEqual((self.sched_check()['action'], len(self.asked)), ('tell_user', 1), 'one look a day')
+        self.assertEqual(self.stop()['error'], 'It has a scheduled task.', 'it is never stopped for it')
+
+    def test_a_task_the_model_calls_finished_still_holds_the_chat_and_the_user_decides(self):
+        self.write([self.rows[0], self.tool('CronCreate'), self.rows[1]])
+        self.answer = '{"action": "done", "text": ""}'
+        r = self.sched_check()
+        self.assertEqual((r['action'], r['text']), ('tell_user', 'Its scheduled tasks look finished. Stop it if you no longer need it.'))
+        self.assertTrue(self.sb.has_schedule(self.t), 'nothing is let go of on a model\'s word')
+        self.assertEqual(self.stop()['error'], 'It has a scheduled task.')
+        self.now += 25 * 3600
+        self.assertEqual(self.sched_check()['action'], 'tell_user')
+        self.assertEqual(self.stop()['error'], 'It has a scheduled task.')
+        # only the chat taking its task back lets go
+        self.write([self.rows[0], self.tool('CronCreate'), self.tool('CronDelete'), self.rows[1]])
+        self.assertEqual(self.stop(), {'ok': True})
+
+    def test_the_evidence_states_no_guess_as_a_fact(self):
+        made = self.now - 40 * 86400
+        ts = lambda t: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+        call = lambda i, inp: dict(assistant(ts(made)), message={'role': 'assistant', 'stop_reason': 'tool_use', 'content': [
+            {'type': 'tool_use', 'id': i, 'name': 'CronCreate', 'input': inp}]})
+        result = lambda i, job, **res: dict(user(ts(made), ''), toolUseResult=dict({'id': job}, **res), message={'role': 'user', 'content': [
+            {'type': 'tool_result', 'tool_use_id': i, 'content': f'Scheduled recurring job {job}'}]})
+        self.write([self.rows[0],
+                    call('t1', {'cron': '0 9 * * *', 'prompt': 'check the build'}), result('t1', 'aaaa1111', maxAgeMs=30 * 86400 * 1000),
+                    call('t2', {'cron': '0 8 * * 1', 'prompt': 'weekly report'}), result('t2', 'bbbb2222'),
+                    call('t3', {'cron': '0 7 1 1 *', 'prompt': 'once', 'recurring': False}), result('t3', 'cccc3333'),
+                    self.rows[1]])
+        text = self.sb.sched_evidence(self.t, self.now, born=self.now - 3600)
+        self.assertIn('said it keeps it for 30 days, and that time has passed, so it may have expired', text)
+        self.assertIn('may no longer be in force', text)
+        self.assertIn(time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(made)), text, 'the raw times')
+        weekly = next(x for x in text.split('- schedule') if '0 8 * * 1' in x)
+        self.assertNotIn('expire', weekly, 'no age is claimed where the transcript gives none')
+        self.assertIn('the transcript shows no run of it', text)
+        for word in ('was lost', 'has expired', 'drops a'):
+            self.assertNotIn(word, text)
+        self.assertNotIn('may no longer', self.sb.sched_evidence(self.t, self.now, born=made - 3600))
+
+    def test_a_look_that_gets_no_clear_answer_changes_nothing(self):
+        for answer in (OSError('no answer'), 'done, I think', '{"action": "stop it"}', '{"action": "tell_user", "text": ""}'):
+            self.setUp()
+            self.write([self.rows[0], self.tool('CronCreate'), self.rows[1]])
+            self.answer = answer
+            self.assertEqual(self.sched_check()['action'], 'none', answer)
+            self.assertTrue(self.sb.has_schedule(self.t))
+        self.setUp()
+        self.write([self.rows[0], self.tool('CronCreate'), self.rows[1]])
+        sb_options(self.sb, ai_stop_check=False)
+        self.assertEqual((self.sched_check()['action'], self.asked), ('none', []), 'the check is off: nothing is sent to Claude')
+
+    def test_the_tasks_are_counted_from_where_the_last_look_ended(self):
+        self.write([self.rows[0], self.tool('CronCreate'), self.rows[1]])
+        cache = {}
+        self.assertTrue(self.sb.has_schedule(self.t, cache))
+        at = cache[self.t]['at']
+        with open(self.t, 'a') as f:
+            f.write(json.dumps(self.tool('CronDelete')) + '\n')
+        self.assertFalse(self.sb.has_schedule(self.t, cache))
+        self.assertGreater(cache[self.t]['at'], at)
+        self.write([self.rows[0], self.rows[1]])  # another file under the same name: read from the top
+        self.assertFalse(self.sb.has_schedule(self.t, cache))
+        self.assertEqual((cache[self.t]['made'], cache[self.t]['gone']), (0, 0))
 
 
 class BusyServerTest(unittest.TestCase):

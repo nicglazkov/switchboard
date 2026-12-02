@@ -4,7 +4,7 @@ description: Short answers to common questions about Switchboard, what it is, wh
 
 # Questions
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+<p class="sb-meta">Last validated: Dec 1, 2026</p>
 
 This page gives short answers to the questions people ask most, grouped by area. Each answer links to the page
 that covers the subject in full.
@@ -90,6 +90,22 @@ If the chat is large and has gone cold, Switchboard holds the message and asks y
 
 Only a chat that loses nothing by it. A chat that finished its reply is stopped 30 minutes after its cache goes
 cold, to free its memory. It comes back by itself when you open it or reply to it. Refer to [Tidy up](features/tidy-up.md).
+
+### What happens to a question a stopped chat had asked?
+
+It stays. The stopped chat keeps its place in **Needs you** and its card still shows the question. When you
+answer, the chat comes back and Claude is told what it had asked.
+
+### Does an open tab keep a chat running?
+
+Not any more. Only a terminal that is attached to the chat keeps it up, which is the tab in front. To keep a
+chat up for as long as you want, star it or mark it **Keep running**.
+
+### Will Switchboard stop a chat that runs a scheduled task?
+
+No. The task lives only in the running chat. Once a day a small model looks at what the task did, and you get
+one notification if you must do or know something, or if the tasks look finished. You decide whether to stop
+the chat. This look is the **Check before stopping** setting.
 
 ### Where do the numbers for my plan come from?
 

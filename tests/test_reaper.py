@@ -28,6 +28,7 @@ class Machine:
     def __init__(self):
         self.sessions, self.replaced, self.mem, self.calls, self.fail_stop = {}, {}, {}, [], False
         self.features, self.in_use = (), set()  # what the helper says it can do; chats it finds something running in
+        self.notes, self.retry, self.sched, self.kills = {}, {}, {}, {501}  # 0.9.6: what a newer helper answers
         self.stop_lies = False  # the stop goes through, but its answer says it did not (or never arrives)
 
     def __call__(self, target, req, timeout):
@@ -41,16 +42,19 @@ class Machine:
             if self.fail_stop:
                 return {'ok': False, 'error': 'claude stop failed'}
             if req.get('if_idle') and req['sid'] in self.in_use:
-                return {'ok': False, 'error': '1 background command is still running.'}
+                return dict({'ok': False, 'error': '1 background command is still running.'},
+                            **({'retry_s': self.retry[req['sid']]} if req['sid'] in self.retry else {}))
             for s in self.sessions.get(name, []) + self.replaced.get(name, []):
                 if s['sid'] == req['sid']:
                     s['status'] = 'stopped'
             if self.stop_lies:
                 return {'ok': False, 'error': 'Claude Code could not confirm it stopped. Try again in a moment.'}
-            return {'ok': True}
+            return dict({'ok': True}, **({'note': self.notes[req['sid']]} if req['sid'] in self.notes else {}))
         if v == 'reap_orphans':
-            return {'ok': True, 'killed': [{'pid': p, 'mb': 410, 'age_h': 30.0} for p in req.get('pids') or [] if p == 501],
+            return {'ok': True, 'killed': [{'pid': p, 'mb': 410, 'age_h': 30.0} for p in req.get('pids') or [] if p in self.kills],
                     'failed': []}
+        if v == 'sched_check':
+            return dict({'ok': True, 'action': 'none', 'text': ''}, **self.sched.get(req['sid'], {}))
         return {'ok': True}
 
 
@@ -246,24 +250,16 @@ class CleanupTest(unittest.TestCase):
         app.post('/api/action', {'machine': 'desk', 'verb': 'star', 'sid': sid(1), 'on': False})
         self.assertIn(sid(1), {d['sid'] for d in app.feat.reaper.decisions()}, 'the star came off: its age speaks again')
 
-    def test_a_chat_open_in_an_apps_tab_is_never_suggested_connected_or_not(self):
-        app = self.make()
-        self.m.sessions['desk'] = [bg(1, 'idle', 99), bg(2, 'idle', 99)]
+    def test_a_tab_in_an_app_no_longer_keeps_a_chat_up(self):
+        # 0.9.6: only a terminal attached to the chat does (the tab in front). The apps' lists are still taken.
+        app = self.make(opened=[('desk', sid(3)[:8])])
+        self.m.sessions['desk'] = [bg(1, 'idle', 99), bg(2, 'idle', 99), bg(3, 'idle', 99)]
         app.fleet.poll()
         self.assertEqual(app.post('/api/tabs', {'device': 'studio', 'tabs': [f'desk:{sid(1)}']}), {'ok': True, 'tabs': 1})
-        self.assertEqual([d['sid'] for d in app.feat.reaper.decisions()], [sid(2)])
+        self.assertEqual(app.feat.reaper.tab_keys(), {f'desk/{sid(1)}'})
+        self.assertEqual(sorted(d['sid'] for d in app.feat.reaper.decisions()), [sid(1), sid(2)], 'the one with a terminal on it is left')
         r = app.post('/api/cleanup', {'action': 'stop', 'items': [{'machine': 'desk', 'sid': sid(1)}], 'when': 'now'})
-        self.assertEqual((r['stopped'], r['skipped']), ([], [f'desk/{sid(1)}']))
-        # the tab closed: the app sends its new list, and the chat can be suggested again
-        app.post('/api/tabs', {'device': 'studio', 'tabs': []})
-        self.assertEqual(len(app.feat.reaper.decisions()), 2)
-        # another app's tabs count too; one that has not reported in 30 days does not
-        app.post('/api/tabs', {'device': 'laptop', 'tabs': [f'desk/{sid(2)}']})
-        self.assertEqual([d['sid'] for d in app.feat.reaper.decisions()], [sid(1)])
-        self.now[0] += 31 * 86400
-        self.m.sessions['desk'] = [bg(1, 'idle', 99 + 31 * 24), bg(2, 'idle', 99 + 31 * 24)]
-        app.fleet.poll()
-        self.assertEqual(len(app.feat.reaper.decisions()), 2)
+        self.assertEqual((r['stopped'], r['skipped']), ([f'desk/{sid(1)}'], []))
         self.assertEqual(app.post('/api/tabs', {'device': 'studio', 'tabs': ['desk:../x', f'desk:{sid(1)}']})['tabs'], 1)
         for b in ({'device': 'Bad!', 'tabs': []}, {'device': 'studio', 'tabs': 'x'}):
             with self.assertRaises(server.HttpError) as cm:
@@ -422,20 +418,27 @@ class AutoStopTest(unittest.TestCase):
             cold(7, 30, cache_expires_at=NOW + 600),                            # warm: stopping would cost a re-read
             bg(8, 'idle', 30, last_ts=t, state='done'),                         # cache not known
             cold(9, 30, kind='interactive'), cold(10, 30, bg_id=False),         # a terminal chat
-            cold(11, 30), cold(12, 30), cold(13, 30), cold(14, 30),             # starred, kept, in a tab, held
+            cold(11, 30), cold(12, 30), cold(14, 30),                           # starred, kept, held
             cold(20, 30),                                                       # open in a terminal on the hub
-            cold(21, 30, status='busy', last_ts=NOW - 13 * H),                  # "stalled" is a suggestion only
+            cold(21, 30, status='busy', last_ts=NOW - 13 * H),                  # "stalled" for half a day
+            cold(22, 30, sched=True),                                           # a scheduled task lives in it
         ]
         self.m.sessions['desk'] = rows
         self.m.mem['desk'] = {'orphans': [{'pid': 501, 'mb': 410, 'age_h': 30.0}]}
         app.fleet.poll()
         app.post('/api/action', {'machine': 'desk', 'verb': 'star', 'sid': sid(11)})
         app.post('/api/action', {'machine': 'desk', 'verb': 'keep', 'sid': sid(12)})
-        app.post('/api/tabs', {'device': 'studio', 'tabs': [f'desk:{sid(13)}']})
         app.guard.held = lambda machine, s: s == sid(14)
         for _ in range(4):
             self.assertEqual(self.look(app), [])
         self.assertEqual(self.calls('reap_orphans'), [])
+
+    def test_a_tab_does_not_keep_a_chat_up(self):
+        app = self.auto()
+        self.m.sessions['desk'] = [cold(13, 30)]
+        app.fleet.poll()
+        app.post('/api/tabs', {'device': 'studio', 'tabs': [f'desk:{sid(13)}']})
+        self.assertEqual(self.look(app), [sid(13)])
 
     def test_a_replaced_chat_with_a_message_held_for_it_is_left(self):
         # a replaced chat is listed raw, without the guard's word on it: a message typed into the old chat was not seen
@@ -566,6 +569,358 @@ class AutoStopTest(unittest.TestCase):
     def test_the_notice_no_longer_promises_that_nothing_stops(self):
         self.assertIn('These stop only if you say so.', features.Reaper.notice([{'mb': 5}], True)[1])
         self.assertIn('Nothing stops unless you say so.', features.Reaper.notice([{'mb': 5}])[1])
+
+
+NEW = ('busy', 'stop_if_idle', 'wake_check', 'stop_notes', 'proc_by', 'sched_check')  # a 0.9.6 helper
+OLD = ('busy', 'stop_if_idle', 'wake_check')
+
+
+class StopRulesTest(unittest.TestCase):
+    """0.9.6, the owner's six rules: what else stops by itself on a machine whose helper saves a note first, what
+    is only looked at, and that an older helper is asked exactly what it always was."""
+    make, calls, auto, look = CleanupTest.make, CleanupTest.calls, AutoStopTest.auto, AutoStopTest.look
+
+    def new(self, prefs=None, **kw):
+        app = self.auto(dict({'ai_stop_check': True}, **(prefs or {})), features=NEW, **kw)
+        app.feat.reaper.spawn = lambda fn: fn()  # the day's look, made at once
+        return app
+
+    def row(self, app, n):
+        return next(x for x in app.sessions()['machines'][0]['sessions'] if x['sid'] == sid(n))
+
+    def test_a_chat_that_asked_stops_and_its_row_still_carries_the_question(self):
+        app = self.new()
+        ask = {'kind': 'open', 'summary': 'Which one?', 'source': 'claude_code'}
+        self.m.sessions['desk'] = [cold(1, 30, status='waiting', needs='Which of the two?'), cold(2, 30, state='blocked'),
+                                   cold(3, 0.2, status='waiting'), cold(4, 30, status='waiting')]
+        self.m.notes[sid(1)] = {'kind': 'asked', 'at': 5.0, 'text': 'Which  of the two?', 'last': 'I found two.\n\nWhich of the two?',
+                                'ask': ask, 'needs': 'Which of the two?', 'tail': ['x'], 'odd': 1}
+        app.fleet.poll()
+        app.post('/api/action', {'machine': 'desk', 'verb': 'star', 'sid': sid(4)})
+        self.assertEqual(sorted(self.look(app)), [sid(1), sid(2)], 'not one used a moment ago, not a starred one')
+        req = next(c for c in self.calls('stop') if c['sid'] == sid(1))
+        self.assertEqual(req, {'verb': 'stop', 'sid': sid(1), 'if_idle': True, 'idle_s': 0.5 * H, 'asked_ok': True, 'cmd_s': 24 * H})
+        row = self.row(app, 1)
+        self.assertEqual((row['status'], row['activity'], row['needs'], row['ask']), ('stopped', 'parked', 'Which of the two?', ask))
+        self.assertEqual(row['stop_note'], {'kind': 'asked', 'at': self.now[0], 'text': 'Which of the two?',
+                                            'last': 'I found two.\n\nWhich of the two?'})
+        self.assertEqual((row['reaped']['by'], row['reaped']['reason']), ('auto', 'idle'))
+        two = self.row(app, 2)  # its machine sent no note: the server keeps what it knew, so the question is not lost
+        self.assertEqual((two['stop_note']['kind'], two['stop_note']['text'], two['activity']), ('asked', 'It was waiting for your answer.', 'parked'))
+        self.assertEqual(app.feat.reaper.decisions(), [], 'the card never offers a chat that asked')
+        # kept over a restart, and gone with the chat's next message
+        again = server.App(fleet.Fleet(MACH, self.m, clock=lambda: self.now[0]), state_dir=self.state, web_dir=self.state,
+                           clock=lambda: self.now[0], cfg_dir=self.cfg)
+        again.fleet.poll()
+        self.assertEqual(again.sessions()['machines'][0]['sessions'][0]['stop_note']['kind'], 'asked')
+        self.m.sessions['desk'][0].update(status='idle', last_ts=self.now[0] + 300, mtime=self.now[0] + 300)
+        self.now[0] += 400
+        app.fleet.poll()
+        row = self.row(app, 1)
+        self.assertNotIn('stop_note', row)
+        self.assertNotIn('ask', row)
+        self.assertEqual(list(json.loads((self.state / 'stop_notes.json').read_text())), [f'desk/{sid(2)}'])
+
+    def test_an_older_helper_is_asked_what_it_always_was(self):
+        app = self.auto({'ai_stop_check': True}, features=OLD)
+        self.m.sessions['desk'] = [cold(1, 30, status='waiting'), cold(2, 30, state='blocked'), cold(3, 30, status='busy'),
+                                   cold(4, 30), cold(5, 30, sched=True)]
+        self.m.mem['desk'] = {'orphans': [{'pid': 501, 'mb': 410, 'age_h': 30.0, 'by': 'claude', 'cmd': 'claude -p'}]}
+        self.m.notes[sid(4)] = {'kind': 'asked', 'at': 1.0, 'text': 'x', 'last': 'y'}
+        for _ in range(3):
+            self.look(app)
+        self.assertEqual(self.calls('stop'), [{'verb': 'stop', 'sid': sid(4), 'if_idle': True, 'idle_s': 0.5 * H}])
+        self.assertEqual(self.calls('reap_orphans') + self.calls('sched_check'), [])
+        d = app.feat.reaper.decisions()
+        self.assertEqual([(x['title'], x['why']) for x in d if x.get('pid')], [('Leftover Claude process', 'No chat owns it. Started 1 day ago')])
+        self.assertNotIn('by', next(x for x in d if x.get('pid')))
+
+    def test_a_leftover_command_in_use_is_left_and_not_asked_about_again_for_a_day(self):
+        app = self.new()
+        self.m.sessions['desk'] = [cold(1, 30)]
+        self.m.in_use, self.m.retry = {sid(1)}, {sid(1): 86400}
+        self.assertEqual(self.look(app), [sid(1)])
+        self.assertEqual(self.calls('stop')[0], {'verb': 'stop', 'sid': sid(1), 'if_idle': True, 'idle_s': 0.5 * H, 'cmd_s': 24 * H})
+        for _ in range(11):
+            self.look(app, 2 * H)
+        self.assertEqual(len(self.calls('stop')), 1, 'its machine looked today')
+        self.look(app, 2 * H)
+        self.assertEqual(len(self.calls('stop')), 2)
+        self.assertEqual(self.row(app, 1)['status'], 'idle')
+
+    def test_a_leftover_command_not_in_use_goes_and_the_row_says_what_it_was(self):
+        app = self.new({'cmd_stop_h': 48})
+        self.m.sessions['desk'] = [cold(1, 60)]
+        self.m.notes[sid(1)] = {'kind': 'command', 'at': 1.0, 'text': 'npm run dev', 'last': 'Started it.'}
+        self.assertEqual(self.look(app), [sid(1)])
+        self.assertEqual(self.calls('stop')[0]['cmd_s'], 48 * H)
+        row = self.row(app, 1)
+        self.assertEqual((row['status'], row['activity'], row['stop_note']['kind'], row['stop_note']['text']),
+                         ('stopped', 'quiet', 'command', 'npm run dev'))
+        self.assertNotIn('ask', row)
+        self.assertEqual(json.loads((self.state / 'reaped.json').read_text())[-1]['note'], 'command')
+
+    def test_with_the_check_off_or_the_wait_at_never_no_model_is_asked(self):
+        for prefs in ({'ai_stop_check': False}, {'cmd_stop_h': 0}):
+            app = self.new(prefs)
+            self.m.sessions['desk'] = [cold(1, 30), cold(2, 30, sched=True)]
+            self.look(app)
+            self.assertEqual(self.calls('stop'), [{'verb': 'stop', 'sid': sid(1), 'if_idle': True, 'idle_s': 0.5 * H}], prefs)
+        self.assertEqual(self.calls('sched_check'), [{'verb': 'sched_check', 'sid': sid(2)}], 'the wait for commands is not the check')
+        app = self.new({'ai_stop_check': False})
+        self.m.sessions['desk'] = [cold(2, 30, sched=True)]
+        self.look(app)
+        self.assertEqual(self.calls('sched_check'), [])
+
+    def test_the_settings(self):
+        app = self.auto()
+        p = app.prefs()
+        self.assertEqual((p['cmd_stop_h'], p['show_claude_procs']), (24, False))
+        r = app.post('/api/prefs', {'cmd_stop_h': 0, 'show_claude_procs': True})
+        self.assertEqual((r['cmd_stop_h'], r['show_claude_procs']), (0, True))
+        snap = app.sessions()['prefs']
+        self.assertEqual((snap['cmd_stop_h'], snap['show_claude_procs'], snap['auto_stop_h']), (0, True, 0.5))
+        self.assertEqual(app.post('/api/prefs', {'cmd_stop_h': 720})['cmd_stop_h'], 720)
+        for bad in ({'cmd_stop_h': 0.5}, {'cmd_stop_h': 721}, {'cmd_stop_h': -1}, {'cmd_stop_h': '24'}, {'cmd_stop_h': True},
+                    {'cmd_stop_h': None}, {'show_claude_procs': 1}, {'show_claude_procs': 'yes'}):
+            with self.assertRaises(server.HttpError) as cm:
+                app.post('/api/prefs', bad)
+            self.assertEqual(cm.exception.code, 400, bad)
+        self.assertEqual(app.prefs()['cmd_stop_h'], 720)
+        self.assertEqual(features.cmd_hours('x'), 24)
+
+    def test_a_chat_that_says_it_is_working_stops_after_a_day_of_nothing(self):
+        app = self.new()
+        self.m.sessions['desk'] = [cold(1, 30, status='busy'), cold(2, 13, status='busy'), cold(3, 30, status='busy')]
+        self.m.notes[sid(1)] = {'kind': 'working', 'at': 1.0, 'text': 'Running the tests', 'last': 'Let me run them.'}
+        self.m.in_use = {sid(3)}  # its machine found a process of it at work
+        app.fleet.poll()
+        self.assertEqual({d['sid'] for d in app.feat.reaper.decisions()}, {sid(1), sid(2), sid(3)}, 'the card offers them sooner')
+        self.assertEqual(sorted(self.look(app)), [sid(1), sid(3)])
+        req = next(c for c in self.calls('stop') if c['sid'] == sid(1))
+        self.assertEqual(req, {'verb': 'stop', 'sid': sid(1), 'if_idle': True, 'idle_s': 24 * H, 'stalled_s': 24 * H})
+        row = self.row(app, 1)
+        self.assertEqual((row['status'], row['stop_note']['kind'], row['reaped']['reason'], row['reaped']['by']),
+                         ('stopped', 'working', 'stalled', 'auto'))
+        self.assertEqual(self.row(app, 3)['status'], 'busy')
+        self.assertEqual(sorted(self.look(app)), [sid(1), sid(3)], 'and the one left is not asked again at once')
+
+    def test_leftover_processes_say_who_started_them_and_only_claudes_own_go_by_themselves(self):
+        app = self.new()
+        self.m.mem['desk'] = {'orphans': [
+            {'pid': 501, 'mb': 410, 'age_h': 30.0, 'by': 'claude', 'cmd': 'claude -p --model haiku'},
+            {'pid': 502, 'mb': 300, 'age_h': 50.0, 'by': 'outside', 'cmd': 'claude --resume ' + 'x' * 200},
+            {'pid': 503, 'mb': 90, 'age_h': 2.0, 'by': 'claude', 'cmd': 'claude -p'}]}
+        self.m.kills = {501, 502}
+        app.fleet.poll()
+        d = app.feat.reaper.decisions()
+        self.assertEqual([(x['pid'], x['by'], x['title'], x['why']) for x in d],
+                         [(502, 'outside', 'Claude started outside Switchboard', 'Its terminal is gone. Started 2 days ago')])
+        self.assertEqual((len(d[0]['cmd']), 'auto' in d[0]), (120, False))
+        app.post('/api/prefs', {'show_claude_procs': True})
+        d = {x['pid']: x for x in app.feat.reaper.decisions()}
+        self.assertEqual((d[501]['title'], d[501]['why'], d[501]['auto'], d[501]['cmd']),
+                         ('Leftover Claude helper', 'Claude started it and no chat owns it. Started 1 day ago', True, 'claude -p --model haiku'))
+        self.assertEqual(sorted(d), [501, 502], 'never a young one')
+        app.post('/api/prefs', {'show_claude_procs': False})
+        self.look(app)
+        self.assertEqual(self.calls('reap_orphans'), [{'verb': 'reap_orphans', 'min_age_h': 6, 'pids': [501], 'by_user': False}])
+        log = json.loads((self.state / 'reaped.json').read_text())
+        self.assertEqual([(x['pid'], x['by'], x['reason']) for x in log], [(501, 'auto', 'orphan')])
+        self.m.mem['desk']['orphans'].pop(0)
+        for _ in range(3):
+            self.look(app)
+        self.assertEqual(len(self.calls('reap_orphans')), 1, 'the one a person started waits for a click')
+        r = app.post('/api/cleanup', {'action': 'stop', 'items': [{'machine': 'desk', 'pid': 502}]})
+        self.assertEqual(r['stopped'], ['desk/pid:502'])
+        self.assertEqual(self.calls('reap_orphans')[-1], {'verb': 'reap_orphans', 'min_age_h': 6, 'pids': [502], 'by_user': True})
+
+    def test_with_nothing_stopping_by_itself_claudes_own_leftovers_are_listed(self):
+        app = self.new({'auto_stop_h': 0})
+        self.m.mem['desk'] = {'orphans': [{'pid': 501, 'mb': 410, 'age_h': 30.0, 'by': 'claude', 'cmd': 'claude -p'}]}
+        self.look(app)
+        self.assertEqual(self.calls('reap_orphans'), [])
+        self.assertEqual([x['pid'] for x in app.feat.reaper.decisions()], [501])
+
+    def test_a_kept_leftover_is_left(self):
+        app = self.new()
+        self.m.mem['desk'] = {'orphans': [{'pid': 501, 'mb': 410, 'age_h': 30.0, 'by': 'claude', 'cmd': 'claude -p'}]}
+        app.fleet.poll()
+        app.post('/api/cleanup', {'action': 'keep', 'machine': 'desk', 'pid': 501})
+        self.look(app)
+        self.assertEqual(self.calls('reap_orphans'), [])
+
+    def test_a_chat_with_a_scheduled_task_is_looked_at_once_a_day_and_the_user_told_once(self):
+        app = self.new()
+        self.m.sessions['desk'] = [cold(1, 30, sched=True), cold(2, 5, sched=True)]
+        self.m.sched[sid(1)] = {'action': 'tell_user', 'text': 'The nightly check failed  three times: the token expired.'}
+        for _ in range(5):
+            self.look(app, H)
+        self.assertEqual(self.calls('stop'), [], 'never stopped')
+        self.assertEqual(self.calls('sched_check'), [{'verb': 'sched_check', 'sid': sid(1)}], 'one look, and not at one used today')
+        self.assertEqual(self.pushes, [('chat 1', 'The nightly check failed three times: the token expired.', f'/s/desk/{sid(1)}')])
+        row = self.row(app, 1)
+        self.assertEqual((row['check']['kind'], row['check']['text'], row['status']),
+                         ('schedule', 'The nightly check failed three times: the token expired.', 'idle'))
+        self.assertNotIn('check', self.row(app, 2))
+        self.assertEqual(app.feat.reaper.decisions(), [], 'nor offered')
+        self.look(app, 20 * H)
+        self.assertEqual([c['sid'] for c in self.calls('sched_check')], [sid(1), sid(2)], 'the other one, quiet for a day now')
+        for _ in range(3):
+            self.look(app, H)
+        self.assertEqual([c['sid'] for c in self.calls('sched_check')], [sid(1), sid(2), sid(1)], 'and the first again, a day on')
+        self.assertEqual(len(self.pushes), 1, 'still the same thing to hear: no second notification')
+        self.assertIn('check', self.row(app, 1))
+        # the user wrote to it: what was said is behind it
+        self.m.sessions['desk'][0].update(last_ts=self.now[0] + 30, mtime=self.now[0] + 30)
+        self.now[0] += 100
+        app.fleet.poll()
+        self.assertNotIn('check', self.row(app, 1))
+
+    def test_a_task_the_helper_calls_finished_changes_nothing_here(self):
+        app = self.new()
+        self.m.sessions['desk'] = [cold(1, 30, sched=True)]
+        self.m.sched[sid(1)] = {'action': 'done', 'text': ''}  # no helper sends it; one that did would release nothing
+        for _ in range(3):
+            self.look(app, H)
+        self.assertEqual((self.calls('stop'), self.pushes), ([], []))
+        self.assertEqual(self.row(app, 1)['status'], 'idle')
+
+    def test_the_days_look_is_made_with_stop_idle_chats_off_and_nothing_else_is(self):
+        app = self.new({'auto_stop_h': 0})
+        self.m.sessions['desk'] = [cold(1, 30, sched=True), cold(2, 30), cold(3, 30, status='busy', state='blocked', turn_open=False)]
+        self.m.mem['desk'] = {'orphans': [{'pid': 501, 'mb': 410, 'age_h': 30.0, 'by': 'claude', 'cmd': 'claude --bg-spare'}]}
+        self.m.sched[sid(1)] = {'action': 'tell_user', 'text': 'Its scheduled tasks look finished. Stop it if you no longer need it.'}
+        for _ in range(3):
+            self.look(app, H)
+        self.assertEqual(self.calls('sched_check'), [{'verb': 'sched_check', 'sid': sid(1)}])
+        self.assertEqual(self.calls('stop') + self.calls('reap_orphans'), [])
+        self.assertEqual(self.row(app, 1)['check']['text'], 'Its scheduled tasks look finished. Stop it if you no longer need it.')
+        self.assertEqual(len([x for x in self.pushes if x[2].startswith('/s/')]), 1)
+
+    # As the owner's machine reports a chat a leftover command holds: Claude Code says busy for as long as the shell
+    # runs, and blocked; the turn is over and the cache cold.
+    HELD = {'status': 'busy', 'state': 'blocked', 'turn_open': False}
+
+    def test_a_chat_claude_code_calls_busy_for_its_leftover_command_is_the_command_rules(self):
+        app = self.new()
+        self.m.sessions['desk'] = [cold(1, 30, **self.HELD), cold(2, 13, **self.HELD)]
+        self.m.notes[sid(1)] = {'kind': 'command', 'at': 1.0, 'text': 'npm run dev', 'last': 'Started it.'}
+        app.fleet.poll()
+        row = self.row(app, 1)
+        self.assertEqual((row['status'], row['state'], row['activity'], row['turn_open'], row['cache']), ('busy', 'blocked', 'quiet', False, 'cold'))
+        d = {x['sid']: x for x in app.feat.reaper.decisions()}
+        self.assertEqual((d[sid(1)]['reason'], d[sid(1)]['why']), ('command', 'A command has been running in it for 1 day'))
+        self.assertEqual(d[sid(2)]['reason'], 'command', 'the card offers it as soon as it offered it before')
+        self.assertEqual(self.look(app), [sid(1)], 'by itself only after the wait for commands')
+        self.assertEqual(self.calls('stop'), [{'verb': 'stop', 'sid': sid(1), 'if_idle': True, 'idle_s': 24 * H, 'cmd_s': 24 * H}],
+                         'never as a stalled chat, and with no question to save')
+        row = self.row(app, 1)
+        self.assertEqual((row['status'], row['stop_note']['kind'], row['stop_note']['text'], row['reaped']['reason'], row['reaped']['by']),
+                         ('stopped', 'command', 'npm run dev', 'command', 'auto'))
+        self.assertNotIn('ask', row)
+
+    def test_the_wait_for_commands_is_the_setting_from_the_last_message(self):
+        app = self.new({'cmd_stop_h': 48})
+        self.m.sessions['desk'] = [cold(1, 30, **self.HELD), cold(2, 60, **self.HELD), cold(3, 60, child_ts=NOW - 2 * H, **self.HELD)]
+        self.assertEqual(self.look(app), [sid(2)], 'not one younger than the wait, not one whose command wrote since')
+        self.assertEqual(self.calls('stop'), [{'verb': 'stop', 'sid': sid(2), 'if_idle': True, 'idle_s': 48 * H, 'cmd_s': 48 * H}])
+
+    def test_a_real_question_in_it_is_saved_and_a_bare_blocked_is_none(self):
+        app = self.new()
+        ask = {'kind': 'open', 'summary': 'Restart it?', 'source': 'claude_code'}
+        self.m.sessions['desk'] = [cold(1, 30, needs='Shall I restart the server?', **self.HELD), cold(2, 30, ask=ask, **self.HELD)]
+        app.fleet.poll()
+        self.assertEqual(app.feat.reaper.decisions(), [], 'the card never offers a chat that asked')
+        self.assertEqual(sorted(self.look(app)), [sid(1), sid(2)])
+        for c in self.calls('stop'):
+            self.assertEqual(c, {'verb': 'stop', 'sid': c['sid'], 'if_idle': True, 'idle_s': 24 * H, 'cmd_s': 24 * H, 'asked_ok': True})
+        # no note came back with either stop: the question as the apps showed it is kept
+        one, two = self.row(app, 1), self.row(app, 2)
+        self.assertEqual((one['stop_note']['kind'], one['stop_note']['text'], one['needs'], one['activity']),
+                         ('asked', 'Shall I restart the server?', 'Shall I restart the server?', 'parked'))
+        self.assertEqual((two['stop_note']['text'], two['ask']), ('Restart it?', ask))
+
+    def test_such_a_chat_is_left_whenever_anything_speaks_for_it(self):
+        cases = [('the wait at never', {'cmd_stop_h': 0}, NEW, {}), ('the check off', {'ai_stop_check': False}, NEW, {}),
+                 ('an older helper', {}, OLD, {}), ('a warm cache', {}, NEW, {'cache_expires_at': NOW + H}),
+                 ('held', {}, NEW, {'held': True}), ('a scheduled task', {}, NEW, {'sched': True}),
+                 ('a turn that is open', {}, NEW, {'turn_open': True, 'last_ts': NOW - 2 * H}),
+                 ('a terminal chat', {}, NEW, {'kind': 'interactive'})]
+        for why, prefs, feats, more in cases:
+            app = self.auto(dict({'ai_stop_check': True}, **prefs), features=feats)
+            self.m.sessions['desk'] = [cold(1, 30, **dict(self.HELD, **more))]
+            for _ in range(3):
+                self.look(app)
+            self.assertEqual(self.calls('stop'), [], why)
+        for how in ('star', 'keep'):
+            app = self.new()
+            self.m.sessions['desk'] = [cold(1, 30, **self.HELD)]
+            app.fleet.poll()
+            if how == 'star':
+                app.post('/api/action', {'machine': 'desk', 'verb': 'star', 'sid': sid(1)})
+            else:
+                app.post('/api/cleanup', {'action': 'keep', 'machine': 'desk', 'sid': sid(1)})
+            self.look(app)
+            self.assertEqual(self.calls('stop'), [], how)
+        app = self.new(opened=[('desk', sid(1)[:8])])
+        self.m.sessions['desk'] = [cold(1, 30, **self.HELD)]
+        self.look(app)
+        self.assertEqual(self.calls('stop'), [], 'open in a terminal')
+
+    def test_one_its_machine_finds_in_use_is_left_for_the_day(self):
+        app = self.new()
+        self.m.sessions['desk'] = [cold(1, 30, **self.HELD)]
+        self.m.in_use, self.m.retry = {sid(1)}, {sid(1): 86400}
+        for _ in range(6):
+            self.look(app, 2 * H)
+        self.assertEqual(len(self.calls('stop')), 1)
+        self.assertEqual(self.row(app, 1)['status'], 'busy')
+
+    def test_a_stop_that_went_through_without_an_answer_still_keeps_the_question(self):
+        app = self.new()
+        self.m.sessions['desk'] = [cold(1, 30, status='waiting', needs='Which of the two?'), cold(2, 30)]
+        self.m.notes[sid(1)] = {'kind': 'asked', 'at': 5.0, 'text': 'never arrives', 'last': ''}
+        self.m.stop_lies = True
+        self.assertEqual(sorted(self.look(app)), [sid(1), sid(2)])
+        row = self.row(app, 1)
+        self.assertEqual((row['status'], row['stop_note']['kind'], row['stop_note']['text'], row['needs'], row['activity']),
+                         ('stopped', 'asked', 'Which of the two?', 'Which of the two?', 'parked'))
+        self.assertNotIn('stop_note', self.row(app, 2), 'a chat that asked nothing gets no note made up for it')
+
+    def test_a_note_goes_when_its_chat_is_brought_back_or_moved(self):
+        for n, (kind, job) in enumerate([('resume', {'plan': {'req': {'verb': 'resume', 'sid': sid(1)}}}),
+                                         ('fresh', {'plan': {'req': {'verb': 'fresh', 'sid': sid(1)}}}),
+                                         ('handoff', {'plan': {'req': {'verb': 'handoff', 'sid': sid(1)}}}),
+                                         ('continue', {'machine': 'laptop', 'plan': {'src': 'desk', 'sid': sid(1), 'dst': 'laptop'}})]):
+            app = self.new()
+            self.m.sessions['desk'] = [cold(1, 30, status='waiting', needs='Which of the two?')]
+            self.assertEqual(self.look(app), [sid(1)], kind)
+            at = self.now[0]
+            job = dict({'kind': kind, 'machine': 'desk', 'state': 'done'}, **job)
+            app.jobs['s-0'] = dict(job, finished=at - 60)   # one from before the stop says nothing of this note
+            app.jobs['s-1'] = dict(job, state='error', finished=at + 30)
+            app.jobs['s-2'] = dict(job, kind='stop', finished=at + 30)
+            self.look(app, 0.1 * H)
+            self.assertEqual(self.row(app, 1)['stop_note']['kind'], 'asked', kind)
+            app.jobs['s-3'] = dict(job, finished=self.now[0])
+            self.look(app, 0.1 * H)
+            self.assertNotIn('stop_note', self.row(app, 1), kind)
+            self.assertEqual(json.loads((self.state / 'stop_notes.json').read_text()), {}, kind)
+
+    def test_a_task_doing_its_job_says_nothing_and_a_failed_look_waits_a_day(self):
+        app = self.new()
+        self.m.sessions['desk'] = [cold(1, 30, sched=True)]
+        self.look(app)
+        self.assertEqual((len(self.calls('sched_check')), self.pushes), (1, []))
+        self.assertNotIn('check', self.row(app, 1))
+        self.m.sched[sid(1)] = {'ok': False, 'error': 'claude did not answer'}
+        self.look(app, 25 * H)
+        self.look(app, H)
+        self.assertEqual(len(self.calls('sched_check')), 2)
+        self.m.sched[sid(1)] = {'action': 'tell_user', 'text': ''}
+        self.look(app, 25 * H)
+        self.assertEqual(self.pushes, [], 'nothing to say is not said')
 
 
 class HubOpenTest(unittest.TestCase):

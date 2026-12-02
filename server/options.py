@@ -14,6 +14,11 @@ OPTIONS = (
      'Uses your Claude plan to pick a machine for tasks sent to Auto. The task and each machine\'s tools, '
      'free memory and repo names go to Claude.',
      'When off, Auto goes by the tools the task needs, then a repo it names, then free memory.'),
+    ('ai_stop_check', 'ai', 'Check before stopping',
+     "Uses your Claude plan to let a small model check before a chat is stopped: is the leftover command that holds "
+     "it still in use, and does a chat with a scheduled task need you. Command lines, the last lines of their "
+     "output and the chat's last messages go to Claude, at most once a day for each chat.",
+     'When off, a chat held by a leftover command or a scheduled task is left running, and nothing is checked.'),
     ('setup_subagent_rule', 'setup', 'Subagent model rule',
      'Adds a short rule to ~/.claude/CLAUDE.md on each machine: Haiku for single lookups, Sonnet for search and '
      'reading, and the default model for design and code.',
@@ -31,6 +36,12 @@ OPTIONS = (
 )
 KEYS = tuple(o[0] for o in OPTIONS)
 MIGRATION = 'opt-in-2026-10'  # recorded in prefs.json "migrations" once it has run, so it never runs again
+# Options that came later, each with its own one-time step: (name, keys). A server that ran before gets them on if
+# it already lets Claude read chat text for something (any "ai" option on); one with all of those off, and a new
+# server, keep them off like every other.
+LATER = (('stop-check-2026-12', ('ai_stop_check',)),)
+LATER_KEYS = tuple(k for _, keys in LATER for k in keys)
+MIGRATIONS = (MIGRATION,) + tuple(name for name, _ in LATER)
 
 # Compact long chats at (setup_compact_window is its switch): the tokens a chat may reach before Claude Code
 # compacts it. Claude Code takes 100k to 1M and holds a bigger value to the model's own window. A server that had
@@ -114,15 +125,21 @@ def clean(d):
 
 
 def migrate(stored, existing):
-    """The options after the one-time migration: (options, migrations, ran). `stored` is prefs.json as read; an
-    install that had state before this change gets every option on, once."""
+    """The options after the one-time migrations: (options, migrations, ran). `stored` is prefs.json as read; an
+    install that had state before the first one gets every option of that time on, once. Each later option has a
+    step of its own (LATER)."""
     done = [m for m in stored.get('migrations') or [] if isinstance(m, str)]
-    opts = clean(stored)
-    if MIGRATION in done:
-        return opts, done, False
-    if existing:
-        opts = {k: True for k in KEYS}
-    return opts, done + [MIGRATION], True
+    opts, ran = clean(stored), False
+    if MIGRATION not in done:
+        if existing:
+            opts.update({k: True for k in KEYS if k not in LATER_KEYS})
+        done, ran = done + [MIGRATION], True
+    for name, keys in LATER:
+        if name not in done:
+            if existing and any(opts[k] for k, kind, *_ in OPTIONS if kind == 'ai' and k not in LATER_KEYS):
+                opts.update({k: True for k in keys})
+            done, ran = done + [name], True
+    return opts, done, ran
 
 
 def view(opts, push_ready, notify=None, compact=None, push=None):

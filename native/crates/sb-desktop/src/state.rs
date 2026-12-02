@@ -174,6 +174,13 @@ fn tab_close_stops(setting: Option<bool>) -> bool {
     setting == Some(true)
 }
 
+/// How long a stop the person asked for here counts as theirs (a stop waiting for a reply to end can take a while).
+const USER_STOP_S: f64 = 30.0 * 60.0;
+
+fn stop_is_recent(at: f64, now: f64) -> bool {
+    now - at < USER_STOP_S && now >= at - 60.0
+}
+
 /// The stops of chat `key` that closing its tab queued and that have not started yet.
 fn stops_from_close(jobs: &[Job], from_close: &HashSet<String>, key: &str) -> Vec<String> {
     jobs.iter().filter(|j| from_close.contains(&j.id) && j.stop_waits_for(key)).map(|j| j.id.clone()).collect()
@@ -561,6 +568,10 @@ pub struct AppState {
     /// Only these are called off when the chat opens again.
     close_stop: HashSet<String>,
     close_jobs: HashSet<String>,
+    /// Chats the person stopped from this app (Stop, Dismiss, Hand off and stop, the cleanup card): key -> when.
+    /// A terminal tab whose chat ends then says so as it always did, where one Switchboard stopped by itself
+    /// becomes a stopped tab without a word (term/park.rs).
+    user_stops: std::collections::HashMap<String, f64>,
     /// Stars changed here and not yet seen in a refresh: key -> (on, when). A refresh that left before the change
     /// would otherwise flip the star back for a moment.
     pub star_want: std::collections::HashMap<String, (bool, f64)>,
@@ -761,6 +772,7 @@ impl AppState {
                 stop_off: HashSet::new(),
                 close_stop: HashSet::new(),
                 close_jobs: HashSet::new(),
+                user_stops: Default::default(),
                 star_want: Default::default(),
                 groups_want: None,
                 groups_pending: 0,
@@ -1562,6 +1574,11 @@ impl AppState {
         }
     }
 
+    /// The person stopped the chat at `key` from this app within the last while.
+    pub fn stopped_here(&self, key: &str) -> bool {
+        self.user_stops.get(key).is_some_and(|at| stop_is_recent(*at, Self::now()))
+    }
+
     /// The chat at `key` is open again: a stop still waiting for its reply to end, from closing its tab, is called
     /// off, so it does not end the chat just reopened.
     pub fn call_off_stops(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -1838,6 +1855,10 @@ impl AppState {
         }
         cx.notify();
         let close = if id == ActionId::Handoff { Some(bg_alive) } else { None };
+        if matches!(id, ActionId::Stop | ActionId::Dismiss | ActionId::Handoff | ActionId::Fresh) {
+            self.user_stops.retain(|_, at| stop_is_recent(*at, now));
+            self.user_stops.insert(key.to_string(), now);
+        }
         if id == ActionId::Dismiss {
             self.hidden.insert(key.to_string(), now);
         }
@@ -1937,6 +1958,12 @@ impl AppState {
             return;
         }
         self.clean_busy.extend(keys.iter().cloned());
+        let now = Self::now();
+        for d in &items {
+            if let Some(sid) = &d.sid {
+                self.user_stops.insert(format!("{}:{sid}", d.machine), now);
+            }
+        }
         cx.notify();
         let (n, mb) = (items.len(), items.iter().filter_map(|d| d.mb).sum::<f64>());
         self.call(

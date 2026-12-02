@@ -4,11 +4,11 @@ description: Switchboard stops idle Claude Code chats to free memory, asks about
 
 # Tidy up
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+<p class="sb-meta">Last validated: Dec 1, 2026</p>
 
 Tidy up lets you free the memory that idle chats hold. Switchboard stops the chats that cost nothing to stop,
 asks you about the rest, and leaves alone any chat that you starred, marked **Keep running**, or that still
-has something to do.
+has something to do. A chat that was waiting on you keeps its question while it is stopped.
 
 ## Why it matters
 
@@ -29,7 +29,11 @@ of them can slow a computer down, and it is hard to tell from a list of processe
 - **A computer that stays on**: chats from last week don't pile up on the computer in the closet.
 - **A long-running helper**: a chat that runs a server stays up because you marked it **Keep running**.
 - **A chat that looks stuck**: a chat that has said "working" for half a day shows up for review, with
-  **Stop** beside it.
+  **Stop** beside it. After a full day of nothing it is stopped by itself.
+- **A question you never answered**: the chat is stopped, its card still shows the question, and your answer
+  brings it back.
+- **A forgotten dev server**: a chat that only a leftover command keeps up is stopped after a day, once a
+  check finds that the command isn't in use.
 - **A clean board**: you dismiss the chats you are done with, and they stay hidden until they are used again.
 
 ## How it works
@@ -48,6 +52,25 @@ A chat is stopped by itself when all of these are true:
 
 A chat that was replaced by a newer chat, or archived in the Claude app, waits just as long.
 
+Four more kinds are stopped by themselves. Each needs version 0.9.6 or later on the chat's computer.
+
+- **A chat that asked you something**: it waits as long as a finished chat. Its computer saves the question
+  first. The stopped chat stays in **Needs you** with its question. When you answer, the chat comes back and
+  Claude is told what it had asked.
+- **A chat that says it is working**: it is stopped after a day in which nothing was written in it or under it
+  and none of its processes used the processor. If a command runs anywhere under the chat, or the processor
+  use can't be read, the chat is left. When it comes back, Claude is told that its work was cut off.
+- **A chat held only by a leftover command**: a command such as a dev server that the chat started and never
+  ended. Claude Code reports such a chat as busy for as long as the command runs, even though Claude finished
+  its reply long ago. After the wait you set (one day by default), the chat's computer checks whether the
+  command is in use. If the command wrote any output during the wait, it is in use. Otherwise a small model
+  looks. If the command isn't in use, the chat and the command are stopped. If it is, or the check can't tell,
+  the chat is left and the model isn't asked again for a day. Refer to
+  [Check before stopping](#check-before-stopping).
+- **A leftover process that Claude started**: a helper process that no chat owns, 6 hours old or more. Only a
+  process that is certainly Claude's own counts: a background helper of Claude Code, or a run that Switchboard
+  started itself. It is left while it uses the processor.
+
 Before anything is stopped, the home computer (the one computer that keeps the board) checks the chat, asks
 the chat's own computer for a fresh report, and checks again. The chat's own computer then has the last word:
 it stops the chat only if nothing would be cut off at that moment.
@@ -64,28 +87,56 @@ they hold. Nothing on the strip stops until you click **Stop**. The strip lists:
 - **Stuck chats**: chats that say they are working, with nothing happening for 12 hours.
 - **Replaced chats**: chats that a newer chat took over from, an hour or more ago.
 - **Archived chats**: chats you archived in the Claude app, an hour or more ago.
-- **Leftover processes**: Claude processes that no chat owns, 6 hours old or more.
+- **Chats held by a leftover command**: the row says how long the command has been running.
+- **Claude started outside Switchboard**: a Claude session that someone started in a terminal that is now
+  gone, or that a script or a scheduler started, 6 hours old or more. The row shows its command. It is never
+  stopped without your click. Any Claude process that Switchboard can't prove is Claude's own is listed here.
+- **Leftover Claude helpers**: processes that Claude started and no chat owns. They are cleaned up by
+  themselves, so the strip lists them only when **Show sessions started by Claude** is on, or when
+  **Stop idle chats** is set to **Never**.
+
+### Check before stopping
+
+Two decisions need a look at what a chat is doing. A small model on the chat's own computer makes that look,
+on your Claude plan, at most once a day for each chat.
+
+- **Is a leftover command in use?** The model reads the command lines under the chat, how much processor
+  they use, whether they listen on a port, and the last lines of their output. Its answer holds only for the
+  commands it looked at. If other commands run under the chat later that day, the chat is left.
+- **Does a chat with a scheduled task need you?** A chat with a scheduled task is never stopped, because the
+  task lives only in the running chat. Once the chat has been quiet for a day, the model reads what the task
+  did. If you must do or know something, the chat's card says so and you get one notification. If the tasks
+  look finished, the card says that too, and you decide whether to stop the chat. The model's answer never
+  stops a chat with a scheduled task. This look is made even when **Stop idle chats** is set to **Never**.
+
+The look is the **Check before stopping** setting. When it is off, nothing is sent to Claude, and a chat with
+a leftover command or a scheduled task is left running.
 
 ### What is never stopped
 
 Switchboard never stops or offers to stop a chat when:
 
-- It is working.
-- It is waiting for your answer, or a message you sent to it is held.
+- It is working, and something happened in it within the last day.
+- A message you sent to it is held.
 - You starred it or marked it **Keep running**.
-- It is open in a terminal tab, even while the app is closed, or in a terminal on its own computer.
+- A terminal is attached to it: the terminal tab in front in an app, or a terminal on its own computer. A
+  tab that is only open in the tab row no longer keeps a chat up.
+- It has a scheduled task.
+
+A chat that is waiting for your answer is never offered on the strip. It is stopped by itself only as described
+above, with its question kept.
 
 A chat is also never stopped by itself when:
 
-- It runs a subagent, a background command or a scheduled task, or holds a result it hasn't delivered.
+- It runs a subagent or a background command that is in use, or holds a result it hasn't delivered.
 - It set a timer to wake itself and the timer hasn't run out.
 - Another chat is waiting for its report.
 - It was resumed or restarted within the wait.
 - Its computer is offline or can't say what is running. This is because Switchboard doesn't stop a chat on a
   guess.
 
-A chat that looks stuck and a leftover process are only ever offered on the strip. They are never stopped by
-themselves.
+A Claude session that someone started outside Switchboard is only ever offered on the strip. It is never
+stopped by itself.
 
 ## Use tidy up
 
@@ -155,6 +206,10 @@ To change how long a finished chat is left alone before it is stopped by itself:
 Select **Never** to turn it off. The setting is kept on the home computer, so it applies to every computer.
 For more information, refer to [Settings](../settings.md).
 
+The wait for a chat that only a leftover command keeps up is a setting of its own,
+**Stop chats held by a leftover command**: **6 hours**, **1 day**, **3 days**, **1 week** or **Never**. The
+default is **1 day**.
+
 ## Limitations
 
 - **Background chats only**: a chat that is open in a terminal on its own computer is never stopped. Close it
@@ -178,13 +233,13 @@ it isn't stopped again.
 Check each of these in turn:
 
 1. Open **Settings**, select **Chats** and check that **Stop idle chats** isn't set to **Never**.
-2. Check that the chat isn't starred, marked **Keep running** or open in a terminal tab. A tab counts even
-   while the app is closed.
-3. Check that the chat isn't waiting on you in **Needs you**.
-4. Check that the chat's computer is online. An offline computer's chats are left alone.
+2. Check that the chat isn't starred or marked **Keep running**, and that no terminal is attached to it.
+3. Check that the chat's computer is online. An offline computer's chats are left alone.
+4. Check that the chat's computer runs version 0.9.6 or later. An older version never stops a chat that
+   asked something, says it is working, or runs a leftover command.
 
-If a chat still runs a background command or a scheduled task, Switchboard leaves it alone and looks again
-after 30 minutes. A chat that is still watching a page for comments is left for three days after its last
+If a chat still runs a background command, Switchboard leaves it alone until the command has run for the wait
+you set, and then checks once a day whether it is in use. A chat with a scheduled task is never stopped. A chat that is still watching a page for comments is left for three days after its last
 message, because stopping it ends the watch.
 
 ### The strip keeps coming back

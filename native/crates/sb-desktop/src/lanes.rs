@@ -598,6 +598,8 @@ impl BoardView {
         let k = clean_key(&d);
         let busy = c.app.clean_busy.contains(&k);
         let title = match (&d.sid, &d.title) {
+            // a leftover process the server labelled: started outside Switchboard, or a helper Claude left behind
+            (None, _) if d.by.is_some() => d.row_title(),
             (None, t) => t.clone().unwrap_or_else(|| "Leftover Claude process".into()),
             (Some(_), Some(t)) => names::split(t).0.to_string(),
             (Some(_), None) => "Untitled".into(),
@@ -605,9 +607,10 @@ impl BoardView {
         let board_key =
             d.sid.as_ref().map(|s| format!("{}:{s}", d.machine)).filter(|k| c.app.snap.session(k).is_some());
         let mut meta = d.label.clone().unwrap_or_else(|| d.machine.clone());
-        if let Some(w) = d.why.as_deref().filter(|w| !w.is_empty()) {
+        if let Some(w) = Some(d.row_why()).filter(|w| !w.is_empty()) {
             meta.push_str(&format!(", {w}"));
         }
+        let cmd = d.row_cmd();
         if let Some(mb) = d.mb.filter(|m| *m > 0.) {
             meta.push_str(&format!(", {}", fmt::mem(mb)));
         }
@@ -641,6 +644,9 @@ impl BoardView {
                     })
                     .child(
                         ui::wrap(title.clone()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink),
+                    )
+                    .children(
+                        cmd.map(|c| ui::wrap(c).font_family(crate::theme::NUM).text_size(px(11.5)).text_color(t.dim)),
                     )
                     .child(ui::wrap(meta).text_size(px(12.)).text_color(t.faint)),
             )
@@ -1270,6 +1276,10 @@ impl BoardView {
             )
             // who sent it, right under its name and mark, so the state and the ask below stay together
             .when_some(from, |d, f| d.child(ui::line(f).text_size(px(12.)).text_color(t.faint)))
+            // its daily look at a scheduled task found something for you: one quiet line, cut short, no badge
+            .when_some(s.check_line().map(check_text), |d, line| {
+                d.child(ui::line(line).text_size(px(12.)).text_color(t.dim))
+            })
             .child(
                 // One line: the state, the size when there is room, and the flags button at the right edge.
                 div()
@@ -1341,7 +1351,9 @@ impl BoardView {
         let hover = t.hover;
         let age = fmt::sago(s.active, c.now);
         let full = fmt::when(s.active, c.now);
-        let tip = quiet_tip(s.asked_cold(c.now).then(|| s.phrase(c.now)), s.reaped_note(), &full);
+        let check = s.check_line().map(check_text);
+        let said = s.asked_cold(c.now).then(|| s.phrase(c.now)).or_else(|| check.clone());
+        let tip = quiet_tip(said, s.reaped_note(), &full);
         let live = c.app.live_of(s, c.now, None);
         let (pill, pill_c) = (live.pill, crate::chrome::pill_color(&t, &live));
         div()
@@ -1375,6 +1387,8 @@ impl BoardView {
             .child(ui::line(s.topic.clone()).flex_1())
             // A small chat gone cold stays here, and says so with the same pill a card would show.
             .when(pill == Some("cold"), |d| d.child(ui::state_pill(&t, "cold", pill_c).flex_none()))
+            // a scheduled-task check with something for you: the word here, its text in the tooltip
+            .when(check.is_some(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.dim).child("Check")))
             .child(div().flex_none().text_size(px(12.)).text_color(t.faint).child(if s.reaped_note() {
                 format!("Stopped {age}")
             } else {
@@ -1468,6 +1482,18 @@ fn cap(s: &str) -> String {
     }
 }
 
+/// A chat's scheduled-task check on its row: "Check: " and what it found, cut short (the inspector has all of it).
+fn check_text(text: &str) -> String {
+    const MAX: usize = 90;
+    let text = text.trim();
+    if text.chars().count() <= MAX {
+        format!("Check: {text}")
+    } else {
+        let cut: String = text.chars().take(MAX - 1).collect();
+        format!("Check: {}\u{2026}", cut.trim_end())
+    }
+}
+
 /// How wide the fade is at an edge the board scrolls past.
 const X_FADE: f32 = 36.;
 
@@ -1490,7 +1516,16 @@ fn cost_fits(card_w: f32, state: &str, badge: &str, stale: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Geo, cost_fits, quiet_tip, x_fades};
+    use super::{Geo, check_text, cost_fits, quiet_tip, x_fades};
+
+    #[test]
+    fn a_check_on_a_row_is_one_short_line() {
+        assert_eq!(check_text(" The nightly report failed twice. "), "Check: The nightly report failed twice.");
+        let long = "word ".repeat(60);
+        let line = check_text(&long);
+        assert!(line.starts_with("Check: word word") && line.ends_with('\u{2026}'));
+        assert!(line.chars().count() <= "Check: ".len() + 90);
+    }
 
     #[test]
     fn a_quiet_row_that_asked_says_what_it_asked_in_its_tooltip() {

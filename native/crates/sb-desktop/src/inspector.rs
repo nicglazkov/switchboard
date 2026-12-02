@@ -48,6 +48,16 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
     }
 }
 
+/// The inspector's one quiet line under the state sentence: (its label, its text). A chat Switchboard stopped while
+/// it was working or with a command left running says what it was at; a running chat whose scheduled-task check
+/// found something for the person says so under "Check". None for every other chat.
+fn quiet_note(s: &Session) -> Option<(&'static str, String)> {
+    if let Some((label, text)) = s.stop_line() {
+        return Some((label, text.to_string()));
+    }
+    s.check_line().map(|text| ("Check", text.to_string()))
+}
+
 /// One plain sentence about where it stands.
 fn state_sentence(s: &Session, l: &Live, now: f64, offline: bool) -> String {
     if offline {
@@ -401,6 +411,19 @@ impl BoardView {
                     .line_height(relative(1.5))
                     .text_color(t.ink2),
             )
+            // What it was at when Switchboard stopped it in the middle of something, and what its daily look at a
+            // scheduled task found: one quiet line each, never a badge.
+            .children(quiet_note(s).map(|(label, text)| {
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(px(12.)).text_color(t.faint).child(label))
+                    .when(!text.is_empty(), |d| {
+                        d.child(ui::wrap(text).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim))
+                    })
+            }))
             .when(kept, |d| d.child(div().mt(px(8.)).flex().child(ui::note_tag(&t, "pin", "Kept running"))))
             .child(self.ins_choice(c, s, offline))
             .child(self.ins_places(c, s, offline))

@@ -4,6 +4,16 @@ What changed in each version of Switchboard, newest first. The app shows the sam
 About > What's new. Downloads are on the
 [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.6 (2026-12-01)
+
+- A chat open in a tab is stopped when idle like any other, unless its tab is the one in front. A tab that has been out of sight for five minutes lets go of its chat and keeps its screen. Open the tab again and it is back at once; if the chat was stopped meanwhile it comes back by itself. A tab left open used to keep its chat in memory for good.
+- A chat that asked you something is stopped once its cache is cold, and keeps its question. It still says Asked, with the question, and answering from its card brings it back and sends your answer. A chat stopped in the middle of work, or with a command left running, says so in one line in its details.
+- A chat that finished but left a command running (a dev server, a watcher) is stopped after a day. A small check runs first to see whether the command is still doing anything, and a chat whose command is in use is left alone. Settings, Chats, Stop chats held by a leftover command changes the wait or turns it off.
+- A chat that says it is working but has done nothing for a day is stopped.
+- Helpers Claude started and left behind are cleaned up by themselves and no longer listed. Settings, Chats, Show sessions started by Claude lists them again. Claude sessions you started yourself outside Switchboard are labelled as that, with their command line, and are never stopped without a click.
+- A chat with a scheduled task keeps running. Once a day it is looked at, and if it needs you its row and details say why under Check.
+- A tab whose chat Switchboard stopped no longer says Process exited or Detached. It stays, and the chat comes back when you use it. Such tabs are also kept when Switchboard starts again.
+
 ## 0.9.5 (2026-12-01)
 
 - Opening and closing chats is now Switchboard's job. A finished chat is stopped 30 minutes after its cache goes cold, to free its memory: by then a reply reads the whole chat again whether it is running or not. The wait used to be 6 hours. Settings, Chats, Stop idle chats changes it.

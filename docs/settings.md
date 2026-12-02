@@ -4,7 +4,7 @@ description: Every section and setting in Switchboard's Settings window, with wh
 
 # Settings
 
-<p class="sb-meta">Last validated: Nov 24, 2026</p>
+<p class="sb-meta">Last validated: Dec 1, 2026</p>
 
 Settings is where you change how Switchboard looks and behaves. Press ++cmd+comma++ (++ctrl+comma++ on Windows
 and Linux) to open it.
@@ -63,9 +63,13 @@ notifications aren't set up**. For more information, refer to [Notifications](fe
 | **Saved setups** | **Remove** for each | None saved | Lists the setups you saved when starting a chat: a model, effort, mode and flags. **Remove** asks you to click again |
 | **Stop idle chats** | **Never**, **30 minutes**, **2 hours**, **6 hours**, **1 day** | **30 minutes** | Stops a chat that finished its reply, this long after its cache went cold, to free its memory. The chat comes back when you open it or reply to it |
 
-**Stop idle chats** applies to every computer. It never stops a chat that is working, waiting on you, running a
-command or a scheduled task, starred, set to **Keep running**, or open in a tab. For more information, refer to
-[Tidy up](features/tidy-up.md).
+| **Stop chats held by a leftover command** | **Never**, **6 hours**, **1 day**, **3 days**, **1 week** | **1 day** | Stops a chat that only a leftover command keeps up, such as a dev server nobody uses, after this long. A small model checks first that the command isn't in use. Needs **Check before stopping** |
+| **Show sessions started by Claude** | On or off | Off | Lists leftover helper processes that Claude started on the strip of chats not in use. They are cleaned up by themselves either way. A Claude process that a person, a script or a scheduler started is always listed and never stopped without a click |
+
+**Stop idle chats** applies to every computer. It never stops a chat that is working, running a command that is
+in use, running a scheduled task, starred, set to **Keep running**, or attached to a terminal. A chat that is
+waiting on you is stopped with its question kept, and a tab that is only open in the tab row no longer keeps a
+chat up. For more information, refer to [Tidy up](features/tidy-up.md).
 
 ## Context window
 
@@ -165,6 +169,7 @@ Everything here is off on a newly installed home computer until you turn it on.
 | **Summarize waiting chats** | **Sends chat text to Claude** | Uses your Claude plan to sum up what a waiting chat is asking. Its last message goes to Claude. When off, the card shows the chat's own words |
 | **Name new chats** | **Sends chat text to Claude** | Uses your Claude plan to name a new chat from its first message. When off, a new chat is named from its first few words |
 | **Let Claude pick for Auto** | **Sends chat text to Claude** | Uses your Claude plan to pick a computer for tasks sent to Auto. The task and each computer's tools, free memory and repository names go to Claude. When off, Auto goes by rules |
+| **Check before stopping** | **Sends chat text to Claude** | Uses your Claude plan to let a small model check before a chat is stopped: whether the leftover command that keeps it up is in use, and whether a chat with a scheduled task needs you. Command lines, the last lines of their output and the chat's last messages go to Claude, at most once a day for each chat. When off, such chats are left running |
 | **Subagent model rule** | **Changes to each machine's Claude setup** | Adds a short rule to `~/.claude/CLAUDE.md` on each computer: Haiku for single lookups, Sonnet for search and reading, the default model for design and code |
 | **Explore agent on Sonnet** | **Changes to each machine's Claude setup** | Writes `~/.claude/agents/Explore.md` on each computer, so the Explore agent runs on Sonnet and only reads. Your own `Explore.md` is left alone |
 

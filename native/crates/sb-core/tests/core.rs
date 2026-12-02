@@ -599,9 +599,9 @@ fn v2_fields() {
     assert_eq!(a.iter().find(|x| x.id == ActionId::Link).unwrap().title, "This continues...");
 
     // Stalled and replaced reasons.
-    let stalled = model::Reaped { at: 0.0, reason: "stalled".into(), idle_h: 50.0 };
+    let stalled = model::Reaped { at: 0.0, reason: "stalled".into(), idle_h: 50.0, by: None };
     assert_eq!(stalled.text(), "Stopped after 2 days stuck on one step, to free memory. Resume continues it.");
-    let rep = model::Reaped { at: 0.0, reason: "replaced".into(), idle_h: 1.0 };
+    let rep = model::Reaped { at: 0.0, reason: "replaced".into(), idle_h: 1.0, by: Some("auto".into()) };
     assert_eq!(rep.text(), "Stopped to free memory once a newer chat took over. Resume continues it.");
 
     // A dispatched chat: "(for Studio)" is its own kind of tag.

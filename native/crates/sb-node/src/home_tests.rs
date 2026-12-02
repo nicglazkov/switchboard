@@ -142,9 +142,10 @@ async fn ask_long(k: &Shared, path: &str, body: Value) -> (u16, Value) {
     crate::http_json(&k.ports.control.to_string(), "POST", path, Some(&body), Duration::from_secs(90)).await.unwrap()
 }
 
+/// A loaded test machine can take over 40 seconds to make the first connection, so the wait is long.
 /// Looks at the files of each computer, as its helper does every few seconds, until `f` holds.
 async fn looking(what: &str, ks: &[&Arc<Shared>], mut f: impl FnMut() -> bool) {
-    let end = std::time::Instant::now() + Duration::from_secs(40);
+    let end = std::time::Instant::now() + Duration::from_secs(150);
     loop {
         for k in ks {
             k.tick().await;

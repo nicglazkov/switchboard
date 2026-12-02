@@ -368,17 +368,23 @@ class ServerConfigTest(unittest.TestCase):
 
 
 class KeepAndTabsTest(unittest.TestCase):
-    """Stop idle chats, with the list of kept chats or of open tabs unreadable: nothing stops by itself."""
+    """Stop idle chats, with the list of kept chats unreadable: nothing stops by itself. The apps' tabs no longer
+    keep a chat up (0.9.6), so a tabs file that cannot be read holds nothing back."""
     make, calls, auto, look = (getattr(test_reaper.AutoStopTest, n) for n in ('make', 'calls', 'auto', 'look'))
 
-    def test_nothing_stops_while_either_cannot_be_read(self):
-        for name in ('keep.json', 'tabs.json'):
-            app = self.auto()
-            self.m.sessions['desk'] = [cold(1, 30), cold(2, 30)]
-            (self.state / name).write_bytes(ZEROS)
-            for _ in range(3):
-                self.assertEqual(self.look(app), [], name)
-            self.assertEqual(len(kept(self.state / name)), 1)
+    def test_nothing_stops_while_the_kept_chats_cannot_be_read(self):
+        app = self.auto()
+        self.m.sessions['desk'] = [cold(1, 30), cold(2, 30)]
+        (self.state / 'keep.json').write_bytes(ZEROS)
+        for _ in range(3):
+            self.assertEqual(self.look(app), [])
+        self.assertEqual(len(kept(self.state / 'keep.json')), 1)
+
+    def test_tabs_that_cannot_be_read_hold_nothing_back(self):
+        app = self.auto()
+        self.m.sessions['desk'] = [cold(1, 30)]
+        (self.state / 'tabs.json').write_bytes(ZEROS)
+        self.assertEqual(self.look(app), [sid(1)])
 
     def test_nothing_stops_while_the_setting_itself_is_lost(self):
         app = self.auto({'auto_stop_h': 0})
@@ -390,15 +396,13 @@ class KeepAndTabsTest(unittest.TestCase):
         app.post('/api/prefs', {'auto_stop_h': 6})
         self.assertEqual(self.look(app), [sid(1)])
 
-    def test_keeping_a_chat_again_or_an_app_sending_its_tabs_ends_it(self):
+    def test_keeping_a_chat_again_ends_it(self):
         app = self.auto()
         self.m.sessions['desk'] = [cold(1, 30), cold(2, 30)]
         (self.state / 'keep.json').write_bytes(ZEROS)
         (self.state / 'tabs.json').write_bytes(ZEROS)
         self.assertEqual(self.look(app), [])
         app.post('/api/action', {'machine': 'desk', 'verb': 'keep', 'sid': sid(1)})
-        self.assertEqual(self.look(app), [], 'the tabs are still not known')
-        app.post('/api/tabs', {'device': 'studio', 'tabs': []})
         self.assertEqual(self.look(app), [sid(2)])
 
     def test_the_last_good_copies_are_used(self):

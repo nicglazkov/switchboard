@@ -18,6 +18,7 @@ pub mod grid;
 pub mod links;
 pub mod local;
 pub mod pace;
+pub mod park;
 pub mod revive;
 pub mod settle;
 pub mod stale;
@@ -224,6 +225,28 @@ const REVIVE_SETTLE: Duration = Duration::from_millis(1200);
 /// the attach after it.
 pub(crate) const OPEN_WAIT_TICKS: u32 = 300;
 
+/// A tab reopened at launch for a chat that is not running: why its tab came back. Starred says so first (that is
+/// why its tab always comes back, restart or not); else a restart of its machine; else Switchboard stopped it by
+/// itself.
+fn stopped_message(star: bool, cut: bool) -> &'static str {
+    if star {
+        STOPPED_STAR
+    } else if cut {
+        STOPPED_CUT
+    } else {
+        STOPPED_AUTO
+    }
+}
+
+/// The bar while a tab that let go of its connection gets it back: never "Reconnecting", nothing dropped.
+fn waking_text(held: typeahead::Held) -> &'static str {
+    match held {
+        typeahead::Held::Nothing => "Connecting…",
+        typeahead::Held::Waiting => "Connecting… what you typed is sent when it's open",
+        typeahead::Held::Dropped => "Connecting… what you typed was not sent",
+    }
+}
+
 /// The reconnecting bar's words, with what becomes of keys typed meanwhile.
 fn reconnecting_text(held: typeahead::Held) -> &'static str {
     match held {
@@ -278,6 +301,9 @@ pub enum Phase {
         message: String,
     },
     Failed(String),
+    /// The tab was off screen for a while and let go of its connection (park.rs). The screen, the scrollback and
+    /// the title stay; shown again it connects at once.
+    Parked,
 }
 
 impl Phase {
@@ -293,6 +319,7 @@ impl Phase {
             Phase::Need { need: Need::Resume, .. } => t.stall,
             Phase::Need { .. } => t.need,
             Phase::Failed(_) => t.bad,
+            Phase::Parked => t.faint,
         }
     }
 
@@ -307,6 +334,8 @@ impl Phase {
             Phase::Need { need: Need::Terminal, .. } => "Open on its machine",
             Phase::Need { need: Need::Offline, .. } => "Offline",
             Phase::Failed(_) => "Not connected",
+            // seen for a frame at most: a parked tab that shows connects at once
+            Phase::Parked => "Connecting",
         }
     }
 }
@@ -364,6 +393,14 @@ fn local_title(reported: &str, name: &str, program: &str) -> String {
 pub const STOPPED_STAR: &str = "stopped-starred";
 /// The same placeholder for a chat its machine's restart ended (a power cut, an update): nobody stopped it.
 pub const STOPPED_CUT: &str = "stopped-restart";
+/// The same placeholder for a chat Switchboard stopped by itself to free memory: its tab stays, and brings the chat
+/// back when it is the one in front.
+pub const STOPPED_AUTO: &str = "stopped-auto";
+
+/// A "not running" the tab says on the list's word (one of the placeholders), not the server's answer to this tab.
+fn placeholder(message: &str) -> bool {
+    message == STOPPED_STAR || message == STOPPED_CUT || message == STOPPED_AUTO
+}
 
 /// A terminal with key `tab_key` and background id `tab_bg` holds the chat at `key` (background id `bg`).
 pub fn same_chat(tab_key: Option<&str>, tab_bg: Option<&str>, key: &str, bg: Option<&str>) -> bool {
@@ -520,6 +557,13 @@ pub struct TermTab {
     /// The cursor's blink: showing now, and the timer that flips it while this tab has focus.
     blink_on: bool,
     blink_task: Option<gpui::Task<()>>,
+    /// Since when the tab has not been on screen, and the timer that has it let go of its connection (park.rs).
+    hidden_since: Option<Instant>,
+    park_task: Option<gpui::Task<()>>,
+    /// A parked tab is shown again and is connecting: the screen stays, the bar says Connecting, keys wait.
+    waking: bool,
+    /// When the hub said the process under this tab ended, while the list had not yet said why (park.rs `ending`).
+    ended_at: Option<Instant>,
     _subs: Vec<Subscription>,
 }
 
@@ -539,11 +583,7 @@ impl TermTab {
         let sub = cx.subscribe(&app, |this, _, ev: &AppEvent, cx| this.on_app(ev, cx));
         // A tab whose chat is not running looks again when the list changes: it brings the chat back by itself only
         // on the server's own list (revive.rs), which may arrive after the tab's first frame.
-        let list = cx.observe(&app, |this, _, cx| {
-            if this.stopped() {
-                cx.notify();
-            }
-        });
+        let list = cx.observe(&app, |this, _, cx| this.on_list(cx));
         let mut tab = TermTab {
             app: app.clone(),
             key: None,
@@ -624,6 +664,10 @@ impl TermTab {
             up_seq: 0,
             blink_on: true,
             blink_task: None,
+            hidden_since: None,
+            park_task: None,
+            waking: false,
+            ended_at: None,
             _subs: vec![sub, list],
         };
         match start {
@@ -644,8 +688,8 @@ impl TermTab {
             Start::Stopped(key) => {
                 tab.fill(&key, cx);
                 // starred says so first: that is why its tab always comes back, restart or not
-                let cut = app.read(cx).snap.session(&key).is_some_and(|s| s.cut && !s.star);
-                let message = if cut { STOPPED_CUT } else { STOPPED_STAR };
+                let (star, cut) = app.read(cx).snap.session(&key).map(|s| (s.star, s.cut)).unwrap_or_default();
+                let message = stopped_message(star, cut);
                 tab.phase = Phase::Need { need: Need::Resume, message: message.into() };
             }
             Start::Job { id, machine, label, title } => {
@@ -736,8 +780,12 @@ impl TermTab {
 
     /// The tab is no longer on screen (another tab shows, or it closed): it stops counting as focused, so its bell
     /// shows on the tab again. Hidden, it gets no frame to notice by itself.
-    pub fn hide(&mut self) {
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.revive.hidden();
+        if self.local.is_none() && self.hidden_since.is_none() {
+            // off screen from now: after a while it lets go of its connection (park.rs)
+            self.park_watch(cx);
+        }
         if !self.focused {
             return;
         }
@@ -794,6 +842,190 @@ impl TermTab {
         self.phase = Phase::Open;
         self.has_output = true;
         cx.notify();
+    }
+
+    /// Counts the tab as off screen from now and starts the looks that let go of its connection (park.rs). Any
+    /// earlier count is replaced: its loop ended when the tab parked.
+    fn park_watch(&mut self, cx: &mut Context<Self>) {
+        self.hidden_since = Some(Instant::now());
+        self.park_task = Some(cx.spawn(async move |this, cx| {
+            let mut wait = park::PARK_AFTER;
+            loop {
+                cx.background_executor().timer(wait).await;
+                if !matches!(this.update(cx, |t, cx| t.park_look(cx)), Ok(true)) {
+                    break;
+                }
+                wait = park::PARK_LOOK;
+            }
+        }));
+    }
+
+    /// A hidden tab looks at whether it lets go of its connection now. True while it should look again later.
+    fn park_look(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(since) = self.hidden_since else { return false };
+        let h = park::Hidden {
+            hidden_for: Some(since.elapsed()),
+            local: self.local.is_some(),
+            attached: self.phase == Phase::Open || (self.reconnect.is_some() && !self.reviving),
+            working: self.live_state(cx).is_some_and(|l| l.working()),
+            busy: self.replies > 0
+                || self.settling.is_some()
+                || self.reviving
+                || self.leaving
+                || self.fake_live.is_some()
+                || self.uploads.iter().any(|u| matches!(u.state, upload::UpState::Sending)),
+        };
+        if park::parks(&h) {
+            self.park(cx);
+        }
+        self.local.is_none() && self.phase != Phase::Parked
+    }
+
+    /// Lets go of the connection, keeping all the tab shows. The hub then no longer counts the chat as in use.
+    fn park(&mut self, cx: &mut Context<Self>) {
+        log::info!("terminal {}: off screen for a while, letting go of its connection", self.log_name());
+        self.epoch += 1;
+        self.stop_reconnect();
+        self.drop_conn();
+        self.pending.clear();
+        self.backoff = Backoff::default();
+        self.patient = false;
+        self.quiet = false;
+        self.mouse_held = None;
+        self.in_snapshot = false;
+        self.exit_note = None;
+        self.exit_code = None;
+        self.ended_at = None;
+        self.work_since = None;
+        self.phase = Phase::Parked;
+        self.changed(cx);
+    }
+
+    /// The tab let go of its connection while it was off screen.
+    pub fn parked(&self) -> bool {
+        self.phase == Phase::Parked
+    }
+
+    /// A parked tab is on screen again (or asked for): it connects at once, the screen kept, and what is typed
+    /// meanwhile is sent when it is open, as after a dropped link. A chat the list has as stopped meanwhile goes
+    /// straight to the stopped tab, which brings it back by its own rules (revive.rs).
+    pub fn unpark(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::Parked {
+            return;
+        }
+        if park::watches_again(self.hidden_since.is_some(), self.local.is_some()) {
+            // connected again while still off screen (a reply from its card): it lets go again in a while
+            self.park_watch(cx);
+        }
+        if let Some(phase) = self.parked_stop(cx) {
+            self.phase = phase;
+            return self.changed(cx);
+        }
+        self.backoff = Backoff::default();
+        self.reconnect = Some(Reconnect::default());
+        self.waking = true;
+        self.dial_again(cx);
+    }
+
+    /// The chat as the server's own list has it: (running, who stopped it). None without live data or when it is
+    /// not listed.
+    fn listed(&self, cx: &App) -> Option<(bool, Option<String>)> {
+        if !self.app.read(cx).live {
+            return None;
+        }
+        self.chat(cx).map(|s| (s.alive, s.reaped.as_ref().and_then(|r| r.by.clone())))
+    }
+
+    /// The person stopped this tab's chat from this app a moment ago.
+    fn stopped_here(&self, cx: &App) -> bool {
+        let app = self.app.read(cx);
+        self.chat(cx).is_some_and(|s| app.stopped_here(&s.key))
+            || self.key.as_deref().is_some_and(|k| app.stopped_here(k))
+    }
+
+    /// What a parked tab becomes when the list says its chat is not running anymore: the stopped tab when
+    /// Switchboard stopped it by itself, else (a Stop pressed here) the card a detached tab always had.
+    fn parked_stop(&self, cx: &App) -> Option<Phase> {
+        let (alive, by) = self.listed(cx)?;
+        if alive {
+            return None;
+        }
+        Some(if park::stopped_by_itself(alive, by.as_deref(), self.stopped_here(cx)) {
+            Phase::Need { need: Need::Resume, message: STOPPED_AUTO.into() }
+        } else {
+            Phase::Ended { note: "This chat was stopped. Reconnect brings it back.".into(), retry: true, code: None }
+        })
+    }
+
+    /// What the tab makes of its process having ended, on the list as it is now (park.rs `ending`).
+    fn ending(&self, cx: &App) -> park::Ending {
+        let listed = self.listed(cx);
+        let waited = self.ended_at.is_none_or(|t| t.elapsed() >= park::ENDING_WAIT);
+        park::ending(
+            self.app.read(cx).live,
+            listed.as_ref().map(|(alive, by)| (*alive, by.as_deref())),
+            self.stopped_here(cx),
+            waited,
+        )
+    }
+
+    /// The process under this tab ended and the list has not yet said why: no card for a moment.
+    fn ending_waits(&self, cx: &App) -> bool {
+        self.local.is_none()
+            && self.ended_at.is_some()
+            && matches!(self.phase, Phase::Ended { .. })
+            && self.ending(cx) == park::Ending::Wait
+    }
+
+    /// Switchboard stopped the chat under this tab by itself: the tab says so in no card. It is a stopped tab now,
+    /// which brings the chat back when it comes to the front, or when the person types or clicks in it.
+    fn stopped_under(&mut self, cx: &mut Context<Self>) {
+        log::info!("terminal {}: its chat was stopped by Switchboard; the tab stays", self.log_name());
+        self.ended_at = None;
+        self.exit_note = None;
+        // in front right now: it waits for the person, so a chat just stopped is not started again at once
+        self.revive.resumed();
+        self.phase = Phase::Need { need: Need::Resume, message: STOPPED_AUTO.into() };
+        self.changed(cx);
+    }
+
+    /// The server's list changed.
+    fn on_list(&mut self, cx: &mut Context<Self>) {
+        if self.local.is_some() {
+            return;
+        }
+        match &self.phase {
+            Phase::Ended { .. } if self.ended_at.is_some() => match self.ending(cx) {
+                park::Ending::Stopped => return self.stopped_under(cx),
+                park::Ending::Wait => {}
+                park::Ending::Ended => {
+                    self.ended_at = None;
+                    cx.notify();
+                }
+            },
+            Phase::Parked => {
+                if let Some(phase) = self.parked_stop(cx) {
+                    self.phase = phase;
+                    return self.changed(cx);
+                }
+            }
+            // stopped on the list's word, and the list has it running again (resumed from another device)
+            Phase::Need { need: Need::Resume, message }
+                if message == STOPPED_AUTO && !self.unchecked && self.listed(cx).is_some_and(|(alive, _)| alive) =>
+            {
+                if self.hidden_since.is_some() {
+                    self.phase = Phase::Parked;
+                    return self.changed(cx);
+                }
+                return self.connect(cx);
+            }
+            _ => {}
+        }
+        // A tab whose chat is not running looks again when the list changes: it brings the chat back by itself
+        // only on the server's own list (revive.rs), which may arrive after the tab's first frame.
+        if self.stopped() {
+            cx.notify();
+        }
     }
 
     /// "<title> - <machine>", as the tab shows it.
@@ -878,9 +1110,8 @@ impl TermTab {
         if !self.phase.connecting() && self.reconnect.is_none() {
             self.patient = false;
         }
-        let placeholder = matches!(&self.phase, Phase::Need { need: Need::Resume, message }
-            if message == STOPPED_STAR || message == STOPPED_CUT);
-        if alive && placeholder {
+        let on_list = matches!(&self.phase, Phase::Need { need: Need::Resume, message } if placeholder(message));
+        if alive && on_list {
             return self.connect(cx);
         }
         cx.notify();
@@ -898,8 +1129,7 @@ impl TermTab {
             .as_deref()
             .and_then(|k| app.snap.session(k))
             .map(|s| (s.alive, app.snap.machine(&s.machine).is_some_and(|m| m.is_offline())));
-        let server_said = matches!(&self.phase, Phase::Need { need: Need::Resume, message }
-            if message != STOPPED_STAR && message != STOPPED_CUT);
+        let server_said = matches!(&self.phase, Phase::Need { need: Need::Resume, message } if !placeholder(message));
         revive::confirmed(app.live, listed, server_said)
     }
 
@@ -955,6 +1185,7 @@ impl TermTab {
         self.phase = Phase::Ticket;
         self.exit_note = None;
         self.exit_code = None;
+        self.ended_at = None;
         let Some(req) = term_request(&self.machine, self.bg.as_deref(), self.sid.as_deref(), self.prefer_bg) else {
             self.phase = Phase::Failed("Switchboard doesn't know which chat this is.".into());
             return self.changed(cx);
@@ -999,8 +1230,15 @@ impl TermTab {
                 // a plain answer (not running, open on its machine): nothing to wait out, and what waited for a
                 // resume was not sent
                 self.patient = false;
+                // A parked tab shown again finds its chat was stopped meanwhile: it is brought back (revive.rs),
+                // and what was typed in that first moment still waits for it.
+                let kept = (self.waking && matches!(e, TermError::Need { need: Need::Resume, .. }))
+                    .then(|| std::mem::take(&mut self.ahead));
                 self.revive_failed();
                 self.stop_reconnect();
+                if let Some(kept) = kept {
+                    self.ahead = kept;
+                }
                 self.phase = match e {
                     TermError::Need { need, message } => Phase::Need { need, message },
                     TermError::Core(e) => Phase::Failed(e.to_string()),
@@ -1039,6 +1277,7 @@ impl TermTab {
     /// dropped with it, never sent into whatever is attached next.
     fn stop_reconnect(&mut self) {
         self.reconnect = None;
+        self.waking = false;
         self.ahead.clear();
     }
 
@@ -1243,6 +1482,15 @@ impl TermTab {
                     };
                     self.exit_note = None;
                     self.phase = Phase::Ended { note, retry: !matches!(c, Closed::Origin), code };
+                    // Switchboard may have stopped the chat by itself: then this is no "Process exited" and no
+                    // "Detached", the tab becomes a stopped one (park.rs `ending`). The hub is often ahead of
+                    // the list, so the list is asked again and given a moment before any card shows.
+                    self.ended_at = Some(Instant::now());
+                    match self.ending(cx) {
+                        park::Ending::Stopped => self.stopped_under(cx),
+                        park::Ending::Ended => self.ended_at = None,
+                        park::Ending::Wait => self.await_ending(cx),
+                    }
                 }
             }
         }
@@ -1318,10 +1566,32 @@ impl TermTab {
         self.term.resize(GridSize { cols: cols as usize, rows: rows as usize });
     }
 
+    /// The process ended and the list still has the chat as running: the list is asked for now and twice more, and
+    /// the tab looks again when the moment it gives the list is over (the card shows then, if nothing else did).
+    fn await_ending(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.epoch;
+        self.app.update(cx, |s, cx| {
+            for ms in [700, 3000, 7000] {
+                s.refresh_in(Duration::from_millis(ms), cx);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(park::ENDING_WAIT + Duration::from_millis(100)).await;
+            let _ = this.update(cx, |t, cx| {
+                if t.epoch == epoch && t.ended_at.is_some() {
+                    t.on_list(cx);
+                    t.changed(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn opened(&mut self, cx: &mut Context<Self>) {
         self.phase = Phase::Open;
         self.patient = false;
         self.reconnect = None;
+        self.waking = false;
         self.backoff.opened(Instant::now());
         self.quiet_until = AppState::now() + 2.0;
         self.flags_asked = false;
@@ -1415,7 +1685,14 @@ impl TermTab {
     pub fn resume(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.key.clone() else { return };
         self.epoch += 1;
+        // keys typed a moment ago at a parked tab whose chat turned out to be stopped still wait (`took_ticket`)
+        let kept = (self.ahead.state(Instant::now()) == typeahead::Held::Waiting && self.replies == 0)
+            .then(|| std::mem::take(&mut self.ahead));
         self.stop_reconnect();
+        if let Some(kept) = kept {
+            self.ahead = kept;
+        }
+        self.ended_at = None;
         self.drop_conn();
         self.revive.resumed();
         self.reviving = true;
@@ -1479,6 +1756,7 @@ impl TermTab {
     pub fn follow_job(&mut self, job: String, cx: &mut Context<Self>) {
         self.epoch += 1;
         self.reviving = false;
+        self.ended_at = None;
         self.stop_reconnect();
         self.drop_conn();
         self.phase = Phase::Job(job);
@@ -1618,6 +1896,7 @@ impl TermTab {
                     crate::state::open_link(cx, &u);
                 }
             }
+            Phase::Parked => self.unpark(cx),
             _ => {}
         }
     }
@@ -1873,8 +2152,10 @@ impl TermTab {
                             self.hold(&bytes, cx);
                             cx.stop_propagation();
                         }
-                    } else if self.reconnect.is_some() || revive::is_held(&bytes, ctrl, alt) {
-                        // a dropped link holds every key as before; a chat being brought back, only a message
+                    } else if park::holds_key(self.reconnect.is_some(), self.waking, revive::is_held(&bytes, ctrl, alt))
+                    {
+                        // a dropped link holds every key as before; a chat being brought back, and a tab that let
+                        // go and is connecting again (its chat may turn out stopped), only a message
                         self.hold(&bytes, cx);
                         cx.stop_propagation();
                     }
@@ -2381,8 +2662,13 @@ impl TermTab {
             // coming back by itself: the screen stays in view, the bar says what is happening
             return None;
         }
+        if self.ending_waits(cx) {
+            // the process ended and the list has not said why yet: no "Detached" for a chat Switchboard stopped
+            return None;
+        }
         let (title, body, main): (String, String, Option<&str>) = match &self.phase {
-            Phase::Open => return None,
+            // a parked tab connects the moment it shows: nothing to say or to ask
+            Phase::Open | Phase::Parked => return None,
             Phase::Ticket | Phase::Dial | Phase::Hub if self.local.is_some() => {
                 (format!("Starting {}", self.title), "Opening a shell on this computer.".into(), None)
             }
@@ -2456,6 +2742,12 @@ impl TermTab {
             Phase::Need { need: Need::Resume, message } if message == STOPPED_CUT => (
                 format!("Stopped when {label} restarted"),
                 "It was open before the restart, so its tab came back. Resume starts it on its machine. That costs nothing until you send a message."
+                    .into(),
+                Some("Resume"),
+            ),
+            Phase::Need { need: Need::Resume, message } if message == STOPPED_AUTO => (
+                "Stopped to free memory".into(),
+                "Switchboard stopped it while it was idle. Nothing is lost. Resume, or just type, and it comes back. That costs nothing until you send a message."
                     .into(),
                 Some("Resume"),
             ),
@@ -2889,30 +3181,32 @@ impl TermTab {
                 .child(dot)
                 .child(div().flex_none().text_color(t.ink2).child(if quiet {
                     "The server isn't answering…"
+                } else if self.waking {
+                    waking_text(self.ahead.state(Instant::now()))
                 } else {
                     reconnecting_text(self.ahead.state(Instant::now()))
                 }))
-                .child(
-                    div()
-                        .id("term-reconnect-now")
-                        .flex_none()
-                        .h(px(22.))
-                        .px(px(7.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(ui::R_ITEM))
-                        .text_color(t.dim)
-                        .cursor_pointer()
-                        .hover(move |st| st.bg(hover))
-                        .child("Reconnect now")
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(
-                            move |this, _: &gpui::ClickEvent, _, cx| {
+                .when(!self.waking, |d| {
+                    d.child(
+                        div()
+                            .id("term-reconnect-now")
+                            .flex_none()
+                            .h(px(22.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(ui::R_ITEM))
+                            .text_color(t.dim)
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(hover))
+                            .child("Reconnect now")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                                 if quiet { this.reconnect_quiet(cx) } else { this.reconnect_now(cx) }
-                            },
-                        )),
-                )
+                            })),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -2972,7 +3266,13 @@ impl TermTab {
         let close: Vec<String> =
             if MAC { vec!["⌘W".into()] } else { vec!["Ctrl".into(), "Shift".into(), "W".into()] };
         let local = self.local.is_some();
-        let word = if local && self.phase == Phase::Open { "Running" } else { self.phase.word() };
+        let word = if local && self.phase == Phase::Open {
+            "Running"
+        } else if self.ending_waits(cx) {
+            "Ended"
+        } else {
+            self.phase.word()
+        };
         div()
             .flex_none()
             .h(px(ui::FOOTER))
@@ -3073,6 +3373,16 @@ impl Render for TermTab {
         if self.fake_live.is_some() {
             self.phase = Phase::Open;
         }
+        // A tab that draws is on screen: it is not let go of, and one that was connects again at once (park.rs).
+        if self.hidden_since.take().is_some() {
+            self.park_task = None;
+        }
+        if self.phase == Phase::Parked {
+            let me = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = me.update(cx, |t, cx| t.unpark(cx));
+            });
+        }
         let t = Theme::get(cx);
         let pal = colors::current(cx);
         // Focus reporting (Claude Code dims its prompt when the terminal loses focus) and the bell clearing.
@@ -3126,7 +3436,8 @@ impl Render for TermTab {
         let dim = card.is_some() && self.has_output;
         // The live state on a strip at the top, read as one line: the state, what goes with it, and the context
         // on the right. It moves with the terminal, not the server's polls.
-        let live = self.live_state(cx).filter(|_| self.phase == Phase::Open);
+        // (kept while a parked tab connects again: nothing about the tab should look like it went away)
+        let live = self.live_state(cx).filter(|_| self.phase == Phase::Open || self.waking || self.parked());
         let now = AppState::now();
         match &live {
             Some(l) if l.working() => {
@@ -3770,6 +4081,34 @@ mod exit_tests {
         assert!(end_asked(true, None, t + Duration::from_secs(6)), "exit, then a slow link");
         assert!(!end_asked(false, None, t), "typed over: nothing was asked");
         assert!(!end_asked(false, Some(t), t + Duration::from_secs(10)));
+    }
+}
+
+#[cfg(test)]
+mod park_tests {
+    use super::*;
+
+    #[test]
+    fn a_tab_that_let_go_never_says_detached() {
+        assert_eq!(Phase::Parked.word(), "Connecting");
+        assert!(!Phase::Parked.connecting(), "nothing is on its way until it shows");
+        for held in [typeahead::Held::Nothing, typeahead::Held::Waiting, typeahead::Held::Dropped] {
+            assert!(waking_text(held).starts_with("Connecting"), "not Reconnecting: nothing dropped");
+        }
+        assert!(waking_text(typeahead::Held::Waiting).contains("is sent when it's open"));
+    }
+
+    #[test]
+    fn a_tab_reopened_for_a_stopped_chat_says_why_it_is_there() {
+        assert_eq!(stopped_message(true, false), STOPPED_STAR);
+        assert_eq!(stopped_message(true, true), STOPPED_STAR, "starred says so first");
+        assert_eq!(stopped_message(false, true), STOPPED_CUT);
+        assert_eq!(stopped_message(false, false), STOPPED_AUTO, "stopped by Switchboard itself");
+        // each is the list's word, not the server's answer to this tab: none resumes on the saved list alone
+        for m in [STOPPED_STAR, STOPPED_CUT, STOPPED_AUTO] {
+            assert!(placeholder(m));
+        }
+        assert!(!placeholder("This chat is not running."));
     }
 }
 

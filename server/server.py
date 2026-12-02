@@ -493,7 +493,9 @@ class App:
             raise err
         if not r.get('ok'):
             extra = {'need': 'trust', **{k: r[k] for k in ('folder_shown', 'declined') if k in r}} if r.get('need') == 'trust' else None
-            raise HttpError(409 if extra else 400, r.get('error') or 'request failed', extra)
+            err = HttpError(409 if extra else 400, r.get('error') or 'request failed', extra)
+            err.retry_s = r.get('retry_s')  # "do not ask again before": a check the machine makes once a day
+            raise err
         return r
 
     def check_folder(self, name, folder, trust):
@@ -595,6 +597,7 @@ class App:
         prefs = self.prefs()
         snap['prefs'] = dict({'chrome_machine': prefs.get('chrome_machine'), 'appearance': prefs['appearance'],
                               'summary_model': prefs['summary_model'], 'auto_stop_h': prefs['auto_stop_h'],
+                              'cmd_stop_h': prefs['cmd_stop_h'], 'show_claude_procs': prefs['show_claude_procs'],
                               'compact_at': prefs['compact_at']},
                              **options_mod.clean(prefs))
         return self.feat.decorate(snap)
@@ -1443,6 +1446,8 @@ class App:
                      'summary_model': d.get('summary_model') if d.get('summary_model') in SUMMARY_MODELS else 'opus',
                      'migrations': [m for m in d.get('migrations') or [] if isinstance(m, str)],
                      'auto_stop_h': features_mod.auto_hours(d.get('auto_stop_h')),
+                     'cmd_stop_h': features_mod.cmd_hours(d.get('cmd_stop_h')),
+                     'show_claude_procs': d.get('show_claude_procs') is True,
                      'notify': options_mod.notify_clean(d.get('notify')),
                      'compact_at': options_mod.compact_at(d.get('compact_at'))}, **options_mod.clean(d))
 
@@ -1506,8 +1511,8 @@ class App:
     def _set_prefs(self, body):
         raw, lost = self._prefs_raw(), durable.broken(self.state_dir / 'prefs.json')
         d = self.prefs()
-        if lost and options_mod.MIGRATION not in d['migrations']:
-            d['migrations'] = d['migrations'] + [options_mod.MIGRATION]  # saved by hand now: never "an older install"
+        if lost:  # saved by hand now: never "an older install"
+            d['migrations'] = d['migrations'] + [m for m in options_mod.MIGRATIONS if m not in d['migrations']]
         if 'chrome_machine' in body:
             v = body['chrome_machine']
             if v not in (None, '') and (not isinstance(v, str) or v not in self.fleet.machines):
@@ -1538,6 +1543,15 @@ class App:
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not (v == 0 or features_mod.AUTO_MIN_H <= v <= features_mod.AUTO_MAX_H):
                 raise HttpError(400, f'auto_stop_h is 0 (never) or {features_mod.AUTO_MIN_H} to {features_mod.AUTO_MAX_H} hours')
             d['auto_stop_h'] = v
+        if 'cmd_stop_h' in body:  # a chat held only by a leftover command: stopped after this many hours, or 0 for never
+            v = body['cmd_stop_h']
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (v == 0 or features_mod.CMD_MIN_H <= v <= features_mod.CMD_MAX_H):
+                raise HttpError(400, f'cmd_stop_h is 0 (never) or {features_mod.CMD_MIN_H} to {features_mod.CMD_MAX_H} hours')
+            d['cmd_stop_h'] = v
+        if 'show_claude_procs' in body:  # Show sessions started by Claude: leftover helpers are listed in the card too
+            if not isinstance(body['show_claude_procs'], bool):
+                raise HttpError(400, 'show_claude_procs is true or false')
+            d['show_claude_procs'] = body['show_claude_procs']
         if 'notify' in body:  # {kind: bool} for the kinds given; the others stay as they were
             n = body['notify']
             if not isinstance(n, dict) or any(k not in options_mod.NOTIFY_KEYS or not isinstance(v, bool) for k, v in n.items()):

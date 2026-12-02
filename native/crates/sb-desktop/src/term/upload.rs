@@ -97,6 +97,8 @@ pub(crate) fn reply_step(phase: &Phase, reconnecting: bool, resumed: bool, ticks
         Phase::Open => ReplyStep::Type,
         _ if ticks >= super::OPEN_WAIT_TICKS => ReplyStep::GiveUp,
         p if p.connecting() || reconnecting => ReplyStep::Wait,
+        // let go of while off screen: it is connecting again (`reply_when_open` saw to that)
+        Phase::Parked => ReplyStep::Wait,
         Phase::Need { need: sb_core::term::Need::Resume, .. } if !resumed => ReplyStep::Resume,
         _ => ReplyStep::GiveUp,
     }
@@ -227,6 +229,9 @@ impl TermTab {
         done: impl FnOnce(bool, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) {
+        // a tab that let go of its connection while off screen gets it back first (a chat stopped meanwhile is
+        // then resumed by the loop below, as for any tab the list still had as running)
+        self.unpark(cx);
         let was_live = self.live();
         self.replies += 1;
         self.ahead.clear();
@@ -470,6 +475,16 @@ mod tests {
             assert_eq!(reply_step(&p, false, true, 160), ReplyStep::Wait, "{p:?}");
         }
         assert_eq!(reply_step(&Phase::Open, false, true, 160), ReplyStep::Type);
+    }
+
+    #[test]
+    fn a_reply_to_a_tab_that_let_go_waits_for_it_to_connect_again() {
+        assert_eq!(reply_step(&Phase::Parked, false, false, 0), ReplyStep::Wait);
+        // connecting again, as after a dropped link
+        assert_eq!(reply_step(&Phase::Ticket, true, false, 1), ReplyStep::Wait);
+        // its chat was stopped while the tab was off screen: the server says so, and the reply brings it back
+        assert_eq!(reply_step(&need(Need::Resume), false, false, 2), ReplyStep::Resume);
+        assert_eq!(reply_step(&Phase::Parked, false, false, OPEN_WAIT_TICKS), ReplyStep::GiveUp);
     }
 
     #[test]

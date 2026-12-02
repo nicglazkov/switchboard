@@ -144,6 +144,9 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
         Activity::Held => LiveKind::Held,
         // "Needs you" lasts until the cache is cold (Session::lamp goes by the same test).
         Activity::Needs if s.is_cold(now) => LiveKind::Asked,
+        // Stopped by Switchboard while it waited, its question kept (the server says "parked" for it, whatever
+        // its age): it reads as a cold asked chat that still runs.
+        Activity::Needs | Activity::Parked if s.stopped_asked() => LiveKind::Asked,
         Activity::Needs => LiveKind::Wait,
         Activity::Parked => LiveKind::Parked,
         Activity::Working => LiveKind::Run,
@@ -192,7 +195,7 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
         (None, _) => cache_detail,
     };
     let (pill, pill_kind) = match s.activity {
-        Activity::Parked => (Some("parked"), LiveKind::Parked),
+        Activity::Parked if s.parked(now) => (Some("parked"), LiveKind::Parked),
         Activity::Working => (Some("working"), LiveKind::Run),
         Activity::Stalled => (Some("stalled"), LiveKind::Stall),
         _ => match cache {

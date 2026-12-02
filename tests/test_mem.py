@@ -83,14 +83,120 @@ class OrphanRulesTest(unittest.TestCase):
 
     def test_reap_never_goes_under_six_hours(self):
         procs, agents, roster, args = self.fixture()
-        self.sb.find_orphans = lambda ags: [{'pid': 501, 'mb': 410, 'age_h': 30.0, 'start': 1.0},
-                                            {'pid': 502, 'mb': 100, 'age_h': 2.0, 'start': 1.0}]
-        killed = []
-        r = self.sb.reap_orphans([], min_age_h=0.5, kill=lambda o: killed.append(o['pid']))
+        self.sb.find_orphans = lambda ags: [{'pid': 501, 'mb': 410, 'age_h': 30.0, 'start': 1.0, 'by': 'claude'},
+                                            {'pid': 502, 'mb': 100, 'age_h': 2.0, 'start': 1.0, 'by': 'claude'}]
+        killed, still = [], lambda orphans: {o['pid']: False for o in orphans}
+        r = self.sb.reap_orphans([], min_age_h=0.5, kill=lambda o: killed.append(o['pid']), burning=still)
         self.assertEqual(killed, [501])
         self.assertEqual(r['killed'], [{'pid': 501, 'mb': 410, 'age_h': 30.0}])
-        r = self.sb.reap_orphans([], dry_run=True, kill=lambda o: self.fail('dry run killed'))
+        r = self.sb.reap_orphans([], dry_run=True, kill=lambda o: self.fail('dry run killed'), burning=lambda o: self.fail('sampled'))
         self.assertEqual([o['pid'] for o in r['killed']], [501])
+
+    def found(self, more_procs, more_args, loose=()):
+        procs, agents, roster, args = self.fixture()
+        procs.update(more_procs)
+        args.update(more_args)
+        return {o['pid']: o for o in self.sb.find_orphans(agents, procs, roster, loose=set(loose),
+                                                         cmdlines=lambda pids: {p: args[p] for p in pids if p in args})}
+
+    def test_each_orphan_says_who_started_it(self):
+        own = ['claude', '-p', '--model', 'haiku', '--no-session-persistence', '--tools', '', '--setting-sources', '',
+               '--strict-mcp-config', '--system-prompt', 'x', '--output-format', 'json']  # what Switchboard itself starts
+        found = self.found({508: P(1, 'claude', age_h=50), 509: P(1, 'claude', age_h=50), 510: P(508, 'claude', age_h=40),
+                            511: P(509, 'claude', age_h=40)},
+                           {508: ['/Users/you/.local/bin/claude', '--resume', 'abc', '--model', 'opus'], 509: own,
+                            510: ['claude', '--bg-spare'], 511: ['claude', '--resume', 'abc']})
+        self.assertEqual({p: o['by'] for p, o in found.items()},
+                         {501: 'outside', 502: 'outside', 504: 'claude', 505: 'claude', 508: 'outside', 509: 'claude',
+                          510: 'outside', 511: 'claude'}, 'a family is judged by the orphan at its top')
+        self.assertEqual(found[501]['cmd'], 'claude -p --model haiku')
+        self.assertLessEqual(len(found[508]['cmd']), 120)
+        self.assertEqual(self.found({509: P(1, 'claude', age_h=50)}, {509: own}, loose=[509])[509]['by'], 'outside',
+                         'words cut from a line of text prove nothing')
+
+    def test_only_what_is_plainly_claudes_own_is_called_that(self):
+        by = self.sb.orphan_by
+        outside = (['claude'], ['claude', '--continue'], ['claude', '--resume', 'x'], ['node', 'cli.js', '--model', 'opus'], [], None,
+                   ['claude', '-p', 'summarize the logs'],                      # nohup, a LaunchAgent, a systemd unit, Task Scheduler
+                   ['claude', '--print', 'hi'], ['claude', '-p', '--output-format', 'stream-json'],
+                   ['claude', '--sdk-url', 'ws://127.0.0.1:1'], ['claude', '--no-session-persistence'],
+                   ['claude', 'bg-color is wrong'], ['claude', 'why does stream-json break'], ['claude', '--resume', 'bg-work'],
+                   ['claude', '--bgcolor', 'red'], ['claude', '--bg'], ['claude', '--bg', 'fix the tests'], ['claude', '--bg-worker'],
+                   ['claude', 'use --bg-spare and --bg-pty-host here'], ['claude', 'bg-spare'],
+                   ['claude', '-p', '--no-session-persistence', '--strict-mcp-config'],  # three of the four
+                   ['claude', 'run -p --no-session-persistence --strict-mcp-config --setting-sources'])
+        for a in outside:
+            self.assertEqual(by(a), 'outside', a)
+            self.assertEqual(by(a, 'claude'), 'outside', a)
+        # the same words, where the command line is only a line of text cut at its spaces
+        for a in (['claude', 'fix', 'the', '-p', 'flag'], ['claude', 'use', '--bg-spare'], ['claude', '--bg-pty-host'],
+                  ['claude', '-p', '--no-session-persistence', '--strict-mcp-config', '--setting-sources']):
+            self.assertEqual(by(a, 'claude', exact=False), 'outside', a)
+        for a in (['claude', '--bg-pty-host', '--', '--bg-spare'], ['claude', '--bg-spare'],
+                  ['claude', '-p', '--model', 'haiku', '--no-session-persistence', '--tools', '', '--setting-sources', '', '--strict-mcp-config']):
+            self.assertEqual(by(a), 'claude', a)
+        for name in ('claude bg-spare', 'claude bg-pty-host', '/Users/you/.local/bin/claude bg-spare'):
+            self.assertEqual(by(['claude'], name), 'claude', name)
+            self.assertEqual(by(['claude'], name, exact=False), 'claude', 'its own name for itself is not a word of a prompt')
+        for name in ('claude', 'claude bg-', 'claude bg-color is wrong', 'node', 'my claude bg-spare tool'):
+            self.assertEqual(by(['claude'], name), 'outside', name)
+
+    def test_the_mark_of_switchboards_own_runs_is_read_from_the_environment_only(self):
+        by = self.sb.orphan_by
+        self.assertEqual(by(['claude', '-p'], env=['TERM=xterm', 'SB_INTERNAL=1', 'HOME=/Users/you']), 'claude')
+        self.assertEqual(by(['claude', '-p'], env=lambda: ['SB_INTERNAL=1']), 'claude')
+        for env in (None, [], ['TERM=xterm', 'NOT_SB_INTERNAL=1'], ['SB_INTERNAL=0'], ['SB_INTERNAL='], 'SB_INTERNAL=1',
+                    lambda: None, lambda: 1 / 0):
+            self.assertEqual(by(['claude', '-p'], env=env), 'outside', env)
+        self.assertEqual(by(['claude', '-p'], env=['SB_INTERNAL=1'], exact=False), 'outside')
+        self.assertEqual(by(['claude', '-p', 'SB_INTERNAL=1']), 'outside', 'a word of the prompt')
+        # ps prints the environment after the command line: the command's own words are counted off first
+        import unittest.mock as mock
+        run = lambda text: mock.patch.object(self.sb.subprocess, 'run', lambda *a, **k: mock.Mock(stdout=text))
+        with mock.patch.object(self.sb.sys, 'platform', 'darwin'):
+            with run('claude -p say SB_INTERNAL=1 TERM=xterm HOME=/Users/you\n'):
+                self.assertEqual(self.sb._proc_env(7, ['claude', '-p', 'say SB_INTERNAL=1']), ['TERM=xterm', 'HOME=/Users/you'])
+            with run('claude -p hi TERM=xterm SB_INTERNAL=1\n'):
+                self.assertEqual(self.sb._proc_env(7, ['claude', '-p', 'hi']), ['TERM=xterm', 'SB_INTERNAL=1'])
+            with run('claude bg-spare TERM=xterm SB_INTERNAL=1\n'):
+                self.assertIsNone(self.sb._proc_env(7, ['claude', '-p', 'hi']), 'not the command line that was read')
+            with run(''):
+                self.assertIsNone(self.sb._proc_env(7, ['claude']))
+            self.assertIsNone(self.sb._proc_env(7, []))
+
+    def test_one_a_person_started_goes_only_when_a_person_asks(self):
+        found = [{'pid': 501, 'mb': 410, 'age_h': 30.0, 'start': 1.0, 'by': 'claude', 'cmd': 'claude --bg-spare'},
+                 {'pid': 508, 'mb': 300, 'age_h': 50.0, 'start': 1.0, 'by': 'outside', 'cmd': 'claude --resume abc'},
+                 {'pid': 509, 'mb': 300, 'age_h': 50.0, 'start': 1.0}]  # who started it is not known
+        self.sb.find_orphans = lambda ags: found
+        killed, still = [], lambda orphans: {o['pid']: False for o in orphans}
+        r = self.sb.reap_orphans([], kill=lambda o: killed.append(o['pid']), burning=still)
+        self.assertEqual((killed, [o['pid'] for o in r['failed']]), ([501], [508, 509]))
+        self.assertIn('only a person stops it', r['failed'][0]['error'])
+        killed.clear()
+        r = self.sb.reap_orphans([], kill=lambda o: killed.append(o['pid']), pids={508}, by_user=True, burning=lambda o: self.fail('sampled'))
+        self.assertEqual((killed, r['failed']), ([508], []))
+        seen = []
+        self.sb.reap_orphans = lambda ags, *a, **kw: seen.append(kw) or {'ok': True, 'killed': [], 'failed': []}
+        self.sb.rpc({'verb': 'reap_orphans', 'pids': [508], 'by_user': 'yes'}, 1.0, agents=[])
+        self.sb.rpc({'verb': 'reap_orphans', 'pids': [508], 'by_user': True}, 1.0, agents=[])
+        self.assertEqual([k['by_user'] for k in seen], [False, True], 'only a plain true counts')
+
+    def test_one_at_work_or_not_known_is_left_this_time(self):
+        found = [{'pid': n, 'mb': 100, 'age_h': 30.0, 'start': 1.0, 'by': 'claude', 'cmd': 'claude --bg-spare'} for n in (601, 602, 603, 604)]
+        self.sb.find_orphans = lambda ags: found
+        killed = []
+        r = self.sb.reap_orphans([], kill=lambda o: killed.append(o['pid']), burning=lambda os_: {601: False, 602: True, 603: None})
+        self.assertEqual((killed, [o['pid'] for o in r['failed']]), ([601], [602, 603, 604]))
+        self.assertIn('using the processor', r['failed'][0]['error'])
+        # the sample: the process and all under it, together
+        self.sb.claude_procs = lambda: {601: P(1, 'claude'), 611: P(601, 'node'), 602: P(1, 'claude'), 603: P(1, 'claude'), 613: P(603, 'node')}
+        self.sb.cpu_sample = lambda pids: {601: 0.0, 611: 0.01, 602: 0.06, 603: 0.0}
+        self.assertEqual(self.sb._orphans_burning(found[:3]), {601: False, 602: False, 603: None})
+        self.sb.cpu_sample = lambda pids: {601: 0.06, 611: 0.06, 602: 0.5, 603: 0.0, 613: 0.0}
+        self.assertEqual(self.sb._orphans_burning(found[:3]), {601: True, 602: True, 603: False})
+        self.sb.cpu_sample = lambda pids: None
+        self.assertEqual(self.sb._orphans_burning(found[:1]), {601: None})
 
     def test_claude_memory_is_every_claude_process_summed(self):
         # The Claude Code command line and its background helpers count; the desktop app and anything else don't.

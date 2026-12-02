@@ -333,6 +333,42 @@ pub struct Session {
     /// A chat started this one (run_on): who sent it. None: the person's own chat.
     #[serde(default)]
     pub sent: Option<Sent>,
+    /// What it was at when Switchboard stopped it by itself: a question it had asked, work in the middle, or a
+    /// command left running. Gone once it runs again and has a newer message.
+    #[serde(default)]
+    pub stop_note: Option<Note>,
+    /// Its daily scheduled-task check says the person is needed (a running chat only).
+    #[serde(default)]
+    pub check: Option<Note>,
+}
+
+/// A note the server keeps about a chat (`stop_note`, `check`). `at` is on this computer's clock, 0 when not known.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    /// asked | working | command (a stop note), schedule (a check)
+    pub kind: String,
+    pub at: f64,
+    /// The question, what it was doing, the command line, or the check's sentence or two for the person.
+    pub text: String,
+    /// A stop note: the chat's last message.
+    pub last: String,
+}
+
+impl Note {
+    fn from_api(
+        n: Option<&crate::api::ApiChatNote>,
+        at: impl Fn(Option<f64>) -> Option<f64>,
+        max: usize,
+    ) -> Option<Note> {
+        let n = n?;
+        let kind = n.kind.clone().filter(|k| !k.trim().is_empty())?;
+        Some(Note {
+            kind,
+            at: at(n.at).unwrap_or(0.0),
+            text: text_field(n.text.as_deref(), max).unwrap_or_default(),
+            last: text_field(n.last.as_deref(), 600).unwrap_or_default(),
+        })
+    }
 }
 
 /// The one phrase for a chat that a chat started (run_on), everywhere it is marked.
@@ -395,6 +431,9 @@ pub struct Reaped {
     /// idle | stalled | replaced
     pub reason: String,
     pub idle_h: f64,
+    /// "auto": Switchboard stopped it by itself. "user": a click on the cleanup card. None from an older server.
+    #[serde(default)]
+    pub by: Option<String>,
 }
 
 impl Reaped {
@@ -404,7 +443,12 @@ impl Reaped {
             at: r.at.unwrap_or(0.0),
             reason: r.reason.clone().unwrap_or_else(|| "idle".into()),
             idle_h: r.idle_h.unwrap_or(0.0),
+            by: r.by.clone().filter(|b| !b.is_empty()),
         })
+    }
+    /// Switchboard stopped it by itself: nobody chose this stop.
+    pub fn auto(&self) -> bool {
+        self.by.as_deref() == Some("auto")
     }
     /// "Stopped after 26 h idle to free memory. Resume continues it."
     pub fn text(&self) -> String {
@@ -416,6 +460,7 @@ impl Reaped {
         };
         match self.reason.as_str() {
             "stalled" => format!("Stopped after {span} stuck on one step, to free memory. Resume continues it."),
+            "command" => format!("Stopped after {span} with only a leftover command running. Resume continues it."),
             "replaced" => "Stopped to free memory once a newer chat took over. Resume continues it.".into(),
             _ => format!("Stopped after {span} idle to free memory. Resume continues it."),
         }
@@ -520,7 +565,8 @@ impl Session {
         let cooled = || if self.ctx >= GUARD { Lamp::Cold } else { Lamp::Idle };
         match self.activity {
             Activity::Held => Lamp::Held,
-            Activity::Needs | Activity::Parked if self.is_cold(now) => cooled(),
+            // one Switchboard stopped while it waited is past "Needs you" too, whatever its row says of the cache
+            Activity::Needs | Activity::Parked if self.is_cold(now) || self.stopped() => cooled(),
             Activity::Needs | Activity::Parked => Lamp::Wait,
             Activity::Stalled => Lamp::Stall,
             Activity::Working => Lamp::Run,
@@ -540,7 +586,39 @@ impl Session {
     /// It asked something and its cache has since gone cold: no longer "Needs you" anywhere (column, counts,
     /// badges, notifications). It sits with the quiet chats and says "Asked".
     pub fn asked_cold(&self, now: f64) -> bool {
-        self.asked() && self.is_cold(now)
+        self.asked() && (self.is_cold(now) || self.stopped())
+    }
+    /// The server lists it as stopped (not merely a row with no process named, which older rows and tests have).
+    fn stopped(&self) -> bool {
+        self.status.as_deref() == Some("stopped")
+    }
+    /// It asked something, its cache went cold, and Switchboard stopped it to free memory with its question kept
+    /// (the server sends it as stopped and "parked", with its `ask`). It reads exactly as a cold asked chat that
+    /// still runs: "Asked", with the question, and a reply brings it back and goes in. Never "Stopped", never
+    /// "Parked", and it never counts as needing you.
+    pub fn stopped_asked(&self) -> bool {
+        self.stopped() && !self.held && self.asked()
+    }
+    /// Switchboard stopped it by itself and it has not run since (the server's `reaped` with by "auto").
+    pub fn auto_stopped(&self) -> bool {
+        !self.alive && self.reaped.as_ref().is_some_and(|r| r.auto())
+    }
+    /// One quiet line for a chat Switchboard stopped in the middle of something: (the label, what it was at).
+    /// None for one stopped while it waited for an answer (its question shows instead) and for any other chat.
+    pub fn stop_line(&self) -> Option<(&'static str, &str)> {
+        let n = self.stop_note.as_ref().filter(|_| !self.alive)?;
+        let label = match n.kind.as_str() {
+            "working" => "Stopped while it was working",
+            "command" => "Stopped with a command left running",
+            _ => return None,
+        };
+        Some((label, n.text.as_str()))
+    }
+    /// A running chat's scheduled-task check found something for the person: its sentence or two. None on a
+    /// chat that is not running, or held (its message comes first).
+    pub fn check_line(&self) -> Option<&str> {
+        let c = self.check.as_ref().filter(|_| self.alive && !self.held)?;
+        Some(c.text.as_str()).filter(|t| !t.trim().is_empty())
     }
     /// Its machine's data is older than LIVE_STALE (`link`: the app's own link to the server is up).
     pub fn stale_data(&self, now: f64, link: bool) -> bool {
@@ -548,13 +626,13 @@ impl Session {
     }
     pub fn word(&self, now: f64) -> &'static str {
         if self.asked_cold(now) {
-            return if self.activity == Activity::Parked { "Parked" } else { "Asked" };
+            return if self.parked(now) { "Parked" } else { "Asked" };
         }
         if self.reaped_note() && self.lamp(now) == Lamp::Idle { "Stopped" } else { self.lamp(now).word() }
     }
     /// The reaper stopped it and nothing has used it since: say so instead of the usual words.
     pub fn reaped_note(&self) -> bool {
-        self.reaped.is_some() && !self.alive && !self.held
+        self.reaped.is_some() && !self.alive && !self.held && !self.asked()
     }
     /// v2: can it be marked Keep running? Only a running background chat can be stopped by the reaper.
     pub fn can_keep(&self) -> bool {
@@ -570,8 +648,11 @@ impl Session {
 
     /// Waiting for an answer for more than a day (PARKED): still in the Needs you column while its cache is not
     /// cold, but muted, and it no longer counts toward the badge or notifications. A held message is never parked.
+    ///
+    /// A chat Switchboard stopped while it waited comes from the server as "parked" whatever its age: that one is
+    /// not parked here, it is a cold asked chat (`stopped_asked`).
     pub fn parked(&self, _now: f64) -> bool {
-        self.activity == Activity::Parked
+        self.activity == Activity::Parked && !self.stopped()
     }
 
     /// Needs you now: held, or waiting with a cache that is not cold, and not parked. What the badge, the counts
@@ -675,7 +756,7 @@ impl Session {
                 None => head,
             });
         }
-        let head = if self.is_cold(now) { "Asked" } else { "Needs" };
+        let head = if self.asked_cold(now) { "Asked" } else { "Needs" };
         need.map(|n| format!("{head}: {n}"))
     }
 
@@ -746,7 +827,7 @@ impl Session {
             } else {
                 r.t(&format!(", in the terminal on {}.", self.machine_label));
             }
-            if self.is_cold(now) {
+            if self.asked_cold(now) {
                 r.t(" Its cache has gone cold, so your answer re-reads ").b(&kk).t(" tokens.");
             }
         } else if l == Lamp::Stall {
@@ -1531,6 +1612,8 @@ pub fn session_at(
             stopped_at: local(x.stopped_at).unwrap_or(0.0),
             failed: x.failed == Some(true),
         }),
+        stop_note: Note::from_api(s.stop_note.as_ref(), local, 300),
+        check: Note::from_api(s.check.as_ref(), local, 300),
     }
 }
 
@@ -2223,6 +2306,130 @@ mod tests {
         let snap = asking("parked", 40_000, r#""cache":"unknown""#, "");
         let b = board::build(&snap, NOW, &Default::default(), None);
         assert_eq!((b.locate("studio:q1").map(|x| x.1), b.column_counts[0]), (Some(board::Column::Need), 0));
+    }
+
+    /// A chat Switchboard stopped while it waited for an answer, as the 0.9.6 server sends it.
+    fn stopped_asking(ctx: u64, extra: &str) -> Snapshot {
+        fleet(
+            &format!(
+                r#"{{"sid":"q1","title":"Pick a name","kind":"background","status":"stopped","state":"blocked",
+                "activity":"parked","needs":"pick a name","ctx":{ctx},"active":{at},"cache":"cold","cold_at":1.0,
+                "ask":{{"kind":"choose","summary":"Which name should the app have?",
+                        "options":[{{"label":"Harbor","reply":"Harbor"}},{{"label":"Pier","reply":"Pier"}}]}},
+                "reaped":{{"at":{at},"reason":"idle","idle_h":7,"by":"auto"}},
+                "stop_note":{{"kind":"asked","at":{at},"text":"Which name should the app have?","last":"Two names fit."}}{extra}}}"#,
+                at = NOW - 3.0 * 86400.0
+            ),
+            true,
+        )
+    }
+
+    #[test]
+    fn a_chat_stopped_while_it_waited_still_reads_asked_with_its_question() {
+        let snap = stopped_asking(40_000, "");
+        let s = snap.session("studio:q1").unwrap();
+        assert!(!s.alive && s.asked() && s.stopped_asked() && s.auto_stopped());
+        // exactly as a cold asked chat that still runs: never Stopped, never Parked, never "Waiting 3 days"
+        assert_eq!((s.lamp(NOW), s.word(NOW)), (Lamp::Idle, "Asked"));
+        assert!(!s.parked(NOW) && !s.reaped_note());
+        assert_eq!(s.phrase(NOW), "Asked: pick a name");
+        assert_eq!(s.wait_line(NOW, None).as_deref(), Some("Asked: pick a name"));
+        assert_eq!(s.stop_line(), None, "its question is the line; no second one");
+        let said: String = s.explain(NOW).iter().map(|r| r.text.as_str()).collect();
+        assert!(said.starts_with("Claude asked something and is waiting for your answer, on Studio."), "{said}");
+        assert!(!said.contains("Stopped"), "{said}");
+        // the answer card stays, with the agent's own question and choices
+        let ask = s.ask_now(NOW).unwrap();
+        assert_eq!(ask.summary, "Which name should the app have?");
+        // with the quiet chats, and it counts toward nothing, as a cold asked chat does today
+        assert!(!s.needs_you(NOW));
+        assert_eq!(snap.needs_count(NOW, None, |_| false), 0);
+        let b = board::build(&snap, NOW, &Default::default(), None);
+        let lane = b.lane("studio").unwrap();
+        assert_eq!((b.locate("studio:q1").map(|x| x.1), b.column_counts[0]), (Some(board::Column::Quiet), 0));
+        assert_eq!((lane.tally.need, lane.tally.wait, lane.tally.parked), (0, 0, 0));
+        // the strip and the inspector's head
+        let l = crate::live::live(s, NOW, true, None);
+        assert_eq!((l.kind, l.word), (crate::live::LiveKind::Asked, "Asked"));
+        assert_eq!(l.detail, "Which name should the app have?");
+        assert_eq!(l.pill, Some("cold"), "not a parked pill");
+        // a reply resumes it first: the chat's own actions offer the resume
+        let acts = crate::actions::for_session(s, &snap, NOW);
+        assert!(acts.iter().any(|a| a.id == crate::actions::ActionId::Resume && !a.disabled));
+        // a big one sits where big cold chats sit, as a running one would
+        let big = stopped_asking(200_000, "");
+        assert_eq!(big.session("studio:q1").unwrap().lamp(NOW), Lamp::Cold);
+        // whatever the row says of its cache, a chat that is not running is past "Needs you"
+        let odd = fleet(
+            &format!(
+                r#"{{"sid":"q1","title":"Pick a name","kind":"background","status":"stopped","activity":"parked",
+                    "needs":"pick a name","ctx":40000,"active":{},"cache":"unknown"}}"#,
+                NOW - 600.0
+            ),
+            true,
+        );
+        let o = odd.session("studio:q1").unwrap();
+        assert!(!o.needs_you(NOW) && o.asked_cold(NOW));
+        assert_eq!((o.word(NOW), o.phrase(NOW).as_str()), ("Asked", "Asked: pick a name"));
+        // held outranks it, as everywhere
+        let held = stopped_asking(40_000, r#","held":true"#);
+        assert!(!held.session("studio:q1").unwrap().stopped_asked());
+    }
+
+    #[test]
+    fn a_chat_stopped_in_the_middle_of_something_says_so_in_one_line() {
+        let row = |kind: &str, text: &str| {
+            fleet(
+                &format!(
+                    r#"{{"sid":"w1","title":"Build it","kind":"background","status":"stopped","activity":"quiet",
+                    "ctx":40000,"active":{at},"cache":"cold","cold_at":1.0,
+                    "reaped":{{"at":{at},"reason":"stalled","idle_h":24,"by":"auto"}},
+                    "stop_note":{{"kind":"{kind}","at":{at},"text":"{text}","last":"On it."}}}}"#,
+                    at = NOW - 3600.0
+                ),
+                true,
+            )
+        };
+        let snap = row("working", "Running the test suite");
+        let s = snap.session("studio:w1").unwrap();
+        assert_eq!(s.word(NOW), "Stopped", "the word stays");
+        assert_eq!(s.stop_line(), Some(("Stopped while it was working", "Running the test suite")));
+        let snap = row("command", "npm run dev");
+        let s = snap.session("studio:w1").unwrap();
+        assert_eq!(
+            (s.word(NOW), s.stop_line()),
+            ("Stopped", Some(("Stopped with a command left running", "npm run dev")))
+        );
+        assert!(s.auto_stopped() && !s.stopped_asked());
+        // a kind this app does not know says nothing, and a row without a note is as before
+        assert_eq!(row("later", "x").session("studio:w1").unwrap().stop_line(), None);
+        let plain =
+            fleet(r#"{"sid":"w1","title":"Build it","kind":"background","status":"stopped","stop_note":7}"#, true);
+        let p = plain.session("studio:w1").unwrap();
+        assert!(p.stop_note.is_none() && p.stop_line().is_none() && !p.auto_stopped());
+    }
+
+    #[test]
+    fn a_scheduled_task_check_shows_on_a_running_chat_only() {
+        let row = |status: &str, extra: &str| {
+            fleet(
+                &format!(
+                    r#"{{"sid":"c1","title":"Nightly report","kind":"background","status":"{status}","activity":"quiet",
+                    "ctx":40000,"active":{NOW},
+                    "check":{{"kind":"schedule","at":{NOW},"text":"  The nightly report failed twice.\n Look at the log. "}}{extra}}}"#
+                ),
+                true,
+            )
+        };
+        let snap = row("idle", "");
+        let s = snap.session("studio:c1").unwrap();
+        assert_eq!(s.check_line(), Some("The nightly report failed twice. Look at the log."));
+        assert!(!s.needs_you(NOW), "a quiet line, never a badge");
+        assert_eq!(snap.needs_count(NOW, None, |_| false), 0);
+        assert_eq!(row("stopped", "").session("studio:c1").unwrap().check_line(), None);
+        let none =
+            fleet(r#"{"sid":"c1","title":"Nightly report","kind":"background","status":"idle","check":"soon"}"#, true);
+        assert_eq!(none.session("studio:c1").unwrap().check_line(), None, "an odd value is dropped");
     }
 
     #[test]

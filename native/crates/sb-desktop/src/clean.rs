@@ -116,14 +116,19 @@ impl BoardView {
         let k = clean_key(&d);
         let busy = c.app.clean_busy.contains(&k);
         let title = match (&d.sid, &d.title) {
+            // a leftover process the server labelled: started outside Switchboard, or a helper Claude left behind
+            (None, _) if d.by.is_some() => d.row_title(),
             (None, t) => t.clone().unwrap_or_else(|| "Leftover Claude process".into()),
             (Some(_), Some(t)) => names::split(t).0.to_string(),
             (Some(_), None) => "Untitled".into(),
         };
         let board_key =
             d.sid.as_ref().map(|s| format!("{}:{s}", d.machine)).filter(|k| c.app.snap.session(k).is_some());
-        let meta =
-            format!("{} · {}", d.label.clone().unwrap_or_else(|| d.machine.clone()), d.why.clone().unwrap_or_default());
+        let meta = format!("{} · {}", d.label.clone().unwrap_or_else(|| d.machine.clone()), d.row_why());
+        // its command line, so a session started by hand can be told from the others
+        let cmd = d.row_cmd();
+        // one the server stops by itself asks for nothing: its Stop is there, without the red
+        let calm = d.stops_itself();
         let hover = t.hover;
         let (keep_d, stop_d) = (d.clone(), d.clone());
         div()
@@ -152,6 +157,7 @@ impl BoardView {
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(bk.clone()), cx)))
                     })
                     .child(ui::wrap(title).text_size(px(13.)).text_color(t.ink).line_height(relative(1.3)))
+                    .children(cmd.map(|c| ui::wrap(c).font_family(NUM).text_size(px(11.)).text_color(t.dim)))
                     .child(ui::wrap(meta).text_size(px(11.5)).text_color(t.faint)),
             )
             .child(
@@ -182,7 +188,7 @@ impl BoardView {
                 ui::line_btn(&t, SharedString::from(format!("cln-s-{k}")), 26.)
                     .px(px(11.))
                     .text_size(px(12.5))
-                    .text_color(t.bad)
+                    .text_color(if calm { t.dim } else { t.bad })
                     .child(if busy { "Stopping" } else { "Stop" })
                     .when(!busy, |e| {
                         e.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

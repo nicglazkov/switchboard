@@ -86,6 +86,7 @@ GROUPS.path.write_text(json.dumps(SEED_GROUPS if os.environ.get('SB_FIXTURE_GROU
 FIX = json.loads((ROOT / 'native/scripts/fixtures/fixture.json').read_text())
 START = time.time()
 PREFS = {'chrome_machine': None, 'last': None, 'presets': [], 'summary_model': 'opus', 'auto_stop_h': 6,
+         'cmd_stop_h': 24, 'show_claude_procs': False,
          'appearance': {'theme': 'system', 'term': {'scheme': 'converge-dark', 'size': None, 'size_phone': None,
                                                     'cursor': 'block', 'blink': True}}}
 VERSION = {'version': '0.1.0', 'build': 'fixture'}
@@ -285,6 +286,17 @@ def shifted():
         s0 = d['machines'][0]['sessions'][-1]
         stopped.append({'machine': d['machines'][0]['name'], 'label': d['machines'][0].get('label'), 'sid': s0['sid'],
                         'title': s0.get('title'), 'at': d['now'] - 5400, 'mb': 412.0})
+    if os.environ.get('SB_FIXTURE_PROCS') and d['machines']:
+        # Leftover processes, labelled by who started them (0.9.6): one started by hand, one helper Claude left.
+        m0 = d['machines'][0]
+        items.append({'machine': m0['name'], 'label': m0.get('label'), 'pid': 4242, 'reason': 'orphan', 'mb': 310.0,
+                      'by': 'outside', 'cmd': 'claude --resume ~/code/example',
+                      'title': 'Claude started outside Switchboard', 'why': 'Its terminal is gone. Started 9h ago'})
+        if PREFS.get('show_claude_procs'):
+            items.append({'machine': m0['name'], 'label': m0.get('label'), 'pid': 4243, 'reason': 'orphan',
+                          'mb': 120.0, 'by': 'claude', 'auto': True, 'cmd': 'claude -p "summarize the diff"',
+                          'title': 'Leftover Claude helper',
+                          'why': 'Claude started it and no chat owns it. Started 7h ago'})
     d['cleanup'] = {'items': items, 'stopped': stopped}
     if ASKS:
         asks(d)
