@@ -186,6 +186,28 @@ fn stops_from_close(jobs: &[Job], from_close: &HashSet<String>, key: &str) -> Ve
     jobs.iter().filter(|j| from_close.contains(&j.id) && j.stop_waits_for(key)).map(|j| j.id.clone()).collect()
 }
 
+/// What a click that brings back a chat that is not on the board does.
+#[derive(Debug, PartialEq)]
+pub enum BringBack {
+    /// Nothing is on its way: send the resume.
+    Send,
+    /// A resume was sent and the server has not answered yet: this click does nothing.
+    Sent,
+    /// The resume is running as this job: show its tab, send nothing.
+    Job(String),
+}
+
+/// One resume and one tab per chat while it is being brought back, however often it is clicked. `busy`: the
+/// actions in flight ("key:verb"). `jobs`: the ones followed.
+pub fn bring_back(busy: &HashSet<String>, jobs: &[Job], key: &str) -> BringBack {
+    let running = |j: &&Job| j.kind == JobKind::Resume && j.key.as_deref() == Some(key) && !j.state.finished();
+    match jobs.iter().rev().find(running) {
+        Some(j) => BringBack::Job(j.id.clone()),
+        None if busy.contains(&format!("{key}:resume")) => BringBack::Sent,
+        None => BringBack::Send,
+    }
+}
+
 /// Follows a new job, unless one with its id is followed already. Says whether it was added.
 fn add_job(jobs: &mut Vec<Job>, job: Job) -> bool {
     if jobs.iter().any(|j| j.id == job.id) {
@@ -1805,7 +1827,7 @@ impl AppState {
                             s.machine_label
                         )
                     } else {
-                        "Resume it to get one.".to_string()
+                        "Open it to get one.".to_string()
                     };
                     let title = format!("No Claude link for {}", s.topic);
                     self.toast(title, Some(sub), false, cx);
@@ -2124,10 +2146,11 @@ impl AppState {
         if self.snap.session(&key).is_some() || self.snap.replaced_row(&key).is_some() {
             return self.act(ActionId::Resume, &key, cx);
         }
-        let busy = format!("{key}:resume");
-        if !self.busy.insert(busy.clone()) {
-            return;
+        if bring_back(&self.busy, &self.jobs, &key) != BringBack::Send {
+            return; // on its way already
         }
+        let busy = format!("{key}:resume");
+        self.busy.insert(busy.clone());
         cx.notify();
         let label = self.snap.label_of(machine).unwrap_or_else(|| machine.to_string());
         let (m, s) = (machine.to_string(), sid.to_string());
@@ -3252,6 +3275,33 @@ fn look_step(at_start: u64, now: u64, sent: u64) -> LookStep {
 mod tests {
     use super::{JOB_READY_WAITS, LookStep, job_ready_at, look_step};
     use std::time::Duration;
+
+    #[test]
+    fn a_chat_is_brought_back_once_however_often_it_is_clicked() {
+        use super::{BringBack, bring_back};
+        use sb_core::{Job, JobKind, JobState};
+        use std::collections::HashSet;
+        let key = "studio:abc";
+        let mut busy: HashSet<String> = HashSet::new();
+        let mut jobs: Vec<Job> = Vec::new();
+        assert_eq!(bring_back(&busy, &jobs, key), BringBack::Send);
+        // the first click's resume is out: the second click of a double click, or a third, sends nothing
+        busy.insert(format!("{key}:resume"));
+        assert_eq!(bring_back(&busy, &jobs, key), BringBack::Sent);
+        assert_eq!(bring_back(&busy, &jobs, "studio:other"), BringBack::Send, "another chat is its own");
+        // the server answered with the job: a later click shows that job's tab
+        busy.clear();
+        jobs.push(Job::new("j1", JobKind::Resume, Some(key.into()), "Studio", "Studio", None, None, 0.));
+        assert_eq!(bring_back(&busy, &jobs, key), BringBack::Job("j1".into()));
+        jobs[0].state = JobState::Running;
+        assert_eq!(bring_back(&busy, &jobs, key), BringBack::Job("j1".into()));
+        // another kind of job from the same chat is not a resume of it
+        let fresh = vec![Job::new("j2", JobKind::Fresh, Some(key.into()), "Studio", "Studio", None, None, 0.)];
+        assert_eq!(bring_back(&busy, &fresh, key), BringBack::Send);
+        // once it is over (done or failed), a click may bring it back again
+        jobs[0].state = JobState::Error;
+        assert_eq!(bring_back(&busy, &jobs, key), BringBack::Send);
+    }
 
     #[test]
     fn a_look_at_keys_keeps_the_servers_report_through_a_hiccup() {

@@ -85,7 +85,11 @@ GROUPS.path.write_text(json.dumps(SEED_GROUPS if os.environ.get('SB_FIXTURE_GROU
 
 FIX = json.loads((ROOT / 'native/scripts/fixtures/fixture.json').read_text())
 START = time.time()
-PREFS = {'chrome_machine': None, 'last': None, 'presets': [], 'summary_model': 'opus', 'auto_stop_h': 6,
+# SB_FIXTURE_AUTOSTOP=off: Stop idle chats set to Never, so every idle chat shows on the cleanup card. On (the
+# default), the chats that stop by themselves are marked `auto` and the card leaves them off; the last one is held
+# by a command and is not marked, so it stays. SB_FIXTURE_AUTOSTOP=all: every chat is marked, nothing is left.
+PREFS = {'chrome_machine': None, 'last': None, 'presets': [], 'summary_model': 'opus',
+         'auto_stop_h': 0 if os.environ.get('SB_FIXTURE_AUTOSTOP') == 'off' else 6,
          'cmd_stop_h': 24, 'show_claude_procs': False,
          'appearance': {'theme': 'system', 'term': {'scheme': 'converge-dark', 'size': None, 'size_phone': None,
                                                     'cursor': 'block', 'blink': True}}}
@@ -260,6 +264,8 @@ def shifted():
     sm['limits_updated'] = d['now'] - LIMITS_AGE
     if SENT:
         sent_tasks(d)
+    if REST:
+        rest_chats(d)
     for m in d['machines']:
         seen = compact_seen(m['name'])
         for s in m['sessions']:
@@ -282,6 +288,12 @@ def shifted():
             if d['now'] - (s.get('active') or d['now']) > 3600 and len(items) < 6:
                 items.append({'machine': m['name'], 'label': m.get('label'), 'sid': s['sid'], 'title': s.get('title'),
                               'reason': 'idle', 'why': 'not used for over an hour', 'mb': 380.0})
+    if PREFS.get('auto_stop_h'):
+        for it in items:
+            it['auto'] = True
+        if items and os.environ.get('SB_FIXTURE_AUTOSTOP') != 'all':
+            del items[-1]['auto']
+            items[-1].update(reason='command', why='A command has been running in it for 3 hours')
     if os.environ.get('SB_FIXTURE_PROCS') and d['machines']:
         # Leftover processes, labelled by who started them (0.9.6): one started by hand, one helper Claude left.
         m0 = d['machines'][0]
@@ -305,6 +317,62 @@ def shifted():
             s['tools_mode'], s['tools'] = mode, tools
     d['v'] = 1
     return d
+
+
+# SB_FIXTURE_REST=1: chats that are not running, as 0.9.6 to 0.9.8 show them, first on the first machine. One
+# Switchboard put to rest while it was quiet, one that was in the middle of something ("Where it left off"), one
+# with a command it had left running, one that asked a question and kept it, and a running chat whose daily look at
+# a scheduled task found something (Check). None of them may say it was stopped.
+REST = os.environ.get('SB_FIXTURE_REST')
+REST_SIDS = {'quiet': '0a000001-0000-4000-8000-000000000001', 'left': '0a000002-0000-4000-8000-000000000002',
+             'command': '0a000003-0000-4000-8000-000000000003', 'asked': '0a000004-0000-4000-8000-000000000004',
+             'check': '0a000005-0000-4000-8000-000000000005', 'checklong': '0a000006-0000-4000-8000-000000000006'}
+
+
+def rest_chats(d):
+    if not d['machines']:
+        return
+    m, now = d['machines'][0], d['now']
+
+    def chat(which, title, ago, ctx, status='stopped', **more):
+        at = now - ago
+        s = {'sid': REST_SIDS[which], 'title': title, 'cwd': m.get('root') or '/Users/you/code', 'folder': 'example',
+             'mtime': at, 'active': at, 'ctx': ctx, 'model': 'claude-opus-5-5', 'cold': True, 'cache_left': 0,
+             'cache': 'cold', 'cold_at': at + 3600, 'kind': 'background', 'status': status,
+             'state': 'done' if status == 'stopped' else 'idle', 'activity': 'quiet', 'bg_id': REST_SIDS[which][:8],
+             'handoff': False, 'handoff_fresh': False, 'held': False}
+        if status == 'stopped':
+            s['reaped'] = {'at': at + 5400, 'reason': 'idle', 'idle_h': 0.5, 'by': 'auto'}
+        s.update(more)
+        return s
+
+    question = 'Should the export keep the old column names, or switch to the new ones everywhere?'
+    rows = [
+        chat('quiet', 'Tidy the photo import script', 3 * 3600, 61000),
+        chat('left', 'Migrate the tile cache to SQLite', 11 * 3600, 118000,
+             reaped={'at': now - 2 * 3600, 'reason': 'stalled', 'idle_h': 24, 'by': 'auto'},
+             stop_note={'kind': 'working', 'at': now - 2 * 3600, 'last': 'On it.',
+                        'text': 'Running the migration tests. 41 of 63 had passed, and the next step was to rerun the '
+                                'three that timed out with a longer limit.'}),
+        chat('command', 'Preview the docs site', 13 * 3600, 47000,
+             reaped={'at': now - 6 * 3600, 'reason': 'command', 'idle_h': 24, 'by': 'auto'},
+             stop_note={'kind': 'command', 'at': now - 6 * 3600, 'last': 'The preview is up.',
+                        'text': 'npm run dev -- --port 4321 --host'}),
+        chat('asked', 'Rename the export columns', 12 * 3600 + 420, 39000, activity='parked', state='blocked',
+             needs=question,
+             ask={'kind': 'choose', 'summary': question, 'for': now - 12 * 3600 - 420,
+                  'options': [{'label': 'Keep the old names', 'reply': 'Keep the old names.', 'recommended': True},
+                              {'label': 'Switch to the new names', 'reply': 'Switch to the new names.'}]},
+             stop_note={'kind': 'asked', 'at': now - 4 * 3600, 'text': question, 'last': 'Both work.'}),
+        chat('check', 'Nightly backup report', 5 * 3600, 52000, status='idle',
+             check={'kind': 'needs', 'at': now - 1800,
+                    'text': 'The 02:00 backup failed twice with a full disk on the archive drive.'}),
+        chat('checklong', 'Weekly dependency review', 9 * 3600, 44000, status='idle',
+             check={'kind': 'needs', 'at': now - 2400,
+                    'text': 'Three packages have security updates waiting, and one of them, the image library, changes how '
+                            'thumbnails are cached, so it needs a decision from you before the next scheduled run on Friday.'}),
+    ]
+    m['sessions'][:0] = rows
 
 
 # SB_FIXTURE_ASKS=1: waiting chats with one `ask` of each kind (docs/specs/2026-10-13-needs-shaped-replies.md), with

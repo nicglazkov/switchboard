@@ -1401,6 +1401,10 @@ impl BoardView {
         title: String,
         cx: &mut Context<Self>,
     ) {
+        // asked for again while it is on its way: the tab it has, not a second one
+        if let Some(i) = self.tabs.iter().position(|t| t.read(cx).follows_job(&job)) {
+            return self.set_tab(i + 1, cx);
+        }
         let tab = cx.new(|cx| TermTab::new(Start::Job { id: job, machine, label, title }, cx));
         self.add_tab(tab, cx);
     }
@@ -2102,7 +2106,7 @@ impl BoardView {
                 }
                 "chats" => self.open_chat_palette(window, cx),
                 // Lanes and the parity pass: flags (the drawer for the selected chat), flagpick (a pending change),
-                // history, spare (the not-in-use list open), add (the + menu), stopped (its popover), stoparm (an armed stop).
+                // history, spare (the not-in-use list open), add (the + menu), stoparm (an armed stop).
                 "flags" => {
                     let k = self.sel.clone().or_else(|| self.order(cx).into_iter().nth(1));
                     if let Some(k) = k {

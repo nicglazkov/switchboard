@@ -4,7 +4,7 @@
 //! last answer, read from the transcript on its machine) with what brings it back: Resume, Open in Claude, a
 //! terminal, and a name.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::{
@@ -17,18 +17,104 @@ use gpui_base::input::{InputEvent, InputState};
 use sb_core::api::{ApiBrowseRow, ApiChatSummary, ApiCompact};
 use sb_core::{JobKind, fmt, names};
 
-use crate::state::{AppEvent, AppState, copy_text, open_link};
+use crate::state::{AppEvent, AppState, BringBack, bring_back, copy_text, open_link};
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
-const STATES: [(&str, &str); 6] = [
-    ("", "All"),
-    ("live", "Running"),
-    ("quiet", "Quiet"),
-    ("stopped", "Stopped"),
-    ("archived", "Archived"),
-    ("replaced", "Replaced"),
-];
+/// The state filter. The server also tells a chat that is not running ("stopped") from a quiet one that is; a
+/// person does not have to, so both are Quiet here (`states_asked`, `state_shown`).
+const STATES: [(&str, &str); 5] =
+    [("", "All"), ("live", "Running"), ("quiet", "Quiet"), ("archived", "Archived"), ("replaced", "Replaced")];
+
+/// The server's states one filter choice asks for: Quiet is its "quiet" and its "stopped", so no chat drops out
+/// of every filter. None: no state filter.
+fn states_asked(filter: &str) -> Vec<Option<&'static str>> {
+    match filter {
+        "" => vec![None],
+        "quiet" => vec![Some("quiet"), Some("stopped")],
+        "live" => vec![Some("live")],
+        "archived" => vec![Some("archived")],
+        "replaced" => vec![Some("replaced")],
+        _ => vec![None],
+    }
+}
+
+/// A row's state as History shows it: a chat that is not running is a quiet chat.
+fn state_shown(state: Option<&str>) -> Option<&str> {
+    match state {
+        Some("stopped") => Some("quiet"),
+        other => other,
+    }
+}
+
+/// When a chat was last used, as the server sorts it: `last`, else its file's time.
+fn row_at(r: &ApiBrowseRow) -> Option<f64> {
+    r.last.or(r.mtime).filter(|t| *t > 0.)
+}
+
+/// Where each row of one answer stands in time, for the merge. A row the server sent no time for stands where the
+/// row above it does: the server put it there, so it is no newer. Never rising, so a list keeps its own order.
+fn times(rows: &[ApiBrowseRow]) -> Vec<f64> {
+    let mut at = f64::INFINITY;
+    rows.iter()
+        .map(|r| {
+            at = row_at(r).map_or(at, |t| t.min(at));
+            at
+        })
+        .collect()
+}
+
+/// Everything one filter's requests (`states_asked`) have brought so far, as the one list History shows, newest
+/// first, and how many chats the filter has in all. `parts`: each request's rows, page after page. `totals`: what
+/// each says it has. `done`: it has no more to bring.
+///
+/// A chat or thread is shown and counted once: the two requests can both bring it (a chat that changed state
+/// between them, a thread with a chat in each state), and then the newer row stays. While a request has more to
+/// bring, nothing older than its oldest row is shown yet: its next page could belong above that, and Show more
+/// must only ever add rows below the ones on screen.
+fn merged(parts: &[Vec<ApiBrowseRow>], totals: &[u64], done: &[bool]) -> (Vec<ApiBrowseRow>, u64) {
+    let at: Vec<Vec<f64>> = parts.iter().map(|p| times(p)).collect();
+    let more = |i: usize| !done.get(i).copied().unwrap_or(true);
+    let floor =
+        (0..parts.len()).filter(|i| more(*i)).filter_map(|i| at[i].last().copied()).fold(f64::NEG_INFINITY, f64::max);
+    let mut next = vec![0usize; parts.len()];
+    let mut seen: HashSet<String> = HashSet::new();
+    let (mut rows, mut twice, mut held) = (Vec::new(), 0u64, 0u64);
+    loop {
+        // the newest row not taken yet; of two as new, the earlier request's
+        let mut pick: Option<(usize, f64)> = None;
+        for i in 0..parts.len() {
+            if let Some(t) = at[i].get(next[i])
+                && pick.is_none_or(|(_, best)| *t > best)
+            {
+                pick = Some((i, *t));
+            }
+        }
+        let Some((i, t)) = pick else { break };
+        let r = &parts[i][next[i]];
+        next[i] += 1;
+        let k = key(&r.machine, &r.sid);
+        // a thread's row carries its earlier chats: a row for one of those is the same thread again
+        if seen.contains(&k) || r.history.iter().any(|o| seen.contains(&key(&o.machine, &o.sid))) {
+            twice += 1;
+            continue;
+        }
+        seen.insert(k);
+        seen.extend(r.history.iter().map(|o| key(&o.machine, &o.sid)));
+        if t >= floor {
+            rows.push(r.clone());
+        } else {
+            held += 1;
+        }
+    }
+    let shown = rows.len() as u64;
+    let total = if (0..parts.len()).any(more) {
+        totals.iter().sum::<u64>().saturating_sub(twice).max(shown + held)
+    } else {
+        shown
+    };
+    (rows, total)
+}
 /// Whose chats: the person's own, or tasks a chat sent with run_on. Shown once the server marks them.
 const BY: [(&str, &str); 3] = [("", "All chats"), ("you", "Your chats"), ("claude", sb_core::model::SENT_BY)];
 const PAGE: usize = 200;
@@ -98,6 +184,11 @@ pub struct BrowserView {
     rows: Vec<ApiBrowseRow>,
     total: u64,
     loading: bool,
+    /// What each of the filter's requests (`states_asked`) has brought so far, what it says it has in all, and
+    /// whether it has no more: `rows` is these merged (`merged`), and a request's next page starts after its rows.
+    parts: Vec<Vec<ApiBrowseRow>>,
+    totals: Vec<u64>,
+    done: Vec<bool>,
     /// When the list last came back from the server.
     loaded_at: f64,
     error: Option<String>,
@@ -160,6 +251,9 @@ impl BrowserView {
             rows: Vec::new(),
             total: 0,
             loading: false,
+            parts: Vec::new(),
+            totals: Vec::new(),
+            done: Vec::new(),
             error: None,
             seq: 0,
             sel: None,
@@ -211,44 +305,74 @@ impl BrowserView {
         if !self.machine.is_empty() {
             query.push_str(&format!("&machine={}", enc(&self.machine)));
         }
-        if !self.state.is_empty() {
-            query.push_str(&format!("&state={}", self.state));
-        }
         if !self.by.is_empty() {
             query.push_str(&format!("&by={}", self.by));
         }
         if !self.folder.is_empty() {
             query.push_str(&format!("&folder={}", enc(&self.folder)));
         }
-        if more {
-            query.push_str(&format!("&offset={}", self.rows.len()));
-        }
+        // one request per server state the filter stands for (Quiet is two), each paged by itself
+        let queries: Vec<String> = states_asked(self.state)
+            .into_iter()
+            .enumerate()
+            .map(|(i, st)| {
+                let mut q = query.clone();
+                if let Some(st) = st {
+                    q.push_str(&format!("&state={st}"));
+                }
+                if more {
+                    q.push_str(&format!("&offset={}", self.parts.get(i).map_or(0, Vec::len)));
+                }
+                q
+            })
+            .collect();
         self.loading = true;
         cx.notify();
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.browse(&query) }).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { queries.iter().map(|q| core.browse(q)).collect::<Result<Vec<_>, _>>() })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 if s.seq != seq {
                     return;
                 }
                 s.loading = false;
                 match res {
-                    Ok(b) => {
+                    Ok(pages) => {
+                        if !more {
+                            s.parts.clear();
+                        }
+                        let n = pages.len();
+                        s.parts.resize(n, Vec::new());
+                        s.totals.resize(n, 0);
+                        s.done.resize(n, false);
                         s.error = None;
                         s.loaded_at = AppState::now();
-                        if let Some(f) = &b.facets {
-                            s.folders = f.folders.clone();
-                            s.can_by = f.sent.is_some();
+                        for (i, p) in pages.into_iter().enumerate() {
+                            if let Some(f) = p.facets.as_ref().filter(|_| i == 0) {
+                                s.folders = f.folders.clone();
+                                s.can_by = f.sent.is_some();
+                            }
+                            let came = p.rows.len();
+                            s.parts[i].extend(p.rows);
+                            let have = s.parts[i].len() as u64;
+                            s.totals[i] = p.total.unwrap_or(have);
+                            // a page with nothing on it is the end, whatever the total said
+                            s.done[i] = came == 0 || have >= s.totals[i];
                         }
-                        s.total = b.total.unwrap_or(b.rows.len() as u64);
-                        if more {
-                            s.rows.extend(b.rows);
-                        } else {
-                            s.rows = b.rows;
-                            // a new result: measure every row again, from the top
+                        // Everything brought so far, merged again: a second page never lands above the first's rows.
+                        let (rows, total) = merged(&s.parts, &s.totals, &s.done);
+                        let below = more
+                            && rows.len() >= s.rows.len()
+                            && s.rows.iter().zip(&rows).all(|(a, b)| a.machine == b.machine && a.sid == b.sid);
+                        if !below {
+                            // a new result (or one whose rows moved): measure every row again, from the top
                             s.list.reset(0);
                         }
+                        s.rows = rows;
+                        s.total = total;
                         // The chat on the right is drawn from its own copy of the row: give it the new one.
                         if let Some(fresh) = s
                             .sel_row
@@ -288,6 +412,7 @@ impl BrowserView {
                         // A new search or filter that failed: the rows under the error would be the old one's.
                         if !more {
                             s.rows.clear();
+                            s.parts.clear();
                             s.total = 0;
                             s.list.reset(0);
                         }
@@ -425,11 +550,6 @@ impl BrowserView {
         self.load(false, cx);
     }
 
-    fn resume(&mut self, r: &ApiBrowseRow, cx: &mut Context<Self>) {
-        let (m, sid, title) = (r.machine.clone(), r.sid.clone(), r.title.clone());
-        self.app.update(cx, |s, cx| s.resume_chat(&m, &sid, title, cx));
-    }
-
     /// A terminal for the chat in the board window: attached when it runs, resumed first when it does not.
     fn terminal(&mut self, r: &ApiBrowseRow, cx: &mut Context<Self>) {
         let k = key(&r.machine, &r.sid);
@@ -442,23 +562,53 @@ impl BrowserView {
                 let label = r.label.clone().unwrap_or_else(|| m.clone());
                 let from = r.title.clone();
                 let title = r.title.clone().unwrap_or_else(|| "Untitled".into());
+                let name = names::resumed(&names::split(&title).0);
+                // One resume and one tab per chat while it is being brought back: a second click sends nothing.
+                let st = app.read(cx);
+                match bring_back(&st.busy, &st.jobs, &k) {
+                    BringBack::Sent => return,
+                    BringBack::Job(job) => {
+                        // on its way already: its tab comes forward (or opens again, if it was closed)
+                        return app.update(cx, |_, cx| {
+                            cx.emit(AppEvent::OpenJobTerm { job, machine: m, label, title: name })
+                        });
+                    }
+                    BringBack::Send => {}
+                }
+                let busy = format!("{k}:resume");
+                app.update(cx, |s, cx| {
+                    s.busy.insert(busy.clone());
+                    cx.notify();
+                });
                 let core = app.read(cx).core.clone();
                 cx.spawn(async move |_, cx| {
                     let res = cx
                         .background_executor()
                         .spawn(async move { core.act(&m, "resume", &sid, None).map(|j| (j, m)) })
                         .await;
-                    app.update(cx, |s, cx| match res {
-                        Ok((Some(job), machine)) => {
-                            // Followed like the board's Resume, so the tab hears when it is done.
-                            let name = names::resumed(&names::split(&title).0);
-                            s.start_job(&job, JobKind::Resume, Some(k), &label, &label, from, Some(name.clone()), cx);
-                            cx.emit(AppEvent::OpenJobTerm { job, machine, label, title: name })
+                    app.update(cx, |s, cx| {
+                        s.busy.remove(&busy);
+                        match res {
+                            Ok((Some(job), machine)) => {
+                                // Followed like the board's Resume, so the tab hears when it is done.
+                                s.start_job(
+                                    &job,
+                                    JobKind::Resume,
+                                    Some(k),
+                                    &label,
+                                    &label,
+                                    from,
+                                    Some(name.clone()),
+                                    cx,
+                                );
+                                cx.emit(AppEvent::OpenJobTerm { job, machine, label, title: name })
+                            }
+                            Ok((None, _)) => {
+                                s.toast("The server took the resume but didn't say which job it is.", None, true, cx)
+                            }
+                            Err(e) => s.toast(e.to_string(), None, true, cx),
                         }
-                        Ok((None, _)) => {
-                            s.toast("The server took the resume but didn't say which job it is.", None, true, cx)
-                        }
-                        Err(e) => s.toast(e.to_string(), None, true, cx),
+                        cx.notify();
                     });
                 })
                 .detach();
@@ -513,7 +663,7 @@ impl BrowserView {
         if let Some(s) = self.app.read(cx).snap.session(&key(&r.machine, &r.sid)).filter(|s| s.alive) {
             return ui::lamp(t, s.lamp(now), 8.).into_any_element();
         }
-        match r.state.as_deref() {
+        match state_shown(r.state.as_deref()) {
             Some("live") => div().flex_none().size(px(8.)).rounded_full().bg(t.run).into_any_element(),
             Some("quiet") => div().flex_none().size(px(8.)).rounded_full().bg(t.idle).into_any_element(),
             _ => ui::ring_lamp(t, 8.).into_any_element(),
@@ -521,10 +671,9 @@ impl BrowserView {
     }
 
     fn state_word(r: &ApiBrowseRow) -> Option<&'static str> {
-        match r.state.as_deref() {
+        match state_shown(r.state.as_deref()) {
             Some("live") => Some("Running"),
             Some("quiet") => Some("Quiet"),
-            Some("stopped") => Some("Stopped"),
             Some("archived") => Some("Archived"),
             Some("replaced") => Some("Replaced"),
             _ => None,
@@ -561,9 +710,10 @@ impl BrowserView {
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 this.sel_row = None;
                 this.pick(r2.clone(), cx);
-                if ev.click_count() >= 2 {
+                // the second click of a double click, and only that one: a third must not open it again
+                if ev.click_count() == 2 {
                     let r = r2.clone();
-                    this.resume(&r, cx);
+                    this.terminal(&r, cx);
                 }
             }))
             .child(div().flex_none().w(px(10.)).flex().justify_center().child(self.lamp(t, r, now, cx)))
@@ -633,7 +783,7 @@ impl BrowserView {
                     .font_family(NUM)
                     .text_size(px(11.5))
                     .text_color(t.faint)
-                    .child(fmt::sago(r.last.unwrap_or(0.), now)),
+                    .child(fmt::sago(row_at(r).unwrap_or(0.), now)),
             )
             .into_any_element()
     }
@@ -863,7 +1013,6 @@ impl BrowserView {
         let alive = s.is_some_and(|s| s.alive);
         let label = r.label.clone().unwrap_or_else(|| r.machine.clone());
         let title = r.title.clone().filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "Untitled".into());
-        let busy = app.busy.contains(&format!("{k}:resume"));
         let url = r.url.clone().or_else(|| s.and_then(|s| s.url.clone()));
         let can_rename = app.snap.machine(&r.machine).is_none_or(|m| m.features.iter().any(|f| f == "rename"));
 
@@ -986,7 +1135,6 @@ impl BrowserView {
         }
 
         // Resume, Start fresh and Open terminal, each one click, with what it does under it.
-        let r_res = r.clone();
         let r_term = r.clone();
         let r_fresh = r.clone();
         let fresh_busy = app.busy.contains(&format!("{k}:fresh"));
@@ -1026,24 +1174,12 @@ impl BrowserView {
             .unwrap_or_else(|| "The same chat".into());
         let mut acts = div().flex().flex_wrap().gap(px(8.));
         acts = acts.child(
-            big(
-                "br-resume",
-                "resume",
-                if busy {
-                    "Resuming"
-                } else if alive {
-                    "Open terminal"
-                } else {
-                    "Resume"
-                },
-                if alive { "It's running".into() } else { ctx_note },
-                true,
-            )
-            .when(busy, |d| d.opacity(0.6))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let r = r_res.clone();
-                if alive { this.terminal(&r, cx) } else { this.resume(&r, cx) }
-            })),
+            // Opening is the one step: a chat that is not running is brought back on the way (as in the inspector).
+            big("br-term", "term", "Open terminal", if alive { "It's running".into() } else { ctx_note }, true)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = r_term.clone();
+                    this.terminal(&r, cx)
+                })),
         );
         acts = acts.child(
             big(
@@ -1060,14 +1196,6 @@ impl BrowserView {
                 this.app.update(cx, |s, cx| s.fresh_chat(&m, &sid, title, cx));
             })),
         );
-        if !alive {
-            acts = acts.child(big("br-term", "term", "Open terminal", "Resumes it there".into(), false).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let r = r_term.clone();
-                    this.terminal(&r, cx)
-                }),
-            ));
-        }
         let mut more = div().flex().items_center().gap(px(6.));
         more = more.child(match url {
             Some(u) => ui::ghost(t, "br-open", None, None)
@@ -1420,7 +1548,7 @@ impl BrowserView {
         }
         let mut group = String::new();
         for (i, r) in self.rows.iter().enumerate() {
-            let g = fmt::day_heading(r.last.unwrap_or(0.), now);
+            let g = fmt::day_heading(row_at(r).unwrap_or(0.), now);
             if g != group {
                 lines.push(HistLine::Day(g.clone()));
                 group = g;
@@ -1569,7 +1697,99 @@ enum HistLine {
 
 #[cfg(test)]
 mod tests {
-    use super::{clipped, is_old};
+    use super::{STATES, clipped, is_old, merged, state_shown, states_asked, times};
+    use sb_core::api::ApiBrowseRow;
+
+    fn row(sid: &str, last: f64, state: &str) -> ApiBrowseRow {
+        ApiBrowseRow { sid: sid.into(), last: Some(last), state: Some(state.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_chat_that_is_not_running_is_a_quiet_chat_in_history() {
+        assert!(STATES.iter().all(|(k, word)| *k != "stopped" && !word.contains("Stopped")), "no Stopped filter");
+        assert_eq!(state_shown(Some("stopped")), Some("quiet"));
+        assert_eq!(state_shown(Some("live")), Some("live"));
+        // every state the server has is reached by some filter, so no chat drops out of all of them
+        let reached: Vec<&str> = STATES.iter().flat_map(|(k, _)| states_asked(k)).flatten().collect();
+        for st in ["live", "quiet", "stopped", "archived", "replaced"] {
+            assert!(reached.contains(&st), "{st}");
+        }
+        assert_eq!(states_asked("quiet"), vec![Some("quiet"), Some("stopped")]);
+        assert_eq!(states_asked(""), vec![None], "All asks once, with no state");
+    }
+
+    fn ids(rows: &[ApiBrowseRow]) -> String {
+        rows.iter().map(|r| r.sid.clone()).collect::<Vec<_>>().join("")
+    }
+
+    #[test]
+    fn quiet_is_two_lists_shown_as_one_newest_first() {
+        let quiet = vec![row("a", 90., "quiet"), row("c", 50., "quiet")];
+        let rest = vec![row("b", 70., "stopped"), row("d", 10., "stopped")];
+        let (rows, total) = merged(&[quiet.clone(), rest.clone()], &[2, 2], &[true, true]);
+        assert_eq!((ids(&rows).as_str(), total), ("abcd", 4));
+        let (rows, total) = merged(&[Vec::new(), rest], &[0, 2], &[true, true]);
+        assert_eq!((ids(&rows).as_str(), total), ("bd", 2));
+        // one request (every other filter): as it came, even where the server's order is not by time
+        let one = vec![row("x", 5., "live"), row("y", 9., "live")];
+        let (rows, total) = merged(&[one], &[40], &[false]);
+        assert_eq!((ids(&rows).as_str(), total), ("xy", 40));
+    }
+
+    #[test]
+    fn a_chat_both_requests_bring_is_shown_and_counted_once() {
+        // it changed state between the two requests
+        let quiet = vec![row("a", 90., "quiet"), row("b", 70., "quiet")];
+        let rest = vec![row("b", 70., "stopped"), row("d", 10., "stopped")];
+        let (rows, total) = merged(&[quiet, rest], &[2, 2], &[true, true]);
+        assert_eq!((ids(&rows).as_str(), total), ("abd", 3));
+        // threads: one thread with a quiet chat and an older one that is not running comes from both requests,
+        // each time under the chat that matched; the newer row stays, with the other in its history
+        let mut head = row("new", 90., "quiet");
+        head.history = vec![row("old", 40., "stopped")];
+        let (rows, total) =
+            merged(&[vec![head, row("q", 60., "quiet")], vec![row("old", 40., "stopped")]], &[9, 5], &[false, false]);
+        assert_eq!(ids(&rows), "newq");
+        assert_eq!(total, 13, "the totals added, less the one that came twice");
+        // the same row twice in one request (the list moved between two pages)
+        let (rows, _) = merged(&[vec![row("a", 9., "quiet"), row("a", 9., "quiet")]], &[2], &[true]);
+        assert_eq!(ids(&rows), "a");
+    }
+
+    #[test]
+    fn show_more_never_puts_newer_rows_under_older_ones() {
+        // page one: quiet reaches back to 80 and has more, the other list is all here
+        let quiet1 = vec![row("a", 100., "quiet"), row("b", 80., "quiet")];
+        let rest = vec![row("x", 90., "stopped"), row("y", 50., "stopped"), row("z", 20., "stopped")];
+        let (first, total) = merged(&[quiet1.clone(), rest.clone()], &[4, 3], &[false, true]);
+        assert_eq!(ids(&first), "axb", "nothing older than quiet's oldest row yet: its next page could go above");
+        assert_eq!(total, 7, "Show more still counts the rows held back");
+        // page two brings quiet's 70 and 30: they land between rows, which were not on screen yet
+        let quiet2 = [quiet1, vec![row("c", 70., "quiet"), row("e", 30., "quiet")]].concat();
+        let (second, total) = merged(&[quiet2, rest], &[4, 3], &[true, true]);
+        assert_eq!((ids(&second).as_str(), total), ("axbcyez", 7));
+        assert!(ids(&second).starts_with(&ids(&first)), "only added below what was shown");
+        // an empty page ends a list whose total said there was more: the count is what there is
+        let (rows, total) = merged(&[vec![row("a", 9., "quiet")], Vec::new()], &[5, 0], &[true, true]);
+        assert_eq!((rows.len(), total), (1, 1));
+    }
+
+    #[test]
+    fn a_row_without_a_time_stays_where_the_server_put_it() {
+        // the server sorts by `last`, else the file's time: with that sent, it is the row's time
+        let mut by_file = row("m", 0., "quiet");
+        by_file.last = None;
+        by_file.mtime = Some(60.);
+        let quiet = vec![row("a", 90., "quiet"), by_file, row("c", 50., "quiet")];
+        assert_eq!(times(&quiet), [90., 60., 50.]);
+        // with neither, it stands with the row above it, so it is not sent to the bottom or the top
+        let mut bare = row("n", 0., "stopped");
+        bare.last = None;
+        let rest = vec![row("b", 70., "stopped"), bare, row("d", 10., "stopped")];
+        assert_eq!(times(&rest), [70., 70., 10.]);
+        let (rows, _) = merged(&[quiet, rest], &[3, 3], &[true, true]);
+        assert_eq!(ids(&rows), "abnmcd");
+    }
 
     #[test]
     fn a_cut_message_says_it_was_cut() {

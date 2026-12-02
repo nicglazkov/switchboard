@@ -384,6 +384,24 @@ class AutoStopTest(unittest.TestCase):
         self.assertEqual(snap['prefs']['auto_stop_h'], 6)
         self.assertEqual(self.look(app), [sid(1)], 'and only once')
 
+    def test_the_card_marks_what_goes_by_itself(self):
+        app = self.auto()
+        app.post('/api/prefs', {'auto_stop_h': 24})
+        self.m.sessions["desk"] = [cold(1, 99), bg(2, "idle", 99, last_ts=NOW - 99 * H, state="done", mb=600)]
+        app.fleet.poll()
+        marks = {d['sid']: d.get('auto') for d in app.sessions()['cleanup']['items']}
+        self.assertEqual(marks.get(sid(1)), True, 'cold and finished: it stops when its wait is over, nobody has to click')
+        if sid(2) in marks:
+            self.assertIsNone(marks[sid(2)], 'cache not known to be cold: it never stops by itself, so the card keeps it')
+        self.m.features = ('busy',)
+        app.fleet.poll()
+        marks = {d['sid']: d.get('auto') for d in app.sessions()['cleanup']['items']}
+        self.assertIsNone(marks.get(sid(1)), 'its machine cannot check a stop: only a click stops it')
+        app.post('/api/prefs', {'auto_stop_h': 0})
+        self.m.features = ('busy', 'stop_if_idle', 'wake_check')
+        app.fleet.poll()
+        self.assertEqual([d.get('auto') for d in app.sessions()['cleanup']['items'] if d.get('sid')][:1], [None], 'off: nothing goes by itself')
+
     def test_the_wait_counts_from_when_the_cache_went_cold(self):
         app = self.auto()
         t = NOW - 0.7 * H

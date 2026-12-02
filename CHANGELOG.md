@@ -4,6 +4,19 @@ What changed in each version of Switchboard, newest first. The app shows the sam
 About > What's new. Downloads are on the
 [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.8 (2026-12-02)
+
+- History no longer has a Stopped filter or a Stopped word on its rows. A chat that is not running is found under Quiet with the other quiet chats, and its button is Open terminal, which brings it back on the way. Double-clicking a row does the same.
+- The last places that talked about resuming a chat now say that it comes back when you open it: the cleanup card, the Stop confirmation, Files, and the flags panel.
+- A chat that had left a command running shows that command in its details under It had left this running, in the code face. Where it left off and Check are set off as a note of their own.
+- The Quiet column no longer puts a cold pill on every row, so names have room. A chat with a Check shows a small check pill in the accent colour.
+- The card for chats that are open but not in use no longer lists chats that Stop idle chats will put to rest by itself. It still lists the chats that would never stop by themselves, such as one on a computer that cannot check a stop, and leftover Claude sessions.
+- A resting chat's tab says Quiet in its bar, as the board does, and its card is drawn in the terminal's own colours, so a light app with a dark terminal no longer shows a white card on black.
+- A cold chat's details say when it went cold once, and no longer repeat what its header says.
+- Long waits read as days and round hours, such as 3d or 12h, where they used to read 72h 0m.
+- Settings, Chats: both wait settings put their choices under their words, and every note there is two lines at most.
+- On the cleanup card, a reason that is a sentence of its own now follows a full stop after the computer's name.
+
 ## 0.9.7 (2026-12-01)
 
 - Stopped today is gone, with its count, its list and the chat that flew to it. You do not have to think about which chats are running.

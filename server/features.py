@@ -840,6 +840,11 @@ class Reaper:
             if not cfg['enabled']:
                 return
             now, items = self.app.clock(), self.decisions(cfg)
+            try:  # what stops by itself is nobody's to hear about: the notification says "only if you say so"
+                self.auto_marks(items, None, now)
+                items = [d for d in items if not d.get('auto')]
+            except Exception:
+                pass
             seen = jload(self.seen_path, {})
             was = json.dumps(seen, sort_keys=True)
             keys = {self.key(d) for d in items}
@@ -935,11 +940,33 @@ class Reaper:
         return out
 
     # ---- what clients see
+    def auto_marks(self, items, snap, now):
+        """Marks with `auto: True` each chat on the card that stops by itself once its wait is over, so an app can
+        leave it off the card: nobody has to click for it. Left unmarked is everything "Stop idle chats" never
+        takes: a chat on a machine that cannot check a stop, one held by a command when no check may run, a stalled
+        one on a machine that saves no note, one whose cache is not known to be cold. The wait itself is not
+        looked at (cold_s 0): a chat that is only too early is still one that goes by itself."""
+        if not self.auto_wait():
+            return
+        ms = (snap or self.app.fleet.snapshot())['machines']
+        rows = {(m['name'], r.get('sid')): (m, r) for m in ms for r in (m.get('replaced') or []) + (m.get('sessions') or [])}
+        cmd = self.cmd_wait()
+        for d in items:
+            if not d.get('sid') or d.get('reason') not in AUTO_REASONS or (d['reason'] == 'command' and not cmd):
+                continue
+            m, r = rows.get((d['machine'], d['sid']), (None, None))
+            if r is not None and self.auto_refusal(m, self.seen(m, r, now), now, 0, d) is None:
+                d['auto'] = True
+
     def report(self, snap=None):
         """The card: what could go, how much memory it holds, and what was stopped from it today (with Resume)."""
         cfg, now = self.config(), self.app.clock()
         items = self.decisions(cfg, snap)
-        live = {(m['name'], s.get('sid')): s for m in self.app.fleet.snapshot()['machines']
+        try:
+            self.auto_marks(items, snap, now)
+        except Exception:
+            pass  # unmarked, a chat is offered for a click: the safe side
+        live ={(m['name'], s.get('sid')): s for m in self.app.fleet.snapshot()['machines']
                 for s in (m.get('sessions') or []) + (m.get('replaced') or [])}
         stopped, shown = [], set()
         for r in reversed(self.entries()):
@@ -2644,7 +2671,7 @@ class Browse:
             status = {n: {'at': v.get('at'), 'error': v.get('error'), 'partial': v.get('partial'), 'count': len(v.get('rows') or {})}
                       for n, v in self.idx.items()}
         page = found[offset:offset + limit]
-        slim = ('machine', 'label', 'sid', 'title', 'folder', 'cwd', 'model', 'ctx', 'size', 'last', 'started', 'state', 'status',
+        slim = ('machine', 'label', 'sid', 'title', 'folder', 'cwd', 'model', 'ctx', 'size', 'last', 'mtime', 'started', 'state', 'status',
                 'kind', 'bg_id', 'url', 'archived', 'first_prompt', 'last_prompt', 'history', 'history_count', 'replaced', 'handoff',
                 'sent')
         return {'ok': True, 'total': len(found), 'offset': offset, 'rows': [{k: r.get(k) for k in slim if k in r} for r in page],

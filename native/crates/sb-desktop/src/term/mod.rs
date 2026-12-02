@@ -395,6 +395,8 @@ const NOT_RUNNING_BODY: &str =
 
 /// The title of a tab whose chat is not running and comes back when it is used. It names no stop.
 const RESTING: &str = "This chat comes back when you use it";
+/// The bar's word under such a tab: the board's word for the same chat.
+const QUIET: &str = "Quiet";
 /// The one button on such a card. Typing does the same.
 const BRING_BACK: &str = "Bring it back now";
 
@@ -780,6 +782,11 @@ impl TermTab {
 
     /// This terminal holds the chat at `key` (background id `bg`): by its key, or by the background id while the key
     /// has not caught up with a /clear yet.
+    /// The tab waits for this job (a resume, a new chat) and opens its chat when it is done.
+    pub fn follows_job(&self, id: &str) -> bool {
+        matches!(&self.phase, Phase::Job(j) if j == id)
+    }
+
     pub fn shows(&self, key: &str, bg: Option<&str>) -> bool {
         same_chat(self.key.as_deref(), self.bg.as_deref(), key, bg)
     }
@@ -2678,6 +2685,18 @@ impl TermTab {
         )
     }
 
+    /// The tab shows a chat that rests: not running, nothing wrong, and back when it is used (its card says
+    /// RESTING). Not the server's own "not running" answer to this tab, which keeps its words.
+    fn resting(&self, cx: &Context<Self>) -> bool {
+        match &self.phase {
+            Phase::Need { need: Need::Resume, message } => {
+                placeholder(message)
+                    || (self.key.is_some() && !self.unsent && self.revive.pending(!self.may_revive(cx)))
+            }
+            _ => false,
+        }
+    }
+
     fn card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let label = if self.label.is_empty() { self.machine.clone() } else { self.label.clone() };
         if self.reconnect.is_some() {
@@ -3276,6 +3295,9 @@ impl TermTab {
             "Running"
         } else if self.ending_waits(cx) {
             "Ended"
+        } else if self.resting(cx) {
+            // the board's word for a chat that is not running and comes back when used
+            QUIET
         } else {
             self.phase.word()
         };
@@ -3427,7 +3449,6 @@ impl Render for TermTab {
         }
         let tip = self.link_tip(&t, mouse_mode);
         let on_link = tip.is_some();
-        let card = self.card(&t, cx);
         // A light scheme gets light chrome around it (and a dark one dark chrome), so the bar matches the terminal.
         let ct = if pal.dark == t.dark {
             t
@@ -3436,6 +3457,9 @@ impl Render for TermTab {
         } else {
             Theme::light()
         };
+        // The card sits on the terminal's surface, so it is drawn in the same chrome: a white card on a dark
+        // terminal (a light app with a dark scheme) was stark.
+        let card = self.card(&ct, cx);
         let cont = self.continue_keys(&ct, wide, cx);
         let colors_btn = self.colors_btn(&ct, &pal, wide, cx).into_any_element();
         let pop = self.colors_open.then(|| self.colors_pop(&ct, cx).into_any_element());

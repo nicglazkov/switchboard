@@ -212,7 +212,7 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
         items.push(a(ActionId::Keep, title, note, "pin"));
     }
     if bg && alive {
-        let mut stop = a(ActionId::Stop, "Stop", "Ends the background session; you can resume it later", "stop");
+        let mut stop = a(ActionId::Stop, "Stop", "Ends the background session. It comes back when you open it", "stop");
         stop.danger = true;
         items.push(stop);
     }

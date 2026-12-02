@@ -58,8 +58,8 @@ pub fn perm_choices(now: &str) -> Vec<(&'static str, &'static str)> {
 pub fn group_notes(kind: Option<&str>, status: Option<&str>) -> (&'static str, &'static str) {
     if status == Some("stopped") {
         return (
-            "Typed straight into a running chat. This one is stopped, so they go in when it resumes.",
-            "Claude Code reads these when it starts, so the chat resumes with them and carries on with its history.",
+            "Typed straight into a running chat. This one is not running, so they go in when it comes back.",
+            "Claude Code reads these when it starts, so the chat comes back with them and carries on with its history.",
         );
     }
     if kind == Some("interactive") {
@@ -1232,7 +1232,7 @@ mod tests {
         let (live, relaunch) = group_notes(Some("interactive"), Some("idle"));
         assert!(live.contains("can't type into it") && relaunch.contains("command"));
         assert!(group_notes(Some("background"), Some("idle")).0.contains("No restart"));
-        assert!(group_notes(Some("interactive"), Some("stopped")).0.contains("stopped"));
+        assert!(group_notes(Some("interactive"), Some("stopped")).0.contains("not running"));
     }
 
     #[test]

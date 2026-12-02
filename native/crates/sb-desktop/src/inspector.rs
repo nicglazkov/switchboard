@@ -50,14 +50,19 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
 /// The label over what a chat was doing when it last ran. It names no stop: the chat comes back when used.
 const LEFT_OFF: &str = "Where it left off";
 
-/// The inspector's one quiet line under the state sentence: (its label, its text). A chat that is not running and
-/// was in the middle of something says what, under "Where it left off"; a running chat whose scheduled-task check
-/// found something for the person says so under "Check". None for every other chat.
-fn quiet_note(s: &Session) -> Option<(&'static str, String)> {
+/// The label over a command a chat had left running when it last ran (a dev server, say). It names no stop either.
+const LEFT_RUNNING: &str = "It had left this running";
+
+/// The inspector's one quiet line under the state sentence: (its label, its text, whether the text is a command
+/// and reads in the code face). A chat that is not running and was in the middle of something says what, under
+/// "Where it left off", or shows the command it had left running; a running chat whose scheduled-task check found
+/// something for the person says so under "Check". None for every other chat.
+fn quiet_note(s: &Session) -> Option<(&'static str, String, bool)> {
     if let Some(text) = s.left_off() {
-        return Some((LEFT_OFF, text.to_string()));
+        let command = s.stop_note.as_ref().is_some_and(|n| n.kind == "command");
+        return Some((if command { LEFT_RUNNING } else { LEFT_OFF }, text.to_string(), command));
     }
-    s.check_line().map(|text| ("Check", text.to_string()))
+    s.check_line().map(|text| ("Check", text.to_string(), false))
 }
 
 /// One plain sentence about where it stands.
@@ -87,9 +92,10 @@ fn state_sentence(s: &Session, l: &Live, now: f64, offline: bool) -> String {
         ),
         LiveKind::Warm => format!("Warm for {} more. Replies stay cheap until then.", fmt::mins(l.left)),
         LiveKind::Cold if s.cache_until > 0.0 => {
-            format!("Cold since {}. The next message re-reads {}.", fmt::when(s.cache_until, now), s.ctx_label())
+            // the header already says cold and what the next message re-reads: only when it went cold is new
+            format!("Cold since {}.", fmt::when(s.cache_until, now))
         }
-        LiveKind::Cold => format!("Cold. The next message re-reads {}.", s.ctx_label()),
+        LiveKind::Cold => format!("Last used {}.", fmt::when(s.active, now)),
         LiveKind::Idle if s.ctx > 0 => {
             format!("Quiet since {}. Not sure yet if its cache is still warm.", fmt::when(s.active, now))
         }
@@ -412,15 +418,24 @@ impl BoardView {
             )
             // What it was at when Switchboard stopped it in the middle of something, and what its daily look at a
             // scheduled task found: one quiet line each, never a badge.
-            .children(quiet_note(s).map(|(label, text)| {
+            .children(quiet_note(s).map(|(label, text, command)| {
+                // set off by a rule at its left, so the label and its text read as one note and not as two more
+                // lines of the paragraph above
                 div()
-                    .mt(px(8.))
+                    .mt(px(10.))
+                    .pl(px(10.))
+                    .border_l_2()
+                    .border_color(t.rule)
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_size(px(12.)).text_color(t.faint).child(label))
+                    .gap(px(3.))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.dim).child(label))
                     .when(!text.is_empty(), |d| {
-                        d.child(ui::wrap(text).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim))
+                        d.child(if command {
+                            ui::wrap(text).font_family(crate::theme::NUM).text_size(px(12.)).text_color(t.ink2)
+                        } else {
+                            ui::wrap(text).text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2)
+                        })
                     })
             }))
             .when(kept, |d| d.child(div().mt(px(8.)).flex().child(ui::note_tag(&t, "pin", "Kept running"))))
@@ -1301,8 +1316,8 @@ impl BoardView {
                 })
                 .and_then(|d| d.mb);
             let frees = mb
-                .map(|m| format!("Frees {}. You can resume it later.", fmt::mem(m)))
-                .unwrap_or_else(|| "Frees its memory. You can resume it later.".into());
+                .map(|m| format!("Frees {}. It comes back when you open it.", fmt::mem(m)))
+                .unwrap_or_else(|| "Frees its memory. It comes back when you open it.".into());
             let k3 = s.key.clone();
             more = more.child(
                 div()

@@ -427,6 +427,17 @@ impl ApiCleanItem {
     pub fn helper(&self) -> bool {
         self.by.as_deref() == Some("claude")
     }
+    /// A chat on the board (not a leftover process).
+    pub fn is_chat(&self) -> bool {
+        self.sid.is_some() && self.pid.is_none() && self.by.is_none()
+    }
+    /// Whether the cleanup card lists it. A chat the server says it puts to rest by itself (`auto`) asks for no
+    /// click and is left off. Every other chat stays: one that never stops by itself, and every chat from an older
+    /// server, which sends no flag. A leftover process is always listed (a helper the server stops by itself is
+    /// only sent when the person asked to see those).
+    pub fn listed(&self) -> bool {
+        !(self.is_chat() && self.auto == Some(true))
+    }
     /// The server stops it by itself, so its row asks for no click.
     pub fn stops_itself(&self) -> bool {
         self.helper() && self.auto == Some(true)
@@ -712,6 +723,9 @@ pub struct ApiBrowseRow {
     pub size: Option<f64>,
     #[serde(default)]
     pub last: Option<f64>,
+    /// Its file's time: what the server sorts by when it has no `last`. Missing from a server that does not send it.
+    #[serde(default, deserialize_with = "lenient_opt", skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<f64>,
     #[serde(default)]
     pub started: Option<f64>,
     /// live | quiet | stopped | archived | replaced
@@ -2628,6 +2642,18 @@ mod options_tests {
         let old = item("");
         assert_eq!((old.row_title().as_str(), old.row_cmd()), ("Claude process", None));
         assert_eq!(old.row_why(), "Its terminal is gone. Started 9h ago");
+        // a chat the server stops by itself needs no click and is not listed; any other chat is, and so is every
+        // chat from an older server (no flag) and every leftover process
+        let chat = |more: &str| -> ApiCleanItem {
+            serde_json::from_str(&format!(
+                r#"{{"machine": "studio", "sid": "a", "title": "Tax summary", "reason": "idle"{more}}}"#
+            ))
+            .unwrap()
+        };
+        assert!(chat("").is_chat() && chat("").listed(), "an older server, or a chat that never stops by itself");
+        assert!(!chat(r#", "auto": true"#).listed());
+        assert!(chat(r#", "auto": false"#).listed() && chat(r#", "auto": "yes""#).listed());
+        assert!(!old.is_chat() && old.listed());
         assert!(!old.stops_itself());
         assert!(!serde_json::to_string(&old).unwrap().contains("\"by\""), "sent back to Stop as it came");
         let out = item(r#", "by": "outside", "cmd": " claude --resume ~/code/site ""#);
@@ -2637,7 +2663,7 @@ mod options_tests {
         assert!(!out.stops_itself(), "never without a click");
         let helper = item(r#", "by": "claude", "cmd": "claude -p summarize", "auto": true"#);
         assert_eq!(helper.row_title(), "Leftover Claude helper");
-        assert!(helper.stops_itself());
+        assert!(helper.stops_itself() && helper.listed(), "shown because the person asked to see helpers");
         assert_eq!(helper.row_why(), "Its terminal is gone. Started 9h ago. Switchboard stops it by itself.");
         assert!(!item(r#", "by": "claude""#).stops_itself(), "listed without auto: a click still stops it");
         assert!(!item(r#", "by": "outside", "auto": true"#).stops_itself());

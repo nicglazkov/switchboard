@@ -386,7 +386,9 @@ impl BoardView {
         let cx = c.cx;
         let cl = c.app.snap.cleanup.as_ref()?;
         let mine = |m: &str| self.solo.as_deref().is_none_or(|s| s == m);
-        let items: Vec<ApiCleanItem> = cl.items.iter().filter(|d| mine(&d.machine)).cloned().collect();
+        // A chat the server puts to rest by itself asks for no click: it is not listed, and a card with nothing
+        // else on it is not shown. The count, the memory, the rows and Stop all are all of this one list.
+        let items: Vec<ApiCleanItem> = cl.items.iter().filter(|d| mine(&d.machine) && d.listed()).cloned().collect();
         if items.is_empty() {
             return None;
         }
@@ -397,13 +399,10 @@ impl BoardView {
         let n = items.len();
         let mb: f64 = items.iter().filter_map(|d| d.mb).sum();
         let open = self.spare_open;
-        let head = if n == 1 {
-            "1 chat is open but not in use.".to_string()
-        } else {
-            format!("{n} chats are open but not in use.")
-        };
+        let chats = items.iter().filter(|d| d.is_chat()).count();
+        let (head, tail) = spare_words(n, chats);
         let rest = format!(
-            "{}Stopping one frees its memory, and you can resume it later.",
+            "{}{tail}",
             if mb > 0. {
                 format!("{} {}. ", if n == 1 { "It holds" } else { "Together they hold" }, fmt::mem(mb))
             } else {
@@ -512,7 +511,7 @@ impl BoardView {
             d.sid.as_ref().map(|s| format!("{}:{s}", d.machine)).filter(|k| c.app.snap.session(k).is_some());
         let mut meta = d.label.clone().unwrap_or_else(|| d.machine.clone());
         if let Some(w) = Some(d.row_why()).filter(|w| !w.is_empty()) {
-            meta.push_str(&format!(", {w}"));
+            meta.push_str(&why_joined(&w));
         }
         let cmd = d.row_cmd();
         if let Some(mb) = d.mb.filter(|m| *m > 0.) {
@@ -1287,10 +1286,13 @@ impl BoardView {
                 }
             }))
             .child(ui::line(s.topic.clone()).flex_1())
-            // A small chat gone cold stays here, and says so with the same pill a card would show.
-            .when(pill == Some("cold"), |d| d.child(ui::state_pill(&t, "cold", pill_c).flex_none()))
-            // a scheduled-task check with something for you: the word here, its text in the tooltip
-            .when(check.is_some(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.dim).child("Check")))
+            // No cold pill here: nearly every quiet chat is cold, so a pill on each row said nothing and cut the
+            // names short. A pill that says something else stays (`quiet_pill`), and a scheduled-task check with
+            // something for you shows as one in the accent: the word here, its text in the tooltip.
+            .when_some(quiet_pill(pill).filter(|_| check.is_none()), |d, p| {
+                d.child(ui::state_pill(&t, p, pill_c).flex_none())
+            })
+            .when(check.is_some(), |d| d.child(ui::state_pill(&t, "check", t.accent).flex_none()))
             .child(div().flex_none().text_size(px(12.)).text_color(t.faint).child(age))
             .into_any_element()
     }
@@ -1371,6 +1373,46 @@ fn quiet_tip(asked: Option<String>, full: &str) -> String {
     }
 }
 
+/// The pill a Quiet row shows for its state: none for cold (the column already says so), the state's own
+/// otherwise.
+fn quiet_pill(pill: Option<&'static str>) -> Option<&'static str> {
+    pill.filter(|p| *p != "cold")
+}
+
+/// The cleanup card's line for `n` things, `chats` of them chats on the board: (the bold start, the last sentence).
+/// Leftover Claude sessions are not chats and do not come back, so they are not called chats or said to; a mix
+/// names both and says which of them comes back.
+fn spare_words(n: usize, chats: usize) -> (String, &'static str) {
+    let left = n.saturating_sub(chats);
+    if chats > 0 && left > 0 {
+        let head = format!(
+            "{chats} {} and {left} leftover Claude {} are not in use.",
+            if chats == 1 { "chat" } else { "chats" },
+            if left == 1 { "session" } else { "sessions" }
+        );
+        return (head, "Stopping one frees its memory. A chat comes back when you open it.");
+    }
+    if chats == 0 {
+        return if n == 1 {
+            ("1 leftover Claude session is still running.".into(), "Stop it if you no longer need it.")
+        } else {
+            (format!("{n} leftover Claude sessions are still running."), "Stop the ones you no longer need.")
+        };
+    }
+    let head = if n == 1 {
+        "1 chat is open but not in use.".to_string()
+    } else {
+        format!("{n} chats are open but not in use.")
+    };
+    (head, "Stopping one frees its memory, and it comes back when you open it.")
+}
+
+/// A cleanup row's reason after its computer's name: ", not used for over an hour", and a reason that is a
+/// sentence of its own after a full stop ("Studio. Its terminal is gone.").
+fn why_joined(why: &str) -> String {
+    if why.chars().next().is_some_and(char::is_uppercase) { format!(". {why}") } else { format!(", {why}") }
+}
+
 /// "Cache good for 4:12": a shared detail as the start of a line.
 fn cap(s: &str) -> String {
     let mut c = s.chars();
@@ -1414,7 +1456,34 @@ fn cost_fits(card_w: f32, state: &str, badge: &str, stale: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Geo, check_text, cost_fits, quiet_tip, x_fades};
+    use super::{Geo, check_text, cost_fits, quiet_pill, quiet_tip, spare_words, why_joined, x_fades};
+
+    #[test]
+    fn a_quiet_row_has_no_cold_pill() {
+        assert_eq!(quiet_pill(Some("cold")), None);
+        assert_eq!(quiet_pill(Some("warm")), Some("warm"));
+        assert_eq!(quiet_pill(None), None);
+    }
+
+    #[test]
+    fn the_cleanup_card_does_not_call_a_leftover_session_a_chat() {
+        assert_eq!(spare_words(1, 0).0, "1 leftover Claude session is still running.");
+        assert!(spare_words(3, 0).0.starts_with("3 leftover Claude sessions"));
+        assert!(!spare_words(2, 0).1.contains("comes back"));
+        assert_eq!(spare_words(1, 1).0, "1 chat is open but not in use.");
+        assert_eq!(spare_words(3, 3).0, "3 chats are open but not in use.");
+        assert!(spare_words(3, 3).1.contains("it comes back when you open it"));
+        // a mix names both, and only the chat is said to come back
+        assert_eq!(spare_words(2, 1).0, "1 chat and 1 leftover Claude session are not in use.");
+        assert_eq!(spare_words(5, 3).0, "3 chats and 2 leftover Claude sessions are not in use.");
+        assert_eq!(spare_words(4, 2).1, "Stopping one frees its memory. A chat comes back when you open it.");
+    }
+
+    #[test]
+    fn a_cleanup_reason_that_is_a_sentence_follows_a_full_stop() {
+        assert_eq!(why_joined("not used for over an hour"), ", not used for over an hour");
+        assert_eq!(why_joined("Its terminal is gone. Started 9h ago"), ". Its terminal is gone. Started 9h ago");
+    }
 
     #[test]
     fn a_check_on_a_row_is_one_short_line() {

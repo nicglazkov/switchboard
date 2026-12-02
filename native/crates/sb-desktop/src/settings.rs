@@ -117,13 +117,13 @@ const NAV_FOOT: [Section; 1] = [Section::Updates];
 /// Stop idle chats: the waits offered, in hours (0 is never). The wait counts from when the chat's cache went cold.
 pub(crate) const IDLE_STOP_CHOICES: [(f64, &str); 5] =
     [(0., "Never"), (0.5, "30 minutes"), (2., "2 hours"), (6., "6 hours"), (24., "1 day")];
-const IDLE_STOP_NOTE: &str = "Every computer. A chat that finished its reply is stopped to free its memory once its cache has been cold this long. The cache goes cold about an hour after the chat's last message, or five minutes on some plans. A stopped chat comes back by itself when you open it or reply to it. Bringing it back costs nothing until you send a message, and that message costs what it would have anyway, because the cache was already cold. A chat that asked you something is stopped the same way and keeps its question. Never a chat that is working, has a scheduled task, is starred, is set to Keep running, or shows in the tab in front. A chat in a tab behind others is stopped like any other, and comes back when you open its tab.";
+const IDLE_STOP_NOTE: &str = "Every computer. A chat that has finished and gone cold is put to rest after this long, and comes back when you open it. Never one that is working, starred, set to Keep running or in the tab in front.";
 
 /// Stop chats held by a leftover command: the waits offered, in hours (0 is never). The server's default is a day.
 pub(crate) const CMD_STOP_CHOICES: [(f64, &str); 5] =
     [(0., "Never"), (6., "6 hours"), (24., "1 day"), (72., "3 days"), (168., "1 week")];
-const CMD_STOP_NOTE: &str = "Every computer. A chat that finished its reply but left a command running, such as a dev server, is kept up by that command alone. It is stopped after this long. A small check runs first to see whether the command is still doing anything. If it is, the chat is left alone. A stopped chat comes back by itself when you open it or reply to it.";
-const CLAUDE_PROCS_NOTE: &str = "Every computer. Helpers Claude started and left behind are cleaned up by themselves. Turn this on to see them on the cleanup card before they go. Claude sessions you started yourself outside Switchboard are always shown, and are never stopped without a click.";
+const CMD_STOP_NOTE: &str = "Every computer. A chat kept up only by a command it left running, such as a dev server, is put to rest after this long. A small check runs first, and a command that is still doing something keeps its chat.";
+const CLAUDE_PROCS_NOTE: &str = "Every computer. Helpers Claude left behind are cleaned up by themselves. On: they show on the cleanup card first. Sessions you started outside Switchboard always show.";
 
 /// The choice a saved wait lights up: its own, or none for a wait set elsewhere to something not offered.
 pub(crate) fn wait_choice(choices: &[(f64, &str)], hours: f64) -> Option<usize> {
@@ -959,8 +959,7 @@ impl SettingsView {
                 }),
             ));
         }
-        let mut rows =
-            vec![Self::crow(t, "Stop idle chats", Some(IDLE_STOP_NOTE.into()), Some(seg.into_any_element()))];
+        let mut rows = vec![Self::crow_under(t, "Stop idle chats", IDLE_STOP_NOTE, seg.into_any_element())];
         // The two below are newer: a server that does not send them does not do them, so they are not shown.
         if let Some(cmd_hours) = cmd_hours {
             let mut seg = ui::seg_box(t);
@@ -977,11 +976,11 @@ impl SettingsView {
                     }),
                 ));
             }
-            rows.push(Self::crow(
+            rows.push(Self::crow_under(
                 t,
                 "Stop chats held by a leftover command",
-                Some(CMD_STOP_NOTE.into()),
-                Some(seg.into_any_element()),
+                CMD_STOP_NOTE,
+                seg.into_any_element(),
             ));
         }
         if let Some(on) = show_procs {
@@ -1041,6 +1040,20 @@ impl SettingsView {
     /// One row on a group's card: the shared settings row (ui::setting_row).
     fn crow(t: &Theme, label: impl Into<SharedString>, note: Option<String>, ctl: Option<AnyElement>) -> AnyElement {
         ui::setting_row(t, label, note.map(SharedString::from), ctl).into_any_element()
+    }
+
+    /// A row whose control is a wide run of choices and whose note is a paragraph: the control sits under the
+    /// words, always. Side by side, whether it wrapped depended on the note's length, so two such rows in one
+    /// group came out different, one with its note squeezed into a narrow column.
+    fn crow_under(t: &Theme, label: &'static str, note: &'static str, ctl: AnyElement) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(ui::setting_row(t, label, Some(note.into()), None))
+            .child(div().flex().max_w_full().child(ctl))
+            .into_any_element()
     }
 
     fn os_name(os: Option<&str>) -> &'static str {
@@ -2915,7 +2928,8 @@ impl SettingsView {
         #[cfg(feature = "shots")]
         if let Some(y) = std::env::var("SB_SHOT_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
             let list = (self.section == Section::Machines && self.machine.is_none() && self.machines.is_some())
-                || self.section == Section::Server;
+                || self.section == Section::Server
+                || self.section == Section::NewSessions;
             if list || self.machine.as_ref().is_some_and(|m| self.caps.contains_key(m) && self.mcp.contains_key(m)) {
                 self.scroll.set_offset(gpui::point(px(0.), px(-y)));
             }
@@ -3155,11 +3169,11 @@ mod tests {
         assert_eq!(c.map(|(_, l)| l), ["Never", "30 minutes", "2 hours", "6 hours", "1 day"]);
         // the note says the new rule in plain words
         let n = super::IDLE_STOP_NOTE;
-        assert!(n.contains("cache has been cold") && n.contains("comes back by itself"));
-        assert!(n.contains("costs nothing until you send a message"));
+        assert!(n.contains("gone cold") && n.contains("comes back when you open it"));
+        assert!(n.len() <= 200, "two lines at most, not a wall of text");
         assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
         // 0.9.6: a tab behind others no longer keeps a chat up, and a chat that asked is stopped with its question
-        assert!(n.contains("tab in front") && n.contains("keeps its question"));
+        assert!(n.contains("tab in front"));
         assert!(!n.contains("open in a tab") && !n.contains("waiting on you"));
     }
 
@@ -3178,6 +3192,7 @@ mod tests {
             assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
         }
         assert!(super::CMD_STOP_NOTE.contains("A small check runs first"));
+        assert!(super::CMD_STOP_NOTE.len() <= 210 && super::CLAUDE_PROCS_NOTE.len() <= 170, "two lines at most");
         assert!(super::CLAUDE_PROCS_NOTE.contains("cleaned up by themselves"));
     }
 

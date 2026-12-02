@@ -10,8 +10,8 @@
     {
      "sid": "c03ef0d9-fb19-40d7-ba39-eca0294f5d87",
      "title": "Claude plan usage and session management fresh",
-     "cwd": "/Users/you/Desktop/Claude/switchboard/.claude/worktrees/names-fresh-designs",
-     "folder": "switchboard/.claude/worktrees/names-fresh-designs",
+     "cwd": "/Users/you/code/example-app",
+     "folder": "example-app",
      "mtime": 1791737759.4526708,
      "active": 1791737757.979,
      "ctx": 161285,

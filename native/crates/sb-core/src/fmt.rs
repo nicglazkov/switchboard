@@ -43,10 +43,13 @@ pub fn sago(t: f64, now: f64) -> String {
     }
 }
 
-/// Seconds as "46m" or "1h 12m" (never "0m").
+/// Seconds as "46m", "1h 12m" or "3d 4h" (never "0m", and no "0m" or "0h" after a round hour or day).
 pub fn mins(s: u64) -> String {
-    if s >= 3600 {
-        format!("{}h {}m", s / 3600, s % 3600 / 60)
+    let (d, h, m) = (s / 86400, s % 86400 / 3600, s % 3600 / 60);
+    if d > 0 {
+        if h > 0 { format!("{d}d {h}h") } else { format!("{d}d") }
+    } else if s >= 3600 {
+        if m > 0 { format!("{h}h {m}m") } else { format!("{h}h") }
     } else {
         format!("{}m", ((s as f64 / 60.0).round() as u64).max(1))
     }
@@ -406,6 +409,9 @@ mod tests {
         assert_eq!(mins(30), "1m");
         assert_eq!(mins(46 * 60), "46m");
         assert_eq!(mins(3600 + 12 * 60), "1h 12m");
+        assert_eq!(mins(2 * 3600), "2h", "a round hour has no 0m");
+        assert_eq!(mins(72 * 3600), "3d", "days, not 72h 0m");
+        assert_eq!(mins(3 * 86400 + 4 * 3600 + 59 * 60), "3d 4h");
         assert_eq!(clock(2759), "45:59");
         assert_eq!(clock(5), "0:05");
         assert_eq!(dhms(3.0 * 86400.0 + 4.0 * 3600.0 + 5.0), "3d 04:00:05");

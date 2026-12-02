@@ -1174,7 +1174,7 @@ impl FilesView {
                         ui::line_btn(t, SharedString::from(format!("fx-open-{k1}")), 26.)
                             .px(px(9.))
                             .text_size(px(12.))
-                            .child(if alive { "Open terminal" } else { "Resume" })
+                            .child("Open terminal")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let key = k1.clone();
                                 this.app.update(cx, |_, cx| cx.emit(AppEvent::OpenTerm { key, resume: !alive }));
