@@ -46,6 +46,14 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.13",
+        &[Fixed(&[
+            "The details panel covered the right end of the \"open but not in use\" strip, hiding its Review button. The panel now starts below the strip.",
+            "With Show all chats on, the Claude tag cut a card's state short, hiding a warm chat's countdown or a cold chat's cost. Such a card now says \"Good for 7:59\" or \"Resume 287k\".",
+            "In a narrow window a warm card's countdown could break onto a second line beside the chat's size. The size is now left out where both do not fit.",
+        ])],
+    ),
+    (
         "0.9.12",
         &[
             Changed(&[

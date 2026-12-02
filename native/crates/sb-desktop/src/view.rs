@@ -2297,13 +2297,31 @@ pub struct Ctx<'a> {
 /// by ';' or newlines, each one of
 ///   wait <ms> | key <keystroke, e.g. cmd-k, escape, j> | type <text> | move <x> <y> | click <x> <y> [n]
 ///   | rclick <x> <y> | scroll <x> <y> <dy> | drag <x0> <y0> <x1> <y1> [mods] | drop <x> <y> <path>... | resize <w> <h>
-///   | shot <file.png> | winshot <window> <file.png> | in <window> <key|move|down|drag|up|click|scroll> ... | quit
+///   | shot <file.png> | winshot <window> <file.png> | in <window> <key|move|down|drag|up|click|scroll> ...
+///   | lane <machine> | quit
 /// Coordinates are window points (a 2x frame divided by 2). Input goes through Window::dispatch_event, the same path
 /// real mouse and keyboard events take, and frames are the GPU renderer's own output (on Linux, the X screen).
 #[cfg(feature = "shots")]
 fn x_screen_shot(path: &std::path::Path) -> bool {
     std::env::var_os("DISPLAY").is_some()
         && std::process::Command::new("import").arg("-window").arg("root").arg(path).status().is_ok_and(|s| s.success())
+}
+
+/// The window a drive step names: settings (the default), about, files, pair, history, or lane (the lane window
+/// opened last).
+#[cfg(feature = "shots")]
+fn shot_window(which: &str, app: &Entity<AppState>, cx: &App) -> Option<gpui::AnyWindowHandle> {
+    match which {
+        "about" => app.read(cx).about_win,
+        "files" => app.read(cx).files_win,
+        "pair" => app.read(cx).pair_win,
+        "history" => app.read(cx).browser_win,
+        // (the board's own window is the one being driven, which cannot be read from here: it is not a lane)
+        "lane" => cx.windows().into_iter().rev().find(|h| {
+            h.downcast::<BoardView>().and_then(|w| w.read(cx).ok().map(|v| v.solo.is_some())).unwrap_or(false)
+        }),
+        _ => app.read(cx).settings_win,
+    }
 }
 
 #[cfg(feature = "shots")]
@@ -2348,6 +2366,10 @@ fn capture_when_ready(out: std::path::PathBuf, window: &mut Window, cx: &mut Con
                 "browse" => {
                     let _ = cx.update(|_, cx| crate::browser::open(cx));
                 }
+                // lane <machine>: that computer's lane in a window of its own ("lane" names it for winshot and in).
+                "lane" => {
+                    let _ = this.update(cx, |v, cx| v.tear(rest.clone(), cx));
+                }
                 "files" => {
                     let _ = cx.update(|_, cx| crate::files::open_files(cx));
                 }
@@ -2381,20 +2403,14 @@ fn capture_when_ready(out: std::path::PathBuf, window: &mut Window, cx: &mut Con
                         }
                     });
                 }
-                // winshot <settings|about|files|pair|history> <path>: a frame of that window instead of the board's.
+                // winshot <settings|about|files|pair|history|lane> <path>: a frame of that window instead of the board's.
                 "winshot" => {
                     let (which, path) = rest.split_once(' ').unwrap_or((rest.as_str(), ""));
                     let path = std::path::PathBuf::from(path);
                     let which = which.to_string();
                     let _ = cx.update(|_, cx| {
                         let app = crate::state::app(cx);
-                        let h = match which.as_str() {
-                            "about" => app.read(cx).about_win,
-                            "files" => app.read(cx).files_win,
-                            "pair" => app.read(cx).pair_win,
-                            "history" => app.read(cx).browser_win,
-                            _ => app.read(cx).settings_win,
-                        };
+                        let h = shot_window(&which, &app, cx);
                         let Some(h) = h else {
                             eprintln!("sb-shot no {which} window");
                             return;
@@ -2421,7 +2437,7 @@ fn capture_when_ready(out: std::path::PathBuf, window: &mut Window, cx: &mut Con
                         }
                     });
                 }
-                // in <settings|about|files|pair|history> <key k | move x y | down x y | drag x y | up x y | click x y
+                // in <settings|about|files|pair|history|lane> <key k | move x y | down x y | drag x y | up x y | click x y
                 // | scroll x y dy>: the same input, sent to that window instead of the board's. down, drag (a move
                 // with the button held) and up are separate steps, so a frame can be taken in the middle of a drag.
                 "in" => {
@@ -2432,13 +2448,7 @@ fn capture_when_ready(out: std::path::PathBuf, window: &mut Window, cx: &mut Con
                     let p = gpui::point(px(n.first().copied().unwrap_or(0.)), px(n.get(1).copied().unwrap_or(0.)));
                     let _ = cx.update(|_, cx| {
                         let app = crate::state::app(cx);
-                        let h = match which.as_str() {
-                            "about" => app.read(cx).about_win,
-                            "files" => app.read(cx).files_win,
-                            "pair" => app.read(cx).pair_win,
-                            "history" => app.read(cx).browser_win,
-                            _ => app.read(cx).settings_win,
-                        };
+                        let h = shot_window(&which, &app, cx);
                         let Some(h) = h else {
                             eprintln!("sb-drive no {which} window");
                             return;
@@ -2959,40 +2969,41 @@ impl Render for BoardView {
             .font_family(UI)
             .text_size(px(13.))
             .child(self.titlebar(&c, decorations, active, maxed));
+        // The details float in a panel over the board, which stays usable underneath; popped out, they live in
+        // their own window. The panel comes in once, when it opens: another card swaps what it shows in place.
+        // It lies over the columns only (board_area places it): the status line and the "open but not in use"
+        // strip above them keep their buttons in reach.
+        let panel = selected.as_ref().filter(|_| sheet_open).map(|k| {
+            div()
+                .id("detail-sheet")
+                .absolute()
+                .top(px(4.))
+                .right(px(crate::lanes::INS_GAP))
+                .bottom(px(12.))
+                .w(px(sheet_w))
+                .rounded(px(ui::R_SHEET))
+                .border_1()
+                .border_color(t.line2)
+                .bg(t.panel)
+                .shadow(t.drop())
+                .overflow_hidden()
+                .occlude()
+                .child(self.inspector_panel(&c, k))
+                .child(self.ins_handle(&c))
+                .with_animation(
+                    "sheet-in",
+                    gpui::Animation::new(ui::FADE).with_easing(gpui::ease_out_quint()),
+                    |d, e| d.opacity(e).mr(px(-28. * (1. - e))),
+                )
+                .into_any_element()
+        });
         root = match term_tab {
             Some(tab) => root.child(div().flex_1().min_h_0().flex().flex_col().child(tab)),
             None if self.main == Main::History => root.child(self.history_view(&c, w)).child(self.statusbar(&c, w)),
             None => root
-                .child(div().flex_1().min_h_0().flex().flex_col().child(self.board_area(&c, g, w, tail)))
+                .child(div().flex_1().min_h_0().flex().flex_col().child(self.board_area(&c, g, w, tail, panel)))
                 .child(self.statusbar(&c, w)),
         };
-        // The details float in a panel over the board, which stays usable underneath; popped out, they live in
-        // their own window. The panel comes in once, when it opens: another card swaps what it shows in place.
-        if sheet_open && let Some(k) = &selected {
-            root = root.child(
-                div()
-                    .id("detail-sheet")
-                    .absolute()
-                    .top(px(ui::header() + 56.))
-                    .right(px(crate::lanes::INS_GAP))
-                    .bottom(px(ui::FOOTER + 12.))
-                    .w(px(sheet_w))
-                    .rounded(px(ui::R_SHEET))
-                    .border_1()
-                    .border_color(t.line2)
-                    .bg(t.panel)
-                    .shadow(t.drop())
-                    .overflow_hidden()
-                    .occlude()
-                    .child(self.inspector_panel(&c, k))
-                    .child(self.ins_handle(&c))
-                    .with_animation(
-                        "sheet-in",
-                        gpui::Animation::new(ui::FADE).with_easing(gpui::ease_out_quint()),
-                        |d, e| d.opacity(e).mr(px(-28. * (1. - e))),
-                    ),
-            );
-        }
         if self.plan_open {
             // Under the Week chip and the gear, which move left when the header holds window buttons (Linux CSD 82,
             // Windows 138).

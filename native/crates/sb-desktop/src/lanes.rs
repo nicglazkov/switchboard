@@ -181,7 +181,9 @@ pub fn quiet_rows<'a>(
 impl BoardView {
     /// `tail`: the room the floating details panel covers at the right (Geo::tail; 0 when it is shut). The grid
     /// keeps its width either way; with a tail it can be scrolled sideways to bring the covered columns out.
-    pub fn board_area(&self, c: &Ctx, g: Geo, w: f32, tail: f32) -> AnyElement {
+    /// `panel`: that panel, placed against the area the columns have. It starts under the status line and the
+    /// "open but not in use" strip, however tall they are, so it never covers their buttons.
+    pub fn board_area(&self, c: &Ctx, g: Geo, w: f32, tail: f32, panel: Option<AnyElement>) -> AnyElement {
         let t = c.t;
         let app = c.app;
         if app.snap.machines.is_empty() {
@@ -338,7 +340,18 @@ impl BoardView {
             // The status line sits above the sheet's top edge, so only what is beside the sheet makes room for it.
             .child(self.sub_bar(c, g))
             .children(self.spare_strip(c, g).map(|s| div().pr(px(g.sheet)).child(s)))
-            .child(div().flex_1().min_h_0().min_w_0().flex().flex_col().pr(px(g.sheet)).child(grid))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .pr(px(g.sheet))
+                    .child(grid)
+                    .children(panel),
+            )
             .into_any_element()
     }
 
@@ -1155,10 +1168,12 @@ impl BoardView {
         let costed = col == Column::Cold && !s.asked_cold(now);
         let cost = live.expensive.clone().filter(|_| job.is_none() && !costed);
         // Started by Claude, while all chats show: a quiet tag on the state line, where the size was. The line is
-        // 24 px with or without it, and a state too long to sit beside it is cut rather than wrapped, so the tag
-        // never makes a card taller.
+        // 24 px with or without it, so the tag never makes a card taller: a state too long to sit beside it is
+        // said shorter ("Good for 7:59", "Resume 287k"), and one with no shorter way is cut rather than wrapped.
         let by_claude = self.marks_claude(c, s);
         let tag_room = if by_claude { CLAUDE_TAG_W } else { 0. };
+        let state_cut = by_claude && !claude_fits(c.card_w, &state, stale && job.is_none());
+        let state = if state_cut { state_short(&state).unwrap_or(state) } else { state };
         // A sent task's own mark says more than its "for Studio" name tag.
         let tag = s.tag.as_ref().filter(|_| s.tag_kind.is_some_and(|k| k.on_card()) && !s.is_sent());
         let from = s.sent.as_ref().map(|x| cap(&x.from_line()));
@@ -1188,7 +1203,10 @@ impl BoardView {
         }
         let quick = ask.as_ref().map(|a| self.card_quick(c, s, a, if parked { t.dim } else { t.ink2 }));
         let state_len = state.to_string();
-        let state_cut = by_claude && !claude_fits(c.card_w, &state_len, stale && job.is_none());
+        // The size shows where the whole line fits: it never breaks the state in two ("Cache good for" over "22:59").
+        let size = Some(s.ctx_label()).filter(|l| {
+            cost.is_none() && !costed && !by_claude && s.ctx > 0 && size_fits(c.card_w, &state_len, l, stale)
+        });
         div()
             .id(SharedString::from(format!("card-{}", s.key)))
             .relative()
@@ -1297,11 +1315,10 @@ impl BoardView {
                     .when_some(cost.clone().filter(|e| cost_fits(c.card_w - tag_room, &state_len, e, stale)), |d, e| {
                         d.child(crate::chrome::cost_badge(&t, &e, stale))
                     })
-                    .when(cost.is_none() && !costed && !by_claude && s.ctx > 0 && c.card_w >= 190., |d| {
-                        d.child(div().whitespace_nowrap().child(s.ctx_label()))
-                    })
-                    .child(ui::spacer())
-                    .when(by_claude, |d| d.child(ui::tag(&t, CLAUDE_TAG)))
+                    .when_some(size, |d, l| d.child(div().whitespace_nowrap().child(l)))
+                    // (the tag pushes itself to the right: a spacer before it would cost the state one more gap)
+                    .when(!by_claude, |d| d.child(ui::spacer()))
+                    .when(by_claude, |d| d.child(ui::tag(&t, CLAUDE_TAG).ml_auto()))
                     .child(div().flex_none().child(self.flags_btn(c, s))),
             )
             .when_some(quick, |d, q| d.child(div().mt(px(2.)).child(q)))
@@ -1559,11 +1576,31 @@ const CLAUDE_TAG: &str = "Claude";
 const CLAUDE_TAG_W: f32 = 58.;
 
 /// Whether the "Claude" tag fits on a card's state line beside the whole state. Where it does not, the state is
-/// cut to one line instead of wrapping under it. The same estimates as `cost_fits`.
+/// said shorter (`state_short`) or cut to one line instead of wrapping under it. The same estimates as `cost_fits`.
 fn claude_fits(card_w: f32, state: &str, stale: bool) -> bool {
     let clock = if stale { 17. } else { 0. };
     // the state, the tag and its gap, and the flags button at the right edge
     clock + state.chars().count() as f32 * 6.6 + CLAUDE_TAG_W + 24. <= card_w - 14.
+}
+
+/// A card's state in fewer words, for a line the "Claude" tag leaves too little of: a warm chat keeps its
+/// countdown ("Good for 7:59") and a cold one what resuming costs ("Resume 287k"), whole, where an ellipsis would
+/// take exactly that ("Cache good fo..."). The details panel has the rest. None for a state with no shorter way.
+fn state_short(state: &str) -> Option<String> {
+    if let Some(left) = state.strip_prefix("Cache good for ") {
+        return Some(format!("Good for {left}"));
+    }
+    let (resume, fresh) = state.split_once(", fresh ")?;
+    (resume.starts_with("Resume ") && !fresh.is_empty()).then(|| resume.to_string())
+}
+
+/// Whether a card's context size ("120k") fits on the state line after the state. Where it does not it is left
+/// out, as on a narrow card: the line would break in two and make the card taller. The same estimates as `cost_fits`.
+fn size_fits(card_w: f32, state: &str, size: &str, stale: bool) -> bool {
+    let text = |s: &str| s.chars().count() as f32 * 6.6;
+    let clock = if stale { 17. } else { 0. };
+    // the gaps around the size and the flags button at the right edge
+    card_w >= 190. && clock + text(state) + text(size) + 18. + 25. <= card_w - 14.
 }
 
 #[cfg(test)]
@@ -1585,6 +1622,37 @@ mod tests {
         // With the tag there, the cost badge shows only where all three fit.
         assert!(!cost_fits(194. - super::CLAUDE_TAG_W, "Working", "expensive", false));
         assert!(cost_fits(300. - super::CLAUDE_TAG_W, "Working", "expensive", false));
+    }
+
+    #[test]
+    fn a_state_the_claude_tag_crowds_is_said_shorter_and_whole() {
+        use super::state_short;
+        // What matters stays: a warm chat's countdown, a cold one's cost to resume.
+        assert_eq!(state_short("Cache good for 40:59").as_deref(), Some("Good for 40:59"));
+        assert_eq!(state_short("Resume 287k, fresh 149k").as_deref(), Some("Resume 287k"));
+        // ...and both then fit beside the tag on cards of a 1280 and a 1440 window (197 and 221 wide).
+        for w in [197., 221.] {
+            assert!(!claude_fits(w, "Cache good for 40:59", false), "{w}");
+            assert!(!claude_fits(w, "Resume 287k, fresh 149k", false), "{w}");
+            assert!(claude_fits(w, "Good for 40:59", false), "{w}");
+            assert!(claude_fits(w, "Resume 287k", false), "{w}");
+        }
+        // Nothing shorter to say: the line is cut as before.
+        for s in ["Working", "Waiting 10m", "Re-reads 120k", "As of 35s ago", "Resume 120k", "Resume 1k, fresh "] {
+            assert_eq!(state_short(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_cards_size_shows_only_where_it_leaves_the_state_on_one_line() {
+        use super::size_fits;
+        // A 1280 window's card: a long countdown has no room for the size after it, a short state has.
+        assert!(!size_fits(197., "Cache good for 22:59", "120k", false));
+        assert!(size_fits(197., "Waiting 12m", "61k", false));
+        // A 1440 window's card takes both, and a narrow card never shows the size.
+        assert!(size_fits(221., "Cache good for 22:59", "120k", false));
+        assert!(!size_fits(221., "Cache good for 22:59", "120k", true), "the clock takes room too");
+        assert!(!size_fits(180., "Working", "9k", false));
     }
 
     #[test]

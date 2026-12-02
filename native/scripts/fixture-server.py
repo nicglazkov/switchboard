@@ -264,6 +264,8 @@ def shifted():
     sm['limits_updated'] = d['now'] - LIMITS_AGE
     if SENT:
         sent_tasks(d)
+    if BOARD:
+        board_chats(d)
     if REST:
         rest_chats(d)
     for m in d['machines']:
@@ -373,6 +375,59 @@ def rest_chats(d):
                             'thumbnails are cached, so it needs a decision from you before the next scheduled run on Friday.'}),
     ]
     m['sessions'][:0] = rows
+
+
+# SB_FIXTURE_BOARD=mine|all: a board with chats in every column on every computer (working, needs you, warm with much
+# and little time left, gone cold, quiet), a dozen of them started by Claude, and "Show all chats" as the server has
+# it since 0.9.12: "mine" starts with the box off (Claude's chats leave the list, but for one that waits on a prompt
+# only a person can answer), "all" with it on (they show, each with its Claude tag). The box works: POST /api/prefs.
+BOARD = os.environ.get('SB_FIXTURE_BOARD') or ''
+# computer, row in the fixture: what it becomes, the minutes it has been quiet (warm: the minutes of cache left),
+# its context size, and who started it
+BOARD_ROWS = [
+    ('studio', 2, 'warm', 41, 96_000, 'claude'), ('studio', 3, 'warm', 8, 185_000, 'you'),
+    ('studio', 4, 'warm', 55, 162_000, 'you'), ('studio', 5, 'cold', 95, 171_000, 'claude'),
+    ('studio', 6, 'cold', 140, 204_000, 'you'), ('studio', 7, 'quiet', 200, 38_000, 'claude'),
+    ('laptop', 0, 'working', 0, 74_000, 'claude'), ('laptop', 1, 'needs', 4, 88_000, 'claude'),
+    ('laptop', 2, 'warm', 23, 120_000, 'you'), ('laptop', 3, 'cold', 75, 233_000, 'claude'),
+    ('laptop', 4, 'cold', 310, 158_000, 'you'), ('laptop', 5, 'quiet', 420, 52_000, 'claude'),
+    ('laptop', 6, 'needs', 12, 61_000, 'you'),
+    ('tower', 0, 'warm', 30, 47_000, 'claude'), ('tower', 1, 'working', 0, 139_000, 'you'),
+    ('tower', 2, 'warm', 3, 210_000, 'claude'), ('tower', 3, 'cold', 180, 190_000, 'claude'),
+    ('tower', 4, 'quiet', 260, 23_000, 'claude'), ('tower', 5, 'cold', 500, 166_000, 'you'),
+]
+if BOARD:
+    PREFS['show_all_chats'] = BOARD == 'all'
+
+
+def board_chats(d):
+    now = d['now']
+    by_name = {m['name']: m for m in d['machines']}
+    for name, i, what, mins, ctx, by in BOARD_ROWS:
+        rows = by_name.get(name, {}).get('sessions') or []
+        if i >= len(rows):
+            continue
+        s = rows[i]
+        s.update(ctx=ctx, started_by=by, kind=s.get('kind') or 'interactive', status='idle', state=None, held=False)
+        if what == 'warm':
+            at = now - (60 - mins) * 60
+            s.update(active=at, mtime=at, cache='warm', cold_at=now + mins * 60, cold=False, cache_left=mins * 60)
+            continue
+        at = now - max(mins, 0.1) * 60
+        s.update(active=at, mtime=at)
+        if what in ('working', 'needs'):
+            s.update(cache='warm', cold_at=at + 3600, cold=False, cache_left=3600 - mins * 60)
+            if what == 'working':
+                s.update(status='busy', state='working', mtime=now - 3)
+            else:
+                s.update(status='waiting', state='blocked', needs='Allow it to run the test suite in this folder?')
+        else:
+            s.update(cache='cold', cold_at=at + 3600, cold=True, cache_left=0)
+    for m in d['machines']:
+        for s in m['sessions']:
+            s.setdefault('started_by', 'you')
+        if not PREFS.get('show_all_chats'):  # as the server (features.Started.apply)
+            m['sessions'] = [s for s in m['sessions'] if s['started_by'] != 'claude' or s.get('status') == 'waiting']
 
 
 # SB_FIXTURE_ASKS=1: waiting chats with one `ask` of each kind (docs/specs/2026-10-13-needs-shaped-replies.md), with
