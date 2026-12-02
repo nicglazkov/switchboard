@@ -1,6 +1,6 @@
 [package]
 name = "sb-core"
-description = "Switchboard core: models, rules, HTTP client with LAN/Tailscale fallback, snapshot cache. No UI."
+description = "Switchboard core: the models, rules, HTTP client and snapshot cache the apps share. No UI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

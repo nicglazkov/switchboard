@@ -6,31 +6,19 @@ description: Start a Claude Code chat on any of your computers from New chat. Pi
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-**New chat** starts a Claude Code chat on any of your computers, and you don't have to be sitting at it. You
-pick the computer and the folder, or let Switchboard pick the computer, and say what the chat should work on.
+This page shows how to start a Claude Code chat on any of your computers from **New chat** in the Switchboard
+app, without sitting at that computer. You pick the computer and the folder, or let Switchboard pick the
+computer, and say what the chat should work on.
 
-The chat runs in the background on that computer. It shows up on the board right away, and you can open its
-terminal from any device.
-
-## Benefits
-
-- **Any computer from one place**: start work on the computer in the closet from the laptop on the couch.
-- **Auto finds the right computer**: for example, Switchboard sends an iOS task to the computer with Xcode.
-- **The same choices as the command line**: model, effort, permissions, extra folders and other Claude Code
-  flags.
-- **Saved setups**: save a combination you use often and pick it again with one click.
-
-## Use cases
-
-- **A quick task on another computer**: type one message, pick the computer and go back to what you were doing.
-- **A big build**: start it in **UltraCode** mode on the computer with the most memory.
-- **A second attempt in isolation**: start a chat in its own worktree so it can't disturb the first.
-- **A task that needs a browser**: turn on **Claude in Chrome** and let Auto send it to your Chrome computer.
+The chat runs in the background on that computer. It shows up right away on the board, the app's main view of
+every chat, and you can open its terminal from any device.
 
 ## How it works
 
-Switchboard sends your choices to the helper on the computer you picked. The helper starts Claude Code there,
-in the folder you chose, with your first message. Nothing runs on the device you're using.
+Switchboard sends your choices to the helper on the computer you picked. The helper is the small program on
+each computer that reports its chats to the home computer, the one of your computers that runs Switchboard
+itself. It starts Claude Code there, in the folder you chose, with your first message. Nothing runs on the
+device you're using.
 
 When you pick **Auto** instead of a computer, Switchboard compares the computers that are online and picks one
 for you.
@@ -43,13 +31,12 @@ it.</figcaption>
 
 Auto applies these rules, in order:
 
-1. **What the task needs**: words in your message point to a tool. iOS words need Xcode, Android words need
-   the Android SDK (software development kit), training and GPU (graphics card) words need CUDA, and Windows
-   words need Windows.
-2. **A connected phone**: among computers with the right tool, one with your iPhone or Android device connected
-   comes first.
-3. **The repository**: a computer that has the repository your message names.
-4. **Free memory**: otherwise, the computer with the most free memory.
+1. A computer with the tool your message points to. iOS words need Xcode, Android words need the Android SDK
+   (software development kit), training and GPU (graphics card) words need CUDA, and Windows words need
+   Windows.
+2. Among computers with the right tool, one with your iPhone or Android device connected.
+3. A computer that has the repository your message names.
+4. Otherwise, the computer with the most free memory.
 
 A chat that uses Claude in Chrome goes to its Chrome computer. Only computers that share what they can do take
 part in Auto. You choose which ones in **Settings**, under **Computers**. See
@@ -61,20 +48,8 @@ your plan and sends the message to Claude.
 
 ## Start a chat
 
-To start a chat:
-
-1. Open **New chat**.
-2. Pick the computer and the folder.
-3. Pick the mode and the model.
-4. Set the options you need.
-5. Write the first message and select **Start**.
-
-### Prerequisites
-
-Before you can start a chat, you need to:
-
-- Have Switchboard set up. See [Install Switchboard](../install.md).
-- Have at least one computer online. See [Add your computers](../machines.md).
+Before you can start a chat, you need Switchboard set up and at least one computer online. See
+[Install Switchboard](../install.md) and [Add your computers](../machines.md).
 
 ### Open New chat
 
@@ -96,9 +71,11 @@ See [Places and folders](../concepts/places-and-folders.md).
 
 **Mode** has three choices:
 
-- **Normal**: your usual effort.
-- **Max effort**: the deepest reasoning on every turn.
-- **UltraCode**: multi-agent workflows for big builds, on Opus at extra high effort. It uses your plan faster.
+| Mode | What it does |
+|---|---|
+| **Normal** | Your usual effort. |
+| **Max effort** | The deepest reasoning on every turn. |
+| **UltraCode** | Multi-agent workflows for big builds, on Opus at extra high effort. It uses your plan faster. |
 
 **Model** is **Default** or one of the models your computers' Claude Code offers. **Default** leaves the
 choice to Claude Code on that computer.
@@ -164,12 +141,11 @@ first.**
 
 ## Limitations
 
-- **The computer has to be online.** You can't queue a chat for a computer that is asleep or off.
-- **Auto needs something to go by.** With an empty first message it falls back to free memory.
-- **Some flags aren't passed on.** **Other flags** takes the flags Switchboard knows how to pass to Claude
-  Code, and says so when a flag isn't one of them.
-- **A computer with an older Switchboard may ignore Asks first.** It starts the chat in its own default mode
-  instead.
+- The computer has to be online. You can't queue a chat for a computer that is asleep or off.
+- With an empty first message, Auto has only free memory to go by.
+- **Other flags** takes the flags Switchboard knows how to pass to Claude Code, and says so when a flag isn't
+  one of them.
+- A computer with an older Switchboard may ignore **Asks first** and start the chat in its own default mode.
 
 ## Troubleshooting
 

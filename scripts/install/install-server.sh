@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Install the Switchboard server on this machine (macOS or Linux), for the person who runs it. No sudo.
+# Install the Switchboard server on this computer (macOS or Linux), for the person who runs it. No sudo.
 #
 #   scripts/install/install-server.sh            # from a copy of the repository or of the server kit
 #
 # What it puts in place:
 #   ~/.local/share/switchboard/app/        the server (server/, agent/sb.py, install/setup.py)
 #   ~/.local/share/switchboard/python/     Switchboard's own Python, when the kit carries one for this computer
-#   ~/.local/bin/switchboard-hub           the hub: terminals and linked machines (built here, or --hub-binary)
-#   ~/.local/share/switchboard/downloads/  what Add a machine hands out (switchboard-node for each OS, sb.py)
+#   ~/.local/bin/switchboard-hub           the hub: terminals and linked computers (built here, or --hub-binary)
+#   ~/.local/share/switchboard/downloads/  what Add a computer hands out (switchboard-node for each OS, sb.py)
 #   ~/.local/bin/switchboard               start, stop, status, logs, setup
 # and runs three user services: the server (:8130), the hub (:8132) and the downloads (:8131). They are systemd
 # user services on Linux and LaunchAgents on macOS; with neither, plain background processes.
@@ -15,7 +15,7 @@
 # Options:
 #   --hub-binary PATH   use this switchboard-hub instead of building one
 #   --node-dir DIR      a folder with switchboard-node-mac, switchboard-node-linux and switchboard-node.exe
-#   --no-hub            skip the hub (no terminals, no linked machines; machines are reached over ssh)
+#   --no-hub            skip the hub (no terminals, no linked computers; computers are reached over ssh)
 #   --no-service        don't register services; start plain background processes
 #   --no-start          install only
 #   --standby           install the parts a home computer needs and start nothing, now or when the computer
@@ -45,7 +45,7 @@
 # `switchboard keys on` and `switchboard code`, and prints the code and the link. On the next computer that is
 # `install-agent.sh --pair <code or link>`, with no address to type. Without --keys nothing about keys changes.
 #
-# On a terminal it checks the machine first, shows each step with a spinner and its time, keeps command output in
+# On a terminal it checks the computer first, shows each step with a spinner and its time, keeps command output in
 # ~/.local/share/switchboard/logs/install.log, and ends with the addresses to use. Piped, with --plain, with
 # NO_COLOR set or on a dumb terminal, it prints the plain "== <step>" lines (the Mac app reads those).
 set -euo pipefail

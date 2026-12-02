@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Make the server kit: what get-server.sh downloads to install the Switchboard server on a machine with no copy of
+# Make the server kit: what get-server.sh downloads to install the Switchboard server on a computer with no copy of
 # the repository. Run it in a copy of the repository.
 #
 #   scripts/install/pack-server-kit.sh                                   # into dist/server-kit/
@@ -8,15 +8,15 @@
 # It writes three files:
 #   switchboard-server-kit.tar.gz          server/, agent/sb.py, scripts/install/, LICENSE and VERSION, the
 #                                          ready-made switchboard-hub and switchboard-node builds in native/dist,
-#                                          and the Rust sources, so a machine with Rust can build the hub itself
+#                                          and the Rust sources, so a computer with Rust can build the hub itself
 #   switchboard-server-kit.tar.gz.sha256   its SHA-256, which get-server.sh checks
 #   get-server.sh                          the one-line installer; with --base it knows where the kit is
 # The kit also carries Switchboard's own Python for every kind of computer (python/python-<kind>.tar.gz, downloaded
 # by fetch-python.sh and checked against the SHA-256 pinned in python-pins.txt), so a computer with no Python can
 # run the server and the helper. That adds about 135 MB; --python picks fewer kinds, --no-python leaves it out.
 # The kit also carries python-zeroconf and what it needs (pure Python wheels, licenses included) in server/vendor, so
-# a Linux server without avahi-utils still announces itself; the server uses it only when the machine has none.
-# Put all three in one folder on a web server. Then, on the new server machine:
+# a Linux server without avahi-utils still announces itself; the server uses it only when the computer has none.
+# Put all three in one folder on a web server. Then, on the computer that will run the server:
 #   curl -fsSL <base>/get-server.sh | bash
 #
 # Options:

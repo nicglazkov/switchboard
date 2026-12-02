@@ -1,5 +1,5 @@
 ---
-description: Pair an iPhone or an Android phone with your home computer by scanning a QR code, typing a short code or opening a link. What the Home computer page shows, and how to leave.
+description: How to pair an iPhone or an Android phone with your home computer by scanning a QR code, typing a short code or opening a link, and how to leave.
 ---
 
 # Pair a phone
@@ -7,53 +7,31 @@ description: Pair an iPhone or an Android phone with your home computer by scann
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    Device keys arrived with Switchboard 0.9.0 and are off until you turn them on. The iPhone and
-    Android apps that pair are not released yet.
+    Device keys are off until you turn them on. The iPhone and Android apps that pair are not released yet.
 
-Pairing lets the Switchboard app on your phone connect to your home computer, the computer that runs Switchboard
-itself, by the phone's own device key. You scan a code on the home computer's screen once, and the
-phone finds the home computer from any network.
-
-## Benefits
-
-- **No address and no VPN**: a paired phone finds the home computer by its key, at home and away.
-- **One scan**: the camera reads the code, and the phone opens the board.
-- **The last board stays with you**: when the home computer is out of reach, the phone shows the board as it
-  last saw it and says how old it is.
-- **One place to cut a phone off**: remove the phone on the home computer and its key stops working at once.
-
-## Use cases
-
-- **A phone on mobile data**: it reaches the home computer through the relay, with nothing to turn on first.
-- **A reply written with no signal**: the phone keeps it and sends it when the home computer answers again.
-- **A phone you lost or sold**: remove it from the list on the home computer, and it can't connect again.
+This page is for connecting the Switchboard app on a phone to your home computer, the one of your computers that
+runs Switchboard itself. You scan a code on the home computer's screen once. The phone then finds the home
+computer from any network, with no address and no VPN.
 
 ## How it works
 
-A phone pairs the way a computer does. The app makes a device key for the phone, and a code or a link from the
-home computer, good for ten minutes and for one use, puts that key on the home computer's list of paired devices.
+A phone pairs the way a computer does. The app makes a device key, a secret that stays on the phone. A code or a
+link from the home computer, good for ten minutes and for one use, puts that key on the home computer's list of
+paired devices. Removing the phone from that list stops its key working at once.
 
-A computer leaves its key to the helper. A phone has no helper, so the same parts run inside the app. The app
-connects directly when it can and through the relay when it can't.
+The app connects directly when it can and through the relay, a small server that passes the connection along,
+when it can't. On mobile data it goes through the relay with nothing to turn on first.
 
 See [Device keys and pairing](../concepts/device-keys-and-pairing.md).
 
 ## Pair a phone with the home computer
 
-To pair a phone:
-
-1. Get a code on the home computer.
-2. Join on the phone.
-3. Check the connection.
-
 ### Prerequisites
 
-Before you pair a phone, you need to:
-
-- Have keys turned on, on the home computer. See [Pair a computer](pair-a-computer.md#turn-keys-on).
-- Have a relay set on the home computer. A phone finds the home computer through the relay named in the code's
+- Keys turned on, on the home computer. See [Pair a computer](pair-a-computer.md#turn-keys-on).
+- A relay set on the home computer. A phone finds the home computer through the relay named in the code's
   link. See [Run your own relay](run-your-own-relay.md).
-- Have a build of the app that pairs. See [The apps](../apps.md#iphone).
+- A build of the app that pairs. See [The apps](../apps.md#iphone).
 
 ### Get a code on the home computer
 
@@ -64,8 +42,7 @@ Before you pair a phone, you need to:
 The page shows a code such as `K7PM-2XQ9`, a link, and the link as a QR code. All three work once, and the page
 counts down the ten minutes.
 
-Without the desktop app, run `switchboard-node code` on the home computer. It prints the same three in the
-terminal.
+Without the desktop app, run `switchboard-node code` on the home computer. It prints the same three.
 
 ### Join on the phone
 
@@ -109,7 +86,7 @@ On the home computer, the phone appears in **Settings**, **Devices** as a **Phon
 ## Use the app when the home computer is out of reach
 
 A paired phone keeps the last board it saw. When the home computer doesn't answer, the app shows that board with
-its age, such as **Updated 12 min ago**, and keeps trying on its own.
+its age, such as **Updated 12 min ago**, and keeps trying.
 
 A reply you send in that time waits on the phone, and the board says so: "1 reply is waiting to send to" and the
 chat's name. The app sends it when the home computer answers again. A reply that waited more than a day is not
@@ -142,15 +119,14 @@ or over Tailscale.
 
 ## Limitations
 
-- **The apps that pair are not released yet.** The iPhone app isn't on the App Store or TestFlight, and there is
+- The apps that pair are not released yet. The iPhone app isn't on the App Store or TestFlight, and there is
   no Android app to download.
-- **A phone needs a relay on the home computer.** A link with no relay in it can't find the home computer from a
+- A phone needs a relay on the home computer. A link with no relay in it can't find the home computer from a
   phone. Connect by address in that case.
-- **Widgets still use addresses.** The iPhone widgets read the board from the home computer's address, so they
-  need an address that reaches.
-- **Notifications don't come through the gateway yet.** The phone apps aren't wired to it, so iPhone
-  notifications still need a push key on the home computer. See [The apps](../apps.md#iphone-notifications).
-- **One home computer at a time.** Joining another one replaces the first.
+- The iPhone widgets read the board from the home computer's address, so they need an address that reaches.
+- Notifications don't come through the gateway. The phone apps aren't wired to it, so iPhone notifications
+  need a push key on the home computer. See [The apps](../apps.md#iphone-notifications).
+- A phone is joined to one home computer at a time. Joining another one replaces the first.
 
 ## Troubleshooting
 

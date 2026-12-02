@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Write CHANGELOG.md from the app's own release notes (RELEASES in native/crates/sb-desktop/src/about.rs, the list
-About > What's new shows), so the two never disagree. Each version is dated by the first commit that set it in
-native/Cargo.toml; a version not committed yet is dated today.
+About > What's new shows), so the two never disagree. Each version's notes are grouped under Added, Changed, Fixed
+and Removed. Each version is dated by the first commit that set it in native/Cargo.toml; a version not committed
+yet is dated today.
 
     scripts/changelog.py            # rewrite CHANGELOG.md
-    scripts/changelog.py --check    # exit 1 when CHANGELOG.md is out of date
+    scripts/changelog.py --check    # exit 1 when CHANGELOG.md is out of date or the notes break a rule
 """
 import datetime, json, os, re, subprocess, sys
 
@@ -12,18 +13,44 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ABOUT = os.path.join(ROOT, 'native/crates/sb-desktop/src/about.rs')
 OUT = os.path.join(ROOT, 'CHANGELOG.md')
 REPO = 'https://github.com/nicglazkov/switchboard'
+GROUPS = ['Added', 'Changed', 'Fixed', 'Removed']
+MAX_WORDS = 35
+
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\b(?:%s)\(' % '|'.join(GROUPS))
 
 
-def releases():
-    """[(version, [note, ...])], newest first, read from the Rust source."""
-    s = open(ABOUT, encoding='utf-8').read()
+def releases(path=None):
+    """[(version, [(group, [note, ...]), ...])], newest first, read from the Rust source."""
+    s = open(path or ABOUT, encoding='utf-8').read()
     body = s[s.index('pub const RELEASES'):]
     body = body[:body.index('\n];')]
     out = []
-    for m in re.finditer(r'\(\s*"(\d+\.\d+\.\d+)",\s*&\[(.*?)\],\s*\)', body, re.S):
-        notes = [json.loads(n) for n in re.findall(r'"(?:[^"\\]|\\.)*"', m.group(2))]
-        out.append((m.group(1), notes))
+    for tok in TOKEN.findall(body):
+        if tok.endswith('('):
+            out[-1][1].append((tok[:-1], []))
+            continue
+        text = json.loads(tok)
+        if re.fullmatch(r'\d+\.\d+\.\d+', text):
+            out.append((text, []))
+        else:
+            out[-1][1][-1][1].append(text)
     return out
+
+
+def problems(rel):
+    """What is wrong with the notes, as lines to print: groups out of order, empty, or a note that is too long."""
+    bad = []
+    for ver, groups in rel:
+        names = [g for g, _ in groups]
+        if not names or names != [g for g in GROUPS if g in names]:
+            bad.append(f'{ver}: groups must be {", ".join(GROUPS)}, each once, in that order (found {names})')
+        for g, notes in groups:
+            if not notes:
+                bad.append(f'{ver}: {g} is empty')
+            for n in notes:
+                if len(n.split()) > MAX_WORDS:
+                    bad.append(f'{ver}: over {MAX_WORDS} words: {n}')
+    return bad
 
 
 def dates():
@@ -48,25 +75,35 @@ def noted(ver):
     return out[0] if out else None
 
 
-def render():
-    d, today = dates(), datetime.date.today().isoformat()
-    for ver, _ in releases():
-        d.setdefault(ver, noted(ver) or today)
+def render(rel=None, d=None):
+    rel = releases() if rel is None else rel
+    if d is None:
+        d, today = dates(), datetime.date.today().isoformat()
+        for ver, _ in rel:
+            d.setdefault(ver, noted(ver) or today)
     lines = ['# Changelog', '',
-             'What changed in each version of Switchboard, newest first. The app shows the same notes in',
-             'About > What\'s new. Downloads are on the',
-             f'[releases page]({REPO}/releases).', '']
-    for ver, notes in releases():
+             'Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in',
+             f'About > What\'s new. Downloads are on the [releases page]({REPO}/releases).', '']
+    for ver, groups in rel:
         lines += [f'## {ver} ({d[ver]})', '']
-        lines += [f'- {n}' for n in notes]
-        lines.append('')
+        for g, notes in groups:
+            lines += [f'### {g}', '']
+            lines += [f'- {n}' for n in notes]
+            lines.append('')
     return '\n'.join(lines)
 
 
 if __name__ == '__main__':
+    bad = problems(releases())
+    for line in bad:
+        print(line, file=sys.stderr)
     text = render()
     if '--check' in sys.argv:
         cur = open(OUT, encoding='utf-8').read() if os.path.exists(OUT) else ''
-        sys.exit(0 if cur == text else 1)
+        if cur != text:
+            print('CHANGELOG.md is out of date: run scripts/changelog.py', file=sys.stderr)
+        sys.exit(0 if cur == text and not bad else 1)
+    if bad:
+        sys.exit(1)
     open(OUT, 'w', encoding='utf-8').write(text)
-    print(f'wrote {OUT} ({len(releases())} versions)')
+    print(f'wrote {OUT} ({len(releases())} versions, {sum(len(n) for _, gs in releases() for _, n in gs)} notes)')

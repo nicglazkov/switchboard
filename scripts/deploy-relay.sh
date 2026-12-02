@@ -8,7 +8,7 @@
 #   scripts/deploy-relay.sh [HOST] status | logs | uninstall
 #   scripts/deploy-relay.sh config|unit [install options]     print what install would write, change nothing
 #
-# HOST is an ssh target; without it the script acts on the machine it runs on, and on nothing else.
+# HOST is an ssh target; without it the script acts on the computer it runs on, and on nothing else.
 #
 # install options
 #   --hostname NAME    production: TLS from Let's Encrypt for NAME. Needs TCP 80 and 443 and UDP 7842 open, and

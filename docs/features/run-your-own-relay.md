@@ -1,5 +1,5 @@
 ---
-description: Run your own relay for Switchboard on a small Linux server. What to rent, which ports to open, what it costs, how to check it and how to point Switchboard at it.
+description: How to run your own relay for Switchboard on a small Linux server, with what to rent, which ports to open, what it costs and how to check it.
 ---
 
 # Run your own relay
@@ -7,56 +7,33 @@ description: Run your own relay for Switchboard on a small Linux server. What to
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    Device keys arrived with Switchboard 0.9.0 and are off until you turn them on. A relay is only
-    used with device keys.
+    A relay is only used with device keys, which are off until you turn them on.
 
-A relay lets two of your computers connect when they can't reach each other directly, for example a laptop on a
-cafe network and a home computer behind a home router. Running your own means the only server between your
-devices is one that you control.
-
-## Why it matters
+This page is for setting up your own relay. A relay is a small server that lets two of your computers connect
+when they can't reach each other directly, for example a laptop on a cafe network and a home computer behind a
+home router. Pairing with a short code such as `K7PM-2XQ9` and pairing a phone both need one.
 
 The relay passes traffic that is encrypted between your devices, so it can't read any of it. It does see which
-devices talk to each other, from which addresses, and how much. On your own relay, nobody else sees even that.
-
-## Benefits
-
-- **Only you see the connections**: the record of who connects to whom stays on a server you rent.
-- **Small and cheap**: the relay copies bytes and does no heavy work. The smallest server plan is enough.
-- **One command**: a script installs the relay, gets its certificate and starts it.
-- **Unchanged software**: the relay is the open source `iroh-relay`, version 1.5.0, with nothing added.
-
-## Use cases
-
-- **A household**: a few computers in two or three places that should always find each other.
-- **Short codes**: pairing with a code such as `K7PM-2XQ9` needs a relay for the two computers to meet at.
-- **Phones**: a phone finds the home computer through the relay named in its pairing link.
-- **A private test**: a relay on a Tailscale address, with no certificate, to try keys out.
+devices talk to each other, from which addresses, and how much. On your own relay, nobody else sees that.
 
 ## How it works
 
-Every helper connects outward to the relay and stays connected. When two computers have no direct path, the
-relay passes their traffic to each other. It also helps them find a direct path, and most connections move to
-one within a second. From then on they cost the relay nothing.
+Every helper, the small program on each computer that links it to the others, connects outward to the relay and
+stays connected. When two computers have no direct path, the relay passes their traffic to each other. It also
+helps them find a direct path, and most connections move to one within a second. From then on they cost the
+relay nothing.
+
+The relay is the open source `iroh-relay`, version 1.5.0, with nothing added.
 
 See [Connections](../concepts/connections.md).
 
 ## Set up a relay
 
-To run your own relay:
-
-1. Rent a small Linux server and give it a name.
-2. Open three ports.
-3. Run the install script.
-4. Point Switchboard at the relay.
-
 ### Prerequisites
 
-Before you can set up a relay, you need to:
-
-- Have a Linux server with systemd and a public IPv4 address, which you can log in to as root.
-- Have a DNS name that you control, such as `relay.example.com`.
-- Have a copy of Switchboard's source, which holds the script `scripts/deploy-relay.sh`.
+- A Linux server with systemd and a public IPv4 address, which you can log in to as root.
+- A DNS name that you control, such as `relay.example.com`.
+- A copy of Switchboard's source, which holds the script `scripts/deploy-relay.sh`.
 
 ### Rent a server
 
@@ -181,10 +158,10 @@ It prints the state of the service and the relay's counters. `relayserver_bytes_
 
 ## What it costs
 
-- **The server**: the smallest plan at most providers, a few dollars a month.
-- **A DNS name**: any name you control. The certificate from Let's Encrypt is free.
-- **Traffic**: the one cost that can grow. Every relayed byte comes in once and goes out once, so it counts
-  twice against a traffic allowance.
+- The server: the smallest plan at most providers, a few dollars a month.
+- A DNS name: any name you control. The certificate from Let's Encrypt is free.
+- Traffic: the one cost that can grow. Every relayed byte comes in once and goes out once, so it counts twice
+  against a traffic allowance.
 
 Terminal and chat traffic is small. Only traffic between computers that can't reach each other directly stays
 on the relay, and large file uploads are what add up.
@@ -227,15 +204,14 @@ scripts/deploy-relay.sh root@relay.example.com uninstall
 
 ## Limitations
 
-- **Linux with systemd only.** The script installs on nothing else. A Docker recipe is in
-  `scripts/relay/docker-compose.yml`.
-- **Anyone who knows the address can use the relay.** A computer that isn't paired yet has to reach it too. The
+- The script installs on Linux with systemd only. A Docker recipe is in `scripts/relay/docker-compose.yml`.
+- Anyone who knows the address can use the relay. A computer that isn't paired yet has to reach it too. The
   limits keep that affordable, and nobody who uses it can read or join your connections.
-- **A Mac's helper can't reach a relay on a local network address.** macOS blocks it without asking. Give Macs
+- A Mac's helper can't reach a relay on a local network address. macOS blocks it without asking. Give Macs
   the relay's public or Tailscale address.
-- **A phone has no relay setting.** It uses the relay in the link it paired with, so set the relay on the home
+- A phone has no relay setting. It uses the relay in the link it paired with, so set the relay on the home
   computer before you pair a phone. See [Pair a phone](pair-a-phone.md).
-- **A test relay has no certificate.** `install --dev --port 3340 --user` serves plain HTTP for a private or
+- A test relay has no certificate. `install --dev --port 3340 --user` serves plain HTTP for a private or
   Tailscale address only. Its address is `http://` followed by the server's address and `:3340`.
 
 ## Troubleshooting

@@ -6,11 +6,12 @@ description: Which folders Switchboard may open on each computer, the Claude fol
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-A place is a folder on one of your computers that Switchboard may open: to start a chat in it, or to show it in
-Files. Every computer has its own places, and the computer itself decides what they are.
+This page explains which folders Switchboard may open on each of your computers, which it never shows, and when
+Claude asks before working in a folder. Read it before you change a computer's folder settings.
 
-The app in your hand isn't always on the computer that holds the files. A rule kept only in an app could be
-skipped by another app, so each computer checks every request against its own places before it answers.
+A place is a folder on one of your computers that Switchboard may open: to start a chat in it, or to show it in
+Files, the app's folder browser. Every computer has its own places and checks every request against them
+before it answers, because a rule kept only in an app could be skipped by another app.
 
 ## The parts of a computer's disk
 
@@ -21,8 +22,9 @@ folders never show, and a folder outside home has to be added at the computer.</
 </figure>
 
 An app never names a folder by its full path. It names a folder under the Claude folder, a folder under the home
-folder, or a folder under a place that was added by name. The small helper that Switchboard runs on each
-computer turns that name into a real folder, and refuses anything that falls outside the groups in the figure.
+folder, or a folder under a place that was added by name. The helper, the small program that Switchboard runs
+on each computer, turns that name into a real folder and refuses anything that falls outside the groups in the
+figure.
 
 ## The Claude folder
 
@@ -43,14 +45,15 @@ With it on, the computer's places also include **Home**, **Desktop**, **Document
 folders (**Developer**, **Projects**, **Code**, **src** and **repos**) when they exist, and **iCloud Drive** on a
 Mac. With it off, chats and Files stay in the Claude folder and the places added at that computer.
 
-Turning it on gives an app less than it seems to. Settings can already move the Claude folder to any folder in
-home, so the switch only saves you from moving it back and forth.
+Settings can already move the Claude folder to any folder in home, so the switch only saves you from moving it
+back and forth.
 
 ## Places added at a computer
 
 A folder outside the home folder, such as a second drive, is reachable only as a place that someone added while
-sitting at that computer. The home computer and the apps can never add one. A place widens what every app can
-reach on that computer, so whoever is at its keyboard decides.
+sitting at that computer. The home computer (the one of your computers that runs Switchboard itself) and the
+apps can never add one. A place widens what every app can reach on that computer, so whoever is at its keyboard
+decides.
 
 You add a place with the helper's `places add` command and give it a short name. It then shows in that
 computer's list under **Added on this computer**. See [Commands](../commands.md#sbpy-the-helper).
@@ -60,17 +63,13 @@ computer's list under **Added on this computer**. See [Commands](../commands.md#
 Some folders hold keys, tokens, mail and browser data. Switchboard never lists them and never opens them,
 whatever an app asks for:
 
-- **Dot folders and dot files**: anything whose name starts with a dot, such as `.ssh`, `.aws`, `.config` and
-  `.claude`, at any depth.
-- **`~/Library`** on a Mac. The one exception is iCloud Drive, which lives inside it.
-- **`AppData`**, **`Application Data`** and **`Local Settings`** on Windows.
-- **Anything behind a symbolic link**: links are never followed.
+- Anything whose name starts with a dot, such as `.ssh`, `.aws`, `.config` and `.claude`, at any depth.
+- `~/Library` on a Mac. The one exception is iCloud Drive, which lives inside it.
+- `AppData`, `Application Data` and `Local Settings` on Windows.
+- Anything behind a symbolic link. Links are never followed.
 
 Files that look like keys or secrets, such as `id_rsa` or a name ending in `.pem`, are listed but never read.
 For the full list, see [Files](../features/files.md).
-
-Think of the helper as a doorman who works from a short list kept at the door. An app can ask for any room it
-likes, but the doorman opens only the ones on the list.
 
 ## Trust for a folder Claude hasn't worked in
 
@@ -98,8 +97,11 @@ Settings, under Privacy & Security, in Files and Folders, for the app that runs 
     A place that macOS keeps closed says **No permission**. It doesn't show as an empty folder, and Switchboard
     can't turn the switch on for you.
 
-Files offers **Open the switch on** followed by the Mac's name. That opens the right pane of System Settings on
-that Mac's own screen, for the person sitting there to turn the switch on. **Check again** then reads the folder
-once more.
+To open a place that says **No permission**:
+
+1. In Files, select **Open the switch on** followed by the Mac's name. System Settings opens at the right pane
+   on that Mac's own screen.
+2. At that Mac, turn the switch on.
+3. Select **Check again**.
 
 See [Privacy and security](../privacy.md).

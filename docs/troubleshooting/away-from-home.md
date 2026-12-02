@@ -17,7 +17,7 @@ ports to the internet.
 
 ## Fix
 
-Today, use a VPN (virtual private network) such as [Tailscale](https://tailscale.com).
+Use a VPN (virtual private network) such as [Tailscale](https://tailscale.com).
 
 1. Install Tailscale on the home computer and on each device you take with you, signed in to the same account.
 2. At home, open the app once. The home computer passes on its Tailscale address, and the app keeps it. To
@@ -32,6 +32,6 @@ added with.
 
 ## With device keys
 
-With device keys you don't need a VPN. A paired computer or phone finds the home computer by its key from any
-network. The phone apps that pair aren't released yet. See
+With device keys you don't need a VPN. A device key lets a paired computer or phone find the home computer
+from any network. The phone apps that pair aren't released yet. See
 [Pair a computer](../features/pair-a-computer.md) and [Pair a phone](../features/pair-a-phone.md).

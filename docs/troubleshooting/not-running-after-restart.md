@@ -14,11 +14,11 @@ says `not answering`.
 Switchboard runs as your own services, not as system services. The home computer is the one of your computers
 that runs Switchboard itself, and what happens to those services depends on its system:
 
-- **Linux**: the system stops your services when you log out, unless lingering is on for your account.
-- **Linux without systemd**: in a container, or in WSL without systemd, there are no services. The installer
+- Linux: the system stops your services when you log out, unless lingering is on for your account.
+- Linux without systemd: in a container, or in WSL without systemd, there are no services. The installer
   starts plain background processes, and nothing restarts them after the computer restarts.
-- **Windows**: the two parts are logon tasks. They start when you sign in to Windows, not when the PC starts.
-- **macOS**: the services are LaunchAgents. They start when you log in.
+- Windows: the parts are logon tasks. They start when you sign in to Windows, not when the PC starts.
+- macOS: the services are LaunchAgents. They start when you log in.
 
 ## Fix
 
@@ -44,7 +44,7 @@ that runs Switchboard itself, and what happens to those services depends on its 
 
 === "Windows"
 
-    Sign in to Windows on the home computer. The two tasks start when you do.
+    Sign in to Windows on the home computer. The tasks start when you do.
 
 === "macOS"
 

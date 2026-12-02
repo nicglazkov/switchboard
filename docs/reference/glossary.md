@@ -6,8 +6,8 @@ description: Short definitions of the words Switchboard uses, from board and cha
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-This page defines the words that Switchboard and these docs use, in alphabetical order. A word in **bold** is
-spelled the way the app spells it.
+This page defines the words that Switchboard and these docs use, in alphabetical order. Other pages link here
+for a definition. A word in **bold** is spelled the way the app spells it.
 
 ## Anywhere in home
 
@@ -105,7 +105,7 @@ which spreads the week evenly over seven days. See [Daily budget](../features/da
 
 A device key is a secret that one computer makes for itself and keeps in a file only your account can read. Its
 public half is the computer's id. A phone makes one too, and the app keeps it in the phone's Keychain or
-Keystore. Device keys came with version 0.9.0. See
+Keystore. See
 [Device keys and pairing](../concepts/device-keys-and-pairing.md).
 
 ## Direct connection
@@ -161,8 +161,7 @@ your settings. The app's Settings call it the server.
 ## Hub
 
 The hub is the part of the home computer's software that carries chat terminals and the links from computers you
-added with a code. It runs on a Mac or Linux home computer, on port 8132. Since version 0.9.0 it is installed on a
-Windows home computer too.
+added with a code. It listens on port 8132.
 
 ## Keep running
 

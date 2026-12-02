@@ -12,8 +12,8 @@ computer never showed up after you added it.
 ## Cause
 
 The home computer, the one of your computers that runs Switchboard itself, has stopped hearing from the helper
-on that computer. A computer that hasn't reported for 45 seconds shows what Switchboard last knew, in gray. The
-usual reasons are:
+on that computer, the small program that reports its chats. A computer that hasn't reported for 45 seconds
+shows what Switchboard last knew, in gray. The usual reasons are:
 
 - The computer is off or asleep.
 - The helper isn't running there.
@@ -41,10 +41,10 @@ You don't lose anything. The computer's chats show again when it reconnects.
 
 4. Read the helper's log for the reason:
 
-    - **macOS**: `~/Library/Logs/switchboard-node.log`
-    - **Linux**: run `journalctl --user -u switchboard-node`. Without systemd, read
+    - macOS: `~/Library/Logs/switchboard-node.log`
+    - Linux: run `journalctl --user -u switchboard-node`. Without systemd, read
       `~/.local/share/switchboard/node.log`.
-    - **Any system**: `~/.claude/switchboard/sb.log` is the log of `sb.py`.
+    - Any system: `~/.claude/switchboard/sb.log` is the log of `sb.py`.
 
 5. For a computer added over ssh, check that its ssh server is on and that `ssh` to it works from the home
    computer.

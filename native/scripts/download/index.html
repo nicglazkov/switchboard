@@ -291,7 +291,7 @@ h2 { margin: 0; font: 700 19px/1.25 var(--display); letter-spacing: -0.012em; }
     </div>
   </header>
 
-  <p class="lede">The desktop board for your Claude Code sessions on every computer you link. Paste one line on the computer you are using and it installs and opens.</p>
+  <p class="lede">The Switchboard desktop app shows the Claude Code chats from every computer you link. Paste one line on the computer you are using to install it and open it.</p>
 
   <main id="platforms">
     <section class="plat" id="mac" data-os="mac" data-state="{{MAC_STATE}}" aria-labelledby="mac-title">
@@ -306,7 +306,7 @@ h2 { margin: 0; font: 700 19px/1.25 var(--display); letter-spacing: -0.012em; }
         <code id="cmd-mac">curl -fsSL {{BASE}}/{{MAC_FILE}} -o /tmp/sb.zip &amp;&amp; rm -rf ~/Applications/Switchboard.app &amp;&amp; ditto -x -k /tmp/sb.zip ~/Applications &amp;&amp; open ~/Applications/Switchboard.app</code>
         <button class="copy" type="button" data-for="cmd-mac">Copy</button>
       </div>
-      <p class="note">Installs to <code>~/Applications</code> and needs nothing else. Files fetched with curl are not quarantined, so macOS opens it without the Gatekeeper prompt.</p>
+      <p class="note">Installs to <code>~/Applications</code> and needs nothing else. macOS does not quarantine files fetched with curl, so the app opens without the Gatekeeper prompt.</p>
       <p class="meta">
         <a href="{{MAC_FILE}}" download>{{MAC_FILE}}</a>
         <span>{{MAC_SIZE}}</span>

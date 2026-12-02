@@ -1,6 +1,6 @@
 ---
 title: Switchboard docs
-description: One board for the Claude Code chats on all your computers. Learn how to install Switchboard, use the board, and understand what each chat costs.
+description: Switchboard shows the Claude Code chats from all your computers on one board. These pages cover installing it, using the board, and what each chat costs.
 hide:
   - toc
 ---
@@ -10,7 +10,8 @@ hide:
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
 <p class="sb-home-lede">Switchboard puts the Claude Code chats from all your computers on one board. You can see
-which chats need you, answer them, open their terminals and start new ones, on whichever computer you pick.</p>
+which chats need you, answer them, open their terminals and start new ones, on whichever computer you pick. It
+runs on your own computers, with no account.</p>
 
 [Quickstart](quickstart.md){ .md-button .md-button--primary }
 [What is Switchboard?](concepts/what-is-switchboard.md){ .md-button }
@@ -29,7 +30,8 @@ which chats need you, answer them, open their terminals and start new ones, on w
 
 -   [Install](install.md)
 
-    Set up your home computer, check it, update it and remove it.
+    Set up the home computer, the one of your computers that runs Switchboard itself. Check it, update it and
+    remove it.
 
 -   [Add your computers](machines.md)
 
@@ -41,15 +43,15 @@ which chats need you, answer them, open their terminals and start new ones, on w
 
 -   [Pair a computer](features/pair-a-computer.md)
 
-    Join a computer to your home computer with a short code or a link. Since version 0.9.0.
+    Join a computer to your home computer with a short code or a link.
 
 -   [Pair a phone](features/pair-a-phone.md)
 
-    Join an iPhone or an Android phone by scanning a code. Since version 0.9.0.
+    Join an iPhone or an Android phone by scanning a code.
 
 -   [Run your own relay](features/run-your-own-relay.md)
 
-    Let two computers meet when they can't reach each other directly. Since version 0.9.0.
+    Let two computers meet when they can't reach each other directly.
 
 </div>
 
@@ -71,7 +73,7 @@ which chats need you, answer them, open their terminals and start new ones, on w
 
 -   [Resume or start fresh](features/resume-or-start-fresh.md)
 
-    What each choice does to a cold chat, and what each one costs.
+    What each choice does to a cold chat, one that Claude has to read again in full, and what each one costs.
 
 -   [Cold chat guard](features/cold-chat-guard.md)
 

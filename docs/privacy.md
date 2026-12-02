@@ -8,23 +8,23 @@ description: What Switchboard keeps on your own computers, what crosses the netw
 
 Switchboard runs on your own computers. There is no account to make and no Switchboard service in the cloud, and
 it sends no usage data or crash reports anywhere. This page lists what is kept where, what crosses the network,
-and what anyone outside your devices can see.
+and what anyone outside your devices can see. Read it before you put Switchboard on a network you share.
 
-Switchboard connects your devices in one of two ways. It connects by address unless you change that. Connecting
-by device key came with version 0.9.0 and is off until you turn it on. Where the two differ, this page says so.
+Switchboard connects your devices in one of two ways: by address, which is the default, or by device key, which
+is off until you turn it on. A device key lets a paired computer or phone find the home computer from any
+network. Where the two differ, this page says so.
 
 ## What stays home
 
-- **Your chats, files and history** stay on your computers. The apps talk only to your home computer, the one of
+- Your chats, files and history stay on your computers. The apps talk only to your home computer, the one of
   your computers that runs Switchboard itself.
-- **The app's log** stays on the computer it runs on. It records what the app does, not what your chats say, and
+- The app's log stays on the computer it runs on. It records what the app does, not what your chats say, and
   your home folder is written as `~`. Nothing is sent unless you copy it out yourself with **About**, **Copy
   diagnostics**.
-- **Private folders stay private.** The file browser hides dot files and private folders. A file that looks like
-  a key or a secret is listed but never opened: **This looks like a key or a secret, so Switchboard won't open
-  it.**
-- **New folders need your OK.** Before Claude works in a folder it hasn't been in, Switchboard asks you the
-  same question Claude Code would ask.
+- The file browser hides dot files and private folders. A file that looks like a key or a secret is listed but
+  never opened: **This looks like a key or a secret, so Switchboard won't open it.**
+- Before Claude works in a folder it hasn't been in, Switchboard asks you the same question Claude Code would
+  ask.
 
 ## What is stored where
 
@@ -44,12 +44,12 @@ Device keys add these files:
 | The home computer's id, its name, its relay and the address it was last reached at | On each paired computer, in `~/.config/switchboard/node.json` |
 | When each kind of app last connected by address, as a time and nothing else | On the home computer |
 
-A device key's secret half never leaves its device. On a computer, Switchboard keeps it in that one file and
-doesn't put it in a keychain. It is never sent anywhere, and no other device ever needs it.
+A device key's secret half stays on its device. On a computer, Switchboard keeps it in that one file and
+doesn't put it in a keychain. No other device needs it.
 
-The one exception happens only when you ask for it. Moving the home computer sends its key to the
-computer that takes over, inside the encrypted connection between the two, and a backup of the home computer
-holds the key sealed behind a recovery code. Both are command line only for now. See
+There are two exceptions, and both happen only when you ask. Moving the home computer sends its key to the
+computer that takes over, inside the encrypted connection between the two. A backup of the home computer holds
+the key sealed behind a recovery code. Both are done from the command line. See
 [Move or replace the home computer](features/move-or-replace-home.md).
 
 | What | Where it is kept |
@@ -89,7 +89,7 @@ A paired phone keeps these in the app. The phone apps that pair are not released
 | Encrypted traffic between two of your computers | The relay | Only with device keys, a relay set, and no direct path between the two |
 
 The three switches are in **Settings**, **AI and your Claude setup**, and use Haiku. Summaries use Opus, or
-Sonnet if you pick it. All of them run Claude Code on your own computers, on your own plan, like any other chat.
+Sonnet if you pick it. All of them run Claude Code on your own computers, on your own plan.
 
 !!! note ""
     The AI features and the setup changes below are off for a new home computer. One that was already running
@@ -100,45 +100,45 @@ Sonnet if you pick it. All of them run Claude Code on your own computers, on you
 
 ### By address
 
-Today, the apps and the helpers reach the home computer at its address, on ports `8130` to `8132`. Switchboard
-adds no encryption of its own to that traffic. It relies on the network it runs on:
+By address, the apps and the helpers reach the home computer on ports `8130` to `8132`. A helper is the small
+program on each computer that reports its chats to the home computer. Switchboard adds no encryption of its own
+to that traffic. It relies on the network it runs on:
 
-- **On your home network**, the traffic is as private as that network is.
-- **Over Tailscale**, a private network between your own devices, Tailscale encrypts it.
-- **A computer added over ssh** is reached through ssh, which encrypts it.
+- On your home network, the traffic is as private as that network is.
+- Over Tailscale, a private network between your own devices, Tailscale encrypts it.
+- A computer added over ssh is reached through ssh, which encrypts it.
 
 ### By device key
 
 With device keys, a helper on each computer carries the traffic, and everything between two helpers is encrypted
-from one computer to the other. Only those two computers hold the keys for it. This is the same whether the
-connection is direct or passes through a relay.
+from one computer to the other. Only those two computers hold the keys for it, whether the connection is direct
+or passes through a relay.
 
-A program on your computer, such as the app, then talks only to the helper on that same computer. That last
-step never leaves the computer.
+A program on your computer, such as the app, then talks only to the helper on that same computer, so that step
+stays on the computer.
 
 A paired phone has no helper, so the phone app carries its own traffic to the home computer, with the same
-encryption. Inside the phone, the app talks to itself on two local ports. Other apps on the phone can reach those
-ports too, so each request there has to carry a secret that the app makes new every time it starts.
+encryption. Inside the phone, the app talks to itself on two local ports. Each request there has to carry a
+secret that the app makes new every time it starts, because other apps on the phone can reach those ports.
 
-While `keys` is set to `both`, connections by address still work beside the keyed ones, as described above. In
-`only`, the home computer stops answering by address at all. For more, see
-[Connections](concepts/connections.md).
+While `keys` is set to `both`, connections by address still work beside the keyed ones. In `only`, the home
+computer stops answering by address. See [Connections](concepts/connections.md).
 
 ## What others can see
 
 ### A relay
 
-A relay is used only with device keys, and only when one is set. It passes traffic it can't read. What it can
-see:
+A relay is a small server that passes traffic between two of your devices when they can't reach each other
+directly. It is used only with device keys, and only when one is set. It can't read the traffic. It can see:
 
-- **Which device ids talk to each other.** An id is the public half of a device key.
-- **The network address** each device connects from.
-- **How much traffic** passes, and when.
+- Which device ids talk to each other. An id is the public half of a device key.
+- The network address each device connects from.
+- How much traffic passes, and when.
 
 It can't see your chats, your files, your terminals or the names of your computers, and it can't connect to
 your home computer itself. While a short pairing code is live, the relay also sees the meeting point worked out
-from that code. That value is made slow to compute on purpose, so nobody can work back from it to the code
-within the code's ten minutes.
+from that code. That value is slow to compute, so nobody can work back from it to the code within the code's ten
+minutes.
 
 For keyed connections, Switchboard contacts only the relay it is given and uses no lookup service to find your
 computers. You can run the relay yourself. See
@@ -159,12 +159,12 @@ says: chat names, computer names and short status lines.
 The push gateway is a small service that holds the app publisher's push keys, so that your home computer doesn't
 have to hold any. As built, this is what each party can see:
 
-- **The gateway** sees your home computer's id, your phone's push token, and which kind of notification it is.
+- The gateway sees your home computer's id, your phone's push token, and which kind of notification it is.
   The words are sealed on the home computer for your phone alone, so the gateway can't read them. It writes
   nothing to disk, and its log holds only the first characters of a hash of the id and the token.
-- **Apple and Google** receive the sealed words and one fixed sentence, **A chat needs you**, which the phone
+- Apple and Google receive the sealed words and one fixed sentence, **A chat needs you**, which the phone
   replaces once it has opened the seal.
-- **A Live Activity or widget update** carries numbers, yes or no values and one of three words: `working`,
+- A Live Activity or widget update carries numbers, yes or no values and one of three words: `working`,
   `done` or `failed`. It carries no chat name and no link.
 
 Each request to the gateway is signed with the home computer's device key, and the home computer refuses a
@@ -172,8 +172,8 @@ gateway address that doesn't start with `https://`.
 
 ## Changes to your Claude setup
 
-These are also in **Settings**, **AI and your Claude setup**, and also off until you turn them on. Each applies
-to every computer:
+These settings are in **Settings**, **AI and your Claude setup**, and are off until you turn them on. Each
+applies to every computer:
 
 | Setting | What it changes | Turning it off |
 |---|---|---|
@@ -183,36 +183,36 @@ to every computer:
 
 ## No passwords, on purpose
 
-By address, Switchboard has no passwords. Anyone on your network who can reach its ports, `8130` to `8132`, can
-read your chats, type into their terminals and start new chats on your computers. It is meant for your own home
-network or your own [Tailscale](https://tailscale.com) network.
+By address, Switchboard has no passwords. Anyone on your network who can reach ports `8130` to `8132` can read
+your chats, type into their terminals and start new chats on your computers. Run it only on your own home network
+or your own [Tailscale](https://tailscale.com) network.
 
 !!! note ""
     Never forward ports `8130` to `8132` to the internet. Use Tailscale, or another private network, to reach
     Switchboard away from home.
 
 With device keys there are still no passwords. The home computer accepts a connection only from a device whose
-key is on its paired list, and with `keys` set to `only` its ports stop answering your network at all. For more, see
+key is on its paired list, and with `keys` set to `only` its ports stop answering your network. See
 [Device keys and pairing](concepts/device-keys-and-pairing.md).
 
 Whichever way you connect, Switchboard protects these:
 
-- **Adding a computer** takes a one-time code that works once and expires after 10 minutes.
-- **A computer added over ssh** gets a key that can only run the Switchboard helper: no shell and no port
+- Adding a computer takes a one-time code that works once and expires after 10 minutes.
+- A computer added over ssh gets a key that can only run the Switchboard helper: no shell and no port
   forwarding.
-- **The home computer answers only your own networks.** It looks at the address each request really comes from,
+- The home computer answers only your own networks. It looks at the address each request really comes from,
   and answers only this computer, home and office networks (10.x, 172.16 to 172.31, 192.168.x), link-local
   addresses, Tailscale (100.64.0.0/10) and their IPv6 kinds. Anything else gets **forbidden address**, and the
   log says so at most once a minute. This covers port `8130`. Ports `8131` and `8132` still rely on your
   network. To let another network in, see [Ports, files and settings](reference.md#serverjson).
-- **The home computer answers only to its own names.** It checks the `Host` of each request against the
+- The home computer answers only to its own names. It checks the `Host` of each request against the
   addresses it knows, so a web page you visit can't reach it by renaming itself.
-- **Updates are signed.** The app installs only builds signed with the release key, and checks each file's
+- Updates are signed. The app installs only builds signed with the release key, and checks each file's
   SHA-256. See [Updates](updates.md#why-you-can-trust-an-update).
-- **Downloads are checked for damage.** `install-agent.sh` checks `sb.py` and `switchboard-node` against the
+- Downloads are checked for damage. `install-agent.sh` checks `sb.py` and `switchboard-node` against the
   home computer's `SHA256SUMS` when it has one, and `get-server.sh` checks the kit against the `.sha256` beside
   it. The sums come from the same place as the files, so they catch a broken download, not a source that lies.
-- **Nothing runs as an administrator.** Every part of Switchboard installs for your own account. A few optional
+- Nothing runs as an administrator. Every part of Switchboard installs for your own account. A few optional
   steps need an administrator, and you run them yourself: a Windows firewall rule, keeping a Linux home
   computer's services running after you log out (`loginctl enable-linger`), and adding a Windows computer over
   ssh when your account there is an administrator.

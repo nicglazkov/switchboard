@@ -7,11 +7,12 @@ description: A device key is a computer's own secret, and the home computer acce
 <p class="sb-meta">Last validated: Nov 24, 2026</p>
 
 !!! note ""
-    Device keys arrived with Switchboard 0.9.0 and are off until you turn them on.
+    Device keys are off until you turn them on.
 
-A device key is a secret that one computer makes for itself and never shares. The home computer, the one of your
-computers that runs Switchboard itself, keeps a list of the keys it accepts. Pairing is how a computer gets onto
-that list.
+This page explains device keys and pairing, for anyone who wants to know how Switchboard decides which devices
+may connect. A device key is a secret that one computer makes for itself and never shares. The home computer,
+the one of your computers that runs Switchboard itself, keeps a list of the keys it accepts. Pairing is how a
+computer gets onto that list.
 
 ## The device key
 
@@ -37,19 +38,17 @@ The home computer keeps the ids of the devices it has paired with in one file:
 ~/.local/share/switchboard/paired.json
 ```
 
-Think of it as the guest list at a door. A device whose key is on the list gets in. Any other device is turned
-away, however it reached the door and whatever it says about itself.
-
-The home computer checks the list every time: when a connection arrives, and again for each thing sent over it.
-It never remembers an earlier yes.
+A device whose key is on the list gets in. Any other device is turned away, however it connected and whatever
+it says about itself. The home computer checks the list when a connection arrives, and again for each thing
+sent over it.
 
 ## Pairing
 
 To pair a computer, you carry a secret from the home computer to the new one. It comes in three forms:
 
-- **A short code**: eight letters and digits, shown as `K7PM-2XQ9`. You type it on the other computer.
-- **A link**: one line that starts with `switchboard://pair/`. You paste it.
-- **A QR code**: the same link as a picture, for a phone to scan.
+- A short code: eight letters and digits, shown as `K7PM-2XQ9`. You type it on the other computer.
+- A link: one line that starts with `switchboard://pair/`. You paste it.
+- A QR code: the same link as a picture, for a phone to scan.
 
 <figure class="sb-fig" markdown="0">
 --8<-- "docs/diagrams/pairing-flow.svg"
@@ -63,8 +62,7 @@ holds it.</figcaption>
    the name it has on the board.
 
 Both sides learn each other's id in that exchange, and it is tied to the two ids and to the connection it runs
-over. Someone who sits between the two computers ends up with nothing that works, the same as if they had
-guessed the code wrong.
+over. Someone who sits between the two computers ends up with nothing that works.
 
 ## One use and ten minutes
 
@@ -78,16 +76,16 @@ case, or with spaces in place of the dash, works too.
 
 ## Code or link
 
-A link names the home computer by its id, so the new computer knows exactly who to contact. A short code is
-too short to hold an id. The new computer finds the home computer through a relay, a small server that both
-sides can reach, at a meeting point worked out from the code.
-
-So a short code needs a relay, and a link doesn't. See [Connections](connections.md).
+A link names the home computer by its id, so the new computer knows who to contact. A short code is too short
+to hold an id, so the new computer finds the home computer through a relay, a small server that both sides can
+reach, at a meeting point worked out from the code. A short code therefore needs a relay, and a link doesn't.
+See [Connections](connections.md).
 
 ## Computers you already added
 
-A computer that was on your board before keys doesn't need a code. When you turn keys on, the home computer asks
-each connected computer's helper to make a key, and adds it to the paired list automatically.
+A computer that was on your board before you turned keys on doesn't need a code. When you turn keys on, the
+home computer asks the helper on each connected computer to make a key, and adds it to the paired list. The
+helper is the small program on each computer that reports its chats to the home computer.
 
 That request travels over the connection the computer already has, so it is trusted exactly as much as that
 connection was. A computer whose helper is too old to answer is listed as needing an update first.

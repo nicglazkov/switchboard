@@ -1,6 +1,6 @@
 [package]
 name = "sb-link"
-description = "Switchboard keys: a device's key, the paired list, pairing codes and links, the pairing exchange, the tunnel, and the endpoint that carries them between computers."
+description = "Switchboard keys: device keys, the paired list, pairing codes and links, and the tunnel between paired computers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

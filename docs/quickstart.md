@@ -1,18 +1,19 @@
 ---
-description: Go from nothing to answering a Claude Code chat from another computer. Install Switchboard on one computer, add the others with one line each, and open the app.
+description: Install Switchboard on one computer, add the others with one line each, open the app, and answer a Claude Code chat from another computer.
 ---
 
 # Quickstart
 
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
-This quickstart takes you from nothing to answering a chat from another computer. You install Switchboard on one
-of your computers, add the computers that run Claude Code, and open the app. It takes about ten minutes.
+This page is for a first install. You install Switchboard on one of your computers, add the computers that run
+Claude Code, open the app, and answer a chat that runs on another computer. It takes about ten minutes.
 
 ## How it works
 
-One of your computers, known as the home computer, keeps the board. Every computer that runs Claude Code gets a
-small helper that reports its chats to the home computer. The app shows the board and sends back what you type.
+One of your computers, called the home computer, runs Switchboard itself and keeps the board, the list of every
+chat. Each computer that runs Claude Code gets a helper, a small program that reports its chats to the home
+computer. The app shows the board and sends back what you type.
 
 <figure class="sb-fig" markdown="0">
 --8<-- "docs/diagrams/quickstart-flow.svg"
@@ -30,26 +31,15 @@ answer back, on the bottom row.</figcaption>
 
 ## Get started
 
-To set up Switchboard and answer your first chat:
-
-1. Install Switchboard on your home computer.
-2. Pick the home computer's address.
-3. Add your computers.
-4. Get the app.
-5. Start a chat and answer it.
-
 ### Prerequisites
 
-Before you set up Switchboard, you need to:
+- A home computer: a Mac or a Linux computer that stays on, such as a desktop that never sleeps. If you have
+  only one computer, it's the home computer too.
+- Claude Code, installed and signed in, on each computer where you want chats.
+- All of them on the same home network, or on Tailscale, a private network between your own devices.
 
-- Pick a home computer: a Mac or a Linux computer that stays on, such as a desktop that never sleeps. If you
-  have only one computer, it's the home computer too.
-- Have Python 3.9 or newer on the home computer and on each computer you add.
-- Have Claude Code installed and signed in on each computer where you want chats.
-- Have all of them on the same home network, or on Tailscale, a private network between your own devices.
-
-A Mac has Python once the command line tools are installed, which `xcode-select --install` does. Most Linux
-systems come with it. On Windows, run `winget install -e --id Python.Python.3.12`.
+The installer brings its own Python. A computer where that build doesn't run needs Python 3.9 or newer. See
+[Install Switchboard](install.md#what-you-need).
 
 ### Install Switchboard on your home computer
 
@@ -77,21 +67,20 @@ systems come with it. On Windows, run `winget install -e --id Python.Python.3.12
 
 === "Windows"
 
-    A Windows PC can be the home computer, but it does less today: it has no chat terminals, and it adds
-    computers only over ssh. For this quickstart, use a Mac or a Linux computer as the home computer and add your Windows PC in
-    a later step. To use Windows anyway, see [Install Switchboard](install.md#a-windows-server).
+    A Windows PC can be the home computer, but it does less: it has no chat terminals, and it adds computers
+    only over ssh. For this quickstart, use a Mac or a Linux computer as the home computer and add your Windows
+    PC in a later step. To use Windows anyway, see [Install Switchboard](install.md#a-windows-server).
 
 The installer checks the computer, installs Switchboard for your account only, and starts it. It doesn't need an
-administrator password. When it's done, it starts first-run setup in the same window.
+administrator password. Then it starts first-run setup in the same window.
 
 ### Pick the home computer's address
 
-Setup's first question is the address your other devices use to reach the home computer. It lists the addresses
-it found: the computer's address on your network, its Tailscale name when Tailscale is running, and its own
-name.
+Setup first asks which address your other devices use to reach the home computer. It lists the addresses it
+found: the computer's address on your network, its Tailscale name when Tailscale is running, and its own name.
 
-Pick the address on your network if every device stays at home. Pick the Tailscale name if you also want to
-reach the board away from home.
+- Pick the address on your network if every device stays at home.
+- Pick the Tailscale name if you also want to reach the board away from home.
 
 ### Add your computers
 
@@ -130,13 +119,13 @@ Setup's second question is **your computers**.
 3. Wait for setup to say **Linked**, with the computer's name.
 4. Choose **Add a computer with a code** again for the next computer, or **Done**.
 
-A code works once, for 10 minutes, because the code is all a computer needs to join.
+A code works once, for 10 minutes.
 
-If you use Claude Code on the home computer itself, add it the same way. Open a second terminal window there and
-paste the line.
+The installer adds the home computer itself, so its own chats show on the board. If they don't, run
+`switchboard link` there.
 
-Setup's last question is each computer's Claude folder, where new chats start. Press ++enter++ to take the home
-folder, or type a number to open a folder first.
+Setup's last question is each computer's Claude folder, the folder where new chats start. Press ++enter++ to take
+the home folder, or type a number to open a folder first.
 
 ### Get the app
 
@@ -156,9 +145,9 @@ Download the app for the computer in front of you from the
     Run `Switchboard-Setup-<version>.exe`. If Windows says **Windows protected your PC**, select **More info**,
     then **Run anyway**.
 
-On the same network as the home computer, the app finds it and connects automatically. If it doesn't, choose **Type
-an address** and enter the address you picked in setup, such as `http://192.0.2.10:8130`. Replace `192.0.2.10`
-with your home computer's address.
+On the same network as the home computer, the app finds it and connects. If it doesn't, choose **Type an
+address** and enter the address you picked in setup, such as `http://192.0.2.10:8130`. Replace `192.0.2.10` with
+your home computer's address.
 
 See [The apps](apps.md).
 
@@ -178,8 +167,8 @@ See [Answer from the board](features/answer-from-the-board.md).
 
 ## Next steps
 
-- **Learn the board**: see [The board](board.md).
-- **Know what a reply costs**: see [Chats and what they cost](chats.md).
-- **Open a chat's terminal**: see [Terminals](terminals.md).
-- **Reach the board away from home**: see [Install Switchboard](install.md#away-from-home).
-- **Fix a problem**: see [Troubleshooting](troubleshooting.md).
+- [The board](board.md): what the columns and cards mean.
+- [Chats and what they cost](chats.md): what a reply costs.
+- [Terminals](terminals.md): open a chat's terminal.
+- [Install Switchboard](install.md#away-from-home): reach the board away from home.
+- [Troubleshooting](troubleshooting.md): fix a problem.

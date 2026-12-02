@@ -6,19 +6,20 @@ description: Start chats on any computer, and know what going back to a chat wil
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-A chat is one Claude Code conversation running on one of your computers. With Switchboard you can start a chat
-on any computer, see what your next message in each one would cost, and take a cheaper way back into a long
-chat that has sat unused.
+A chat is one Claude Code conversation running on one of your computers. This page is an overview of what
+Switchboard lets you do with chats: start one on any computer, see what your next message would cost, and take
+a cheaper way back into a long chat that has sat unused. Each section links to the page with the details.
 
 ## Warm and cold
 
 Claude keeps a ready copy of a recent chat, called the cache, for 5 minutes or 1 hour after each reply.
 
-- **Warm**: the cache is still there. Your next message reads the chat from it, at about a tenth of the price.
-- **Cold**: the cache has run out. Your next message makes Claude read most of the chat again in full.
+- A warm chat still has its cache. Your next message reads the chat from it, at about a tenth of the price.
+- A cold chat's cache has run out. Your next message makes Claude read most of the chat again in full.
 
-On the board, a warm chat sits in <span class="sb-pill warm">Warm now</span> and counts down. A cold chat of
-150k tokens or more moves to <span class="sb-pill cold">Gone cold</span>.
+On [the board](board.md), the app's main view of every chat, a warm chat sits in
+<span class="sb-pill warm">Warm now</span> and counts down. A cold chat of 150k tokens or more moves to
+<span class="sb-pill cold">Gone cold</span>.
 
 How much going cold matters depends on the size of the chat:
 
@@ -36,8 +37,7 @@ There are two ways back into a quiet chat. **Resume** reopens it as it is. **Sta
 500 to 900 words and carries on in a new chat from that summary. A chat's details show what each would cost
 and mark one as **Suggested**.
 
-Start fresh pays off from about 80k tokens, where it makes a single cold message much cheaper. Measured over a
-month of real use, it saved about 1.2% of all usage, or about 4% counting later replies.
+Start fresh pays off from about 80k tokens, where it makes a single cold message much cheaper.
 
 See [Resume or start fresh](features/resume-or-start-fresh.md).
 
@@ -54,12 +54,8 @@ See [The cold chat guard](features/cold-chat-guard.md).
 Press ++n++ on the board to open **New chat**. Pick a computer, or **Auto** to let Switchboard pick, then the
 folder and what the chat should work on.
 
-See [Start a chat](features/start-a-chat.md).
-
-### Auto
-
-**Auto** picks the computer for you: one with the tools your message asks for, then one with a connected phone,
-then one that has the repository you name, then the one with the most free memory.
+**Auto** picks a computer with the tools your message asks for, then one with a connected phone, then one that
+has the repository you name, then the one with the most free memory.
 
 See [Start a chat](features/start-a-chat.md#how-it-works).
 
@@ -75,11 +71,11 @@ See [Continue on another computer](features/continue-on-another-computer.md).
 **Flags** shows what a chat runs with and lets you change it. You'll find it on a card, in the chat's details
 and on its terminal's bar.
 
-- **Changes at once**: the model, the effort, turning plan mode on, and adding extra folders are typed into
-  the chat. Nothing restarts.
-- **Needs a relaunch**: permissions, Claude in Chrome, computer use and other flags are read when Claude Code
-  starts. The chat relaunches and carries on with its history.
-- **Can't change**: a worktree is set when a chat starts.
+| Flag | What changing it does |
+|---|---|
+| The model, the effort, turning plan mode on, extra folders | Typed into the chat. Nothing restarts. |
+| Permissions, Claude in Chrome, computer use and other flags | Read when Claude Code starts, so the chat relaunches and carries on with its history. |
+| A worktree | Can't change. It is set when a chat starts. |
 
 ## Names
 

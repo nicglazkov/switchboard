@@ -11,8 +11,9 @@ open in a tab keeps its tab, and the tab says the chat was open before the PC re
 
 ## Cause
 
-On Windows, the helper is a logon task named `SwitchboardNode`. It starts when someone signs in to Windows, not
-when the PC starts. A PC that waits at the sign-in screen is on, but its helper isn't running.
+On Windows, the helper, the small program that reports the PC's chats to your home computer, is a logon task
+named `SwitchboardNode`. It starts when someone signs in to Windows, not when the PC starts. A PC that waits at
+the sign-in screen is on, but its helper isn't running.
 
 ## Fix
 

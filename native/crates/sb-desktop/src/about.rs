@@ -16,497 +16,859 @@ use crate::state::AppState;
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
-/// What each version changed, newest first. Add an entry with every version bump.
-pub const RELEASES: &[(&str, &[&str])] = &[
+/// One group of a version's notes. A version lists only the groups it needs, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Added(&'static [&'static str]),
+    Changed(&'static [&'static str]),
+    Fixed(&'static [&'static str]),
+    Removed(&'static [&'static str]),
+}
+use Group::{Added, Changed, Fixed, Removed};
+
+impl Group {
+    /// The group's label and its notes.
+    pub fn parts(&self) -> (&'static str, &'static [&'static str]) {
+        match *self {
+            Added(n) => ("Added", n),
+            Changed(n) => ("Changed", n),
+            Fixed(n) => ("Fixed", n),
+            Removed(n) => ("Removed", n),
+        }
+    }
+}
+
+/// A version and its notes, by group.
+pub type Release = (&'static str, &'static [Group]);
+
+/// What each version changed, newest first. Add an entry with every version bump. One note is one change, in a
+/// sentence or two. A note about one system alone starts with its label ("Windows:", "macOS:", "Linux:", "iPhone:",
+/// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
+pub const RELEASES: &[Release] = &[
+    (
+        "0.9.10",
+        &[Changed(&[
+            "The change log is grouped into Added, Changed, Fixed and Removed, and every past entry was rewritten to be shorter.",
+            "The README and the docs were rewritten for readers new to the project.",
+        ])],
+    ),
     (
         "0.9.9",
         &[
-            "The Plan details button is gone from the board. Your plan and usage are still one click away on the Week meter in the title bar, and in Settings under Budget.",
-            "All the wording was rewritten to sound more like a person: the desktop app, both phone apps, the docs, and what the server and installers say.",
-            "A chat that Switchboard pauses is now said to sleep, and it wakes up when you open it. Two settings were renamed to match: Put idle chats to sleep, and Put chats with a leftover command to sleep. They work as before.",
-            "The apps say computer everywhere, where some screens used to say machine.",
+            Changed(&[
+                "Rewrote the wording in the desktop app, both phone apps, the docs, the server and the installers to read more plainly.",
+                "A chat that Switchboard pauses is now said to sleep, and it wakes up when opened.",
+                "Renamed Stop idle chats to Put idle chats to sleep.",
+                "Renamed Stop chats held by a leftover command to Put chats with a leftover command to sleep. Both settings work as before.",
+                "The apps say computer everywhere. Some screens used to say machine.",
+            ]),
+            Removed(&[
+                "Removed the Plan details button from the board, the main screen that lists every chat. Plan and usage are on the Week meter in the title bar and in Settings > Budget.",
+            ]),
         ],
     ),
     (
         "0.9.8",
         &[
-            "History no longer has a Stopped filter or a Stopped word on its rows. A chat that is not running is found under Quiet with the other quiet chats, and its button is Open terminal, which brings it back on the way. Double-clicking a row does the same.",
-            "The last places that talked about resuming a chat now say that it comes back when you open it: the cleanup card, the Stop confirmation, Files, and the flags panel.",
-            "A chat that had left a command running shows that command in its details under It had left this running, in the code face. Where it left off and Check are set off as a note of their own.",
-            "The Quiet column no longer puts a cold pill on every row, so names have room. A chat with a Check shows a small check pill in the accent colour.",
-            "The card for chats that are open but not in use no longer lists chats that Stop idle chats will put to rest by itself. It still lists the chats that would never stop by themselves, such as one on a computer that cannot check a stop, and leftover Claude sessions.",
-            "A resting chat's tab says Quiet in its bar, as the board does, and its card is drawn in the terminal's own colours, so a light app with a dark terminal no longer shows a white card on black.",
-            "A cold chat's details say when it went cold once, and no longer repeat what its header says.",
-            "Long waits read as days and round hours, such as 3d or 12h, where they used to read 72h 0m.",
-            "Settings, Chats: both wait settings put their choices under their words, and every note there is two lines at most.",
-            "On the cleanup card, a reason that is a sentence of its own now follows a full stop after the computer's name.",
+            Added(&[
+                "A chat's details show a command the chat left running, under \"It had left this running\", in monospace.",
+                "A chat with a Check, a note that it needs attention, shows a small check pill in the accent color.",
+            ]),
+            Changed(&[
+                "History, the list of past chats, shows a chat that is not running under Quiet.",
+                "History: the button on a chat that is not running is Open terminal, which wakes the chat up. Double-clicking the row does the same.",
+                "The cleanup card, the Stop confirmation, Files and the flags panel say that a chat wakes up when opened. They used to say resume.",
+                "A chat's details show Where it left off and Check as a note of their own.",
+                "The Quiet column no longer shows a cold pill on every row, so names have more room.",
+                "The cleanup card, which lists chats that are open but not in use, no longer lists chats that Stop idle chats will put to sleep.",
+                "The cleanup card still lists chats that never sleep by themselves, such as leftover Claude sessions or a chat on a computer that cannot check a stop.",
+                "A sleeping chat's tab says Quiet in its bar, as the board does.",
+                "A cold chat's details say once when it went cold and no longer repeat the header.",
+                "Long waits read as days and round hours, such as 3d or 12h. They used to read 72h 0m.",
+                "Settings > Chats: both wait settings show their choices below their label, and every note is two lines at most.",
+                "Cleanup card: a reason that is its own sentence follows a full stop after the computer's name.",
+            ]),
+            Fixed(&[
+                "Fixed a sleeping chat's card showing white on black in a light app with a dark terminal. The card uses the terminal's colors.",
+            ]),
+            Removed(&[
+                "Removed the Stopped filter and the Stopped label from History. A chat that is not running is listed under Quiet.",
+            ]),
         ],
     ),
     (
         "0.9.7",
         &[
-            "Stopped today is gone, with its count, its list and the chat that flew to it. You do not have to think about which chats are running.",
-            "A chat Switchboard put to rest looks like any quiet chat: it sits with the quiet ones by when it was last used, and comes back when you open it or reply to it. Its row, its details and its tab no longer say that it was stopped or why, and there is no Resume step before opening it.",
-            "A chat that was in the middle of something shows what under Where it left off in its details. A chat that asked you something still says Asked, with its question.",
-            "Stop is still there for the times you want it. It confirms as before and then the chat settles with the quiet ones.",
-            "Not now on the card for chats that are open but not in use puts the card away for four hours, or until something new joins it.",
+            Added(&["A chat that was in the middle of something shows what under Where it left off in its details."]),
+            Changed(&[
+                "A chat that Switchboard put to sleep looks like any quiet chat. It is sorted by last use and wakes up when opened or replied to.",
+                "A chat that asked a question still says Asked, with its question.",
+                "Stop is still available. It asks for confirmation, then the chat joins the quiet ones.",
+                "Not now on the card for chats that are open but not in use hides the card for four hours, or until a new chat joins it.",
+            ]),
+            Removed(&[
+                "Removed Stopped today from the board, with its count, its list and the chat that flew to it. There is no need to track which chats are running.",
+                "Removed the stopped label and its reason from a sleeping chat's row, details and tab.",
+                "Removed the Resume step before opening a sleeping chat.",
+            ]),
         ],
     ),
     (
         "0.9.6",
         &[
-            "A chat open in a tab is stopped when idle like any other, unless its tab is the one in front. A tab that has been out of sight for five minutes lets go of its chat and keeps its screen. Open the tab again and it is back at once; if the chat was stopped meanwhile it comes back by itself. A tab left open used to keep its chat in memory for good.",
-            "A chat that asked you something is stopped once its cache is cold, and keeps its question. It still says Asked, with the question, and answering from its card brings it back and sends your answer. A chat stopped in the middle of work, or with a command left running, says so in one line in its details.",
-            "A chat that finished but left a command running (a dev server, a watcher) is stopped after a day. A small check runs first to see whether the command is still doing anything, and a chat whose command is in use is left alone. Settings, Chats, Stop chats held by a leftover command changes the wait or turns it off.",
-            "A chat that says it is working but has done nothing for a day is stopped.",
-            "Helpers Claude started and left behind are cleaned up by themselves and no longer listed. Settings, Chats, Show sessions started by Claude lists them again. Claude sessions you started yourself outside Switchboard are labelled as that, with their command line, and are never stopped without a click.",
-            "A chat with a scheduled task keeps running. Once a day it is looked at, and if it needs you its row and details say why under Check.",
-            "A tab whose chat Switchboard stopped no longer says Process exited or Detached. It stays, and the chat comes back when you use it. Such tabs are also kept when Switchboard starts again.",
+            Added(&[
+                "A chat put to sleep in the middle of work, or with a command left running, says so in one line in its details.",
+                "A chat that finished but left a command running, such as a dev server, is put to sleep after a day. A command still in use keeps its chat running.",
+                "Added Settings > Chats > Stop chats held by a leftover command, which changes that wait or turns it off.",
+                "A chat that says it is working but has done nothing for a day is put to sleep.",
+                "Added Settings > Chats > Show sessions started by Claude. Helper sessions that Claude left behind are now cleaned up automatically and hidden unless this is on.",
+                "A chat with a scheduled task keeps running. It is looked at once a day, and its row and details say under Check why it needs attention.",
+            ]),
+            Changed(&[
+                "A chat open in a tab is put to sleep when idle, unless its tab is in front. A tab left open used to keep its chat in memory.",
+                "A tab out of sight for five minutes lets go of its chat and keeps its screen. Opening the tab brings the chat back at once.",
+                "A chat that asked a question is put to sleep once its cache is cold. Answering from its card wakes it up and sends the answer.",
+                "Claude sessions started outside Switchboard are labelled as such, with their command line, and are never stopped without a click.",
+            ]),
+            Fixed(&[
+                "A tab whose chat was put to sleep no longer says Process exited or Detached. The tab stays, also when Switchboard restarts.",
+            ]),
         ],
     ),
     (
         "0.9.5",
         &[
-            "Opening and closing chats is now Switchboard's job. A finished chat is stopped 30 minutes after its cache goes cold, to free its memory: by then a reply reads the whole chat again whether it is running or not. The wait used to be 6 hours. Settings, Chats, Stop idle chats changes it.",
-            "A stopped chat comes back by itself. Open its tab, reply from its card, or just start typing: the chat is brought back first and what you typed is sent when it is up. This costs nothing until you send a message. The desktop app and Android used to ask with Resume and open; the iPhone already did this.",
-            "A reply sent from a card to a chat that was not running is delivered. It used to be dropped without a word.",
-            "A chat that set a timer to wake itself is not stopped before the timer runs out.",
-            "iPhone: the conversation no longer jitters between two widths. A long cache label next to Start fresh in the hidden terminal's header was pushing the whole page wider than the screen, on and off.",
-            "Android: Send in the terminal view of a chat that is not running now brings it back and sends. The button used to do nothing.",
+            Changed(&[
+                "A finished chat is stopped 30 minutes after its cache goes cold, to free memory. The wait was 6 hours.",
+                "Settings > Chats > Stop idle chats changes how long a finished chat waits before it is stopped.",
+                "A stopped chat wakes up by itself when its tab is opened, a reply is sent from its card, or typing starts.",
+                "Text typed into a stopped chat is sent once the chat is up. Waking a chat costs nothing until a message is sent.",
+            ]),
+            Fixed(&[
+                "Fixed a reply sent from a card to a chat that was not running being dropped without a word.",
+                "A chat that set a timer to wake itself is no longer stopped before the timer runs out.",
+                "iPhone: fixed the conversation jittering between two widths, caused by a long cache label in the hidden terminal's header.",
+                "Android: Send in the terminal view of a chat that is not running wakes it up and sends. The button used to do nothing.",
+            ]),
+            Removed(&[
+                "Removed the Resume and open prompt from the desktop app and Android, since a stopped chat wakes up by itself. The iPhone app already worked this way.",
+            ]),
         ],
     ),
     (
         "0.9.4",
         &[
-            "Stop idle chats works again. Claude Code writes to a chat nobody is using (bookkeeping lines, a note when Remote Control reconnects), and the chat's own computer took every such write for use, so idle chats were turned down every half hour and stayed in memory until someone stopped them from the card. It now goes by the chat's last message. A chat still watching a page for comments is left for three days.",
+            Changed(&["A chat that is still watching a page for comments is left running for three days."]),
+            Fixed(&[
+                "Fixed Stop idle chats not stopping anything. Claude Code's background writes to an unused chat counted as use. The chat's last message now decides.",
+            ]),
         ],
     ),
     (
         "0.9.3",
         &[
-            "Needs you lasts only until a chat's cache goes cold. After that the chat says \"Asked\" and sits with the quiet ones (a big one in Gone cold); it leaves the badge, the counts and the status line, and can still be answered from its details. A held message still needs you.",
-            "Phones: chats Claude sent are folded into one \"Sent by Claude\" line on Chats, and Chats now goes on below the open chats with every earlier chat from every computer, loaded as you scroll.",
-            "Phones: the app opens on Chats, not Computers.",
-            "Start fresh no longer hangs on a chat that left a dev server or a watcher running: it goes ahead without waiting for commands that stay up. The phone apps show a queued job as waiting, with what it waits on and for how long, and choosing Now on a second try ends the wait.",
-            "A chat starts again in the folder it started in. A chat that ran one cd into a subfolder and never came back was started fresh inside that subfolder from then on, and came up without the computer use its own folder had turned on.",
-            "Desktop: Enter in the palette always runs a row when the list changes under it, and a lane in its own window counts only its own chats.",
-            "Phones: long chats scroll more smoothly, selected chips and icons are readable in the dark look, Back leaves search on Android, and Chats keeps its place.",
-            "Home computer: a notification settings file that is not plain text no longer stops the server from starting, an answer cut off part way is handled like any lost answer, and the notification token is renewed after the clock is set back.",
+            Added(&[
+                "iPhone and Android: chats that Claude started are folded into one \"Sent by Claude\" line on Chats.",
+                "iPhone and Android: Chats continues below the open chats with every earlier chat from every computer, loaded while scrolling.",
+                "iPhone and Android: a queued job shows as waiting, with what it waits on and for how long. Choosing Now on a second try ends the wait.",
+            ]),
+            Changed(&[
+                "Needs you lasts only until a chat's cache goes cold. After that the chat says \"Asked\" and sits with the quiet chats, or under Gone cold if it is big.",
+                "A chat that says \"Asked\" leaves the badge, the counts and the status line. It can still be answered from its details.",
+                "A held message still counts as Needs you.",
+                "iPhone and Android: the app opens on Chats, not Computers.",
+            ]),
+            Fixed(&[
+                "Fixed Start fresh, which continues a chat in a new one, hanging on a chat that left a dev server or a watcher running.",
+                "A chat starts again in the folder it started in, not in a subfolder it ran cd into, where it lost its folder's computer use.",
+                "Enter in the command palette always runs a row when the list changes under it.",
+                "A computer's lane on the board, opened in its own window, counts only its own chats.",
+                "iPhone and Android: long chats scroll more smoothly, and Chats keeps its place.",
+                "iPhone and Android: selected chips and icons are readable in the dark theme.",
+                "Android: Back leaves search.",
+                "Server: a notification settings file that is not plain text no longer stops the server from starting.",
+                "Server: an answer from a computer that is cut off part way is handled like any lost answer.",
+                "Server: the notification token is renewed after the clock is set back.",
+            ]),
         ],
     ),
     (
         "0.9.2",
         &[
-            "Settings > Notifications on the iPhone now says whether notifications work: when the last one was sent, or what is wrong and where to fix it (the iPhone's own switch, a phone that never registered, a missing or refused key on the home computer). It no longer says only that they are off.",
-            "Send a test, in the same place, sends one notification to every registered phone and reports how each went.",
-            "A home computer whose notification setup was broken picks the fix up within a minute, without a restart, and its log and the apps name what was wrong.",
-            "On Windows, changes made at the same moment to one of Switchboard's files (by the status line, the agent and a chat's hooks) are no longer lost or refused, and a CLAUDE.md keeps the line endings it had.",
-            "A Windows home computer keeps its terminal key across restarts. About one key in eight was thrown away at the next start, which closed open terminals.",
+            Added(&[
+                "iPhone: Settings > Notifications says when the last notification was sent, or what is wrong and where to fix it.",
+                "iPhone: Settings > Notifications can name the iPhone's own switch, a phone that never registered, or a missing or refused key on the home computer (the one that runs the server).",
+                "iPhone: Send a test in Settings > Notifications sends one notification to every registered phone and reports how each went.",
+            ]),
+            Changed(&[
+                "Server: a broken notification setup picks up its fix within a minute, without a restart. The log and the apps name what was wrong.",
+            ]),
+            Fixed(&[
+                "Windows: changes made at the same moment to one of Switchboard's files are no longer lost or refused.",
+                "Windows: a CLAUDE.md file keeps the line endings it had.",
+                "Windows: a home computer keeps its terminal key across restarts. About one key in eight was thrown away, which closed open terminals.",
+            ]),
         ],
     ),
     (
         "0.9.1",
-        &[
-            "iPhone notifications work again on a home computer updated to 0.9.0. That version ran the server on its own Python, which lacked a package the notifications needed, so they turned off. The server now signs Apple's token itself and needs no package for it.",
-        ],
+        &[Fixed(&[
+            "iPhone: fixed notifications turning off when the home computer, the one that runs the server, was updated to 0.9.0. The server no longer needs the Python package that was missing.",
+        ])],
     ),
     (
         "0.9.0",
         &[
-            "Device keys: a computer can now reach your home computer by its own key in place of an address. You make a short code or a link on the home computer, enter it on the other one, and the two stay connected at home or away, encrypted between the two, with nothing to open on your router. Keys are off until you turn them on (`switchboard keys on`, or Settings > Devices).",
-            "Devices: Settings has a new Devices section on the home computer. It lists the paired computers and phones, makes pairing codes, and removes or blocks a device.",
-            "When the home computer is away: with keys on, each paired computer answers for its own chats while the home computer is off or out of reach. You still see those chats, open their terminals and reply. The board says what is missing and goes back by itself when the home computer answers again.",
-            "Move or replace the home computer: the home computer can be moved to another of your computers, backed up behind a recovery code and restored on a new computer, with nothing to pair again. Command line only for now.",
-            "Your own relay: two computers that cannot reach each other directly can meet through a relay you run. A script installs it on a small Linux server. The relay cannot read what passes through it.",
-            "Its own Python: the installers bring Python 3.13 for Switchboard's own use, so the home computer and the computers you add need no Python of their own.",
-            "The home computer adds itself: a first install links the home computer's own chats to the board with nothing to paste. `switchboard link` does it later.",
-            "One command to remove everything: `switchboard uninstall` takes Switchboard off a computer, and `--purge` takes its settings and history too.",
-            "A Windows home computer gets the hub: chat terminals and adding a computer with a code now work on a home computer that runs Windows.",
-            "A busy computer is no longer called offline: a computer that took longer than 15 seconds to list its chats was shown offline and came back seconds later, which closed and reopened its chats in the apps. It now takes three slow answers in a row, and listing chats on a computer with a very full temp folder is about twenty times faster.",
-            "After a restore from an old backup: a home computer brought back from a backup made before another one replaced it now hears of the newer one and stands down, so two computers never answer as home.",
-            "Home is noticed sooner: a paired computer notices the home computer coming back in about 10 seconds, not up to a minute, and no longer says that no other computer can be reached while it is still asking them.",
-            "Pairing on Linux with Docker: a pairing code no longer carries an address from a container or virtual machine network in place of the one that works.",
-            "The home computer's name: a paired computer shows what the home computer is called now, after a rename or a move, not the name from the day it was paired.",
+            Added(&[
+                "Added device keys. A computer can reach the home computer (the one that runs the server) by a key instead of an address, at home or away.",
+                "Connections by key are encrypted between the two computers and need nothing opened on the router.",
+                "Pair a computer by making a short code or a link on the home computer and entering it on the other one.",
+                "Keys are off until turned on with `switchboard keys on` or in Settings > Devices.",
+                "Added Settings > Devices on the home computer. It lists the paired computers and phones, makes pairing codes, and removes or blocks a device.",
+                "With keys on, each paired computer answers for its own chats while the home computer is off or out of reach. The chats stay visible, their terminals open and replies are sent.",
+                "While the home computer is away, the board says what is missing and goes back by itself when it answers again.",
+                "The home computer can be moved to another computer, or backed up behind a recovery code and restored, with nothing to pair again. Command line only for now.",
+                "Two computers that cannot reach each other directly can meet through a relay you run. A script installs it on a small Linux server. The relay cannot read what passes through it.",
+                "The installers include Python 3.13 for Switchboard's own use, so no computer needs a Python of its own.",
+                "A first install links the home computer's own chats to the board with nothing to paste. `switchboard link` does it later.",
+                "Added `switchboard uninstall`, which removes Switchboard from a computer. `--purge` also removes its settings and history.",
+                "Windows: chat terminals and adding a computer with a code work on a home computer that runs Windows.",
+            ]),
+            Changed(&[
+                "Listing chats on a computer with a very full temp folder is about twenty times faster.",
+                "A paired computer notices the home computer coming back in about 10 seconds, not up to a minute.",
+            ]),
+            Fixed(&[
+                "Fixed a busy computer being shown as offline after one answer slower than 15 seconds. It now takes three slow answers in a row.",
+                "A home computer restored from an old backup stands down when a newer one has replaced it, so two computers never answer as home.",
+                "A paired computer no longer says that no other computer can be reached while it is still asking them.",
+                "Linux: a pairing code made on a computer with Docker no longer carries the address of a container or virtual machine network.",
+                "A paired computer shows the home computer's current name after a rename or a move.",
+            ]),
         ],
     ),
     (
         "0.8.23",
         &[
-            "Only your own networks: the server now looks at the address each request really comes from, and answers only this computer, home and office networks, link-local addresses and Tailscale. A request from anywhere else is refused, whatever name it asks for. Nothing changes on a home network or Tailscale. To let another network in, add it to \"peers\" in server.json.",
-            "Damaged files: a settings or state file that cannot be read after a power cut or a full disk is no longer taken for an empty one and written over. The server keeps a copy of each file from before its last change and goes back to it, and keeps the damaged file beside it. With no copy to go back to it picks the careful answer, not the open one: a lost settings file no longer turns the opt-in settings on, a lost computer list no longer gives every computer its whole home folder, a lost server.json answers this computer only, and chats do not stop by themselves while the list of kept chats or open tabs is lost. A terminal key that was cut short is replaced instead of failing every terminal.",
-            "Damaged files on each computer: the names you gave chats, the list of installed tools, and the secrets file on a Linux computer without a keychain are kept the same way. A damaged one goes back to its last good copy instead of being written over with the one entry that changed. A state file that holds the wrong kind of thing no longer breaks the list of chats.",
-            "Damaged files in the app and on a linked computer: the app's settings and a linked computer's link to the server are kept the same way. One that a power cut emptied goes back to its last good copy, so the app keeps your settings and the computer stays linked without pairing again. With no copy, the app uses its defaults and does not save them until you change a setting. On the server, the tool library goes back to its last good copy too, and a damaged list of launches is put aside and starts over.",
-            "Windows: the node on a linked PC is started again within seconds if it stops or is ended in Task Manager. After a restart or a power cut it returns when you sign in to Windows.",
-            "Budget: two devices changing the budget at the same moment both keep their change, and lifting the hard limit while it is being checked is not lost.",
-            "A request that got lost: a chat you started, resumed or moved always gets an answer. If the helper stopped right after taking the request, or could not read it, you are told to try again at once instead of waiting for the timeout.",
-            "Behind a proxy: the server's calls to its own hub and each computer's calls to your server no longer go through http_proxy, which made linked computers look offline.",
-            "Accents and other alphabets: text files are always read as UTF-8, so a CLAUDE.md with accents on Windows no longer stops the setup changes halfway, and a chat title with an accent no longer fails its computer. CLAUDE.md is never left half-written.",
-            "Server update: a server that cannot read its own version no longer takes whatever version it is sent. Run the install line again to fix it.",
-            "Less work when idle: Refresh from several devices at once shares one round of asking the computers, and the server no longer rewrites a file to disk every 20 seconds.",
-            "Honest costs: what Resume and Start fresh are said to cost now matches a month of real use (178 fresh starts). Start fresh was shown about 3.5 times too cheap, because a new chat was counted as only its summary; it holds about 58k tokens of its own before that. A cold Resume was shown 16% too high. Chats under 80k (it was 60k) are now called small, since that is where Start fresh starts to pay.",
-            "Pasted text: text you paste into a message now reaches the summary, and a pasted message to a cold big chat is held like a typed one. Both used to be dropped as if Claude Code had written them.",
-            "Scheduled prompts are not held: a prompt fired by a schedule or a loop goes through to a cold chat instead of waiting on a hold nobody is there to answer. A message you type is still held.",
-            "Shorter handoffs: summaries are asked to stay under 1,000 words, and a long one loads without its least needed sections instead of making the new chat read a file first. Your standing instructions are never cut.",
-            "What a summary costs: each summary's own usage is now recorded and counted against what Start fresh saved, and each computer keeps a short log of fresh starts, holds and stops (sizes and times, never chat text).",
+            Added(&[
+                "Each summary written for Start fresh records its own usage, which is counted against what Start fresh saved.",
+                "Each computer keeps a short log of fresh starts, holds and stops, with sizes and times and never chat text.",
+            ]),
+            Changed(&[
+                "Server: requests are answered only from this computer, home and office networks, link-local addresses and Tailscale, whatever name they ask for.",
+                "Server: to let another network in, add it to \"peers\" in server.json.",
+                "Windows: the node, the program that links a PC to the server, starts again within seconds if it stops or is ended in Task Manager. After a restart it returns at sign-in.",
+                "Refresh from several devices at once shares one round of asking the computers.",
+                "Server: no longer rewrites a file to disk every 20 seconds.",
+                "The costs shown for Resume and Start fresh (continuing a chat in a new one from a summary) match a month of real use, 178 fresh starts.",
+                "Chats under 80k tokens are called small, up from 60k. Start fresh starts to pay above that.",
+                "A prompt fired by a schedule or a loop goes to a cold chat without being held, since nobody is there to confirm it. A typed message is still held.",
+                "Start fresh summaries are asked to stay under 1,000 words. A long one loads without its least needed sections. Standing instructions are never cut.",
+            ]),
+            Fixed(&[
+                "Server: a settings or state file damaged by a power cut or a full disk is no longer taken for an empty one and overwritten.",
+                "Server: a damaged file goes back to its last good copy, and the damaged one is kept beside it.",
+                "Server: with no good copy, opt-in settings stay off, computers do not get their whole home folder, and a lost server.json answers this computer only.",
+                "Server: chats are not stopped automatically while the list of kept chats or open tabs is lost.",
+                "Server: a terminal key that was cut short is replaced instead of failing every terminal.",
+                "Chat names, the list of installed tools, and the secrets file on a Linux computer without a keychain go back to their last good copy when damaged.",
+                "A state file that holds the wrong kind of data no longer breaks the list of chats.",
+                "The app's settings and a linked computer's link to the server go back to their last good copy, so the computer stays linked after a power cut.",
+                "With no good copy of its settings, the app uses its defaults and does not save them until a setting is changed.",
+                "Server: the tool library goes back to its last good copy when damaged, and a damaged list of launches is set aside and started over.",
+                "Budget: two devices changing the budget at the same moment both keep their change.",
+                "Budget: lifting the hard limit while it is being checked is not lost.",
+                "A chat that is started, resumed or moved always gets an answer. If the helper stopped mid-request, the app says to try again at once.",
+                "Server: its calls to its own hub, and each computer's calls to the server, no longer go through http_proxy, which made linked computers look offline.",
+                "Text files are always read as UTF-8, so a chat title with an accent no longer fails its computer.",
+                "Windows: a CLAUDE.md with accents no longer stops the setup changes halfway.",
+                "CLAUDE.md is never left half-written.",
+                "Server: a server that cannot read its own version no longer accepts any version as an update. Run the install line again to fix it.",
+                "Start fresh was shown about 3.5 times too cheap. A new chat holds about 58k tokens of its own before its summary.",
+                "A cold Resume was shown 16% too expensive.",
+                "Pasted text in a message reaches the Start fresh summary, and a pasted message to a big cold chat is held like a typed one.",
+            ]),
         ],
     ),
     (
         "0.8.22",
         &[
-            "Several chats at once: Start fresh, Resume or Compact on several chats in a row no longer queues them behind each other. A computer used to write one summary at a time, about 45 seconds each, so the sixth chat waited five minutes and a plain new chat waited behind all of them. Summaries are now written three at a time, a new chat or a resume starts right away, and a large batch is no longer dropped for waiting too long.",
-            "After a power cut or restart: a chat that was open in a tab and was ended by its computer restarting keeps its tab. The tab says it stopped when that computer restarted and offers Resume, instead of closing without a word. Tabs of chats you stopped yourself still go.",
-            "Settings and state survive a power cut: every file Switchboard keeps (on the server and on each computer) is now forced to disk before it replaces the old one. A file could come back from a power cut filled with zeros. Half-written temp files left by a cut are cleared.",
-            "Clean up: the card no longer suggests a starred chat, one waiting on your answer, one that is working, or one with a held message. It follows the same rules as Stop idle chats. A chat with a held message is not stopped by itself either.",
-            "Server log: a phone or app that drops its connection no longer prints an error into the server's log.",
+            Changed(&[
+                "A chat open in a tab that ended when its computer restarted keeps its tab. The tab says why and offers Resume. Tabs of chats stopped by hand still close.",
+                "The cleanup card, which suggests chats to stop, follows the same rules as Stop idle chats.",
+                "The cleanup card no longer suggests a starred chat, one waiting on an answer, one that is working, or one with a held message.",
+                "A chat with a held message is not stopped automatically.",
+            ]),
+            Fixed(&[
+                "Start fresh (a new chat from a summary), Resume or Compact on several chats in a row no longer queue behind each other. A new chat or a resume starts right away.",
+                "Summaries are written three at a time, not one. Each takes about 45 seconds.",
+                "A large batch of Start fresh, Resume or Compact is no longer dropped for waiting too long.",
+                "Every file Switchboard keeps is forced to disk before it replaces the old one. A file could come back from a power cut filled with zeros.",
+                "Half-written temp files left by a power cut are cleared.",
+                "Server: a phone or app that drops its connection no longer prints an error into the server's log.",
+            ]),
         ],
     ),
     (
         "0.8.21",
         &[
-            "Mac: the window keeps drawing when macOS reports it covered while you are using it. That state left the window movable but showing nothing new, while typing still reached the chat. The app now draws such a window itself, draws by hand any change that has waited seconds for a frame, and writes down at quit whether the window was drawing, what macOS thought of it and the last clicks, so a freeze that still happens explains itself in the log.",
-            "Tabs show on the press: a click that moved a couple of pixels was taken for a drag and did not switch tabs.",
-            "Idle chats stop by themselves: a chat that finished its reply and has been left alone for 6 hours is stopped to free its memory, and Resume brings it back where it was. Never a chat that is working, waiting on you, running a command, subagent or scheduled task, starred, set to Keep running, open in a tab or terminal, or resumed within the wait; its own computer checks once more at the moment of the stop. Change the wait or turn it off in Settings > Chats > Stop idle chats. A stopped chat can't be reached from the Claude phone app until you resume it.",
-            "Less memory on each computer: the helpers behind every chat and terminal tab take about 24 MB instead of 55, a tab's helper no longer starts a process three times a second, and a closed tab's helpers leave sooner.",
-            "Sent by Claude: tasks a chat sent to another computer are told apart from your own chats. They sit in a folded \"Sent by Claude\" line per computer, do not count in Needs you or the Board badge unless one is really stopped at a prompt, are stopped two minutes after they report, and move to History once the report is read. History can filter them, and Move to my chats keeps one.",
-            "Usage: the panel now shows what Claude's own usage page shows: every plan limit with its reset time and time left, each model's weekly limit, extra usage (spent, monthly limit, left, balance), and this week by product. It says when it was updated, has Refresh, and links to claude.ai to change limits. Most used this week replaces Costly to go back to: the chats that used the most since the weekly reset, with each one's share (an estimate from its tokens). The numbers come from Claude Code on one of your computers; Switchboard never reads your sign-in.",
-            "Context window: Settings > Context window replaces the \"Compact at 300k\" switch with one slider (150k, 200k, 300k recommended, 500k, or Claude Code's default) that says what each choice keeps and costs. Context meters and the Start fresh suggestion follow it. A value you set by hand on a computer is left alone and shown as such.",
-            "Settings: the sidebar is grouped (General, Chats, Claude, Machines) with Updates and About at the bottom, every line is reachable with Tab, and Stop idle chats sits with Chats.",
-            "Polish: grey text is easier to read in both themes, shell tab names are no longer cut short, History rows stay two lines in a small window, an empty search says what to try, a Library that fails to load offers Try again, and close buttons are larger.",
+            Added(&[
+                "Added Stop idle chats. A chat that finished its reply and was left alone for 6 hours is stopped to free memory. Resume brings it back.",
+                "Stop idle chats skips a chat that is working, waiting on you, starred, set to Keep running, open in a tab or terminal, or resumed within the wait.",
+                "Stop idle chats also skips a chat that is running a command, a subagent or a scheduled task.",
+                "Settings > Chats > Stop idle chats changes the wait or turns it off.",
+                "A stopped chat cannot be reached from the Claude phone app until it is resumed.",
+                "Tasks that a chat sent to another computer sit in a folded \"Sent by Claude\" line per computer, apart from your own chats.",
+                "Sent by Claude tasks do not count in Needs you or the Board badge unless one is stopped at a prompt.",
+                "Sent by Claude tasks are stopped two minutes after they report and move to History once the report is read.",
+                "History can filter Sent by Claude tasks, and Move to my chats keeps one.",
+                "macOS: at quit the log records whether the window was drawing, what macOS thought of it and the last clicks.",
+            ]),
+            Changed(&[
+                "The usage panel shows what Claude's own usage page shows: every plan limit with its reset time and time left, and each model's weekly limit.",
+                "The usage panel also shows extra usage (spent, monthly limit, left, balance) and this week by product.",
+                "The usage panel says when it was updated, has Refresh, and links to claude.ai to change limits.",
+                "Usage numbers come from Claude Code on one of your computers. Switchboard never reads your sign-in.",
+                "Usage panel: Most used this week replaces Costly to go back to. It lists the chats that used the most since the weekly reset, with estimated shares.",
+                "Settings > Context window replaces the \"Compact at 300k\" switch with a slider: 150k, 200k, 300k (recommended), 500k, or Claude Code's default.",
+                "The Context window slider says what each choice keeps and costs. Context meters and the Start fresh suggestion follow it.",
+                "A context window value set by hand on a computer is left alone and shown as such.",
+                "The Settings sidebar is grouped into General, Chats, Claude and Machines, with Updates and About at the bottom. Every line is reachable with Tab.",
+                "The helper processes behind each chat and terminal tab take about 24 MB instead of 55, and a closed tab's helpers leave sooner.",
+                "Grey text is easier to read in both themes, close buttons are larger, and History rows stay two lines in a small window.",
+                "An empty search says what to try, and a Library that fails to load offers Try again.",
+            ]),
+            Fixed(&[
+                "macOS: the window keeps drawing when macOS reports it covered while in use. It could be moved but showed nothing new.",
+                "Fixed a click that moved a couple of pixels being taken for a drag, so it did not switch tabs.",
+                "Shell tab names are no longer cut short.",
+            ]),
         ],
     ),
     (
         "0.8.20",
         &[
-            "Usage numbers hold still: the weekly and 5-hour figures are now worked out from every chat's latest reading for each window, so they no longer jump between old values when an idle chat redraws. A 5-hour window that has ended reads as empty instead of showing its last number, and a reading that cannot be right (a reset further away than the window is long) is ignored.",
-            "Daily budget: budgets set below an even pace now take effect (the rule that leaves room for the rest of the week only applies in the last 48 hours before the weekly reset), the − and + buttons land on whole numbers, and the usage tool's wording matches the numbers it reports.",
-            "Flags stay with the chat: Resume, Start fresh, Compact and Continue on another computer keep the chat's permission mode, extra folders, agent, extra instructions, model and Chrome setting. A flag the other computer cannot take is left out and named, and a chat always resumes even if an old flag is refused.",
-            "Permissions: \"Asks first\" is a choice of its own and the empty choice reads \"Machine default\". Long flag values are kept whole, a worktree is shown as set at start, and Esc on a flags drawer with unsaved changes asks for a second press.",
-            "No double starts: when a computer is slow to answer, Switchboard no longer sends the same start, resume or handoff again, and says the first one may have gone through. \"Auto\" with flags, checks on dispatched work, and waiting for a busy chat are fixed.",
-            "Linked computers keep their settings: a computer the hub stops listing stays in the list, offline, with a line on how to link it again, instead of losing its folder and name.",
-            "Smoother chats on Windows computers: the hub gathers a chat's output into fewer, larger pieces, so a PC chat that prints in tiny bursts no longer floods the app with redraws. Large pastes into a slow program no longer end the terminal.",
-            "Terminal: keys typed while a connection drops are held for a moment and sent only to the same chat, a chat on its alternate screen keeps its scrollback across a reconnect, a program can copy to the clipboard only from the tab you are looking at, and a window that stops drawing is nudged awake and noted in the log.",
-            "Board and keys: single-letter shortcuts no longer fire while you type or while a menu, drawer or question is open. Cmd/Ctrl+W on the board with tabs open asks for a second press, quitting asks when one of your own shells is running a program, tabs narrow before the row scrolls, a finished job no longer pulls the window forward, and New chat's Cancel keeps your draft.",
-            "Updates: the header shows Downloading with a percentage, Installing, Installs on quit or Update failed. Opening the app twice during an update no longer rolls it back, and a real rollback says so once and offers to try again. A server update keeps the old server until the new one answers and puts it back if it does not.",
-            "Settings: server addresses have their own page with a field to type one, removing things asks for a second click, switches that fail to save flip back, terminal text size is kept per computer, and Add a machine counts its code down and shows the computer when it links.",
-            "Files privacy: a private folder can no longer be reached under another name (different capitals, a link, or with your home folder as the Claude folder).",
-            "On each computer: one unreadable chat no longer blanks that computer's list, Switchboard never guesses that chats have stopped when Claude Code cannot be asked, changes to Claude Code's settings are written safely next to its own, very long first messages are delivered by file, and old leftover state is tidied.",
-            "iPhone: the app reconnects by itself when the network comes back, tabs follow a chat that was resumed under a new id, messages sent while connecting are queued and returned to the box if they cannot be sent, choice buttons work while scrolled up, Stop and dismiss does both, and rows no longer go grey on a quiet day.",
+            Changed(&[
+                "Resume, Start fresh, Compact and Continue on another computer keep the chat's flags: permission mode, extra folders, agent, extra instructions, model and Chrome setting.",
+                "A flag the other computer cannot take is left out and named. A chat always resumes even if an old flag is refused.",
+                "Permissions: \"Asks first\" is a choice of its own, and the empty choice reads \"Machine default\".",
+                "Esc on a flags drawer with unsaved changes asks for a second press.",
+                "Terminal: a program can copy to the clipboard only from the tab in view.",
+                "A window that stops drawing is nudged awake and noted in the log.",
+                "Cmd+W on the board with tabs open asks for a second press.",
+                "Quitting asks first when one of your own shells is running a program.",
+                "Tabs narrow before the tab row scrolls.",
+                "Updates: the header shows Downloading with a percentage, Installing, Installs on quit or Update failed.",
+                "Server: an update keeps the old server until the new one answers, and puts it back if it does not.",
+                "Settings: server addresses have their own page with a field to type one.",
+                "Settings: removing things asks for a second click.",
+                "Settings: terminal text size is kept per computer.",
+                "Settings: Add a machine counts its code down and shows the computer when it links.",
+            ]),
+            Fixed(&[
+                "The weekly and 5-hour usage figures no longer jump between old values when an idle chat redraws.",
+                "A 5-hour usage window that has ended reads as empty.",
+                "A usage reading whose reset is further away than its window is long is ignored.",
+                "Daily budgets set below an even pace take effect. Room is left for the rest of the week only in the last 48 hours before the weekly reset.",
+                "The budget's minus and plus buttons land on whole numbers, and the usage tool's wording matches the numbers it reports.",
+                "Long flag values are kept whole, and a worktree is shown as set at start.",
+                "Switchboard no longer sends the same start, resume or handoff twice when a computer is slow to answer. It says the first may have gone through.",
+                "Fixed \"Auto\" with flags, checks on dispatched work, and waiting for a busy chat.",
+                "A linked computer that the hub stops listing stays in the list as offline, with a line on how to link it again. It used to lose its folder and name.",
+                "Windows: a chat on a PC that prints in tiny bursts no longer floods the app with redraws.",
+                "Large pastes into a slow program no longer end the terminal.",
+                "Terminal: keys typed while a connection drops are held for a moment and sent only to the same chat.",
+                "Terminal: a chat on its alternate screen keeps its scrollback across a reconnect.",
+                "Single-letter shortcuts no longer fire while typing or while a menu, drawer or question is open.",
+                "A finished job no longer pulls the window forward.",
+                "Cancel in New chat keeps the draft.",
+                "Opening the app twice during an update no longer rolls it back. A real rollback says so once and offers to try again.",
+                "Settings: switches that fail to save flip back.",
+                "Files: a private folder can no longer be reached under another name (different capitals, a link, or with the home folder as the Claude folder).",
+                "One unreadable chat no longer blanks its computer's list.",
+                "Switchboard never guesses that chats have stopped when Claude Code cannot be asked.",
+                "Changes to Claude Code's settings are written safely, very long first messages are delivered by file, and old leftover state is tidied.",
+                "iPhone: the app reconnects by itself when the network comes back.",
+                "iPhone: tabs follow a chat that was resumed under a new id.",
+                "iPhone: messages sent while connecting are queued, and returned to the box if they cannot be sent.",
+                "iPhone: choice buttons work while scrolled up, Stop and dismiss does both, and rows no longer go grey on a quiet day.",
+            ]),
         ],
     ),
     (
         "0.8.19",
         &[
-            "Closing a tab leaves its chat running: closing a chat's tab (X, Cmd+W, closing its group) no longer stops the chat, so looking in on a background chat never ends it. Stop on the chat's card still ends it. To have chats stop with their tabs as before, turn on Settings > Terminal > Stop a chat when its tab closes.",
-            "Windows: updating the node no longer sets up its logon task again. Windows Defender could take that for malware and remove the node, leaving the PC offline. An update now only swaps the program.",
-            "Mac: updating the node no longer leaves it stopped when the old one is slow to quit.",
+            Added(&[
+                "Added Settings > Terminal > Stop a chat when its tab closes, for chats that should stop with their tabs as before.",
+            ]),
+            Changed(&[
+                "Closing a chat's tab (X, Cmd+W, closing its group) no longer stops the chat. Stop on the chat's card still ends it.",
+            ]),
+            Fixed(&[
+                "Windows: updating the node, the program that links a PC to the server, no longer sets up its logon task again.",
+                "Windows: Windows Defender no longer removes the node after an update. It could take the new logon task for malware, leaving the PC offline.",
+                "macOS: updating the node no longer leaves it stopped when the old one is slow to quit.",
+            ]),
         ],
     ),
     (
         "0.8.18",
         &[
-            "Tabs come back at once: when Switchboard opens, your chat tabs reopen right away from what it saved last time, instead of staying away until the server answers. If the server is slow or away, they keep trying and connect when it is back.",
-            "A silent server shows: if the server stops answering while you type, the terminal says so within a few seconds and reconnects by itself. Before, the keys could look dead for up to a minute, as if the app had frozen.",
-            "Typing never waits on output: a chat printing a lot at once no longer holds back what you type into it.",
-            "Screens that fall behind are redrawn: if a terminal ever has output it has not drawn, it draws it and notes it in the log.",
-            "Better freeze notes: the log now says when the window stops drawing while you use it, and what each tab was doing when the app quit, so a quit because it looked frozen leaves its reason behind.",
+            Added(&[
+                "The log says when the window stops drawing while in use, and what each tab was doing when the app quit.",
+            ]),
+            Changed(&[
+                "Chat tabs reopen right away at launch from what was saved last time. If the server is slow or away, they keep trying.",
+                "If the server stops answering while you type, the terminal says so within a few seconds and reconnects. The keys could look dead for a minute.",
+            ]),
+            Fixed(&[
+                "A chat printing a lot at once no longer holds back typing.",
+                "A terminal that has output it has not drawn draws it and notes it in the log.",
+            ]),
         ],
     ),
     (
         "0.8.17",
         &[
-            "Computer use, asked for in the chat: a chat that has no screen tools can now turn computer use on for itself. Switchboard sets it up for the chat's folder, relaunches the chat with it, and the chat carries on with what it was doing.",
-            "Smoother chats: the terminal no longer redraws every row each time a status dot pulses, so an open chat uses much less of the computer while chats work.",
-            "Far fewer disk writes: the saved copy of the board is written at most once a minute instead of every second (macOS had flagged the app for writing about 2 GB a day).",
-            "Steady cursor on Windows chats: a chat running on a PC no longer flashes its cursor several times a second while Claude works.",
-            "Freeze reports: if the app's window stops responding for 8 seconds or more, it notes it in its log and, on a Mac, saves where it was stuck, so a freeze can be found and fixed.",
+            Added(&[
+                "A chat without screen tools can turn computer use on for itself. Switchboard sets it up for the chat's folder and relaunches the chat, which carries on.",
+                "A window that stops responding for 8 seconds or more is noted in the log. On a Mac the app also saves where it was stuck.",
+            ]),
+            Changed(&[
+                "The terminal no longer redraws every row each time a status dot pulses, so an open chat uses much less CPU.",
+                "The saved copy of the board is written at most once a minute, not every second. macOS had flagged the app for writing about 2 GB a day.",
+            ]),
+            Fixed(&[
+                "Windows: a chat running on a PC no longer flashes its cursor several times a second while Claude works.",
+            ]),
         ],
     ),
     (
         "0.8.16",
-        &[
-            "Model menu: the model picker is now one menu, built from Claude Code's own model catalog, so a new Claude model (Fable 5.2, out today) shows up the day it ships, with a line on what each is for. Older versions you can still pin sit under More models. Same menu in the desktop app, on the iPhone and on Android.",
-        ],
+        &[Changed(&[
+            "The model picker is one menu built from Claude Code's own model catalog, with a line on what each model is for.",
+            "A new Claude model, such as Fable 5.2, shows up in the model menu the day it ships.",
+            "Older model versions that can still be pinned are under More models.",
+            "The model menu is the same in the desktop app, on the iPhone and on Android.",
+        ])],
     ),
     (
         "0.8.15",
-        &[
-            "Computer use on Windows: Turn on computer use now works for a chat on a PC too. Switchboard sets up Windows-MCP for the chat's folder (installing it with uv the first time), so Claude can see the screen and click and type in its apps. If the PC's desktop is disconnected (a Remote Desktop window closed without signing out), the chat's details say so.",
-        ],
+        &[Added(&[
+            "Windows: Turn on computer use works for a chat on a PC, so Claude can see the screen, click and type.",
+            "Windows: computer use is set up with Windows-MCP for the chat's folder, installed with uv the first time.",
+            "Windows: a chat's details say when the PC's desktop is disconnected, as after a Remote Desktop window is closed without signing out.",
+        ])],
     ),
     (
         "0.8.14",
-        &[
-            "Turn on computer use works from the chat's details: in 0.8.13 the server stopped it with an error before the chat relaunched.",
-        ],
+        &[Fixed(&[
+            "Fixed Turn on computer use in a chat's details. In 0.8.13 the server stopped it with an error before the chat relaunched.",
+        ])],
     ),
     (
         "0.8.13",
         &[
-            "A chat relaunched with Claude in Chrome keeps it: the chat shows Chrome on, and the next relaunch, from the iPhone or the desktop, carries it over instead of dropping it.",
-            "Computer use for any chat in one click: Turn on computer use in the chat's details on the desktop, or at the top of its flags on the iPhone. On a Mac Switchboard turns it on for the chat's folder and relaunches the chat once Claude is free, and it carries on where it was; a chat open in a terminal gets the command to run there. The first time, macOS asks to allow Accessibility and Screen Recording. On Windows it says why it isn't there.",
-            "Jobs and messages in the bottom right corner move beside the flags drawer and the chat's details instead of hiding under them.",
-            "The desktop app uses less CPU: its breathing dots and spinners draw a few frames a second instead of every frame.",
+            Added(&[
+                "Added Turn on computer use for any chat, in the chat's details on the desktop and at the top of its flags on the iPhone.",
+                "macOS: Turn on computer use enables it for the chat's folder and relaunches the chat once Claude is free. The chat carries on where it was.",
+                "macOS: a chat open in a terminal gets the command to run there.",
+                "macOS: the first time computer use is turned on, macOS asks to allow Accessibility and Screen Recording.",
+                "Windows: Turn on computer use says why it is not available.",
+            ]),
+            Changed(&[
+                "The desktop app uses less CPU. Its breathing dots and spinners draw a few frames a second instead of every frame.",
+            ]),
+            Fixed(&[
+                "A chat relaunched with Claude in Chrome keeps it. The chat shows Chrome on, and the next relaunch carries it over.",
+                "Jobs and messages in the bottom right corner move beside the flags drawer and the chat's details instead of hiding under them.",
+            ]),
         ],
     ),
     (
         "0.8.12",
         &[
-            "Choosing a folder looks like Finder or File Explorer: places down the side, Back, Forward and Up, a path bar, and the folder's contents. It's how New chat picks its folder and adds folders Claude may also use, on the desktop and on the iPhone.",
-            "A chat's terminal shows its cache on its own, Warm or Cold, apart from whether it needs you, and Start fresh is a click away beside it. It asks first, saying what it does.",
-            "Claude Code's status line in a terminal refreshes every 15 seconds, so its warm or cold stays true while nobody types.",
-            "Quiet keeps the newest 8 chats per computer.",
-            "The iPhone app opens with no chats open after it was closed, instead of reopening old tabs.",
+            Added(&[
+                "A chat's terminal shows its cache state, Warm or Cold, apart from whether it needs you.",
+                "Start fresh, which continues a chat in a new one from a summary, is one click away beside the cache state. It asks first, saying what it does.",
+            ]),
+            Changed(&[
+                "Choosing a folder looks like Finder or File Explorer: places down the side, Back, Forward and Up, a path bar and the folder's contents.",
+                "New chat uses the new folder chooser for its folder and for extra folders Claude may use, on the desktop and on the iPhone.",
+                "Claude Code's status line in a terminal refreshes every 15 seconds, so Warm or Cold stays right while nobody types.",
+                "Quiet, the board's column for idle chats, keeps the newest 8 chats per computer.",
+                "iPhone: the app opens with no chats open after it was closed, instead of reopening old tabs.",
+            ]),
         ],
     ),
     (
         "0.8.11",
         &[
-            "Settings > Server shows whether your server and its parts are running, and updates it with one click when a new version is out. It can also restart it, show its logs and copy its details for a bug report.",
-            "Quiet keeps each chat to one line, up to 12 per computer from the last two days. Older ones are in History.",
-            "A button at the end of the tab row lists every open tab, by group.",
-            "A right-click on a pill or tip over a terminal no longer pastes into it, and Windows terminals start reliably.",
+            Added(&[
+                "Settings > Server shows whether the server and its parts are running, and updates the server with one click when a new version is out.",
+                "Settings > Server can also restart the server, show its logs and copy its details for a bug report.",
+                "A button at the end of the tab row lists every open tab, by group.",
+            ]),
+            Changed(&[
+                "Quiet, the board's column for idle chats, keeps each chat to one line, up to 12 per computer from the last two days. Older ones are in History.",
+            ]),
+            Fixed(&[
+                "A right-click on a pill or tip over a terminal no longer pastes into the terminal.",
+                "Windows: terminals start reliably.",
+            ]),
         ],
     ),
     (
         "0.8.10",
         &[
-            "Copy and paste in a terminal work the same everywhere: selecting text copies it, Ctrl+C copies when text is selected, and Ctrl+V pastes on Windows and Linux.",
-            "A right-click in a terminal copies the selection, or pastes when nothing is selected.",
-            "Terminals on a Windows PC start without waiting for the app to answer the Windows console's first question.",
+            Changed(&[
+                "Copy and paste work the same in every terminal: selecting text copies it, and Ctrl+C copies when text is selected.",
+                "Windows and Linux: Ctrl+V pastes in a terminal.",
+                "A right-click in a terminal copies the selection, or pastes when nothing is selected.",
+            ]),
+            Fixed(&[
+                "Windows: terminals on a PC start without waiting for the app to answer the Windows console's first question.",
+            ]),
         ],
     ),
     (
         "0.8.9",
         &[
-            "Updates come from Switchboard's GitHub releases, through your server. The app still checks every build's signature and SHA-256 before it installs it.",
-            "A check for updates that fails says why, instead of saying this is the newest version. The update panel has What's new.",
-            "The setup guides open the new documentation site.",
-            "Ctrl+Shift+Q quits on Windows and Linux, where a terminal keeps Ctrl+Q for itself.",
-            "Settings, Notifications says On this computer on Windows and Linux.",
-            "switchboard logs shows the server's logs on a Mac, and removing the helper from a Windows PC also removes its logon task.",
+            Added(&[
+                "The update panel has What's new.",
+                "Windows and Linux: Ctrl+Shift+Q quits the app, since a terminal keeps Ctrl+Q for itself.",
+                "macOS: `switchboard logs` shows the server's logs.",
+            ]),
+            Changed(&[
+                "Updates come from Switchboard's GitHub releases, through your server. The app still checks every build's signature and SHA-256 before installing it.",
+                "The setup guides open the new documentation site.",
+                "Windows and Linux: Settings > Notifications says On this computer.",
+            ]),
+            Fixed(&[
+                "A check for updates that fails says why, instead of saying this is the newest version.",
+                "Windows: removing the helper from a PC also removes its logon task.",
+            ]),
         ],
     ),
     (
         "0.8.8",
-        &[
-            "Adding a Windows PC works from an ordinary PowerShell window: the node starts at logon without administrator rights.",
-            "Adding a Windows PC again replaces a node that is still running instead of stopping at Access is denied.",
+        &[Fixed(&[
+            "Windows: adding a PC works from an ordinary PowerShell window. The node, which links the PC to the server, starts at logon without administrator rights.",
+            "Windows: adding a PC again replaces a node that is still running instead of stopping at Access is denied.",
             "Add a machine downloads the node and agent of this release, not an old one that could not link.",
-        ],
+        ])],
     ),
     (
         "0.8.7",
-        &[
-            "Windows finds the server on the network again: on a PC with several network adapters it asked the wrong one.",
-        ],
+        &[Fixed(&[
+            "Windows: fixed finding the server on the network. A PC with several network adapters asked the wrong one.",
+        ])],
     ),
     (
         "0.8.6",
-        &[
-            "The installer's \"Eject the disk image\" works on the signed download: it used to stop before ejecting.",
-            "The disk image's window has room for Finder's tab bar, so Install Switchboard no longer drops out of sight.",
-            "The Switchboard name shows in its own typeface again; the bundled font was missing most letters.",
-            "The kit keeps the terminal schemes, and its port check ignores connections that are closing.",
-        ],
+        &[Fixed(&[
+            "macOS: the installer's \"Eject the disk image\" works on the signed download. It used to stop before ejecting.",
+            "macOS: the disk image's window has room for Finder's tab bar, so Install Switchboard no longer drops out of sight.",
+            "The Switchboard name shows in its own typeface again. The bundled font was missing most letters.",
+            "The server install kit keeps the terminal color schemes, and its port check ignores connections that are closing.",
+        ])],
     ),
     (
         "0.8.5",
-        &[
-            "New chat starts on Auto, and its model list is the models your machines' Claude Code takes, from the server.",
-            "Plainer wording across the app, the setup screens and the messages from the server and the helper. A folder or the local network that macOS hasn't allowed says \"macOS permission not granted\".",
-        ],
+        &[Changed(&[
+            "New chat starts on Auto, and its model list comes from the server: the models that Claude Code on your computers accepts.",
+            "Plainer wording across the app, the setup screens and the messages from the server and the helper.",
+            "macOS: a folder or the local network that macOS has not allowed says \"macOS permission not granted\".",
+        ])],
     ),
     (
         "0.8.4",
-        &[
-            "A chat open in a tab is never offered for stopping, even while Switchboard is closed or the Mac is asleep. The app tells the server its tabs; closing the tab is what makes a chat eligible again.",
-        ],
+        &[Fixed(&[
+            "A chat open in a tab is never offered for stopping, even while Switchboard is closed or the Mac is asleep. Closing the tab makes it eligible again.",
+        ])],
     ),
     (
         "0.8.3",
-        &[
-            "Typing exit (or /exit) in a chat closes its tab. Before, Claude Code's list of background agents opened in the tab instead.",
-            "Stop is honest: a chat the server did not stop (in use again, kept, or Claude Code could not confirm it) says so and stays on the card, instead of a \"Stopped\" that left it running.",
-            "A background chat whose reply has finished shows as quiet, not Working, even while a server or command it started keeps running. Its subagents or commands still writing keep it Working.",
-        ],
+        &[Fixed(&[
+            "Typing exit or /exit in a chat closes its tab. Claude Code's list of background agents used to open in the tab instead.",
+            "Stop no longer says \"Stopped\" for a chat the server did not stop (in use again, kept, or not confirmed by Claude Code). The chat stays on its card.",
+            "A background chat whose reply has finished shows as quiet, not Working, even while a server or command it started keeps running.",
+            "A background chat stays Working while its subagents or commands are still writing.",
+        ])],
     ),
     (
         "0.8.2",
         &[
-            "Rename a chat: double-click a terminal tab's title, or pick Rename chat in its right-click menu, and type over the name right in the tab. Enter saves, Escape puts it back.",
-            "Rename from the board too: the pencil in the details (or a double-click on the name), a card's right-click menu, or Rename chat in the palette.",
-            "The name shows everywhere at once: the tab, the board card, the details, the palette, History and the iPhone. It follows the chat through /clear and Start fresh (\"Your name (part 2)\") and onto copies, and Claude Code's own /resume list shows it too.",
-            "Clear the name and press Enter to go back to the automatic one.",
-            "Many tabs: past a few letters each, tabs shrink to just their dot (the one that shows keeps its title) before the row has to scroll, so a group's chip no longer slides half out of sight, even while you name it.",
+            Added(&[
+                "Rename a chat by double-clicking its terminal tab's title, or with Rename chat in the tab's right-click menu. Enter saves and Escape puts the name back.",
+                "Rename a chat from the board: the pencil in the details, a double-click on the name, a card's right-click menu, or Rename chat in the palette.",
+                "A chat's name shows in the tab, the board card, the details, the palette, History, the iPhone app and Claude Code's own /resume list.",
+                "A name follows the chat through /clear and Start fresh (\"Your name (part 2)\") and onto copies.",
+                "Clearing the name and pressing Enter goes back to the automatic one.",
+            ]),
+            Changed(&[
+                "With many tabs, tabs shrink to their dot before the row has to scroll, and the one showing keeps its title.",
+            ]),
+            Fixed(&["A tab group's chip no longer slides half out of sight in a full tab row."]),
         ],
     ),
     (
         "0.8.1",
-        &[
-            "Naming a tab group: the name field is a light box outlined in the group's color with its dot in front, so the text and the caret show. Before, the field sat on the solid color and its text could not be seen.",
-            "The name field keeps the keyboard until Enter, Escape or a click elsewhere; the terminal no longer takes it away and leaves the field stuck open.",
-        ],
+        &[Fixed(&[
+            "Fixed the name field of a tab group, whose text could not be seen on the group's solid color. It is now a light box outlined in that color.",
+            "The name field keeps the keyboard until Enter, Escape or a click elsewhere. The terminal used to take it away and leave the field stuck open.",
+        ])],
     ),
     (
         "0.8.0",
         &[
-            "One answer for every view: the server decides each chat's state once, and the board, the terminal tab and strip, the inspector and the iPhone all show that same answer.",
-            "Cold now simply means the cache has run out. \"Expensive\" (150k or more) is its own badge and can show with any state. When the real cache time is not known the state says so instead of guessing.",
-            "Old information looks old: if a machine has not reported for 45 seconds, its states turn grey with \"as of 2m ago\". Stalled chats say Stalled, not Working.",
-            "Terminals: every window and the iPhone share one session per chat, so they no longer fight over its size. The screen only changes size when the chat has redrawn for it, which ends the stray letters and doubled rows.",
-            "A dropped terminal link reconnects by itself and keeps what you could see and scroll back to. Redraw (Cmd+Shift+R) repaints a terminal on demand, and a big paste waits instead of closing the terminal.",
+            Added(&["Added Redraw (Cmd+Shift+R), which repaints a terminal on demand."]),
+            Changed(&[
+                "The server decides each chat's state once, and the board, the terminal tab and strip, the inspector and the iPhone all show that same answer.",
+                "Cold now means only that the chat's cache has run out. \"Expensive\" (150k or more) is its own badge and can show with any state.",
+                "When the real cache time is not known, the state says so instead of guessing.",
+                "If a computer has not reported for 45 seconds, its states turn grey with \"as of 2m ago\".",
+                "Stalled chats say Stalled, not Working.",
+            ]),
+            Fixed(&[
+                "Every window and the iPhone share one terminal session per chat, so they no longer fight over its size. This ends the stray letters and doubled rows.",
+                "A dropped terminal link reconnects by itself and keeps what was on screen and in scrollback.",
+                "A big paste waits instead of closing the terminal.",
+            ]),
         ],
     ),
     (
         "0.7.9",
         &[
-            "Notices tray: whatever leaves the bottom-right corner (its X, a click, or its time running out) waits behind \"Notices\" at the right of the status bar, with a count of what is new. Open it to see each one again, with its button (Resume, Open terminal, Fix).",
-            "Nothing in the tray goes until you say so: Ignore asks \"Confirm ignore\" first, Clear all asks \"Confirm clear all\". A setup notice's X sends it to the tray too; ignoring it there is what keeps it away.",
-            "The tray survives a restart.",
+            Added(&[
+                "Added a Notices tray at the right of the status bar. Whatever leaves the bottom-right corner waits there, with a count of what is new.",
+                "Each notice in the tray keeps its button (Resume, Open terminal, Fix), and the tray survives a restart.",
+            ]),
+            Changed(&[
+                "Nothing leaves the tray without a confirmation: Ignore asks \"Confirm ignore\" and Clear all asks \"Confirm clear all\".",
+                "The X on a setup notice sends it to the tray. Ignoring it there keeps it away.",
+            ]),
         ],
     ),
     (
         "0.7.8",
         &[
-            "Stop on a working chat (or closing its tab) gets its own card: \"Stops when its work is done\", with Stop now and Keep running. The chat's card says \"Stops after this work\" meanwhile, and once it stops the card offers Resume.",
-            "Start fresh waiting on a busy chat: the card breathes instead of spinning, counts how long it has waited, and has Start now beside Cancel. Calling it off says \"Nothing was changed\" in grey and goes away by itself, instead of a red \"did not finish\".",
-            "Confirm stop counts 3, 2, 1 on the second, and Esc or a click anywhere else puts the button back.",
-            "Stopping from the Not in use list: chats still working get their own cards instead of one vague toast; a stopped chat's toast has Resume.",
-            "Toasts: a check, warning or info mark, the same width as the cards above them, a short rise into view, and they stay while the pointer is on them. How long one stays depends on how much it says; the same message twice refreshes the one on screen.",
-            "A job that finishes while Switchboard is in the background posts a notification.",
+            Added(&[
+                "Stop on a working chat, or closing its tab, shows a card: \"Stops when its work is done\", with Stop now and Keep running.",
+                "A chat that is waiting to stop says \"Stops after this work\" on its own card. Once it stops, the card offers Resume.",
+                "A job that finishes while Switchboard is in the background posts a notification.",
+            ]),
+            Changed(&[
+                "Start fresh, which continues a chat in a new one from a summary, shows a card while it waits on a busy chat.",
+                "The waiting card breathes instead of spinning, counts the wait, and has Start now beside Cancel.",
+                "Cancelling Start fresh says \"Nothing was changed\" in grey and goes away by itself, instead of a red \"did not finish\".",
+                "Confirm stop counts 3, 2, 1, and Esc or a click anywhere else puts the button back.",
+                "Stopping from the Not in use list: chats still working get their own cards instead of one vague toast, and a stopped chat's toast has Resume.",
+                "Toasts have a check, warning or info mark, match the width of the cards above them, and rise into view.",
+                "Toasts stay while the pointer is on them, and longer when they say more. The same message twice refreshes the one on screen.",
+            ]),
         ],
     ),
     (
         "0.7.7",
         &[
-            "History: the Resume, Start fresh and Open terminal buttons grow taller to fit their notes, so a long note no longer runs into the next button.",
-            "Finished and failed job cards, and notices, have an X in the corner to close them. A failed card shows a warning sign instead of an X, so the only X is the one that closes it.",
-            "Start fresh in a folder Claude Code had not trusted yet (a worktree, say) trusts it and goes again by itself, instead of stopping with \"Workspace not trusted\".",
-            "Setup check: each machine's agent looks for setup problems that would bite a chat later (MCP servers background chats cannot start, background chats coming up without Claude in Chrome) and the app says so once, with Fix when it can repair it and an X to close it. The Claude folder is trusted quietly.",
-            "Start fresh spins its spiral while the new chat comes up, on the History button and on the job card.",
-            "A chat launched with Claude in Chrome that came up without it (Claude Code 2.1.300 background chats) now says so in its details, and its Chrome chip goes off instead of claiming Chrome.",
-            "A starred tab shows one star, not two under the pointer. Click that star to unstar the tab.",
-            "Chats that stopped while working or waiting no longer show as Needs you, and a terminal chat whose turn is over no longer shows as Working while its background commands run.",
+            Added(&[
+                "Added a setup check. Each computer's agent looks for problems that would affect a chat later, and the app reports each one once.",
+                "The setup check finds MCP servers that background chats cannot start, and background chats coming up without Claude in Chrome.",
+                "A setup notice has Fix when the app can repair the problem, and an X to close it. The Claude folder is trusted without asking.",
+                "Finished and failed job cards, and notices, have an X in the corner to close them. A failed card's mark is now a warning sign.",
+            ]),
+            Changed(&[
+                "Start fresh, which continues a chat in a new one from a summary, shows its spinner on the History button and on the job card while the new chat comes up.",
+            ]),
+            Fixed(&[
+                "History: the Resume, Start fresh and Open terminal buttons grow taller to fit their notes, so a long note no longer runs into the next button.",
+                "Start fresh in a folder Claude Code had not trusted yet, such as a worktree, trusts it and tries again instead of stopping with \"Workspace not trusted\".",
+                "A chat launched with Claude in Chrome that came up without it (Claude Code 2.1.300 background chats) says so in its details. Its Chrome chip turns off.",
+                "A starred tab shows one star, not two under the pointer. Clicking the star unstars the tab.",
+                "Chats that stopped while working or waiting no longer show as Needs you.",
+                "A terminal chat whose turn is over no longer shows as Working while its background commands run.",
+            ]),
         ],
     ),
     (
         "0.7.6",
         &[
-            "Start fresh (or a move) on a chat that is still working now says so: \"Claude is replying. It starts once that is done.\" instead of \"Writing the handoff\" for minutes on end, with a Cancel button while it waits.",
-            "A window that comes back on screen (uncovered, unminimized, a display waking) gets its frames going again, and after 20 seconds or more away its terminals redraw their screens, as dragging the window's corner did. No more frozen terminals or leftover letters in the status line.",
+            Changed(&[
+                "Start fresh (a new chat from a summary of the old one) or a move on a chat that is still working says \"Claude is replying. It starts once that is done.\"",
+                "The waiting job has a Cancel button and no longer says \"Writing the handoff\" for minutes.",
+            ]),
+            Fixed(&[
+                "A window that comes back on screen (uncovered, unminimized, a display waking) draws again. After 20 seconds or more away its terminals redraw.",
+                "Fixed frozen terminals and leftover letters in the status line after a window was hidden.",
+            ]),
         ],
     ),
     (
         "0.7.5",
-        &[
-            "Closing a chat's tab (X, Cmd+W, typing exit, closing its group) stops the chat, so nothing sits running in the background. A chat that is working stops once its reply is done. Resume brings any of them back. Chats set to Keep running, and chats open in a terminal on their own machine, are left alone.",
-        ],
+        &[Changed(&[
+            "Closing a chat's tab (X, Cmd+W, typing exit, closing its group) stops the chat, so nothing sits running in the background.",
+            "A working chat whose tab is closed stops once its reply is done. Resume brings a stopped chat back.",
+            "Chats set to Keep running, and chats open in a terminal on their own computer, are not stopped when a tab closes.",
+        ])],
     ),
     (
         "0.7.4",
         &[
-            "Settings > Library > Set key... on this Mac is a hidden field with Save: the value goes straight into this Mac's keychain. Other machines still show the command to run there.",
-            "Tabs from the last launch reopen once live data is in, not from the saved snapshot, so a chat started since the last save no longer loses its tab.",
-            "The command palette lists chats parked for a day or more below the working ones.",
-            "A terminal tab closes only when you leave (exit, Ctrl-D, Ctrl-Z). If the attach ends on its own, the tab stays with Reconnect instead of vanishing from your saved tabs.",
+            Changed(&[
+                "macOS: Settings > Library > Set key... on this Mac is a hidden field with Save. The value goes straight into the keychain. Other computers still show the command to run there.",
+                "The command palette lists chats parked for a day or more below the working ones.",
+            ]),
+            Fixed(&[
+                "Tabs from the last launch reopen from live data, not the saved snapshot, so a chat started since the last save keeps its tab.",
+                "A terminal tab closes only on exit, Ctrl-D or Ctrl-Z. If the connection ends by itself, the tab stays and offers Reconnect.",
+            ]),
         ],
     ),
     (
         "0.7.3",
-        &[
-            "The command palette (Cmd+K, Cmd+T) keeps every row on one line: a long status like \"Needs: answer 3 questions...\" ends in an ellipsis instead of squeezing the chat's name into a column of letters and spilling over the rows below.",
-            "A machine's name on the board stays on one line in a narrow window (\"MacB...\" instead of \"MacBoo\" over \"k\").",
-        ],
+        &[Fixed(&[
+            "The command palette (Cmd+K, Cmd+T) keeps every row on one line. A long status ends in an ellipsis instead of squeezing the chat's name.",
+            "A computer's name on the board stays on one line in a narrow window.",
+        ])],
     ),
     (
         "0.7.2",
-        &[
-            "The Working / Warm / Cold strip and the tab's live dot now show for a chat started or restarted from Switchboard and after a /clear: the tab finds its chat by its background id, not only by the chat id it was opened with.",
-        ],
+        &[Fixed(&[
+            "The Working, Warm or Cold strip above a terminal and the tab's live dot show for a chat started or restarted from Switchboard, and after a /clear.",
+        ])],
     ),
     (
         "0.7.1",
         &[
-            "Stars stick to a chat through /clear, Start fresh, Continue and Resume: every new part of a starred chat is starred, and unstarring any part unstars them all.",
-            "A starred tab saved before a /clear or a fresh start reopens on the newest part of that chat when Switchboard launches.",
+            Changed(&[
+                "Stars stay with a chat through /clear, Start fresh, Continue and Resume. Every new part of a starred chat is starred.",
+                "Unstarring any part of a chat unstars them all.",
+            ]),
+            Fixed(&[
+                "A starred tab saved before a /clear or a fresh start reopens on the newest part of that chat at launch.",
+            ]),
         ],
     ),
     (
         "0.7.0",
         &[
-            "Tab groups, as in Chrome: right-click a tab for Add to new group or Add to group, and the group gets a colored chip and a line under its tabs. Click the chip to fold the group into a count; right-click it to rename, pick a color, ungroup, close its tabs, or move it.",
-            "Drag a tab into a group to join it, out of it to leave, or drag a chip to move the whole group. Starred tabs stay at the left, outside groups.",
-            "Groups are kept on the server, so every Mac shows the same ones (folding is per Mac). Board cards and the command palette show a chat's group color.",
-            "Usage panel: days read as a share of your weekly limit (\"Today 4%, 12% of the week so far\"), the plan note is gone, and \"Costly to go back to\" lists the 3 cold chats that would re-read the most. Click one to open it.",
-            "Typing exit (or /exit, quit, /quit) and Enter in a terminal tab now leaves: the tab closes and the chat keeps running in the background.",
-            "Many tabs stay readable: \"Updated\" in the header makes way first, then machine labels, then titles shrink to a few letters; past that the tab row scrolls sideways and keeps the tab you are on in sight.",
-            "On a narrow window the board scrolls sideways instead of squeezing cards until names break into letters, and card buttons always show their whole label.",
-            "The strip on top of an open terminal is bigger and reads as one line: \"Working, for 2m 10s\", \"Warm, cache good for 4:12\", \"Cold, next message re-reads 99k\" or what Claude needs, with the context as a small meter and \"98k of 300k context\" on the right.",
-            "Auto tools: a new chat starts with the library tools in Auto, or you pick them by hand (Tools: Auto | Pick). In Settings > Library each tool has Include in Auto and a one-line When to use; a chat's details say \"Tools: Auto (5)\" or \"Tools: 3 picked\".",
-            "Usage budget: Settings > Budget sets a daily share of the week (14.3% by default), an optional 5-hour cap and an optional hard limit that blocks new messages and stops working background chats, with Lift for today. The usage panel says \"Today 7% of 14% budget\", and today's bar and the Week chip turn amber over budget and red at the hard limit.",
-            "The Switchboard logo at the top left opens Settings, and its mark and name line up with Board and History.",
-            "About shows the app's own icon above its name and version, like a Mac About panel.",
-            "A waiting chat's card tags a plain question \"Open question\" (it said \"Reply\" next to the Answer... button).",
+            Added(&[
+                "Added tab groups, as in Chrome. Right-click a tab for Add to new group or Add to group. The group gets a colored chip and a line under its tabs.",
+                "Click a group's chip to fold the group into a count. Right-click it to rename, pick a color, ungroup, close its tabs or move it.",
+                "Drag a tab into a group to join it or out of it to leave, and drag a chip to move the whole group.",
+                "Starred tabs stay at the left, outside groups.",
+                "Groups are kept on the server, so every Mac shows the same ones (folding is per Mac).",
+                "Board cards and the command palette show a chat's group color.",
+                "Usage panel: \"Costly to go back to\" lists the 3 cold chats that would re-read the most. Click one to open it.",
+                "Added Auto tools. A new chat starts with the library tools in Auto, or picked by hand (Tools: Auto | Pick).",
+                "Settings > Library: each tool has Include in Auto and a one-line When to use. A chat's details say \"Tools: Auto (5)\" or \"Tools: 3 picked\".",
+                "Added a usage budget in Settings > Budget: a daily share of the week (14.3% by default), an optional 5-hour cap, and an optional hard limit.",
+                "The hard limit blocks new messages and stops working background chats, with Lift for today.",
+                "The usage panel says \"Today 7% of 14% budget\". Today's bar and the Week chip turn amber over budget and red at the hard limit.",
+            ]),
+            Changed(&[
+                "Usage panel: days read as a share of the weekly limit (\"Today 4%, 12% of the week so far\").",
+                "Typing exit, /exit, quit or /quit and Enter in a terminal tab closes the tab, and the chat keeps running in the background.",
+                "With many tabs, \"Updated\" in the header makes way first, then computer labels, then titles shrink to a few letters.",
+                "A tab row that is still too full scrolls sideways and keeps the current tab in sight.",
+                "The strip above an open terminal is bigger and reads as one line: \"Working, for 2m 10s\", \"Warm, cache good for 4:12\", \"Cold, next message re-reads 99k\" or what Claude needs.",
+                "The terminal strip shows the context as a small meter, with \"98k of 300k context\" on the right.",
+                "The Switchboard logo at the top left opens Settings, and its mark and name line up with Board and History.",
+                "About shows the app's own icon above its name and version.",
+                "A waiting chat's card tags a plain question \"Open question\". It said \"Reply\" next to the Answer... button.",
+            ]),
+            Fixed(&[
+                "On a narrow window the board scrolls sideways instead of squeezing cards until names break into letters.",
+                "Card buttons always show their whole label.",
+            ]),
+            Removed(&["Removed the plan note from the usage panel."]),
         ],
     ),
     (
         "0.6.0",
         &[
-            "A waiting chat's details open on a \"Needs you\" card shaped by what Claude asked: option buttons with its assumptions to tick (Choose), a short form with one line per question (Questions), a checklist and Done (Do this, then confirm), or the fix as one button (Fix setup). Send turns it into one message typed into the chat.",
-            "Questions about you are never pre-answered, and Send waits until every question has an answer.",
-            "Board cards for waiting chats show what Claude needs on two lines, the kind of ask, and one button: the recommended option, Done, the fix, or Answer..., which opens the card.",
-            "\"Restart this chat with Chrome\" relaunches it with --chrome after saying what it costs.",
-            "Terminal tabs look like tabs: a raised tab for the one showing, a thin line between the others, and room for the name, the machine and the close button.",
-            "Star a chat (its tab's menu, the star on a tab under the pointer, or the details sheet): starred tabs sit at the left, come back on launch even when the chat has stopped (with Resume, never on their own), and starred chats come first in the chat list. A star follows the chat into Start fresh and Continue.",
-            "Each terminal tab has a live state dot (working breathes, warm, cold, waiting), and an open chat's terminal has a slim strip on top: Working, \"Warm, 4:12 left\" counting down each second (amber in the last minute), or Cold and what the next message re-reads. It follows the terminal's own output, so it no longer waits for the next poll.",
-            "Long names, needs and answers wrap or end in an ellipsis instead of running into buttons, and the confirm box, the usage panel and the header fit narrow windows.",
+            Added(&[
+                "A waiting chat's details open on a \"Needs you\" card shaped by what Claude asked.",
+                "The card is one of four kinds: Choose (option buttons with assumptions to tick), Questions (one line per question), Do this, then confirm (a checklist and Done), or Fix setup (one button).",
+                "Send on the \"Needs you\" card turns the answers into one message typed into the chat, once every question has an answer.",
+                "Questions about you are never pre-answered.",
+                "Board cards for waiting chats show what Claude needs on two lines, the kind of ask, and one button.",
+                "The button on a waiting chat's card is the recommended option, Done, the fix, or Answer..., which opens the \"Needs you\" card.",
+                "Added \"Restart this chat with Chrome\", which relaunches the chat with --chrome after saying what it costs.",
+                "Star a chat from its tab's menu, the star on its tab, or the details sheet. Starred tabs sit at the left, and starred chats come first in the chat list.",
+                "Starred tabs come back at launch even when the chat has stopped, with Resume and never by themselves.",
+                "A star follows the chat into Start fresh and Continue.",
+                "Each terminal tab has a live state dot: working, warm, cold or waiting.",
+                "An open chat's terminal has a slim strip on top: Working, \"Warm, 4:12 left\" counting down each second, or Cold and what the next message re-reads.",
+                "The Warm countdown turns amber in its last minute.",
+            ]),
+            Changed(&[
+                "The terminal strip follows the terminal's own output, so the state no longer waits for the next poll.",
+                "Terminal tabs look like tabs: a raised tab for the one showing, a thin line between the others, and room for the name, the computer and the close button.",
+            ]),
+            Fixed(&[
+                "Long names, needs and answers wrap or end in an ellipsis instead of running into buttons.",
+                "The confirm box, the usage panel and the header fit narrow windows.",
+            ]),
         ],
     ),
     (
         "0.5.1",
-        &[
-            "The details sheet's top line ends in an ellipsis when a chat's need is long, so its close and pop-out buttons always stay on screen.",
-        ],
+        &[Fixed(&[
+            "The details sheet's top line ends in an ellipsis when a chat's need is long, so its close and pop-out buttons stay on screen.",
+        ])],
     ),
     (
         "0.5.0",
         &[
-            "Usage: the Week chip opens a bigger panel. This week as a bar per day (hover a bar for its exact number), and tiles for the 5-hour window, this week with its pace, and the last 4 weeks.",
-            "Terminal tabs drag to reorder. The order is saved, and Cmd+1 to 9 follow it. Dragged below the tab row, a tab still opens in its own window.",
-            "A gear at the top right opens Settings. Light and dark are in Settings > Appearance, the View menu and Shift Cmd L.",
-            "About Switchboard is its own window now, with this list and Copy version info.",
-            "Waiting chats say what they need (\"Needs: confirm option 1 or 2\"), and the details sheet has a Reply button with the suggested answer, typed into the chat's terminal.",
-            "A chat waiting more than a day is parked: a muted pill and \"Waiting 2 days\". It no longer counts toward the badge or notifications.",
+            Added(&[
+                "The Week chip opens a bigger usage panel: this week as a bar per day, and tiles for the 5-hour window, this week with its pace, and the last 4 weeks.",
+                "Hovering a day's bar in the usage panel shows its exact number.",
+                "Terminal tabs drag to reorder. The order is saved, and Cmd+1 to 9 follow it.",
+                "A tab dragged below the tab row still opens in its own window.",
+                "A gear at the top right opens Settings.",
+                "Waiting chats say what they need (\"Needs: confirm option 1 or 2\").",
+                "The details sheet has a Reply button with the suggested answer, typed into the chat's terminal.",
+            ]),
+            Changed(&[
+                "Light and dark are in Settings > Appearance, the View menu and Shift Cmd L.",
+                "About Switchboard is its own window, with this list and Copy version info.",
+                "A chat waiting more than a day is parked: a muted pill and \"Waiting 2 days\". It no longer counts toward the badge or notifications.",
+            ]),
         ],
     ),
     (
         "0.4.0",
-        &[
-            "Tool Library, a new Settings page: the skills and MCP servers you build, kept on the server and shared by every machine. Import one from a machine, or describe a new one and a chat builds it.",
-            "Each tool shows its versions (any one can be made the latest again), which machines have it, and the keys it needs there. Keys stay in each machine's keychain.",
-            "The New sheet has a Tools row, with the tools that are on for every new chat already checked. A chat's details show its tools, and Attach tool adds more.",
-            "A machine's MCP servers each have Add to library.",
-        ],
+        &[Added(&[
+            "Added the Tool Library, a Settings page for the skills and MCP servers you build, kept on the server and shared by every computer.",
+            "Import a tool from a computer, or describe a new one and a chat builds it.",
+            "Each tool shows its versions, which computers have it, and the keys it needs there. Any version can be made the latest again.",
+            "Tool keys stay in each computer's keychain.",
+            "The New sheet has a Tools row, with the tools that are on for every new chat already checked.",
+            "A chat's details show its tools, and Attach tool adds more.",
+            "Each of a computer's MCP servers has Add to library.",
+        ])],
     ),
     (
         "0.3.1",
-        &[
-            "Double-clicking a stopped chat resumes it into a terminal tab, on any machine, instead of opening the Claude app.",
-        ],
+        &[Changed(&[
+            "Double-clicking a stopped chat resumes it into a terminal tab, on any computer, instead of opening the Claude app.",
+        ])],
     ),
     (
         "0.3.0",
-        &[
-            "Terminal tabs you leave open come back the next time Switchboard opens.",
-            "An About page, under Switchboard > About Switchboard.",
-        ],
+        &[Added(&[
+            "Terminal tabs left open come back the next time Switchboard opens.",
+            "Added an About page, under Switchboard > About Switchboard.",
+        ])],
     ),
     (
         "0.2.0",
-        &[
+        &[Changed(&[
             "Board cards show each chat's live state (working, warm or cold) instead of how it was started.",
-            "New names say \"part 3\" for a chat's third start and \"copy\" for a resumed copy. A normal new chat has no tag.",
-        ],
+            "New chat names say \"part 3\" for a chat's third start and \"copy\" for a resumed copy. A normal new chat has no tag.",
+        ])],
     ),
 ];
 
@@ -559,7 +921,7 @@ impl Os {
 /// Linux computer call the same thing. The keys are the ones bound in view.rs and term/mod.rs: Ctrl where a Mac
 /// has Cmd, Ctrl+Shift for the ones a terminal would otherwise take.
 const WORDING: &[(&str, &str, &str)] = &[
-    ("Cmd/Ctrl+W on the board", "Ctrl+W on the board", "Ctrl+W on the board"),
+    ("Cmd+W on the board", "Ctrl+W on the board", "Ctrl+W on the board"),
     ("(X, Cmd+W,", "(X, Ctrl+Shift+W,", "(X, Ctrl+Shift+W,"),
     ("looks like Finder or File Explorer", "looks like File Explorer", "looks like a file manager"),
     ("Redraw (Cmd+Shift+R)", "Redraw (Ctrl+Shift+R)", "Redraw (Ctrl+Shift+R)"),
@@ -580,12 +942,12 @@ const WORDING: &[(&str, &str, &str)] = &[
 ];
 
 /// Notes about the Mac app alone (its disk image, the key field that saves into the Mac's keychain), by how they
-/// start: left out on Windows and Linux. A note that starts "Mac:" stays everywhere: it is labelled, and a Mac may
-/// be one of the computers this app looks after.
+/// start: left out on Windows and Linux. Any other note that starts "macOS:" stays everywhere: it is labelled, and
+/// a Mac may be one of the computers this app looks after.
 const MAC_APP_ONLY: &[&str] = &[
-    "The disk image's window",
-    "The installer's \"Eject the disk image\"",
-    "Settings > Library > Set key... on this Mac",
+    "macOS: the disk image's window",
+    "macOS: the installer's \"Eject the disk image\"",
+    "macOS: Settings > Library > Set key... on this Mac",
 ];
 
 /// One note as this system should read it, or None when it is about another system's app alone.
@@ -608,7 +970,7 @@ pub(crate) fn note(text: &str, os: Os) -> Option<String> {
 /// The versions What's new lists in a build of `version`: that one and the ones before it. Notes for a version
 /// this build is not yet (they are written before the number goes up) are left out. A version that cannot be read
 /// hides nothing.
-pub(crate) fn releases_upto(version: &str) -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
+pub(crate) fn releases_upto(version: &str) -> impl Iterator<Item = &'static Release> {
     use sb_core::update::Ver;
     let mine = Ver::parse(version);
     RELEASES.iter().filter(move |(v, _)| match (&mine, Ver::parse(v)) {
@@ -826,29 +1188,46 @@ impl Render for AboutView {
             }));
         let mut news = div().flex().flex_col().gap(px(10.));
         let os = Os::here();
-        for (v, notes) in releases_upto(version) {
+        for (v, groups) in releases_upto(version) {
             let current = *v == version;
             let mut list = div().flex().flex_col().gap(px(7.));
-            for n in notes.iter().filter_map(|n| note(n, os)) {
+            let mut first = true;
+            for (label, notes) in groups.iter().map(Group::parts) {
+                let notes: Vec<String> = notes.iter().filter_map(|n| note(n, os)).collect();
+                if notes.is_empty() {
+                    continue;
+                }
+                // The group's name: small and quiet, with a little more room above it than between two notes.
                 list = list.child(
                     div()
-                        .flex()
-                        .items_start()
-                        .gap(px(9.))
-                        .child(div().flex_none().mt(px(7.)).size(px(4.)).rounded_full().bg(if current {
-                            t.accent
-                        } else {
-                            t.faint
-                        }))
-                        .child(
-                            ui::wrap(n)
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(13.))
-                                .line_height(relative(1.45))
-                                .text_color(t.ink2),
-                        ),
+                        .when(!first, |d| d.mt(px(5.)))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.faint)
+                        .child(label),
                 );
+                first = false;
+                for n in notes {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(9.))
+                            .child(div().flex_none().mt(px(7.)).size(px(4.)).rounded_full().bg(if current {
+                                t.accent
+                            } else {
+                                t.faint
+                            }))
+                            .child(
+                                ui::wrap(n)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .line_height(relative(1.45))
+                                    .text_color(t.ink2),
+                            ),
+                    );
+                }
             }
             news = news.child(
                 div()
@@ -911,10 +1290,28 @@ impl Render for AboutView {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAC_APP_ONLY, Os, RELEASES, WORDING, note, releases_upto};
+    use super::{Group, MAC_APP_ONLY, Os, RELEASES, WORDING, note, releases_upto};
 
     fn all_notes() -> impl Iterator<Item = &'static str> {
-        RELEASES.iter().flat_map(|(_, notes)| notes.iter().copied())
+        RELEASES.iter().flat_map(|(_, groups)| groups.iter().flat_map(|g| g.parts().1.iter().copied()))
+    }
+
+    #[test]
+    fn every_version_has_its_groups_in_order_and_short_notes() {
+        const ORDER: [&str; 4] = ["Added", "Changed", "Fixed", "Removed"];
+        for (v, groups) in RELEASES {
+            assert!(!groups.is_empty(), "{v} has no notes");
+            let at: Vec<usize> = groups.iter().map(|g| ORDER.iter().position(|o| *o == g.parts().0).unwrap()).collect();
+            assert!(at.windows(2).all(|w| w[0] < w[1]), "{v}: groups out of order or repeated");
+            for (label, notes) in groups.iter().map(Group::parts) {
+                assert!(!notes.is_empty(), "{v}: {label} is empty");
+                for n in notes {
+                    assert!(n.split_whitespace().count() <= 35, "{v}: over 35 words: {n}");
+                    assert!(!n.contains(['\u{2013}', '\u{2014}', '!', '\n']), "{v}: {n}");
+                    assert!(n.ends_with(['.', '"']), "{v}: no full stop: {n}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -961,9 +1358,10 @@ mod tests {
         let folder = all_notes().find(|n| n.starts_with("Choosing a folder looks like")).unwrap();
         assert!(note(folder, Os::Windows).unwrap().starts_with("Choosing a folder looks like File Explorer: "));
         assert!(note(folder, Os::Linux).unwrap().starts_with("Choosing a folder looks like a file manager: "));
-        let close = all_notes().find(|n| n.starts_with("Closing a tab leaves its chat running")).unwrap();
+        let close = all_notes().find(|n| n.starts_with("Closing a chat's tab (X, Cmd+W, closing its group)")).unwrap();
         assert!(note(close, Os::Windows).unwrap().contains("(X, Ctrl+Shift+W, closing its group)"));
-        assert_eq!(note("The disk image's window has room.", Os::Linux), None);
+        assert_eq!(note("macOS: the disk image's window has room.", Os::Linux), None);
+        assert!(note("macOS: updating the node no longer leaves it stopped.", Os::Linux).is_some());
     }
 
     #[test]

@@ -6,21 +6,9 @@ description: Continue a chat on a different computer. Switchboard writes a summa
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Continue on another computer moves a chat's work to a different computer. Switchboard writes a summary of the
-chat on the computer it runs on, then starts a new chat from that summary on the computer you pick.
-
-## Benefits
-
-- **Switch computers without starting over**: the new chat knows the goal, your instructions and what is done.
-- **The chat's setup comes along**: model, effort, permission mode, agent, extra instructions and Chrome
-  setting are kept.
-- **The old chat stays**: it moves to **Replaced** and says where the work went.
-
-## Use cases
-
-- **From the laptop to the desktop**: you began a task on the couch and want the faster computer to finish it.
-- **To the computer with the right tools**: the next step needs Xcode, a graphics card or Windows.
-- **Before a computer goes to sleep**: move a long task to the computer that stays on.
+This page shows how to move a Claude Code chat's work from one of your computers to another, for example to
+one with different tools or one that stays on. Switchboard writes a summary of the chat on the computer it
+runs on, then starts a new chat from that summary on the computer you pick.
 
 ## How it works
 
@@ -39,33 +27,27 @@ computer if that computer has it.
 
 What comes along with the chat:
 
-- **Model and effort**: the same as the old chat.
-- **Permission mode, agent and extra instructions**: the same, when the other computer's Claude Code takes them.
-- **Claude in Chrome**: on, if the old chat had it.
-- **Extra folders**: each one that also exists on the other computer.
-- **Tools from your library**: installed on the other computer first if it lacks them.
+| Setting | In the new chat |
+|---|---|
+| Model and effort | The same as the old chat. |
+| Permission mode, agent and extra instructions | The same, when the other computer's Claude Code takes them. |
+| Claude in Chrome | On, if the old chat had it. |
+| Extra folders | Each one that also exists on the other computer. |
+| Tools from your library | Installed on the other computer first if it lacks them. |
 
 A setting the other computer can't take is left out, and the move goes ahead without it.
 
 ## Continue a chat on another computer
 
-To move a chat:
+Before you can continue a chat on another computer, you need:
 
-1. Select the chat.
-2. Choose the computer to continue on.
-3. Open the new chat when it is ready.
-
-### Prerequisites
-
-Before you can continue a chat on another computer, you need to:
-
-- Have at least two computers on your board, both online. See [Add your computers](../machines.md).
-- Have the project's files on the other computer if the work needs them.
+- At least two computers on your board, both online. See [Add your computers](../machines.md).
+- The project's files on the other computer, if the work needs them.
 
 ### Select the chat
 
-Select the chat on [the board](../board.md) and press ++c++, or open the chat's menu and choose **Continue on
-another computer**. With no other computer online, the action is greyed out.
+Select the chat on [the board](../board.md), the app's main view of every chat, and press ++c++, or open the
+chat's menu and choose **Continue on another computer**. With no other computer online, the action is greyed out.
 
 ### Choose the computer
 
@@ -93,9 +75,9 @@ Replace `example-mac` with your computer's name.
 
 ## Limitations
 
-- **Files don't move.** Uncommitted changes on the first computer aren't on the second. Push or copy them
+- Files don't move. Uncommitted changes on the first computer aren't on the second, so push or copy them
   first.
-- **The new chat starts from a summary.** It doesn't have the old chat's full history. See
+- The new chat starts from a summary and doesn't have the old chat's full history. See
   [Resume or start fresh](resume-or-start-fresh.md).
-- **A worktree doesn't come along.** A worktree is set when a chat starts and belongs to one computer.
-- **Both computers have to be online** until the new chat has started.
+- A worktree doesn't come along. It is set when a chat starts and belongs to one computer.
+- Both computers have to be online until the new chat has started.

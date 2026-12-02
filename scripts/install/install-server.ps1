@@ -5,14 +5,14 @@
 #
 # The hub (terminals, and linking computers with a code) and switchboard-node come ready-made: native\dist\ in the
 # copy this runs from carries switchboard-hub.exe and switchboard-node.exe when it was packed with them. Nothing is
-# built here. Without a hub the server reaches machines over ssh only.
+# built here. Without a hub the server reaches computers over ssh only.
 #
 # What it puts in place:
 #   %LOCALAPPDATA%\Switchboard\app\         the server (server\, agent\sb.py, install\setup.py)
 #   %LOCALAPPDATA%\Switchboard\python\      Switchboard's own Python, when the kit carries one (python\ in the kit);
 #                                           this PC's own Python 3.9 or newer is used only when it does not
-#   %LOCALAPPDATA%\Switchboard\switchboard-hub.exe   the hub: terminals and linked machines
-#   %LOCALAPPDATA%\Switchboard\downloads\   what other machines download when you add them (sb.py, install-agent.*,
+#   %LOCALAPPDATA%\Switchboard\switchboard-hub.exe   the hub: terminals and linked computers
+#   %LOCALAPPDATA%\Switchboard\downloads\   what other computers download when you add them (sb.py, install-agent.*,
 #                                           switchboard-node for each kind of computer)
 #   %LOCALAPPDATA%\Switchboard\switchboard.ps1   start, stop, status, logs, setup, link, keys
 # and three logon tasks with no window: SwitchboardServer (:8130), SwitchboardHub (:8132) and SwitchboardDownloads
@@ -24,7 +24,7 @@
 #
 #   -HubBinary PATH   use this switchboard-hub.exe instead of the one in native\dist
 #   -NodeDir DIR      take the switchboard-node builds for the downloads from here first, then from native\dist
-#   -NoHub            skip the hub (no terminals, no linked machines; machines are reached over ssh)
+#   -NoHub            skip the hub (no terminals, no linked computers; computers are reached over ssh)
 #   -NoLink           don't link this PC to its own server
 #   -Keys             turn keys on at the end (switchboard.ps1 keys on) and print a code for the next computer
 #   -NoStart          install only

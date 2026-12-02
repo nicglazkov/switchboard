@@ -6,37 +6,16 @@ description: History lists every Claude Code chat on every computer, with search
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-History lets you find any chat you've had on any of your computers and go back to it. It lists every chat,
-newest first and grouped by day, including the ones that left the board long ago.
+History lists every Claude Code chat you've had on any of your computers, newest first and grouped by day,
+including chats that have left the board, the app's main view of every chat. Use it to find an old chat and
+go back to it.
 
 ![History: every chat from every computer, with the selected chat's details on the right](../screenshots/history-light.png){ .shot }
 ![History: every chat from every computer, with the selected chat's details on the right](../screenshots/history-dark.png){ .shot }
 
-## Why it matters
-
-The board shows what's going on now. A chat you finished last week has left it, and Claude Code's own list of
-old chats only covers the folder and the computer you run it in.
-
-## Benefits
-
-- **One list for every computer**: a chat on the laptop and a chat on the computer in the closet are in the same
-  list.
-- **Search by what you said**: History searches names, folders and the words of your first and latest messages.
-- **Read before you reopen**: a chat's details show how it began, how it ended and its summary, so you can tell
-  whether it's the one you want before you spend anything on it.
-- **Chats stay listed**: Switchboard never deletes a chat from History.
-
-## Use cases
-
-- **Pick up old work**: find the chat where you fixed something last month and open it, or start fresh from its
-  summary.
-- **Follow a long task**: a chat that was continued several times is one thread, and its earlier chats are listed
-  under the newest one.
-- **Check what Claude did on its own**: filter to the tasks that chats sent to other computers.
-
 ## How it works
 
-Each computer keeps its own chats. The home computer, which is the one of your computers that runs Switchboard,
+Each computer keeps its own chats. The home computer, the one of your computers that runs Switchboard itself,
 asks every computer for its list and keeps an index of names, folders, sizes and the first and latest message of
 each chat. History searches that index.
 
@@ -45,11 +24,6 @@ latest messages, Claude's last answer and its summary from the chat's computer, 
 online for you to see them.
 
 ## Use History
-
-1. Open History.
-2. Search and filter the list.
-3. Select a chat to read about it.
-4. Go back to the chat.
 
 ### Open History
 
@@ -73,14 +47,18 @@ The filters above the list narrow it further.
 
 The states mean:
 
-- **Running**: the chat is running now, whether Claude is working, waiting or idle.
-- **Archived**: the chat was archived in the Claude app.
-- **Replaced**: a newer chat continues it, after **Start fresh** or after it moved to another computer.
-- **Quiet**: every other chat, including one that is asleep. It wakes up when you open it.
+| State | Meaning |
+|---|---|
+| **Running** | The chat is running now, whether Claude is working, waiting or idle |
+| **Archived** | The chat was archived in the Claude app |
+| **Replaced** | A newer chat continues it, after **Start fresh** or after it moved to another computer |
+| **Quiet** | Every other chat, including one that is asleep. It wakes up when you open it |
 
 A thread is a chat together with the newer chats that continued it. With **One row per thread** on, a thread
-shows as one row for its newest chat that matches your search. The list loads a page at a time, and **Show
-more** loads the next page. **Refresh** reads the list again.
+shows as one row for its newest chat that matches your search. **Sent by Claude** narrows the list to tasks that
+chats sent to other computers.
+
+The list loads a page at a time. **Show more** loads the next page, and **Refresh** reads the list again.
 
 ### Select a chat to read about it
 

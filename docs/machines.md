@@ -1,15 +1,17 @@
 ---
-description: Add each computer where you use Claude Code to your home computer, with a one-time code or over ssh. Rename or remove a computer, read its row on the board, and ask its helper how it is connected.
+description: How to add each computer where you use Claude Code to your home computer, with a one-time code or over ssh, and how to rename, remove and check a computer.
 ---
 
 # Add your computers
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Adding a computer puts the helper on it and links it to your home computer, the computer that runs Switchboard
-itself. The helper is two small programs: `sb.py`, which reports each chat from inside Claude Code,
-and `switchboard-node`, which keeps a link open to the home computer. Once a computer is added, its chats show
-on the board.
+This page is for adding the computers where you use Claude Code, so that their chats show on the board, the
+app's main view of every chat. Adding a computer puts the helper on it and links it to your home computer, the
+one of your computers that runs Switchboard itself.
+
+The helper is two small programs: `sb.py`, which reports each chat from inside Claude Code, and
+`switchboard-node`, which keeps a link open to the home computer.
 
 ## Two ways to add a computer
 
@@ -21,39 +23,32 @@ is reached the other way.</figcaption>
 
 | | With a code | Over ssh |
 |---|---|---|
-| **What you do** | Paste one line on the computer | Paste one line on the computer, then type its ssh address in setup |
-| **The computer needs** | Python 3.9 or newer | Python 3.9 or newer, and an ssh server running |
-| **Who connects** | The computer connects out, so it can be behind another router | The home computer logs in to the computer |
-| **The home computer needs** | The hub. A Mac or Linux home computer has it | Nothing more. Works on a Windows home computer too |
+| What you do | Paste one line on the computer | Paste one line on the computer, then type its ssh address in setup |
+| The computer needs | Nothing more | An ssh server running |
+| Who connects | The computer connects out, so it can be behind another router | The home computer logs in to the computer |
+| The home computer needs | The hub, the part that carries the links. A Mac or Linux home computer has it | Nothing more |
 
-Use a code unless your home computer runs Windows. Before version 0.9.0 a Windows home computer had no hub.
-Since 0.9.0 the installer puts one there too. See [Install Switchboard](install.md#a-windows-server).
+Use a code unless your home computer has no hub. A Windows home computer has one only when it was installed
+from a copy that carries it. See [Install Switchboard](install.md#a-windows-server).
+
+Both ways run the helper with Switchboard's own Python, downloaded from the home computer. A computer where that
+build doesn't run needs Python 3.9 or newer.
 
 ## Add a computer with a code
 
-To add a computer with a code:
-
-1. Get a code.
-2. Paste the line on the computer.
-3. Pick its Claude folder.
-
 ### Prerequisites
 
-Before you add a computer with a code, you need to:
-
-- Have a home computer with the hub that is running. Today that is a Mac or Linux home computer. See
-  [Install Switchboard](install.md).
-- Have Python 3.9 or newer on the computer you are adding.
-- Have Claude Code installed there. If it isn't, the installer warns you and carries on.
+- A home computer with the hub, running. See [Install Switchboard](install.md).
+- Claude Code on the computer you are adding. If it isn't there, the installer warns you and carries on.
 
 ### Get a code
 
 Get a code in any of these places:
 
-- **In the app**: open **Settings**, select **Computers**, then **Add a computer**. The command palette and Files
+- In the app, open **Settings**, select **Computers**, then **Add a computer**. The command palette and Files
   have **Add a computer** too.
-- **On the home computer**: run `switchboard setup` and choose **Add a computer with a code**.
-- **On the home computer, without any other questions**: run this command.
+- On the home computer, run `switchboard setup` and choose **Add a computer with a code**.
+- On the home computer, to skip setup's other questions, run this command.
 
 ```sh
 switchboard setup --code
@@ -92,7 +87,7 @@ your code in place of `ABC234`.
 
 The line runs the helper's installer, which does four things:
 
-1. Checks for Python 3.9 or newer.
+1. Finds a Python to run the helper with: Switchboard's own, or the computer's Python 3.9 or newer.
 2. Downloads `sb.py` and `switchboard-node` from your home computer, on port 8131, and checks each against the
    home computer's list of SHA-256 sums.
 3. Sets `sb.py` up in Claude Code's settings. A helper that is already there is kept, unless you add `--update`.
@@ -112,17 +107,16 @@ has none.
 
 ### Pick its Claude folder
 
-Each computer has a Claude folder, where new chats and the folder picker start. Setup asks for it once the
-computer is linked. In the app, open **Settings**, select **Computers**, open the computer, and use **Choose**
-or **Type a path**.
+Each computer has a Claude folder, the folder where new chats and the folder picker start. Setup asks for it
+once the computer is linked. In the app, open **Settings**, select **Computers**, open the computer, and use
+**Choose** or **Type a path**.
 
 See [Places and folders](concepts/places-and-folders.md).
 
 ### The home computer itself
 
-Installing Switchboard doesn't add the home computer to its own board. If you use Claude Code there too, paste
-the line there as you would on any other computer. Since version 0.9.0, the installer does this for you, and
-`switchboard link` does it at any time.
+The installer adds the home computer to its own board on the first install. To add it later, run
+`switchboard link` there, or paste the line there as you would on any other computer.
 
 ### When the address changes
 
@@ -137,11 +131,11 @@ Over ssh, the home computer logs in to the computer with a key that can run the 
 
 ### Prerequisites
 
-Before you add a computer over ssh, you need an ssh server running on it:
+The computer needs an ssh server running:
 
-- **macOS**: open System Settings, select **General**, then **Sharing**, and turn on **Remote Login**.
-- **Linux**: install `openssh-server`.
-- **Windows**: turn on the OpenSSH Server feature.
+- On macOS, open System Settings, select **General**, then **Sharing**, and turn on **Remote Login**.
+- On Linux, install `openssh-server`.
+- On Windows, turn on the OpenSSH Server feature.
 
 ### Add it in setup
 
@@ -166,47 +160,44 @@ with its Claude folder.
 ## Add a computer with device keys
 
 !!! note ""
-    Device keys arrived with Switchboard 0.9.0 and are off until you turn them on.
+    Device keys are off until you turn them on.
 
-With device keys, a computer joins by a short code or a link, not by an address. It then finds the home computer
-from any network. On the home computer, turn keys on once and make a code. The desktop app does both in
-**Settings**, **Devices**, with **Turn keys on** and **Add a device**. The commands are:
+A device key is a key that each computer or phone makes for itself. With device keys, a computer joins by a
+short code or a link, not by an address, and then finds the home computer from any network.
 
-```sh
-switchboard keys on
-```
+1. On the home computer, turn keys on once:
 
-```sh
-switchboard code
-```
+    ```sh
+    switchboard keys on
+    ```
 
-On a computer that already has the helper, enter the code:
+2. Make a code:
 
-```sh
-switchboard-node pair K7PM-2XQ9
-```
+    ```sh
+    switchboard code
+    ```
 
-Replace `K7PM-2XQ9` with your code, or with the whole link in quotes. A new computer gets the helper and joins
-in one step with the installer's `--pair` flag. On a computer with the desktop app, type the code under **Join
-your home computer** the first time the app starts.
+3. On a computer that already has the helper, enter the code:
 
-A phone pairs with the same code, by scanning it. The phone apps that pair are not released yet.
+    ```sh
+    switchboard-node pair K7PM-2XQ9
+    ```
 
-See [Pair a computer](features/pair-a-computer.md),
+    Replace `K7PM-2XQ9` with your code, or with the whole link in quotes.
+
+The desktop app has the same steps in **Settings**, **Devices**, with **Turn keys on** and **Add a device**. A
+new computer gets the helper and joins in one step with the installer's `--pair` flag. See
+[Pair a computer](features/pair-a-computer.md),
 [Pair a phone](features/pair-a-phone.md) and [Install Switchboard](install.md#with-device-keys).
 
 ## What the board shows for a computer
 
-Each computer is one row on the board. The label at the left of its row shows:
+Each computer is one row on the board. The label at the left of its row shows its name, its system and chat
+count (for example "macOS, 4 chats"), how much memory Claude is using there, the tools the computer reports, and
+**New terminal**, which starts a new chat there.
 
-- **Its name**: the one you gave it, or its own name.
-- **Its system and chat count**: for example "macOS, 4 chats". A computer that can't be reached says
-  **Offline**. Its chats come back when it does.
-- **Memory**: how much memory Claude is using there.
-- **What it can do**: the tools the computer reports, when it reports any.
-- **New terminal**: starts a new chat there.
-
-A computer that hasn't reported for 45 seconds shows its chats in gray, with a note such as "As of 2m ago".
+A computer that can't be reached says **Offline**, and its chats come back when it does. A computer that hasn't
+reported for 45 seconds shows its chats in gray, with a note such as "As of 2m ago".
 
 See [The board](board.md#a-computers-row).
 
@@ -221,7 +212,8 @@ it.
 
 ## Remove a computer {#remove-a-computer}
 
-Removing a computer takes two steps: one in the app, and one on the computer.
+Removing a computer takes two steps, one in the app and one on the computer. The app can't take the helper off
+a computer for you.
 
 ### Remove it from the board
 
@@ -249,8 +241,7 @@ switchboard-node uninstall
 
 This stops it and removes its login item, the program and its settings, then prints what it removed.
 
-Since version 0.9.0, `switchboard uninstall` does both at once. See
-[Install Switchboard](install.md#uninstalling).
+`switchboard uninstall` does both at once. See [Install Switchboard](install.md#uninstalling).
 
 ## Ask the helper how it is connected
 
@@ -269,18 +260,16 @@ sb.py: /Users/you/.claude/switchboard/sb.py  python: python3
 
 A computer that was never linked says so, and tells you to get a code.
 
-Since version 0.9.0, the same command also says whether keys are on, which home computer this one is paired
-with, whether the connection is direct or through a relay, and one line that starts with `Problem:` for each
-thing that is wrong. See [Pair a computer](features/pair-a-computer.md#troubleshooting).
+The same command also says whether keys are on, which home computer this one is paired with, whether the
+connection is direct or through a relay, and one line that starts with `Problem:` for each thing that is wrong.
+See [Pair a computer](features/pair-a-computer.md#troubleshooting).
 
 ## Limitations
 
-- **One address for each computer**: a computer added with a code keeps the address it was added with.
-- **A Windows home computer adds over ssh only**: this holds for one installed before version 0.9.0, which has no hub. Since
-  0.9.0 the installer puts the hub on Windows too.
-- **A Windows computer returns at sign-in**: its helper is a logon task, so after a restart it comes back when
-  someone signs in to Windows.
-- **Removing is two steps**: the app can't take the helper off a computer for you.
+- A computer added with a code keeps the address it was added with.
+- A Windows home computer without the hub adds computers over ssh only.
+- A Windows computer's helper is a logon task, so after a restart it comes back when someone signs in to
+  Windows.
 
 ## Troubleshooting
 

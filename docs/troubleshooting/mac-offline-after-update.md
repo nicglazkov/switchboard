@@ -6,15 +6,16 @@ description: A Mac goes offline after its helper was updated, and the helper's l
 
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
-A Mac was on the board, you updated its helper, and now the Mac says **Offline**. The helper's log,
-`~/Library/Logs/switchboard-node.log`, says "No route to host".
+A Mac was on the board, you updated its helper (the small program that reports its chats to the home computer),
+and now the Mac says **Offline**. The helper's log, `~/Library/Logs/switchboard-node.log`, says "No route to
+host".
 
 ## Cause
 
-macOS asks before a program may talk to other devices on your local network, and it remembers the answer for
-one exact program. A helper that isn't signed with a Developer ID counts as a new program after each update, so
-the permission no longer applies to it. The helper then can't reach a home computer at an address on your home
-network. The home computer is the one of your computers that runs Switchboard itself.
+macOS asks before a program may talk to other devices on your local network, and it remembers the answer for one
+exact program. A helper that isn't signed with a Developer ID counts as a new program after each update, so the
+permission doesn't carry over. The helper then can't reach a home computer at an address on your home network.
+The home computer is the one of your computers that runs Switchboard itself.
 
 A helper signed with a Developer ID keeps its permission across updates. A helper you built yourself isn't
 signed that way.

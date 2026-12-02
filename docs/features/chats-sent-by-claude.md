@@ -6,32 +6,10 @@ description: A chat can send a task to another computer, where a new chat does i
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Switchboard keeps the chats Claude started apart from your own. When a chat sends a task to another computer,
-a new chat does the work there and reports back. Switchboard marks that new chat **Sent by Claude** and keeps
-it out of the board's columns.
-
-## Why it matters
-
-One chat can send several tasks, and each becomes a chat of its own. If they sat in the columns with your
-chats, the board would fill with work that isn't waiting for you. A question in a task's report is meant for
-the chat that sent the task, and that chat reads it.
-
-## Benefits
-
-- **Your columns stay yours**: a sent chat doesn't sit in a column or count in a column's number, unless it
-  really is waiting for you.
-- **You can still follow the work**: each computer's row lists its sent chats, with where each one stands and
-  which chat sent it.
-- **It cleans up after itself**: Switchboard closes a finished task's process two minutes after its report,
-  and the chat leaves the board soon after.
-- **Nothing is lost**: the report is kept, the chat is in History, and it wakes up when you open it.
-
-## Use cases
-
-- **Work that needs another computer**: a chat on your laptop sends a Windows build to the computer that has
-  the tools for it.
-- **Several tasks at once**: one chat sends three tasks to three computers and gathers the reports.
-- **A task worth keeping**: a sent chat turns into a longer piece of work, so you move it to your own chats.
+A Claude Code chat can send a task to another of your computers, where a new chat does the work and reports
+back. Switchboard marks that new chat **Sent by Claude** and keeps it out of the columns of the board, the
+app's main view of every chat. This page explains where those chats show, when one needs you, and how to stop,
+keep or find one.
 
 ## How it works
 
@@ -52,16 +30,17 @@ The chat that sent the task shows a count in its details, such as "1 task out: 1
 
 ### Where a sent chat shows
 
-A sent chat is listed under the row of the computer it runs on, not under the chat that sent it. Each row ends
-with one line, **Sent by Claude**, followed by how many there are, how many are working and how many have
-finished.
+A sent chat is listed under the row of the computer it runs on, not under the chat that sent it. It doesn't sit
+in a column or count in a column's number. Each row ends with one line, **Sent by Claude**, followed by how
+many there are, how many are working and how many have finished. The line shows only while its computer's row
+is open and the computer is online.
 
 Click the line to open it. Each sent chat has a row with:
 
-- **Its name**: click it to open the chat's details, or double-click it to open its terminal.
-- **Where it stands**: one of the lines in the table below.
-- **Who sent it**: for example "from Ship the widget on Laptop". Click it to go to that chat.
-- **Stop or Clear**: **Stop** while it runs, **Clear** once it no longer runs.
+- Its name. Click it to open the chat's details, or double-click it to open its terminal.
+- Where it stands: one of the lines in the table below.
+- Who sent it, for example "from Ship the widget on Laptop". Click it to go to that chat.
+- **Stop** while it runs, or **Clear** once it no longer runs.
 
 Working chats come first, then finished ones, newest first.
 
@@ -77,20 +56,22 @@ Working chats come first, then finished ones, newest first.
 
 ### When a sent chat needs you
 
-A sent chat reports to the chat that sent it, so a question at the end of its report isn't yours to answer.
-It moves to **Needs you** only while it is paused at a prompt that only you can answer, such as a permission
-question, or while a message you sent to it is held.
+A sent chat reports to the chat that sent it, so a question at the end of its report isn't yours to answer. If
+the sending chat needs your answer, it asks you itself. A sent chat moves to **Needs you** only while it is
+paused at a prompt that only you can answer, such as a permission question, or while a message you sent to it
+is held.
 
 In **Needs you** its card carries the **Sent by Claude** mark and the line that says who sent it. The top line
 and the notification say that a task Claude sent is waiting.
 
 ### How a sent chat leaves
 
-- **Its process ends**: two minutes after the report, Switchboard closes the chat's process.
-- **It leaves the board**: a finished chat moves to History 10 minutes after its report is read, or after a
-  day if nobody read it.
+Two minutes after the report, Switchboard closes the chat's process. A finished chat moves to History 10
+minutes after its report is read, or after a day if nobody read it. The report is kept, and the chat wakes up
+when you open it. Your next message to it re-reads the whole chat. See
+[Resume or start fresh](resume-or-start-fresh.md).
 
-Switchboard leaves a finished chat's process running when you have a use for it. That is the case when:
+Switchboard leaves a finished chat's process running when:
 
 - The chat is open in a terminal or a tab.
 - You marked it **Keep running**.
@@ -99,15 +80,6 @@ Switchboard leaves a finished chat's process running when you have a use for it.
 - It is waiting at a prompt, or a message to it is held.
 
 ## Use chats sent by Claude
-
-To work with a sent chat:
-
-1. Open the Sent by Claude line.
-2. Stop or clear a sent chat.
-3. Move a sent chat to your own chats.
-4. Find a sent chat in History.
-
-### Prerequisites
 
 Before a chat can send a task, you need to:
 
@@ -131,24 +103,12 @@ won't end it.
 ### Move a sent chat to your own chats
 
 Right-click the sent chat, or open its details, and select **Move to my chats**. From then on it sits in the
-columns and counts like any of your chats, and Switchboard no longer closes it two minutes after a report.
+columns and counts like any of your chats, and Switchboard doesn't close it two minutes after a report.
 
 ### Find a sent chat in History
 
 Open History and set the filter that reads **All chats** to **Sent by Claude**. Select **Your chats** to hide
 them. See [History](history.md).
-
-## Limitations
-
-- **Listed by computer, not by sender**: a sent chat appears under the computer it runs on. The chat that sent
-  it shows only a count of its tasks.
-- **A finished chat's report stays, its process doesn't**: to talk to a finished sent chat, open it, and it
-  wakes up first. Your next message re-reads the whole chat. See
-  [Resume or start fresh](resume-or-start-fresh.md).
-- **A question in a report doesn't reach you**: the sending chat reads it. If that chat needs your answer, it
-  asks you itself.
-- **No list on an offline or folded row**: the line shows only while its computer's row is open and the
-  computer is online.
 
 ## Troubleshooting
 

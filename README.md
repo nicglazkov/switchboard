@@ -4,17 +4,15 @@
 
 # Switchboard
 
-**One board for the Claude Code chats on all your computers.**
-
-See which chats need you, answer them, open their terminals and start new ones, on whichever computer you pick.
-It runs on your own computers, with no account and no cloud service.
+Switchboard shows the [Claude Code](https://claude.com/claude-code) chats from all your computers on one board,
+where you can answer them, open their terminals and start new ones.
 
 [![CI](https://github.com/nicglazkov/switchboard/actions/workflows/ci.yml/badge.svg)](https://github.com/nicglazkov/switchboard/actions/workflows/ci.yml)
 [![Docs](https://github.com/nicglazkov/switchboard/actions/workflows/docs.yml/badge.svg)](https://nicglazkov.github.io/switchboard/)
 [![Release](https://img.shields.io/github/v/release/nicglazkov/switchboard?label=release&color=0C7480)](https://github.com/nicglazkov/switchboard/releases/latest)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-0C7480)](LICENSE)
 
-**[Documentation](https://nicglazkov.github.io/switchboard/)** ·
+[Documentation](https://nicglazkov.github.io/switchboard/) ·
 [Download](https://github.com/nicglazkov/switchboard/releases/latest) ·
 [Install](#install) ·
 [Changelog](CHANGELOG.md)
@@ -29,78 +27,76 @@ It runs on your own computers, with no account and no cloud service.
 
 </div>
 
-## What it does
+It runs on your own computers. There is no account and no cloud service.
 
-You run Claude Code on a desktop, a laptop and a box in the closet. Each chat lives in its own terminal on its own
-computer, and the one waiting for you is usually on a computer you're not sitting at. Switchboard puts them all on
-one board.
+## What it runs on
 
-- **Every chat, sorted by what it needs.** Each computer gets a row; each chat sits in **Needs you**, **Working**,
-  **Warm now**, **Gone cold** or **Quiet**. Answer a question right from its card.
-- **Know the cost before you go back.** A cold chat reads its whole history again on the next message. Switchboard
-  compares resuming it with starting fresh from a summary, suggests the cheaper one, and holds a message that would
-  re-read a big cold chat until you confirm.
-- **Terminals from anywhere.** Open any chat's terminal in a tab, a window or a floating sheet, even when its
-  computer is behind another router. Your own shells, tab groups and drag-and-drop files too.
-- **Start a chat on any computer.** Pick the computer (or let Auto pick), the folder, the model and the effort.
-- **History, files and usage.** Search every chat on every computer, browse their folders, and watch your plan's
-  5-hour and weekly usage against a daily budget.
+| Part | Runs on |
+|---|---|
+| Server | macOS or Linux. Windows works with fewer features |
+| Helper | macOS, Linux or Windows, with Claude Code installed and signed in |
+| Desktop app | macOS 11 or later, 64-bit Windows, Linux x86_64 |
+| Phone apps | Not released. There is nothing to download for iPhone or Android |
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/details-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/details-light.png">
-  <img alt="A cold chat's details: start fresh or resume, with what each one costs" src="docs/screenshots/details-light.png" width="800">
-</picture>
+The installers bring their own Python. Where that build doesn't run, the computer needs Python 3.9 or newer.
+
+## How it works
+
+- A small **server** runs on one of your computers that stays on. The docs call this the home computer. It keeps
+  the board.
+- A **helper** on each computer where you use Claude Code reports that computer's chats to the server.
+- The **app** shows the board and sends back what you type.
+
+One computer can be all three. The chats stay where they are: a chat on your desktop still runs on your desktop,
+with its files and tools.
+
+The board has a row for each computer and sorts each chat into **Needs you**, **Working**, **Warm now**, **Gone
+cold** or **Quiet**. From it you can:
+
+- Answer a chat's question from its card.
+- Open a chat's terminal in a tab, a window or a floating sheet.
+- Start a chat on any computer, with the folder, model and effort you pick.
+- See what a reply costs. A cold chat reads its whole history again on the next message, so Switchboard compares
+  resuming it with starting fresh from a summary, and holds a message to a big cold chat until you confirm.
+- Search the history and browse the folders of every computer.
+- Watch your plan's 5-hour and weekly usage against a daily budget.
 
 ## Install
 
-Switchboard has three parts: a **server** on one computer that stays on, a small **helper** on each computer where
-you use Claude Code, and the **app** wherever you want to see the board. One computer can be all three.
-[What works today](#what-works-today) says what to expect with only a laptop, only Windows, a phone, or away from
-home.
+1. Install the server on a Mac or Linux computer that stays on:
 
-**1. The server**, on a Mac or Linux computer that stays on:
+    ```sh
+    curl -fsSL https://github.com/nicglazkov/switchboard/releases/latest/download/get-server.sh | bash -s -- --kit https://github.com/nicglazkov/switchboard/releases/latest/download/switchboard-server-kit.tar.gz
+    ```
 
-```sh
-curl -fsSL https://github.com/nicglazkov/switchboard/releases/latest/download/get-server.sh | bash -s -- --kit https://github.com/nicglazkov/switchboard/releases/latest/download/switchboard-server-kit.tar.gz
-```
+2. Add your computers. Setup shows a one-time code and a line to paste on each Mac, Linux or Windows computer
+   where you use Claude Code.
+3. Install the app from the [latest release](https://github.com/nicglazkov/switchboard/releases/latest):
 
-Or let the app do it: when it finds no server, the Mac app and the Linux app from the `.tar.gz` offer **Run the
-server on this computer**. The Windows app and the plain Linux binary don't carry the server, so there the same
-button opens the install guide.
+    | | |
+    |---|---|
+    | Mac | `Switchboard-<version>.dmg`. Signed and notarized |
+    | Windows | `Switchboard-Setup-<version>.exe`. Installs without administrator rights |
+    | Linux | `Switchboard-linux-x86_64.tar.gz` |
 
-**2. Your computers.** Setup shows a one-time code and a line to paste on each Mac, Linux or Windows computer
-where you use Claude Code.
+On your home network the app finds the server by itself. If it finds none, the Mac app and the Linux app from
+the `.tar.gz` offer **Run the server on this computer**, which replaces step 1. The Windows app and the plain
+Linux binary don't carry the server, so there the same button opens the install guide.
 
-**3. The app.**
+Updates come through your server from this repository's releases. They are signed, and install only when you say
+so.
 
-| | |
-|---|---|
-| **Mac** | [`Switchboard-<version>.dmg`](https://github.com/nicglazkov/switchboard/releases/latest), macOS 11 or later. Signed and notarized |
-| **Windows** | [`Switchboard-Setup-<version>.exe`](https://github.com/nicglazkov/switchboard/releases/latest), installs without administrator rights |
-| **Linux** | [`Switchboard-linux-x86_64.tar.gz`](https://github.com/nicglazkov/switchboard/releases/latest) |
+The [install guide](https://nicglazkov.github.io/switchboard/install/) covers the rest:
 
-On your home network the app finds the server automatically. Updates come through your server from this repository's
-releases, signed, and install only when you say so.
-
-You need [Claude Code](https://claude.com/claude-code) on each computer that runs chats, and Python 3.9 or newer
-on the server and on those computers. **[The full install guide](https://nicglazkov.github.io/switchboard/install/)**
-covers a Windows server, other options and uninstalling.
-
-### What works today
-
-- **Only a laptop.** It can be the server, the helper and the app at once. While it sleeps or its lid is closed
-  the server is off, so no other device can reach the board until it wakes. Switchboard doesn't keep it awake.
-- **Only Windows.** The app and the helper run on Windows. The server runs there with fewer features: no terminals,
-  no linking with a code, and every computer, that PC included, is added over ssh. It installs from a copy of
-  this repository, not from the one line above.
-  [A Windows server](https://nicglazkov.github.io/switchboard/install/#a-windows-server)
-- **Away from home.** The app reaches the server from another network only over a VPN such as
-  [Tailscale](https://tailscale.com), installed on the server and on the device. That's the only way for now.
-  [Away from home](https://nicglazkov.github.io/switchboard/install/#away-from-home)
-- **Phones.** There is no phone app to download: nothing on the App Store, TestFlight or Google Play. An iPhone
-  app exists, but its source isn't in this repository yet, and there is no Android app.
-  [The apps](https://nicglazkov.github.io/switchboard/apps/#iphone)
+- [A Windows server](https://nicglazkov.github.io/switchboard/install/#a-windows-server). It installs with
+  `install-server.ps1`, not the one line above. Installed from a plain copy of this repository it has no
+  terminals and no linking with a code, and adds every computer over ssh. The server kit adds both.
+- [Away from home](https://nicglazkov.github.io/switchboard/install/#away-from-home). The app reaches the server
+  from another network over a VPN such as [Tailscale](https://tailscale.com), or by pairing with a device key,
+  which is off until you turn it on.
+- A laptop as the server. While it sleeps the server is off, and no other device can reach the board.
+  Switchboard doesn't keep it awake.
+- [The phone apps](https://nicglazkov.github.io/switchboard/apps/#iphone) and where they stand.
 
 ## Documentation
 
@@ -108,25 +104,33 @@ covers a Windows server, other options and uninstalling.
 |---|---|
 | [Get started](https://nicglazkov.github.io/switchboard/install/) | Install, add computers, the apps |
 | [Use it](https://nicglazkov.github.io/switchboard/board/) | The board, chats and costs, terminals, history and files, usage, shortcuts, settings |
-| [Help](https://nicglazkov.github.io/switchboard/troubleshooting/) | Troubleshooting, FAQ, updates, privacy, getting help |
+| [Help](https://nicglazkov.github.io/switchboard/troubleshooting/) | Troubleshooting, questions, updates, privacy, getting help |
 | [Reference](https://nicglazkov.github.io/switchboard/commands/) | Commands, files and ports, changelog |
-| [Develop](https://nicglazkov.github.io/switchboard/architecture/) | How it works, building from source, contributing |
+| [Develop](https://nicglazkov.github.io/switchboard/architecture/) | How the pieces fit, building from source, contributing |
 
-## Privacy
+## Privacy and security
 
-Your chats, files and history stay on your computers and your server. Switchboard sends no usage data anywhere.
-What does leave your network: the server's checks for updates on GitHub, iPhone notifications through Apple
-if you set them up, and the AI features you turn on, which use your own Claude plan.
+Your chats, files and history stay on your computers. Switchboard sends no usage data anywhere. What leaves your
+network: the server's checks for updates on GitHub, iPhone notifications through Apple if you set them up, and
+the AI features you turn on, which use your own Claude plan.
 
-There is no password: anyone who can reach the server's ports can see and run your chats. Keep it on a network only
-you can reach, like your home network or a VPN such as Tailscale.
+There is no password. Anyone who can reach the server's ports can see and run your chats, so keep it on a network
+only you can reach, such as your home network or a VPN.
 [Privacy and security](https://nicglazkov.github.io/switchboard/privacy/) has the details, and
-[SECURITY.md](SECURITY.md) explains how to report a problem.
+[SECURITY.md](SECURITY.md) says how to report a problem.
 
-## Contributing
+## Building from source
 
-Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
-[building from source](https://nicglazkov.github.io/switchboard/building/).
+The server and helper are Python 3.9+ with no packages beyond the standard library. The apps are a Rust workspace
+in `native/`.
+
+```sh
+python3 -m unittest discover -s tests -t .
+cd native && cargo build --release --locked -p sb-desktop
+```
+
+See [Building and releasing](https://nicglazkov.github.io/switchboard/building/) and
+[CONTRIBUTING.md](CONTRIBUTING.md). Bug reports and pull requests are welcome.
 
 ## License
 

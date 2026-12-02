@@ -2295,7 +2295,7 @@ pub struct Ctx<'a> {
 /// by ';' or newlines, each one of
 ///   wait <ms> | key <keystroke, e.g. cmd-k, escape, j> | type <text> | move <x> <y> | click <x> <y> [n]
 ///   | rclick <x> <y> | scroll <x> <y> <dy> | drag <x0> <y0> <x1> <y1> [mods] | drop <x> <y> <path>... | resize <w> <h>
-///   | shot <file.png> | winshot <window> <file.png> | in <window> <key|move|down|drag|up|click> ... | quit
+///   | shot <file.png> | winshot <window> <file.png> | in <window> <key|move|down|drag|up|click|scroll> ... | quit
 /// Coordinates are window points (a 2x frame divided by 2). Input goes through Window::dispatch_event, the same path
 /// real mouse and keyboard events take, and frames are the GPU renderer's own output (on Linux, the X screen).
 #[cfg(feature = "shots")]
@@ -2419,9 +2419,9 @@ fn capture_when_ready(out: std::path::PathBuf, window: &mut Window, cx: &mut Con
                         }
                     });
                 }
-                // in <settings|about|files|pair|history> <key k | move x y | down x y | drag x y | up x y | click x y>:
-                // the same input, sent to that window instead of the board's. down, drag (a move with the button
-                // held) and up are separate steps, so a frame can be taken in the middle of a drag.
+                // in <settings|about|files|pair|history> <key k | move x y | down x y | drag x y | up x y | click x y
+                // | scroll x y dy>: the same input, sent to that window instead of the board's. down, drag (a move
+                // with the button held) and up are separate steps, so a frame can be taken in the middle of a drag.
                 "in" => {
                     let mut w = rest.splitn(3, ' ');
                     let mut word = || w.next().unwrap_or("").to_string();
@@ -2486,6 +2486,19 @@ fn capture_when_ready(out: std::path::PathBuf, window: &mut Window, cx: &mut Con
                                 window.dispatch_event(mv(false), cx);
                                 window.dispatch_event(down, cx);
                                 window.dispatch_event(up, cx);
+                            }
+                            "scroll" => {
+                                let dy = n.get(2).copied().unwrap_or(0.);
+                                window.dispatch_event(mv(false), cx);
+                                window.dispatch_event(
+                                    gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                                        position: p,
+                                        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(dy))),
+                                        modifiers: Default::default(),
+                                        touch_phase: gpui::TouchPhase::Moved,
+                                    }),
+                                    cx,
+                                );
                             }
                             _ => eprintln!("sb-drive unknown step in {which}: {what}"),
                         });

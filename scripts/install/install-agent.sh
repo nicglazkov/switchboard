@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Install the Switchboard agent on a machine that runs Claude Code (macOS or Linux), and link it to your server.
+# Install the Switchboard helper on a computer that runs Claude Code (macOS or Linux), and link it to your server.
 # No sudo. Usually pasted from the server's setup, like this:
 #
 #   curl -fsSL http://<server>:8131/install-agent.sh | bash -s -- --server <server> --code <code>
 #
 # Options:
 #   --server ADDR     the Switchboard server (an address or name; its downloads are at http://ADDR:8131)
-#   --code CODE       link with this code from Add a machine (needs the hub; no ssh into this machine)
+#   --code CODE       link with this code from Add a computer (needs the hub; no ssh into this computer)
 #   --pair CODE       join a home computer that uses keys, with the code or the link "switchboard code" printed
 #                     there (no address to type; needs --node PATH, or --server ADDR to download the node)
 #   --relay URL       with --pair: the relay to find the home computer through, when a code needs one
-#   --ssh-key "KEY"   let the server in over ssh with this public key, limited to the agent (no shell)
-#   --name ID         this machine's id (lowercase letters and digits; default: from its name)
-#   --label NAME      this machine's name in Switchboard (default: its own name)
+#   --ssh-key "KEY"   let the server in over ssh with this public key, limited to the helper (no shell)
+#   --name ID         this computer's id (lowercase letters and digits; default: from its name)
+#   --label NAME      this computer's name in Switchboard (default: its own name)
 #   --sb PATH         use this sb.py instead of downloading one
 #   --node PATH       use this switchboard-node instead of downloading one
-#   --update          replace an agent that is already here (by default it is kept)
+#   --update          replace a helper that is already here (by default it is kept)
 #
-# Python: the agent runs with Switchboard's own Python, in ~/.local/share/switchboard/python. When that is not here
+# Python: the helper runs with Switchboard's own Python, in ~/.local/share/switchboard/python. When that is not here
 # yet, it is downloaded from the server (http://ADDR:8131/python/, checked against the SHA256SUMS there). This
 # computer's python3 (3.9 or newer) is used only when the server has none for this kind of computer, or when that
 # one does not run here.

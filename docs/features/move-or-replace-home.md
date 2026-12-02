@@ -1,5 +1,5 @@
 ---
-description: Move the home computer to another of your computers without pairing anything again, back it up behind a recovery code, and restore it on a new computer when the old one is gone.
+description: How to move the home computer to another of your computers without pairing anything again, back it up behind a recovery code, and restore it on a new computer.
 ---
 
 # Move or replace the home computer
@@ -7,39 +7,22 @@ description: Move the home computer to another of your computers without pairing
 <p class="sb-meta">Last validated: Nov 24, 2026</p>
 
 !!! note ""
-    This arrived with device keys, in Switchboard 0.9.0, and is command line only. It needs keys
-    turned on.
+    This is command line only and needs device keys turned on.
 
-The home computer is the one of your computers that runs Switchboard itself. You can move that job to another of
-your computers, or bring it back from a backup on a new computer. Your other computers and phones follow
-automatically, and you don't pair anything again.
-
-## Why it matters
-
-Every device is paired with the home computer's device key, not with its address or its name. So the home
-computer is whichever computer holds that key and the home computer's files. Moving both moves the home computer.
-
-## Benefits
-
-- **Nothing pairs again**: computers and phones find the home computer by the same key, wherever it now is.
-- **A short gap**: in a test between a Mac and a Windows PC, nobody answered as the home computer for about
-  3 seconds.
-- **Never two at once**: the old home computer stops answering before the other one starts. If a move is cut
-  short, you're left with no home computer rather than two, and one command finishes the move.
-- **A way back from a dead computer**: a backup file and its recovery code are enough to make a new home
-  computer.
-
-## Use cases
-
-- **A new computer**: you bought a desktop that is on all day and want it to be the home computer.
-- **A computer that is leaving**: you are selling or wiping the current home computer.
-- **A computer that died**: the home computer's disk failed and you have a backup.
+The home computer is the one of your computers that runs Switchboard itself. This page is for moving that job to
+another of your computers, for example a new desktop that is on all day, and for bringing it back from a backup
+when the old home computer is gone. Your other computers and phones follow, and you don't pair anything again.
 
 ## How it works
 
+Every device is paired with the home computer's device key, not with its address or its name. The home computer
+is whichever computer holds that key and the home computer's files, so moving both moves the home computer.
+
 A move has a fixed order. The home computer checks the other computer, stops its own server, packs its files and
 sends them. It then gives itself a new device key and stops answering as home. Only after that does it send the
-home computer's key, and the other computer takes over.
+home computer's key, and the other computer takes over. The old home computer stops answering before the other
+one starts, so a move that is cut short leaves you with no home computer, never two, and one command finishes
+it. In a test between a Mac and a Windows PC, nobody answered as the home computer for about 3 seconds.
 
 The old home computer stays paired as one of your computers, under its new key. With `--retire` it keeps no key
 and leaves the list.
@@ -49,16 +32,10 @@ another computer, which then answers as the home computer.
 
 ## Move the home computer
 
-1. Prepare the computer that will take over.
-2. Check that the move is possible.
-3. Move.
-
 ### Prerequisites
 
-Before you can move the home computer, you need to:
-
-- Have keys turned on. See [Pair a computer](pair-a-computer.md#turn-keys-on).
-- Have the other computer paired, connected and on the same release.
+- Keys turned on. See [Pair a computer](pair-a-computer.md#turn-keys-on).
+- The other computer paired, connected and on the same release.
 
 ### Prepare the other computer
 
@@ -109,7 +86,7 @@ To have the old home computer leave your computers altogether, add `--retire`:
 switchboard-node home move example-desktop --retire
 ```
 
-A standby install doesn't start Switchboard when the computer starts. So after a move to one, run the installer
+A standby install doesn't start Switchboard when the computer starts. After a move to one, run the installer
 once more on the new home computer without `--standby`.
 
 ### Finish or call off a move that stopped
@@ -194,8 +171,8 @@ a new home computer and pair every device again.
 
 ## Limitations
 
-- There are no screens for this in the apps yet, and no scheduled backups.
-- **A backup made before a move must not be restored while the newer home computer still runs.** The two don't
+- The apps have no screens for this, and there are no scheduled backups.
+- A backup made before a move must not be restored while the newer home computer still runs. The two don't
   find each other, and both keep answering as home. Stop the newer one for good first.
 - An old home computer that starts from an old copy answers as home until it reaches one of your computers or a
   device reaches it. Until then, a device that reaches only that computer sees old chats.
@@ -204,7 +181,7 @@ a new home computer and pair every device again.
 - A computer that took no part in the move keeps showing the home computer under its old name.
 - A move that stops before the old home computer has stepped down leaves Switchboard stopped there until you run
   `--resume` or `--undo`.
-- A Windows computer can take over or be restored to. A Windows home computer is still installed by hand.
+- A Windows computer can take over or be restored to. A Windows home computer is installed by hand.
 
 ## Troubleshooting
 

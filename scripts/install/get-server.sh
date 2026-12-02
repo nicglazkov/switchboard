@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install the Switchboard server with one line, on a Mac or Linux machine that has no copy of the repository
-# (a headless box at home, say). No sudo.
+# Install the Switchboard server with one line, on a Mac or Linux computer that has no copy of the repository
+# (a headless computer at home, say). No sudo.
 #
 #   curl -fsSL <where the kit is published>/get-server.sh | bash
 #   curl -fsSL <where the kit is published>/get-server.sh | bash -s -- --no-hub     # with installer options

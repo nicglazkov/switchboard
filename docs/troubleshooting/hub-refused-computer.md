@@ -6,8 +6,8 @@ description: A computer stays offline and its helper's log says the hub doesn't 
 
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
-A computer stays **Offline**, and the log of its helper says "The hub doesn't know this computer's token any
-more."
+A computer stays **Offline**, and the log of its helper, the small program that links it to your home computer,
+says "The hub doesn't know this computer's token any more."
 
 ## Cause
 

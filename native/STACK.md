@@ -1,5 +1,9 @@
 # Switchboard native: the stack
 
+This is the record of why the apps are built on one Rust core with GPUI for the desktop, written in October 2026
+when the desktop app was first built. The measurements and the "verified" table describe that first build. For
+the code as it is now, see [README.md](README.md).
+
 ## The decision
 
 **One Rust core, `sb-core`, under every app. GPUI, `sb-desktop`, draws the desktop app on macOS, Windows

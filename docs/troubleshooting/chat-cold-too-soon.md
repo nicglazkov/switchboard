@@ -7,17 +7,18 @@ description: A chat shows as cold, or a message is held, although you answered i
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
 A chat you answered a few minutes ago already sits in <span class="sb-pill cold">Gone cold</span>, or the
-message you sent to it was held as if the chat were cold.
+message you sent to it was held as if the chat were cold. A cold chat is one Claude no longer keeps a ready copy
+of, so the next message reads the whole chat again.
 
 ## Cause
 
-Claude keeps a ready copy of a recent chat, known as the cache. The cache lasts 5 minutes or 1 hour after each
-reply, and Claude Code decides which one a chat gets. A chat with the 5 minute cache is cold ten minutes after
-your last message, even though it feels recent.
+The ready copy is known as the cache. It lasts 5 minutes or 1 hour after each reply, and Claude Code decides
+which one a chat gets. A chat with the 5 minute cache is cold ten minutes after your last message, even though
+it feels recent.
 
-Switchboard doesn't guess the time. It reads the end of the cache from Claude Code's own status line. When the
-status line hasn't drawn since the last reply, Switchboard uses how long that chat's cache lasted before. When
-neither is known, the chat says **cache ?**.
+Switchboard reads the end of the cache from Claude Code's own status line. When the status line hasn't drawn
+since the last reply, Switchboard uses how long that chat's cache lasted before. When neither is known, the chat
+says **cache ?**.
 
 ## Fix
 

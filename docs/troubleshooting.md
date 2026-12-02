@@ -6,8 +6,8 @@ description: Find the fix for a Switchboard problem by its symptom, from an inst
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-The problems people run into with Switchboard, grouped by where they show up. Each link leads to a page with the
-cause and the fix.
+This page lists the problems people run into with Switchboard, grouped by where they show up. Each link leads
+to a page with the cause and the fix.
 
 ## Start here
 
@@ -28,7 +28,7 @@ On a computer you added with a code, run:
 switchboard-node status
 ```
 
-It says which home computer the helper is linked to.
+It says which home computer that computer is linked to.
 
 ## Installing
 
@@ -73,7 +73,8 @@ It says which home computer the helper is linked to.
 ## Device keys
 
 !!! note ""
-    Device keys arrived with Switchboard 0.9.0 and are off until you turn them on.
+    A device key lets a paired computer or phone find the home computer from any network. Device keys are off
+    until you turn them on.
 
 - [Pair a computer](features/pair-a-computer.md#troubleshooting)
 - [A phone can't join or can't reach home](troubleshooting/phone-cant-join.md)

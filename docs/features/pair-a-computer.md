@@ -1,5 +1,5 @@
 ---
-description: Pair a computer with your home computer by its device key, using a short code or a link, from the desktop app or the command line. List paired devices, remove one, and fix what the helper's status reports.
+description: How to pair a computer with your home computer by its device key, using a short code or a link, list and remove paired devices, and fix what the helper's status reports.
 ---
 
 # Pair a computer
@@ -7,47 +7,31 @@ description: Pair a computer with your home computer by its device key, using a 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    Device keys arrived with Switchboard 0.9.0 and are off until you turn them on.
+    Device keys are off until you turn them on.
 
-Pairing lets a computer connect to your home computer, the computer that runs Switchboard itself, by its own
-device key. You make a code on the home computer, type it on the other computer, and the two stay
-connected wherever they are.
-
-## Benefits
-
-- **No address to remember**: a paired computer finds the home computer by its key, at home or away.
-- **Encrypted between the two**: nothing in between can read what they send, including a relay.
-- **One place to cut a device off**: remove a computer on the home computer and its key stops working at once.
-- **Nothing to open on your router**: both computers connect outward.
-
-## Use cases
-
-- **A laptop that travels**: it reaches the home computer from any network, with no private network to set up.
-- **A computer in another house**: two home networks that can't reach each other meet through a relay.
-- **A computer you gave away**: remove it from the list, and it can't connect again.
+This page is for connecting a computer to your home computer, the one of your computers that runs Switchboard
+itself, without an address or a VPN. You make a code on the home computer and enter it on the other computer.
+The two then stay connected on any network.
 
 ## How it works
 
 Each computer has a device key, a secret it makes for itself. The home computer keeps a list of the keys it
 accepts. A code or a link, good for ten minutes and for one use, puts a new computer on that list.
 
+- A paired computer finds the home computer by its key, at home or away. Two networks that can't reach each
+  other meet through a relay, a small server that passes the connection along.
+- What the two computers send is encrypted between them. Nothing in between can read it, including a relay.
+- Both computers connect outward, so there is nothing to open on your router.
+- Removing a computer on the home computer stops its key working at once.
+
 See [Device keys and pairing](../concepts/device-keys-and-pairing.md).
 
 ## Pair a computer with a code
 
-To pair a computer:
-
-1. Turn keys on, on the home computer.
-2. Make a code on the home computer.
-3. Enter the code on the other computer.
-4. Check the connection.
-
 ### Prerequisites
 
-Before you pair a computer, you need to:
-
-- Have the helper, `switchboard-node`, on both computers. See [Add your computers](../machines.md).
-- Have a relay set on the home computer if you want a short code. A link works without one. See
+- The helper, `switchboard-node`, on both computers. See [Add your computers](../machines.md).
+- A relay set on the home computer if you want a short code. A link works without one. See
   [Run your own relay](run-your-own-relay.md).
 
 ### Turn keys on
@@ -60,8 +44,8 @@ In the desktop app, on the home computer itself:
 The card says "Switchboard is restarting on the home computer. This takes a few seconds." The page then shows
 the list of paired devices. Connecting by address keeps working, and you can turn keys off again.
 
-Some home computers can't restart their own server, and a Windows home computer is one of them. The card then
-shows the command to run on the home computer, with **Copy** beside it.
+Some home computers can't restart their own server, a Windows home computer among them. The card then shows the
+command to run on the home computer, with **Copy** beside it.
 
 Without the app, run this on the home computer:
 
@@ -69,9 +53,8 @@ Without the app, run this on the home computer:
 switchboard keys on
 ```
 
-It answers "Keys are on. This home computer still answers by address as well." Computers can now connect by key,
-and everything that connects by address keeps working. The command needs the helper on the home computer, and
-tells you to run `switchboard link` first when it isn't there. For the other modes, see
+It answers "Keys are on. This home computer still answers by address as well." The command needs the helper on
+the home computer, and tells you to run `switchboard link` first when it isn't there. For the other modes, see
 [Connections](../concepts/connections.md#the-three-modes).
 
 To confirm, ask the helper on the home computer:
@@ -88,7 +71,7 @@ Paired devices: none yet. Add one with: switchboard-node code
 Relay: https://relay.example.com (connected; from settings)
 ```
 
-The eight characters in brackets are the start of the home computer's id.
+The eight characters in parentheses are the start of the home computer's id.
 
 ### Make a code
 
@@ -127,10 +110,10 @@ Paired with example-home. This computer is examplemac there.
 
 The last name is what the board calls this computer.
 
-Common flags:
-
-- `--name NAME`: the name the home computer lists this computer under. The default is the computer's own name.
-- `--addr IP:PORT`: an address to try for the home computer. Only a link made without a relay needs it.
+| Flag | What it does |
+|---|---|
+| `--name NAME` | The name the home computer lists this computer under. The default is the computer's own name |
+| `--addr IP:PORT` | An address to try for the home computer. Only a link made without a relay needs it |
 
 If the helper wasn't running, it also prints `Start it with: switchboard-node run`.
 
@@ -151,8 +134,8 @@ this computer's own address.
 
 ## Pair from the desktop app
 
-The desktop app has the same steps on a page of its own, **Settings**, **Devices**. The page shows once keys are
-on. Before that, it shows on the home computer itself, with the card that turns them on.
+The desktop app has the same steps in **Settings**, **Devices**. The page shows once keys are on. Before that,
+it shows only on the home computer itself, with the card that turns them on.
 
 ### Get a code
 
@@ -178,8 +161,9 @@ A link from a home computer with no relay can't say where that computer is. The 
 **Home computer's address**. The address is shown on the home computer, in **Settings**, **Devices**, under
 **This computer's address**. It looks like `192.0.2.20:41641`.
 
-An app that already connects by address doesn't show the join screen. On that computer, open **Settings**, select
-**Devices**, and select **Pair this computer**. Switchboard gets a code and uses it there, so you don't type anything.
+An app that already connects by address doesn't show the join screen. On that computer, open **Settings**,
+select **Devices**, and select **Pair this computer**. Switchboard gets a code and uses it there, so you don't
+type anything.
 
 ### Read the list
 
@@ -192,7 +176,7 @@ computer or a phone, and how it was paired. Beside it is one of these:
 | **Last seen**, with a time | The device connected with its key before, and isn't connected now |
 | **Not connected yet** | The device is paired and hasn't connected with its key |
 
-The page reads the list again every 10 seconds while it is open, so a row updates on its own.
+The page reads the list again every 10 seconds while it is open.
 
 To remove a device, select **Remove** beside its name, then **Remove** with the device's name to confirm. Its key
 stops working right away, and it needs a new code to come back.
@@ -245,16 +229,16 @@ it in **Settings** too.
 
 ## Limitations
 
-- **The phone apps that pair are not released yet.** A phone pairs with the same code, by scanning it. See
+- The phone apps that pair are not released yet. A phone pairs with the same code, by scanning it. See
   [Pair a phone](pair-a-phone.md).
-- **A short code needs a relay.** A code is too short to say where the home computer is, so the two computers
-  meet at a relay. Without one, `switchboard-node code` prints a link only.
-- **A Mac's helper can't start a connection to a local network address** unless macOS lets it use the local
+- A short code needs a relay. A code is too short to say where the home computer is, so the two computers meet
+  at a relay. Without one, `switchboard-node code` prints a link only.
+- A Mac's helper can't start a connection to a local network address unless macOS lets it use the local
   network. Give a Mac the relay's public or Tailscale address, not an address on your home network.
-- **A Windows home computer needs the hub for keys.** The hub is installed on Windows only from a copy of
+- A Windows home computer needs the hub for keys. The hub is installed on Windows only from a copy of
   Switchboard that carries it. The desktop app can't switch keys on for a Windows home computer, and shows the
   PowerShell command to run in its place. See [Install Switchboard](../install.md#a-windows-server).
-- **A computer pairs with one home computer.** To move it to another, pair it again there.
+- A computer pairs with one home computer. To move it to another, pair it again there.
 
 ## Troubleshooting
 
@@ -357,7 +341,7 @@ Problem: The list of paired devices cannot be read, so every device is refused.
 ```
 
 The file `~/.local/share/switchboard/paired.json` on the home computer can't be opened, or was written by a
-newer version. Switchboard refuses every device until the file reads again. That way an unreadable list is never
+newer version. Switchboard refuses every device until the file reads again, so that an unreadable list is never
 treated as an empty one and overwritten.
 
 ### That code is wrong, or has expired

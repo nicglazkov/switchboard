@@ -1,13 +1,16 @@
 # Contributing
 
-Thanks for wanting to help. Bug reports, fixes and small features are all welcome. For anything large, open an
-issue first so we can agree on the approach before you spend time on it.
+Bug reports, fixes and small features are welcome. For anything large, open an issue first to agree on the
+approach before you spend time on it.
 
 ## Layout
 
-- `server/` and `agent/` are Python 3.9+, with no packages beyond the standard library.
+- `server/` and `agent/` are Python 3.9+, with no packages beyond the standard library. `agent/sb.py` is the
+  helper that runs on each computer.
 - `native/` is a Rust workspace: `sb-core` (models, rules, the HTTP client; no UI), `sb-desktop` (the app, built
-  with [GPUI](https://www.gpui.rs)), `sb-hub` (terminals and linked computers) and `sb-node`.
+  with [GPUI](https://www.gpui.rs)), `sb-hub` (terminals and linked computers), `sb-node` (links a computer to
+  the hub), `sb-link` (device keys and pairing), `sb-mobile` (the same for the phone apps) and `sb-install` (the
+  installer).
 - [How the pieces fit](https://nicglazkov.github.io/switchboard/architecture/) (`docs/architecture.md`) explains how
   the pieces talk to each other.
 
@@ -33,30 +36,34 @@ CI runs the same checks on macOS and Windows.
 cd native && cargo build --release --locked -p sb-desktop
 ```
 
-On Linux you need the usual GPUI system packages (`libxkbcommon-dev`, `libvulkan-dev`, `libwayland-dev`,
-`libx11-xcb-dev`, `libfontconfig-dev`). Release builds, installers and signing are covered in
-[Building and releasing](https://nicglazkov.github.io/switchboard/building/). Signing keys and update feed addresses come from your environment and are
-never stored in the repository.
+On Linux you need the GPUI system packages (`libxkbcommon-dev`, `libvulkan-dev`, `libwayland-dev`,
+`libx11-xcb-dev`, `libfontconfig-dev`).
+[Building and releasing](https://nicglazkov.github.io/switchboard/building/) covers release builds, installers
+and signing. Signing keys and update feed addresses come from your environment and are never stored in the
+repository.
 
 ## Writing style
 
-The app's text and the docs follow a few rules:
+The app's text and the docs follow these rules:
 
-- Sentence case, plain verbs: "Open terminal", not "Open Terminal" or "Launch the terminal experience".
+- Sentence case and plain verbs: "Open terminal", not "Open Terminal" or "Launch the terminal experience".
 - No em dashes. Use a comma, a colon or a new sentence.
-- Say what a thing does, in words a person would use out loud. Skip marketing words; `scripts/public/leakscan.py`
-  flags the common ones in Markdown.
-- A feature that is off or not set up says so and links to where to set it up. It never just fails.
+- Say what a thing does, in words a person would say out loud. Skip marketing words;
+  `scripts/public/leakscan.py` flags the common ones in Markdown.
+- Write for a reader who has never seen Switchboard. Name a thing by what it is the first time a page uses it.
+- A feature that is off or not set up says so and links to where to set it up.
+- `docs/diagrams/README.md` is the full style guide for the docs.
 
 ## Personal details
 
 Never commit host names, IP addresses, user names or home folder paths from your own setup. Use `192.0.2.x`
 addresses, `example.com` and `/Users/you` in examples and tests. The leak scan in CI catches the usual cases, and
-`--deny <file>` lets you add your own private terms from a file kept outside the repo.
+`--deny <file>` adds your own private terms from a file kept outside the repo.
 
 ## Commits and pull requests
 
 - Keep each commit to one change, with a message that says what changed and why.
-- Note any judgment call as one dated line in `docs/decisions.md`, and update `docs/architecture.md` in the same
-  change when you change how the pieces fit together.
-- By sending a pull request you agree that your change is released under the GNU AGPL-3.0, the same license as the rest of the project.
+- Note any judgment call as one dated line in `docs/decisions.md`.
+- When you change how the pieces fit together, update `docs/architecture.md` in the same change.
+- By sending a pull request you agree that your change is released under the GNU AGPL-3.0, the same license as
+  the rest of the project.

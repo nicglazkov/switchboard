@@ -2,7 +2,7 @@
 # Preview it locally:
 #   python3 -m venv .venv && .venv/bin/pip install -r docs/requirements.txt && .venv/bin/mkdocs serve
 site_name: Switchboard
-site_description: One board for the Claude Code chats on all your computers.
+site_description: Documentation for Switchboard, which shows the Claude Code chats from all your computers on one board.
 site_url: https://nicglazkov.github.io/switchboard/
 repo_url: https://github.com/nicglazkov/switchboard
 repo_name: nicglazkov/switchboard

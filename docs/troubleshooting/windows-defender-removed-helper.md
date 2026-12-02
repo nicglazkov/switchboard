@@ -6,14 +6,15 @@ description: A Windows PC went offline after its helper was updated, and switchb
 
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
-A Windows PC went offline right after its helper was updated. `switchboard-node.exe` is missing from
-`%LOCALAPPDATA%\Switchboard`, and Windows Security shows a threat it removed.
+A Windows PC went offline right after its helper, the small program that reports its chats, was updated.
+`switchboard-node.exe` is missing from `%LOCALAPPDATA%\Switchboard`, and Windows Security shows a threat it
+removed.
 
 ## Cause
 
-Before version 0.8.19, updating the helper on Windows also set up its logon task again. Windows Defender could
-take that for malware and remove the helper, which left the PC offline. Since 0.8.19, an update only swaps the
-program and leaves the logon task alone.
+A helper older than version 0.8.19 sets up its logon task again each time it updates on Windows. Windows
+Defender can take that for malware and remove the helper, which leaves the PC offline. From 0.8.19 on, an update
+only swaps the program.
 
 ## Fix
 

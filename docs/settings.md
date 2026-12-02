@@ -6,14 +6,12 @@ description: Every section and setting in Switchboard's Settings window, with wh
 
 <p class="sb-meta">Last validated: Dec 1, 2026</p>
 
-Settings is where you change how Switchboard looks and behaves. Press ++cmd+comma++ (++ctrl+comma++ on Windows
-and Linux) to open it.
+This page lists every section and setting in the Settings window of the Switchboard desktop app, with each
+default. Press ++cmd+comma++ (++ctrl+comma++ on Windows and Linux) to open Settings.
 
-Most settings are kept on the home computer, the one of your computers that runs Switchboard, so they're the
-same on every computer you use the app on. A setting that is kept on one computer says **This computer only** in
-the app, and in the tables on this page.
-
-Settings uses the app's own words: the home computer is the **server** there.
+Most settings are kept on the home computer, the one of your computers that runs Switchboard itself, so they're
+the same on every computer you use the app on. A setting that is kept on one computer says **This computer
+only** in the app, and in the tables on this page. Settings calls the home computer the **server**.
 
 ## Sections
 
@@ -28,7 +26,7 @@ Settings uses the app's own words: the home computer is the **server** there.
 | **Claude** | [**Library**](#library) | Your shared skills and MCP servers |
 | | [**Chrome**](#chrome-machine) | Which computers have Claude in Chrome |
 | | [**AI and your Claude setup**](#ai-and-your-claude-setup) | The opt-in features |
-| **Home computer** | [**Devices**](#devices) | Paired computers and phones. Since version 0.9.0, with device keys |
+| **Home computer** | [**Devices**](#devices) | Paired computers and phones |
 | | [**Server**](#server) | The home computer |
 | **Computers** | [**Computers**](#computers) | Your computers and their folders, with a line for each computer under it |
 | Bottom of the sidebar | [**Updates**](#updates) | New versions of the app |
@@ -59,20 +57,20 @@ notifications aren't set up**. See [Notifications](features/notifications.md).
 
 | Setting | Choices | Default | What it does |
 |---|---|---|---|
-| **Who writes them**, under **Summaries** | **Opus**, **Sonnet** | **Opus** | Picks the model that writes the summary when a chat starts fresh or a thread is compacted. Opus is the most careful. Sonnet is quicker and uses less of your plan |
-| **Saved setups** | **Remove** for each | None saved | Lists the setups you saved when starting a chat: a model, effort, mode and flags. **Remove** asks you to click again |
+| **Who writes them**, under **Summaries** | **Opus**, **Sonnet** | **Opus** | The model that writes the summary when a chat starts fresh or a thread is compacted. Opus is the most careful. Sonnet is quicker and uses less of your plan |
+| **Saved setups** | **Remove** for each | None saved | The setups you saved when starting a chat: a model, effort, mode and flags. **Remove** asks you to click again |
 | **Put idle chats to sleep** | **Never**, **30 minutes**, **2 hours**, **6 hours**, **1 day** | **30 minutes** | Puts a chat that finished its reply to sleep, this long after its cache went cold. The chat wakes up when you open it or reply to it |
-| **Put chats with a leftover command to sleep** | **Never**, **6 hours**, **1 day**, **3 days**, **1 week** | **1 day** | Puts a chat to sleep when only a leftover command keeps it up, such as a dev server nobody uses, after this long. A small model checks first that the command isn't in use. Needs **Check before putting a chat to sleep** |
-| **Show sessions started by Claude** | On or off | Off | Lists leftover helper processes that Claude started on the strip of chats not in use. Switchboard cleans them up automatically either way. A Claude process that a person, a script or a scheduler started is always listed, and only a click ends it |
+| **Put chats with a leftover command to sleep** | **Never**, **6 hours**, **1 day**, **3 days**, **1 week** | **1 day** | Puts a chat to sleep after this long when only a leftover command keeps it up, such as a dev server nobody uses. A small model checks first that the command isn't in use. Needs **Check before putting a chat to sleep** |
+| **Show sessions started by Claude** | On or off | Off | Lists leftover helper processes that Claude started on the strip of chats not in use. Switchboard cleans them up either way. A Claude process that a person, a script or a scheduler started is always listed, and only a click ends it |
 
-**Put idle chats to sleep** applies to every computer. It leaves alone a chat that is working, running a command that is
-in use, running a scheduled task, starred, set to **Keep running**, or attached to a terminal. A chat that is
-waiting on you sleeps with its question kept. A tab that is open in the tab row but isn't the one in front
-doesn't keep its chat up. See [Tidy up](features/tidy-up.md).
+**Put idle chats to sleep** applies to every computer. It leaves alone a chat that is working, running a
+command that is in use, running a scheduled task, starred, set to **Keep running**, or attached to a terminal.
+A chat that is waiting on you sleeps with its question kept. A tab that is open in the tab row but isn't the
+one in front doesn't keep its chat up. See [Tidy up](features/tidy-up.md).
 
 ## Context window
 
-**Compact long chats at** is one slider. It sets how much of a long chat Claude Code keeps word for word before
+**Compact long chats at** is a slider. It sets how much of a long chat Claude Code keeps word for word before
 it compacts the chat, which means replacing the older part with a summary. The same value goes to every computer
 and covers every model.
 
@@ -84,23 +82,23 @@ and covers every model.
 | **500k** | Long memory | Half a million tokens stay word for word, and a cold chat that size re-reads all of it |
 | **Default** | Claude Code's default | Switchboard sets nothing, and Claude Code compacts where it normally would |
 
-The setting is off on a newly installed home computer, like the other changes to your Claude setup. A model with
-a smaller window than the value compacts at its own window, so one value is safe for every model. To give each
-model its own window, pick **Default** and use `/autocompact` in Claude Code.
+The setting is off on a newly installed home computer. A model with a smaller window than the value compacts
+at its own window, so one value is safe for every model. To give each model its own window, pick **Default**
+and use `/autocompact` in Claude Code.
 
-**Follows from this** shows two things that move with the slider and aren't settings of their own:
+**Follows from this** shows two values that move with the slider:
 
 - **Context meters fill at** the value, or the model's window when that is smaller.
 - **Start fresh is suggested from** nine tenths of the value: 270k at 300k.
 
 **On each computer** lists what every computer has. Switchboard writes `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to a
-computer's Claude Code settings only where you haven't set a compact window yourself, and it only changes or
-removes what it wrote.
+computer's Claude Code settings only where you haven't set a compact window yourself, and changes or removes
+only what it wrote.
 
 | Line | What it means |
 |---|---|
 | **Set on this computer: 500k, left alone.** | You set a window there yourself. The slider never touches it |
-| **Older helper** | That computer's Switchboard helper is from before the slider. Update it there |
+| **Older helper** | That computer's Switchboard helper is too old to take the setting. Update it there |
 | **Offline. Changing to 300k when it is back.** | The computer follows when it's online again |
 
 A chat picks the value up the next time it starts.
@@ -131,12 +129,12 @@ See [Terminals](terminals.md#look).
 The minus and plus buttons move to whole numbers. When the hard limit has been reached, the page says so and
 offers **Lift for today**, which holds until midnight. **Undo** puts the limit back.
 
-The **Usage** panel, which opens from the **Week** meter at the top of the window, shows today against these
-numbers. See [Daily budget](features/daily-budget.md) and [Usage and budget](usage.md).
+See [Daily budget](features/daily-budget.md) and [Usage and budget](usage.md).
 
 ## Library
 
-The library holds the tools you built, kept on the home computer so a chat on any computer can use them.
+The library holds the tools you built (skills and MCP servers), kept on the home computer so a chat on any
+computer can use them.
 
 | Control | What it does |
 |---|---|
@@ -157,8 +155,8 @@ See [Library](features/library.md).
 This section has no settings. It lists which of your computers have Chrome, the Claude in Chrome extension and a
 live connection to it, for chats that use [Claude in Chrome](https://claude.ai/chrome).
 
-You don't pick one Chrome computer for all chats. Each chat picks its own, in the **Claude in Chrome** line when
-you start it or in the chat's details, and **Start fresh** and **Continue** keep that choice.
+Each chat picks its own Chrome computer, in the **Claude in Chrome** line when you start it or in the chat's
+details. **Start fresh** and **Continue** keep that choice.
 
 ## AI and your Claude setup
 
@@ -174,16 +172,15 @@ Everything here is off on a newly installed home computer until you turn it on.
 | **Explore agent on Sonnet** | **Changes to each computer's Claude setup** | Writes `~/.claude/agents/Explore.md` on each computer, so the Explore agent runs on Sonnet and only reads. Your own `Explore.md` is left alone |
 
 Turning a setup change off removes only what Switchboard added. Where long chats are compacted is also a change
-to each computer's Claude Code settings. It has its own section, [Context window](#context-window).
+to each computer's Claude Code settings. See [Context window](#context-window).
 
 See [Privacy and security](privacy.md).
 
 ## Computers
 
 The section lists every computer Switchboard watches, in board order. You can rename, reorder and remove
-computers here, and **Add a computer**. See [Add your computers](machines.md).
-
-Open a computer for its own page.
+computers here, and **Add a computer**. See [Add your computers](machines.md). Open a computer for its own
+page.
 
 | Group | Setting | Default | What it does |
 |---|---|---|---|
@@ -199,12 +196,9 @@ For the first two groups, see [Places and folders](concepts/places-and-folders.m
 
 ## Devices
 
-!!! note ""
-    Devices arrived with device keys, in Switchboard 0.9.0. In the current app, **Server** sits in the
-    **Computers** group and there is no **Devices** section.
-
-The section shows on the home computer, and on any computer that is paired with one. It's where you turn keys
-on, pair a computer or a phone, and remove one.
+The section shows on the home computer, and on any computer that is paired with one. Use it to turn device
+keys on, pair a computer or a phone, and remove one. A device key is the key pair that identifies one device to
+your home computer. See [Device keys and pairing](concepts/device-keys-and-pairing.md).
 
 | Control | What it does |
 |---|---|
@@ -219,7 +213,7 @@ See [Pair a computer](features/pair-a-computer.md#pair-from-the-desktop-app) and
 
 ## Server
 
-The section shows the home computer: its version, whether each of its parts is running, free disk space and its
+The section shows the home computer's version, whether each of its parts is running, free disk space and
 logs.
 
 | Control | What it does |

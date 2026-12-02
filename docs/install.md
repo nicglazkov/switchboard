@@ -1,37 +1,39 @@
 ---
-description: Install Switchboard on your home computer, check that it runs, update it and remove it. What the installer sets up, how to reach the board away from home, and what a Windows home computer can do.
+description: How to install Switchboard on your home computer, check it, update it and remove it, reach the board away from home, and what a Windows home computer can do.
 ---
 
 # Install Switchboard
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Installing Switchboard means setting up one of your computers as the home computer, the one that runs Switchboard
-itself and keeps the board. One command does it. It installs for your account only and doesn't ask for an administrator
-password.
+This page is for whoever sets up the home computer, the one of your computers that runs Switchboard itself and
+keeps the board, the list of every chat. One command installs it, for your account only and without an
+administrator password.
 
 Switchboard has three parts, and this page covers the first:
 
-- **The home computer's software**: installed once, on a computer that stays on. This page.
-- **The helper**: on each computer where you use Claude Code. See [Add your computers](machines.md).
-- **The app**: on each computer you look at the board from. See [The apps](apps.md).
+- The home computer's software, installed once, on a computer that stays on.
+- The helper, a small program on each computer where you use Claude Code. It reports that computer's chats to
+  the home computer. See [Add your computers](machines.md).
+- The app, on each computer you look at the board from. See [The apps](apps.md).
 
 To go through all three in one sitting, see [Quickstart](quickstart.md).
 
 ## What you need
 
-- **The home computer**: macOS or Linux, with Python 3.9 or newer. Windows works
-  [with less](#a-windows-server). It doesn't need Claude Code.
-- **Each computer with Claude Code**: macOS, Linux or Windows, with Python 3.9 or newer, and Claude Code
-  installed and signed in.
-- **The app**: macOS 11 or newer, Windows, or Linux x86_64. It needs neither Python nor Claude Code.
+| Part | Runs on | Also needs |
+|---|---|---|
+| The home computer | macOS or Linux. Windows works [with less](#a-windows-server) | Ports 8130, 8131 and 8132 free. The installer checks, and names a port that is taken. It doesn't need Claude Code |
+| Each computer with Claude Code | macOS, Linux or Windows | Claude Code, installed and signed in |
+| The app | macOS 11 or newer, Windows, or Linux x86_64 | Nothing |
 
-A Mac has Python once the command line tools are installed, which `xcode-select --install` does. Most Linux
-systems come with it. On Windows, run `winget install -e --id Python.Python.3.12`.
+The installer brings Python 3.13 for Switchboard's own use, in `~/.local/share/switchboard/python`, for the home
+computer and for the computers you add. Where that build doesn't run, the computer needs its own Python 3.9 or
+newer. A Mac has Python once the command line tools are installed, which `xcode-select --install` does. Most
+Linux systems come with it. On Windows, run `winget install -e --id Python.Python.3.12`.
 
-Pick a home computer that stays on: a Mac mini on a shelf, a desktop that never sleeps, a small Linux computer.
-If you have only one computer, it's the home computer too. On a laptop, the board is out of reach for every
-other device while the laptop sleeps.
+Pick a home computer that stays on, such as a desktop that never sleeps. If you have only one computer, it's
+the home computer too. On a laptop, the board is out of reach for every other device while the laptop sleeps.
 
 !!! note ""
     Keep the home computer on a network that only you can reach, such as your home network or Tailscale. Switchboard
@@ -39,19 +41,6 @@ other device while the laptop sleeps.
     forward the ports to the internet. See [Privacy and security](privacy.md#no-passwords-on-purpose).
 
 ## Install the home computer
-
-To install the home computer:
-
-1. Run the installer.
-2. Answer setup's questions.
-3. Open the app.
-
-### Prerequisites
-
-Before you install the home computer, you need to:
-
-- Have Python 3.9 or newer on it.
-- Have ports 8130, 8131 and 8132 free on it. The installer checks, and names the port that is taken.
 
 ### Run the installer
 
@@ -91,33 +80,36 @@ Before you install the home computer, you need to:
     A Windows home computer installed this way does less than a Mac or Linux one. See
     [A Windows home computer](#a-windows-server).
 
-The line downloads the server kit from the newest release, checks its SHA-256, and runs the installer from it.
-`--kit` says where the kit is. Without it, the released `get-server.sh` stops with "no server kit to install
-from".
+On macOS and Linux, the line downloads the server kit, one archive with everything the installer needs, from the
+newest release. It checks the kit's SHA-256 and runs the installer from it. `--kit` says where the kit is.
+Without it, the released `get-server.sh` stops with "no server kit to install from".
 
 In a terminal, the installer first checks the computer: its system, Python, the three ports, disk space, and
-whether it runs on a battery. Then it shows each step and how long it took. It keeps the full output in
-`~/.local/share/switchboard/logs/install.log` and shows a step's last lines when that step fails.
+whether it runs on a battery. It keeps the full output in `~/.local/share/switchboard/logs/install.log` and
+shows a step's last lines when that step fails.
+
+On the first install, the installer also sets up the helper on the home computer and links it, so the home
+computer's own chats show on the board. `--no-link` skips this, and `switchboard link` does it at any time.
 
 You can also install from two other places:
 
-- **From the desktop app**: on a Mac, or on Linux with the app from the `.tar.gz`, open the app. When it finds no
+- From the desktop app. On a Mac, or on Linux with the app from the `.tar.gz`, open the app. When it finds no
   home computer on the network, choose **Run the server on this computer**. The app installs from the copy it
-  carries, as you, and then connects to `http://localhost:8130`. This installs the home computer's software
-  only, so add each computer afterwards, this one included.
-- **From a copy of the repository**: clone it and run `scripts/install/install-server.sh`. Without a ready-made
+  carries, as you, and then connects to `http://localhost:8130`. It skips first-run setup, so add your other
+  computers afterwards.
+- From a copy of the repository. Clone it and run `scripts/install/install-server.sh`. Without a ready-made
   hub, the installer builds one with [Rust](https://rustup.rs), or installs without it when Rust is missing.
 
 ### Answer setup's questions
 
 First-run setup starts when the installer is done. It asks three things:
 
-1. **The home computer's address**: what the app and your other computers use to reach it. Setup lists the
+1. The home computer's address, which the app and your other computers use to reach it. Setup lists the
    addresses it found: the computer's address on your network, its Tailscale name when Tailscale is running, and
    its own name. Pick one, or type another. The Tailscale name works away from home too.
-2. **Your computers**: add each computer where you use Claude Code, with a one-time code or over ssh. See
+2. Your computers. Add each computer where you use Claude Code, with a one-time code or over ssh. See
    [Add your computers](machines.md).
-3. **Each computer's Claude folder**: where new chats start. Setup lets you browse the computer's folders.
+3. Each computer's Claude folder, the folder where new chats start. Setup lets you browse the computer's folders.
 
 To run setup again later, run:
 
@@ -128,11 +120,10 @@ switchboard setup
 ### Open the app
 
 Install the app on the computers you look at the board from. On the same network as the home computer, the app
-finds it and connects automatically. Otherwise it asks for the address you picked in setup. See
-[The apps](apps.md).
+finds it and connects. Otherwise it asks for the address you picked in setup. See [The apps](apps.md).
 
-Once connected, the home computer tells the app every address it has, and the app keeps them. So an app that
-connected once at home also connects over Tailscale, and you don't have to type anything.
+Once connected, the app keeps every address the home computer has, so an app that connected once at home also
+connects over Tailscale.
 
 ## What the installer sets up
 
@@ -144,27 +135,18 @@ of them.</figcaption>
 
 The installer changes nothing outside your own account. It sets up:
 
-- **The server**: in `~/.local/share/switchboard/app`. It keeps the board and answers the apps on port 8130.
-- **The downloads**: on port 8131. A computer you add fetches the helper from here, not from the internet.
-- **The hub**: `~/.local/bin/switchboard-hub`, on port 8132. It carries chat terminals and the links from your
-  computers.
-- **Three services**: one for each part, started when you log in. They are LaunchAgents on a Mac and systemd
-  user services on Linux.
-- **The `switchboard` command**: in `~/.local/bin`. See [Commands](commands.md).
+| Part | Where | What it does |
+|---|---|---|
+| The server | `~/.local/share/switchboard/app`, port 8130 | Keeps the board and answers the apps |
+| The downloads | Port 8131 | Hands the helper to a computer you add, so it isn't fetched from the internet |
+| The hub | `~/.local/bin/switchboard-hub`, port 8132 | Carries chat terminals and the links from your computers |
+| The `switchboard` command | `~/.local/bin` | See [Commands](commands.md) |
+
+The server, the downloads and the hub each run as a service that starts when you log in: a LaunchAgent on a Mac,
+a systemd user service on Linux.
 
 The figure doesn't draw a second use of the hub: the app also connects to port 8132 when you open a chat's
 terminal.
-
-### Since version 0.9.0
-
-Since version 0.9.0 the installer does more on its own:
-
-- **Its own Python**: the installer brings Python 3.13 for Switchboard's own use, in
-  `~/.local/share/switchboard/python`, so the home computer and the computers you add need no Python of their
-  own. A computer's own Python 3.9 or newer is used only where that build doesn't run.
-- **The home computer adds itself**: on the first install, the installer sets up the helper on the home computer
-  and links it, so its own chats show on the board without you pasting anything. `--no-link` skips this.
-- **One command to link it later**: `switchboard link` does the same at any time.
 
 ### Installer options {#installer-options}
 
@@ -178,6 +160,8 @@ Flags for the installer go at the end of the line, after the `--kit` address.
 | `--no-service` | Sets up no services, and starts plain background processes |
 | `--no-start` | Installs, and starts nothing |
 | `--no-setup` | Skips first-run setup |
+| `--no-link` | Doesn't link the home computer to its own server |
+| `--keys` | Turns device keys on. See [With device keys](#with-device-keys) |
 | `--yes`, `-y` | Asks nothing, and skips first-run setup |
 | `--plain` | Prints plain lines with no colors or spinner |
 | `--uninstall` | Removes the home computer's software. See [Uninstall](#uninstalling) |
@@ -186,8 +170,7 @@ Flags for the installer go at the end of the line, after the `--kit` address.
 
 ### Host your own kit {#host-your-own-kit}
 
-The server kit is one archive with everything the installer needs. Each release has one. To make your own, run
-this in a copy of the repository:
+Each release has a server kit. To make your own, run this in a copy of the repository:
 
 ```sh
 scripts/install/pack-server-kit.sh --base https://kit.example.com/switchboard
@@ -221,7 +204,7 @@ Switchboard on this computer (launchd)
   downloads  http://127.0.0.1:8131  running
 ```
 
-The word in brackets is how the parts run: `launchd` on a Mac, `systemd` on Linux, or `plain` for background
+The word in parentheses is how the parts run: `launchd` on a Mac, `systemd` on Linux, or `plain` for background
 processes. A part that says `not answering` has stopped. To see why, run:
 
 ```sh
@@ -232,18 +215,28 @@ See [Troubleshooting](troubleshooting.md).
 
 ## Update
 
-Each part updates in its own way:
-
-- **The app** offers a new version on its own and installs it when you say so.
-- **The home computer** updates from the app: open **Settings**, select **Server**, and select **Update
-  server**. Running the install line again does the same. You keep your computers, settings and history.
-- **The helper** on each computer updates with one command.
-
-See [Updates](updates.md).
+The app offers a new version and installs it when you say so. To update the home computer, open **Settings** in
+the app, select **Server**, and select **Update server**, or run the install line again. You keep your
+computers, settings and history. The helper on each computer updates with one command. See
+[Updates](updates.md).
 
 ## Uninstall {#uninstalling}
 
-To remove the home computer's software, run the install line with `--uninstall` at the end:
+To remove everything Switchboard put on a computer, run:
+
+```sh
+switchboard uninstall
+```
+
+It takes the helper out of Claude Code, removes `switchboard-node`, the home computer's software and
+Switchboard's own Python, and then lists what it removed and what it left. It asks before it starts.
+
+| Flag | What it does |
+|---|---|
+| `--purge` | Also deletes your settings, history and logs, and this computer's device key and list of paired devices. Without it they are kept, so you don't have to pair again after you reinstall |
+| `--yes`, `-y` | Skips the questions |
+
+To remove only the home computer's software, run the install line with `--uninstall` at the end:
 
 ```sh
 curl -fsSL https://github.com/nicglazkov/switchboard/releases/latest/download/get-server.sh | bash -s -- --kit https://github.com/nicglazkov/switchboard/releases/latest/download/switchboard-server-kit.tar.gz --uninstall
@@ -255,43 +248,29 @@ From a copy of the repository, `scripts/install/install-server.sh --uninstall` d
 This stops and removes the three services, the server, the downloads, the hub and the `switchboard` command. It
 keeps your settings, history and logs:
 
-- **macOS and Linux**: delete `~/.config/switchboard` and `~/.local/share/switchboard` if you don't want them,
+- On macOS and Linux, delete `~/.config/switchboard` and `~/.local/share/switchboard` if you don't want them,
   and `~/Library/Logs/Switchboard` on a Mac.
-- **Windows**: the uninstall removes `%LOCALAPPDATA%\Switchboard`, logs included. It keeps
+- On Windows, the uninstall removes `%LOCALAPPDATA%\Switchboard`, logs included. It keeps
   `%USERPROFILE%\.config\switchboard` and `%USERPROFILE%\.local\share\switchboard`. A firewall rule you added
   stays until you remove it.
 
 A helper on the home computer that is linked to this same home computer is removed with it. A helper that is
 linked to another home computer is left alone, and the uninstall says so.
 
-The rest stays on each computer until you remove it there:
-
-- **The helper**: see [Remove a computer](machines.md#remove-a-computer).
-- **The app**: see [The apps](apps.md).
-
-### One command, since version 0.9.0
-
-Version 0.9.0 added one command that removes everything Switchboard put on a computer:
-
-```sh
-switchboard uninstall
-```
-
-It takes the helper out of Claude Code, removes `switchboard-node`, the home computer's software and
-Switchboard's own Python, and then lists what it removed and what it left. It asks before it starts.
-
-Common flags:
-
-- `--purge`: also deletes your settings, history and logs, and this computer's device key and list of paired
-  devices. The default is to keep them, so you don't have to pair again after you reinstall.
-- `--yes`, `-y`: skips the questions.
+The helper on your other computers and the app stay until you remove them there. See
+[Remove a computer](machines.md#remove-a-computer) and [The apps](apps.md).
 
 ## Away from home {#away-from-home}
 
-Today, the app reaches your home computer from another network only over a VPN (virtual private network). The
-ports must never be forwarded to the internet, so a VPN is the only way.
+A device reaches your home computer from another network in one of two ways: over a VPN (virtual private
+network), or by device key. Never forward the ports to the internet.
 
-With [Tailscale](https://tailscale.com):
+Device keys are off until you turn them on. A paired computer or phone finds the home computer by its key from
+any network, directly where it can and through a relay where it can't, with no VPN. The phone apps that pair are
+not released yet. See [Pair a computer](features/pair-a-computer.md) and
+[Pair a phone](features/pair-a-phone.md).
+
+Without device keys, use a VPN. With [Tailscale](https://tailscale.com):
 
 1. Install Tailscale on the home computer and on each device you take with you, signed in to the same account.
 2. Connect the app once at home. The home computer passes on its Tailscale address and name, and the app keeps
@@ -301,19 +280,15 @@ With [Tailscale](https://tailscale.com):
 A computer added with a code keeps the one address from the line you pasted. For a laptop that runs chats and
 leaves home, pick the Tailscale name in `switchboard setup` before you add it.
 
-Since version 0.9.0, device keys remove the need for a VPN. A paired computer or phone finds the home computer
-by its key from any network, directly where it can and through a relay where it can't. The phone apps that pair
-are not released yet. See [Pair a computer](features/pair-a-computer.md) and
-[Pair a phone](features/pair-a-phone.md).
-
 ## With device keys
 
 !!! note ""
-    Device keys arrived with Switchboard 0.9.0 and are off until you turn them on.
+    Device keys are off until you turn them on.
 
-With device keys, a computer joins your home computer with a short code or a link, and there is no address to
-type. The installers take two more flags for this. You can also turn keys on later, from the desktop app or with
-`switchboard keys on`. See [Pair a computer](features/pair-a-computer.md#turn-keys-on).
+A device key is a key that a computer or phone makes for itself. With device keys, a computer joins your home
+computer with a short code or a link, and there is no address to type. Turn keys on at install, as below, or
+later, from the desktop app or with `switchboard keys on`. See
+[Pair a computer](features/pair-a-computer.md#turn-keys-on).
 
 ### Install a home computer with keys on
 
@@ -372,53 +347,40 @@ On the computer you are adding, run the helper's installer with `--pair`:
 
 Replace `K7PM-2XQ9` with your code, or with the whole link in quotes.
 
-Common flags:
-
-- `--node PATH` (`-Node`): the `switchboard-node` program to install. `--pair` needs either this or `--server`,
-  because the helper has no public download address yet.
-- `--server ADDR` (`-Server`): downloads `switchboard-node` from a home computer that still answers by address.
-- `--relay URL` (`-Relay`): the relay to find the home computer through, when a short code needs one and the
-  computer has none set.
-
-A Windows PC can join a home computer this way.
+| Flag | What it does |
+|---|---|
+| `--node PATH` (`-Node`) | The `switchboard-node` program to install. `--pair` needs either this or `--server`, because the helper has no public download address yet |
+| `--server ADDR` (`-Server`) | Downloads `switchboard-node` from a home computer that still answers by address |
+| `--relay URL` (`-Relay`) | The relay to find the home computer through, when a short code needs one and the computer has none set |
 
 ## A Windows home computer {#a-windows-server}
 
-Today, a Windows home computer reaches your computers over ssh only. The hub, which carries terminals and adding
-a computer with a code, isn't installed on Windows. If Windows is all you have, that means:
+What a Windows home computer can do depends on the copy you install from. The hub is the part that carries
+terminals and adding a computer with a code. On Windows the installer installs the hub only when the copy
+carries `native\dist\switchboard-hub.exe`. The server kit carries it. A plain copy of the repository doesn't, and
+the installer then says "This copy has no switchboard-hub.exe (native\dist), so there is no hub". With the hub in
+place, it says "The hub is here (terminals, and linking computers with a code)".
 
-- **No terminals**: the board works, but a chat's terminal doesn't open in the app.
-- **Every computer is added over ssh**: the home computer's own PC included, so each one needs an ssh server
-  running. On Windows that is the OpenSSH Server feature. See [Add your computers](machines.md#over-ssh).
-- **Two logon tasks, not three services**: the server on port 8130 and the downloads on port 8131. They start
-  when you sign in to Windows, not when the PC starts.
-- **A firewall rule to add**: the installer prints a rule for ports 8130 and 8131 to run as administrator.
-- **No update from the app**: update it by hand. See [Updates](updates.md#the-server).
+| | Without the hub | With the hub |
+|---|---|---|
+| Terminals | The board works, but a chat's terminal doesn't open in the app | Open in the app |
+| Adding computers | Over ssh only, this PC included, so each one needs an ssh server. On Windows that is the OpenSSH Server feature. See [Add your computers](machines.md#over-ssh) | With a code, and no ssh server. This PC links itself to its own server, so its chats show on the board |
+| Device keys | No | `-Keys` at install, or `keys on` later. Other computers and phones can pair with it |
+| Logon tasks | Two: the server on port 8130 and the downloads on port 8131 | Three: `SwitchboardHub` on port 8132 as well |
+| Firewall rule the installer prints, to run as administrator | Ports 8130 and 8131 | Ports 8130, 8131 and 8132. Computers that joined with a key need no rule |
 
-`install-server.ps1` takes `-NoStart`, `-NoSetup` and `-Uninstall`. The `switchboard` commands are in a
-PowerShell script on Windows. See [Commands](commands.md).
+Either way:
+
+- The logon tasks start when you sign in to Windows, not when the PC starts.
+- The app can't update a Windows home computer. Update it by hand. See [Updates](updates.md#the-server).
+- The `switchboard` commands are in a PowerShell script. See [Commands](commands.md).
+- The desktop app can't turn keys on or close the network port for a Windows home computer, because the server
+  can't restart itself there. The app shows the PowerShell command to run on the home computer instead.
 
 If you can, put the home computer on a Mac or a Linux computer. Any Windows PC can still be one of your
 computers.
 
-### Since version 0.9.0
-
-Version 0.9.0 installs the hub on Windows too, when the copy you install from carries
-`native\dist\switchboard-hub.exe`. The server kit carries it. A plain copy of the repository doesn't, and the
-installer then says "This copy has no switchboard-hub.exe (native\dist), so there is no hub".
-
-With the hub in place, the installer says "The hub is here (terminals, and linking computers with a code)", and a
-Windows home computer gains:
-
-- **A third logon task**: `SwitchboardHub`, on port 8132, beside the server and the downloads.
-- **Its own chats on the board**: the PC links itself to its own server, as a Mac or Linux home computer does.
-- **Adding a computer with a code**: no ssh server needed on the computers you add.
-- **Device keys**: `-Keys` at install, or `keys on` later. Other computers and phones can pair with it.
-
-The firewall rule the installer prints then lists port 8132 as well. Computers that joined with a key need no
-rule.
-
-Since version 0.9.0, `install-server.ps1` takes these flags:
+`install-server.ps1` takes these flags:
 
 | Flag | What it does |
 |---|---|
@@ -431,7 +393,3 @@ Since version 0.9.0, `install-server.ps1` takes these flags:
 | `-NoSetup` | Skips first-run setup |
 | `-NoTasks` | Registers no logon tasks, so nothing starts when you sign in |
 | `-Uninstall` | Removes the home computer's software. Settings and history are kept |
-
-One difference remains on Windows: the desktop app can't turn keys on or close the network port for a Windows
-home computer, because the server can't restart itself there. The app shows the PowerShell command to run on
-the home computer instead.

@@ -6,9 +6,9 @@ description: The parts of Switchboard and how they talk. The home computer, the 
 
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
-Switchboard is a few small programs that run on your own computers. One computer, known as the home computer,
-keeps the board. A helper on every computer reports that computer's chats to it. The apps show the board and send
-back what you type.
+This page explains the parts of Switchboard and how they talk to each other, for anyone who wants to know what
+runs where. Switchboard is a few small programs on your own computers that put all your Claude Code chats on
+one board, the app's main view of every chat.
 
 ## The parts
 
@@ -19,13 +19,12 @@ back what you type.
 
 There are three kinds of part:
 
-- **The home computer**: the one of your computers that runs Switchboard itself. It keeps the board, your
-  settings, the history and the library. Pick a computer that stays on.
-- **The helper**: a small part of Switchboard on every computer where you use Claude Code. It reports that
-  computer's chats, opens and closes them, and keeps a connection open to the home computer.
-- **The apps**: the desktop app and the phone apps. They show the board and send your answers.
-
-The home computer is an ordinary computer of yours. It can run chats too, and it has a helper of its own.
+- The home computer is the one of your computers that runs Switchboard itself. It keeps the board, your
+  settings, the history and the library. Pick a computer that stays on. It can run chats too, and it has a
+  helper of its own.
+- The helper is a small program on every computer where you use Claude Code. It reports that computer's chats
+  to the home computer, opens and closes them, and keeps a connection open to the home computer.
+- The apps are the desktop app and the phone apps. They show the board and send your answers.
 
 ## Where your chats live
 
@@ -35,9 +34,6 @@ works with that computer's folders and tools.
 The home computer keeps what the board needs to show: each chat's name, its state, and what a reply would cost.
 When you open a chat's terminal from another computer, you're looking at the terminal on the chat's own
 computer. The chat doesn't move.
-
-Think of a hotel's front desk. The desk knows which room every guest is in and passes messages along, but the
-guests and their luggage stay in their rooms.
 
 ## What happens when you answer a chat
 
@@ -58,21 +54,18 @@ Every other action takes the same path: starting a chat, stopping one, opening a
 
 ## How the parts find each other
 
-Today, the parts connect by address. The apps and the helpers reach the home computer at its address on your
-home network or on Tailscale, a private network between your own devices. The home computer turns away
-a request for its board that comes from any other address.
+The parts connect in one of two ways.
 
-With device keys, the parts connect by key. Each computer has a key of its own, and the home computer keeps a
-list of the keys it accepts. The helpers then connect to each other directly where they can, and through a relay
-where they can't, with everything encrypted between the two computers. A phone pairs the same way, and the app
-does the helper's part.
+By address, which is how Switchboard connects unless you turn device keys on: the apps and the helpers reach
+the home computer at its address on your home network or on Tailscale, a private network between your own
+devices. The home computer turns away a request for its board that comes from any other address. See
+[Add your computers](../machines.md).
 
-!!! note ""
-    Device keys arrived with Switchboard 0.9.0 and are off until you turn them on. Until then,
-    Switchboard connects by address, as described in [Add your computers](../machines.md).
-
-With keys on, a program on any of your computers talks only to the helper on that same computer. The helper
-carries the traffic to the home computer, so the app and Claude Code's hooks need no address at all.
+By device key: each computer has a key of its own, and the home computer keeps a list of the keys it accepts.
+The helpers connect to each other directly where they can, and through a relay where they can't, with
+everything encrypted between the two computers. A phone pairs the same way, and the app does the helper's
+part. A program on any of your computers then talks only to the helper on that same computer, so the app and
+Claude Code's hooks need no address.
 
 See [Device keys and pairing](device-keys-and-pairing.md) and [Connections](connections.md).
 
@@ -83,10 +76,10 @@ on your computers.
 
 A few things do leave, and you can turn each one off or host it yourself:
 
-- **Checks for updates**: the home computer asks GitHub for the newest release.
-- **Phone notifications**: these pass through Apple's push service once you set them up.
-- **A relay**: with device keys, two computers that can't reach each other meet through a relay, which can't
-  read what it passes.
+- The home computer asks GitHub for the newest release when it checks for updates.
+- Phone notifications pass through Apple's push service once you set them up.
+- With device keys, two computers that can't reach each other meet through a relay, which can't read what it
+  passes.
 
 Your chats themselves go to Claude, the same as they do without Switchboard. Switchboard doesn't change how
 Claude Code talks to Claude.

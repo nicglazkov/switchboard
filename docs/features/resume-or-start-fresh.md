@@ -6,30 +6,13 @@ description: Two ways back to a quiet chat. Resume reopens it as it is; Start fr
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Resume and Start fresh are the two ways back into a chat you haven't used for a while. **Resume** reopens the chat as it
-is, with its whole history. **Start fresh** writes a summary of the chat and carries on in a new chat that
-starts from that summary.
+This page explains the two ways back into a Claude Code chat you haven't used for a while, and how to choose
+between them. **Resume** reopens the chat as it is, with its whole history. **Start fresh** writes a summary of
+the chat and carries on in a new chat that starts from that summary.
 
-## Why it matters
-
-Once a chat has gone cold, your next message makes Claude read all of it again. For a long chat, that one
-message can cost more than a whole new chat. Switchboard shows both costs before you choose.
-
-## Benefits
-
-- **You see the cost first**: a chat's details show what Resume and Start fresh would each cost right now.
-- **Your instructions are kept**: the summary keeps every instruction you gave that still applies, in your own
-  words where they matter.
-- **One click**: Switchboard writes the summary, opens the new chat in the same folder and moves the old one
-  out of the way.
-- **Nothing is deleted**: the old chat moves to **Replaced**, where you can still resume it.
-
-## Use cases
-
-- **A long chat from yesterday**: start fresh, so the next message doesn't read 200k tokens again.
-- **A short chat that went cold**: resume it. Under 80k tokens, going back costs less than a summary.
-- **A chat close to being compacted**: start fresh before Claude Code shortens the chat on its own.
-- **A chat you need word for word**: resume it, and accept the one expensive message.
+The choice matters once a chat has gone cold, which means Claude no longer keeps a ready copy of it and your
+next message reads all of it again. For a long chat, that one message can cost more than a whole new chat.
+Switchboard shows both costs before you choose. See [Warm and cold](../concepts/warm-and-cold.md).
 
 ## How it works
 
@@ -41,8 +24,8 @@ message reads all of it again.
 <figcaption>Figure 1(a). Resume keeps everything, and a cold chat pays for all of it once more.</figcaption>
 </figure>
 
-Start fresh leaves the old chat where it is and opens a new one. The new chat reads only what every new chat
-reads, plus the summary.
+Start fresh opens a new chat in the same folder. The new chat reads only what every new chat reads, plus the
+summary. The old chat isn't deleted. It moves to **Replaced**, where you can still resume it.
 
 <figure class="sb-fig" markdown="0">
 --8<-- "docs/diagrams/fresh-start.svg"
@@ -61,13 +44,15 @@ what the tools returned.
 
 A summary is 500 to 900 words, and never more than 1,000. It has seven parts:
 
-- **Goal**: what you are trying to get done.
-- **Standing instructions from the user**: every rule, preference, approval and refusal that still applies.
-- **Decisions made**: what was settled, and why.
-- **Current state**: what is done, and where it is.
-- **Open threads and next steps**: what was in progress or promised.
-- **Gotchas**: what went wrong, and how to avoid it.
-- **Key files and places**: where the new chat should look first.
+| Part | What it holds |
+|---|---|
+| Goal | What you are trying to get done. |
+| Standing instructions from the user | Every rule, preference, approval and refusal that still applies. |
+| Decisions made | What was settled, and why. |
+| Current state | What is done, and where it is. |
+| Open threads and next steps | What was in progress or promised. |
+| Gotchas | What went wrong, and how to avoid it. |
+| Key files and places | Where the new chat should look first. |
 
 The new chat loads the summary with its first message. If a summary is still too long to load that way, the
 new chat gets it without its least needed parts and is told where the whole summary is. The goal and your
@@ -78,35 +63,27 @@ the old chat's full history is kept. Claude can search that history when the sum
 
 ### What Switchboard suggests
 
-A chat's details mark one of the two as **Suggested**. Switchboard applies these rules in order:
+A chat's details mark one of the two as **Suggested**. The first row that applies decides:
 
-1. **The chat is working**: nothing is suggested. Open its terminal to watch or steer it.
-2. **A message is held by the guard**: Start fresh.
-3. **The chat is warm**: Resume. You only pay for your new message.
-4. **The chat is within a tenth of where Claude Code compacts it**: Start fresh. With chats compacting at 300k,
-   that is from 270k.
-5. **The chat is cold**: whichever costs less. Under 80k tokens that is always Resume.
+| The chat | Suggested |
+|---|---|
+| Is working | Nothing. Open its terminal to watch or steer it. |
+| Has a message held by [the cold chat guard](cold-chat-guard.md) | Start fresh. |
+| Is warm | Resume. You only pay for your new message. |
+| Is within a tenth of where Claude Code compacts it (shortens it on its own) | Start fresh. With chats compacting at 300k, that is from 270k. |
+| Is cold | Whichever costs less. Under 80k tokens that is always Resume. |
 
 Where chats compact is a setting. See [Settings](../settings.md#context-window).
 
 ## Use Resume or Start fresh
 
-To go back to a chat:
-
-1. Open the chat's details.
-2. Compare the two costs.
-3. Choose **Resume** or **Start fresh**.
-
-### Prerequisites
-
-Before you can resume or start a chat fresh, you need to:
-
-- Have the chat's computer online. See [Add your computers](../machines.md).
+The chat's computer has to be online. See [Add your computers](../machines.md).
 
 ### Open the chat's details
 
-Select the chat on [the board](../board.md). Its details show **Start fresh** and **Resume** with a line under
-each that says what it does and what it costs. **How is this estimated?** shows the numbers behind the costs.
+Select the chat on [the board](../board.md), the app's main view of every chat. Its details show **Start fresh**
+and **Resume** with a line under each that says what it does and what it costs. **How is this estimated?** shows
+the numbers behind the costs.
 
 ### Resume the chat
 
@@ -137,13 +114,12 @@ agent, extra instructions and Chrome setting. A star on the chat follows it into
 
 ## Limitations
 
-- **A summary is shorter than the chat.** Details that didn't make it into 900 words are only in the old chat.
+- A summary is shorter than the chat. Details that didn't make it into 900 words are only in the old chat.
   Claude can read them there, but it has to go and look.
-- **Tool output isn't summarized.** What a command printed or a file contained reaches the summary only
-  through what you and Claude said about it.
-- **The costs are estimates.** They use API price ratios, and your plan may count tokens differently.
-- **Resume is for chats that aren't running.** A chat that is still running is already open, so
-  **Resume as is** is greyed out. Open its terminal instead, or answer it on its own computer if it runs in a
-  terminal there.
-- **Start fresh saves on single messages.** It doesn't change much across a whole week: measured over a
-  month, it saved about 1.2% of all usage, or about 4% counting later replies.
+- Tool output isn't summarized. What a command printed or a file contained reaches the summary only through
+  what you and Claude said about it.
+- The costs are estimates. They use API price ratios, and your plan may count tokens differently.
+- **Resume as is** is greyed out on a chat that is still running, because that chat is already open. Open its
+  terminal instead, or answer it on its own computer if it runs in a terminal there.
+- Start fresh saves on single messages and doesn't change much across a whole week. Measured over a month, it
+  saved about 1.2% of all usage, or about 4% counting later replies.

@@ -8,33 +8,16 @@ description: The library keeps the skills and MCP servers you built in one place
 
 The library lets a chat on any of your computers use the tools you built on one of them. A tool is a Claude Code
 plugin: a skill, an MCP (Model Context Protocol) server that connects Claude to something else, or both in one
-folder.
+folder. This page covers adding a tool, choosing which chats get it, and setting its keys.
 
-## Why it matters
-
-Claude Code keeps skills and MCP servers in the settings of one computer. A tool you set up on the desktop isn't
-there when a chat runs on the laptop, and copying it by hand leaves you with versions that drift apart.
-
-## Benefits
-
-- **One copy to maintain**: the library holds every version of every tool, and each computer gets the one marked
-  latest.
-- **Keys stay where they're used**: each computer keeps a tool's keys in its own keychain. Only the names of
-  the keys are shared.
-- **Your Claude setup isn't touched**: a chat gets a tool because Switchboard started it with that tool.
-  Switchboard doesn't change your own Claude Code settings or skills folders.
-- **Chats can add tools themselves**: a chat can build a tool, test it and publish it to the library.
-
-## Use cases
-
-- **A skill you rely on**: import a skill from the computer where you wrote it and turn it on for every new chat.
-- **A connector with a key**: share an MCP server with every computer, and set its key once on each.
-- **A tool you don't have yet**: describe it, and a chat builds it on the computer you pick.
+Claude Code keeps skills and MCP servers in the settings of one computer, so a tool set up on one computer is
+missing on the others. The library holds every version of every tool, and Switchboard starts a chat with the
+tools it should have. It doesn't change your own Claude Code settings or skills folders.
 
 ## How it works
 
-The library lives on the home computer, the one of your computers that runs Switchboard. Each of your computers
-holds copies of the tools it uses.
+The library lives on the home computer, the one of your computers that runs Switchboard itself. Each of your
+computers holds copies of the tools it uses.
 
 <figure class="sb-fig" markdown="0">
 --8<-- "docs/diagrams/library-three-computers.svg"
@@ -51,42 +34,34 @@ offline catches up when it's back, and a chat that is already running keeps the 
 
 A chat gets a tool in one of three ways:
 
-- **It's on for every new chat**: every new chat on every computer starts with it.
-- **The chat started with Auto tools**: it gets every tool that has **Include in Auto** on and has its keys on
+- The tool is on for every new chat. Every new chat on every computer starts with it.
+- The chat started with Auto tools. It gets every tool that has **Include in Auto** on and has its keys on
   that computer.
-- **You attached it**: you picked the tool when you started the chat, or attached it later in the chat's
+- You attached it. You picked the tool when you started the chat, or attached it later in the chat's
   details. Attaching to a running chat restarts it, and the chat reads its context again.
 
-The figure doesn't show the keys. A key's value is saved on the computer that uses it: in the macOS Keychain, in
-Windows Credential Manager, or on Linux in the system keyring (or, when there is none, in a file only you can
-read). The value never goes to the home computer.
+A key's value is saved on the computer that uses it: in the macOS Keychain, in Windows Credential Manager, or
+on Linux in the system keyring (or, when there is none, in a file only you can read). The value never goes to
+the home computer. Only the names of the keys are shared.
 
 ## Use the library
 
-1. Add a tool.
-2. Decide which chats get it.
-3. Set its keys on each computer.
-
 ### Prerequisites
 
-Before you can add a tool, you need to:
-
-- Have at least one computer online, because a tool is packed or built on one of your computers.
+At least one computer has to be online, because a tool is packed or built on one of your computers.
 
 ### Add a tool
 
 Open **Settings** and select **Library**. You can add a tool in three ways.
 
-- **Import...**: pick a computer, then a skill or an MCP server it already has, and select **Add**. A skill
-  brings its whole folder. An MCP server keeps its command, but the values in its settings stay behind, and each
-  one becomes a key to set on every computer.
-- **New tool...**: type a **Name** and **What it should do**, pick a computer under **Build it on**, and select
-  **Start building**. A chat on that computer builds the tool, tests it and publishes it. You can follow that
-  chat on the board.
-- **Add to library**: on a computer's page under **Computers**, next to one of its **MCP servers**.
+| Button | What to do |
+|---|---|
+| **Import...** | Pick a computer, then a skill or an MCP server it already has, and select **Add**. A skill brings its whole folder. An MCP server keeps its command, but the values in its settings stay behind, and each one becomes a key to set on every computer |
+| **New tool...** | Type a **Name** and **What it should do**, pick a computer under **Build it on**, and select **Start building**. A chat on that computer builds the tool, tests it and publishes it. You can follow that chat on the board |
+| **Add to library** | Select it on a computer's page under **Computers**, next to one of its **MCP servers** |
 
 A tool's name is 1 to 40 lowercase letters, digits and dashes. Importing or publishing under a name that already
-exists adds a new version of that tool.
+exists adds a new version of that tool. A chat can also build a tool and publish it to the library itself.
 
 ### Decide which chats get it
 
@@ -101,7 +76,7 @@ Each tool in the library has its own card.
 | **Versions** | Lists every version. **Make latest** goes back to an older one | The newest is **Latest** |
 
 To give a tool to one chat only, pick it under **Tools** when you start the chat, or select **Attach tool...**
-in a chat's details. A chat can have up to 32 tools.
+in a chat's details.
 
 ### Set its keys on each computer
 

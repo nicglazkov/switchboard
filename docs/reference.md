@@ -7,12 +7,14 @@ description: Switchboard's ports, where every file lives on each system, the key
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 This page lists the ports Switchboard uses, the files it keeps on each computer, and the environment variables
-that change how it runs. File names and commands say server for the home computer, the one of your computers that
-runs Switchboard itself.
+that change how it runs. It is for anyone who sets up a firewall, makes backups or runs Switchboard in an unusual
+place. File names and commands say server for the home computer, the one of your computers that runs Switchboard
+itself.
 
 ## Ports
 
-All three ports are on the home computer.
+Three ports on the home computer answer your network. None of them has a password. See
+[Privacy and security](privacy.md#no-passwords-on-purpose).
 
 | Port | What it carries |
 |---|---|
@@ -20,15 +22,12 @@ All three ports are on the home computer.
 | `8131` | The downloads for adding a computer: `install-agent.sh`, `install-agent.ps1`, `node/sb.py`, the `switchboard-node` builds and `node/SHA256SUMS` |
 | `8132` | The hub: chat terminals, and the links from your computers |
 
-None of the ports has a password. For more, see
-[Privacy and security](privacy.md#no-passwords-on-purpose).
-
-Version 0.9.0 added two ports. Both answer only the computer they are on.
+Two more ports answer only the computer they are on.
 
 | Port | Where | What it carries |
 |---|---|---|
 | `8136` | The home computer, while keys are on | The hub's listener for paired computers. `switchboard-node` hands it the terminal and link connections that arrive through the tunnel |
-| `8137` | Every computer where `switchboard-node` runs | The helper's control API: status, making a code, pairing, listing and removing devices, and setting the relay |
+| `8137` | Every computer where `switchboard-node` runs | The control API of `switchboard-node`: status, making a code, pairing, listing and removing devices, and setting the relay |
 
 On a paired computer that is not the home computer, `switchboard-node` also listens on that computer's own
 `127.0.0.1:8130` and `127.0.0.1:8132`, and carries what connects there to the home computer.
@@ -48,7 +47,7 @@ On a paired computer that is not the home computer, `switchboard-node` also list
 
 On a Windows home computer, the settings are in `%USERPROFILE%\.config\switchboard\`, the history and state in
 `%USERPROFILE%\.local\share\switchboard\`, and the program, the downloads, the logs and `switchboard.ps1` in
-`%LOCALAPPDATA%\Switchboard\`. Since version 0.9.0 the hub is installed there too, as
+`%LOCALAPPDATA%\Switchboard\`. The hub, when it is installed, is
 `%LOCALAPPDATA%\Switchboard\switchboard-hub.exe`.
 
 ### Settings files
@@ -64,10 +63,10 @@ These files are in `~/.config/switchboard/`.
 | `downloads.json` | Your own download page for updates, when you set one |
 | `apns.json` and `apns/` | The key for iPhone notifications, when you set one |
 | `term.key` | The key the server and the hub share for terminals |
-| `device.key` | This computer's device key, with `keys.lock` beside it. Since version 0.9.0 |
-| `blocked.json` | The devices blocked on this computer. Since version 0.9.0, with device keys |
-| `backup.key` | The key that seals backups of the home computer, made from the recovery code. Since version 0.9.0, with device keys |
-| `home-move.json`, `home-stepdown.json` | A move of the home computer that is under way, and the note that this computer was the home computer and no longer answers as it. Since version 0.9.0, with device keys |
+| `device.key` | This computer's device key, with `keys.lock` beside it |
+| `blocked.json` | The devices blocked on this computer, with device keys |
+| `backup.key` | The key that seals backups of the home computer, made from the recovery code, with device keys |
+| `home-move.json`, `home-stepdown.json` | A move of the home computer that is under way, and the note that this computer was the home computer and has stopped answering as it, with device keys |
 
 ### State files
 
@@ -84,9 +83,9 @@ it by hand.
 | `jobs.json` | Chats sent by Claude |
 | `update/state.json` | The last update of the home computer |
 | `env` | Environment variables the installer set, such as `SWITCHBOARD_TZ` |
-| `paired.json` | The devices paired with this computer, and the home computer it is paired with. Since version 0.9.0 |
-| `python/` | Switchboard's own Python. Since version 0.9.0 |
-| `home-backup/` | Backups of the home computer, as `.sbk` files. Since version 0.9.0, with device keys |
+| `paired.json` | The devices paired with this computer, and the home computer it is paired with |
+| `python/` | Switchboard's own Python |
+| `home-backup/` | Backups of the home computer, as `.sbk` files, with device keys |
 
 ### Services and logs
 
@@ -95,7 +94,7 @@ it by hand.
 | macOS | LaunchAgents `com.switchboard.server`, `com.switchboard.hub` and `com.switchboard.downloads` | `~/Library/Logs/Switchboard/` |
 | Linux with systemd | User units `switchboard`, `switchboard-hub` and `switchboard-downloads` | `journalctl --user -u switchboard -u switchboard-hub -u switchboard-downloads` |
 | Linux without systemd | Background processes, with their process ids in `~/.local/share/switchboard/run/` | `~/.local/share/switchboard/logs/` |
-| Windows | Logon tasks `SwitchboardServer` and `SwitchboardDownloads`. Version 0.9.0 added `SwitchboardHub` | `%LOCALAPPDATA%\Switchboard\logs\` |
+| Windows | Logon tasks `SwitchboardServer` and `SwitchboardDownloads`, and `SwitchboardHub` when the hub is installed | `%LOCALAPPDATA%\Switchboard\logs\` |
 
 `switchboard logs` prints the last lines on every system. See [Commands](commands.md).
 
@@ -110,8 +109,8 @@ reads it only when it starts, so run `switchboard restart` after you change it.
 | `hosts` | The names and addresses that are the server's own. The server refuses a request for any other name. | Found at first start |
 | `origins` | The server's addresses as the apps and the hub are told them, such as `http://192.0.2.10:8130`. | Found at first start |
 | `allow` | The kinds of name the server also accepts: `private` for an address on a home network or Tailscale, `local` for a name that ends in `.local`, and `tailscale` for a name that ends in `.ts.net`. An empty list turns all three off. | All three |
-| `keys` | How computers reach the home computer: `off` by address, `both` by address or by device key, `only` by device key with the ports closed to the network. A value the server doesn't know counts as `only`. Since version 0.9.0. Set it with `switchboard keys`. | `off` |
-| `keys_ready_days` | How many days with no connection by address the home computer waits for before it calls `only` safe. A whole number from 1 to 90. Read without a restart. Since version 0.9.0. | `7` |
+| `keys` | How computers reach the home computer: `off` by address, `both` by address or by device key, `only` by device key with the ports closed to the network. A value the server doesn't know counts as `only`. Set it with `switchboard keys`. | `off` |
+| `keys_ready_days` | How many days with no connection by address the home computer waits for before it calls `only` safe. A whole number from 1 to 90. Read without a restart. | `7` |
 | `peers` | More addresses the server answers, each one an address or a network such as `203.0.113.0/24`. `["any"]` answers every address. | None |
 
 The server always answers its own computer, private home and office networks, link-local addresses and Tailscale
@@ -142,8 +141,8 @@ When there is no good copy either, the server falls back to the safest choice:
 | `keep.json`, `tabs.json` | Switchboard doesn't put chats to sleep. |
 | `term.key` | The server makes a new key. Restart the home computer's software if terminals don't open. |
 
-The helper on each computer treats its own files in `~/.claude/switchboard/` the same way and says so in `sb.log`.
-For more, see [Troubleshooting](troubleshooting.md).
+The helper, the small program on each computer that reports its chats, treats its own files in
+`~/.claude/switchboard/` the same way and says so in `sb.log`. See [Troubleshooting](troubleshooting.md).
 
 ## On each computer
 
@@ -154,8 +153,8 @@ For more, see [Troubleshooting](troubleshooting.md).
 | Fresh starts, holds and stops | `~/.claude/switchboard/state/events.json`, which keeps the newest 2,000 with sizes and ids, never chat text |
 | Places | `~/.claude/switchboard/agent.json` |
 | The link to the home computer | `~/.config/switchboard/node.json` |
-| The device key, since version 0.9.0 | `~/.config/switchboard/device.key` |
-| Paired devices, since version 0.9.0 | `~/.local/share/switchboard/paired.json` |
+| The device key | `~/.config/switchboard/device.key` |
+| Paired devices | `~/.local/share/switchboard/paired.json` |
 | `switchboard-node` | `~/.local/bin/switchboard-node`, or `%LOCALAPPDATA%\Switchboard\switchboard-node.exe` on Windows |
 
 `switchboard-node` starts when you sign in:
@@ -177,7 +176,7 @@ For more, see [Troubleshooting](troubleshooting.md).
 
 The settings file is `settings.json`. The log is `Switchboard.log`. Past 2 MB it becomes `Switchboard.log.1`, and
 five files are kept. A crash also writes `crash-<time>.txt` beside it, and the ten newest are kept. The log writes
-your home folder as `~`. For more, see [Get help](support.md).
+your home folder as `~`. See [Get help](support.md).
 
 ## Environment variables
 
@@ -199,11 +198,6 @@ your home folder as `~`. For more, see [Get help](support.md).
 | `SWITCHBOARD_DOWNLOADS` | The address that new computers download `sb.py` and `switchboard-node` from. | The home computer's own port 8131 |
 | `SWITCHBOARD_TZ` | The time zone for days in usage and budget. The installer writes it to `~/.local/share/switchboard/env`. | The computer's time zone |
 | `SWITCHBOARD_HUB_PORT` | The port the server expects the hub on. | `8132` |
-
-Version 0.9.0 added these:
-
-| Variable | What it does | Default |
-|---|---|---|
 | `SWITCHBOARD_PORT` | The port the server listens on. | `8130` |
 | `SWITCHBOARD_DOWNLOADS_PORT` | The port the downloads are served on. | `8131` |
 | `SWITCHBOARD_HUB_URL` | The hub's address as the server reaches it. | `http://127.0.0.1:8132` |
@@ -219,7 +213,7 @@ Version 0.9.0 added these:
 | `SWITCHBOARD_HUB_MAX` | The most terminals open at once. A chat open on several devices is one terminal. | `16` |
 | `SWITCHBOARD_HUB_MAX_VIEWERS` | The most views of those terminals open at once, over all your devices. | Four for each terminal, so `64` |
 | `SWITCHBOARD_HUB_IDLE` | The seconds with no input or output before the hub closes a terminal. `0` means never. | `7200` |
-| `SWITCHBOARD_HUB_TUNNEL_LISTEN` | Since version 0.9.0: where the hub listens for paired computers while keys are on. It has to be an address on the computer itself. | `127.0.0.1:8136` |
+| `SWITCHBOARD_HUB_TUNNEL_LISTEN` | Where the hub listens for paired computers while keys are on. It has to be an address on the computer itself. | `127.0.0.1:8136` |
 
 ### The helper and switchboard-node
 
@@ -229,11 +223,6 @@ Version 0.9.0 added these:
 | `SWITCHBOARD_NODE_CONFIG` | Another `node.json`. | `~/.config/switchboard/node.json` |
 | `SWITCHBOARD_SB` | The `sb.py` that `switchboard-node` runs. | `~/.claude/switchboard/sb.py` |
 | `SWITCHBOARD_PYTHON` | The Python that `switchboard-node` runs `sb.py` with. | The one found on the computer |
-
-Version 0.9.0 added these for `switchboard-node`:
-
-| Variable | What it does | Default |
-|---|---|---|
 | `SWITCHBOARD_RELAY` | The relay to use for this run. | The saved relay |
 | `SWITCHBOARD_PAIRED` | Another `paired.json`. | `~/.local/share/switchboard/paired.json` |
 | `SWITCHBOARD_NODE_CONTROL` | Where the control API listens. | `127.0.0.1:8137` |
@@ -242,7 +231,8 @@ Version 0.9.0 added these for `switchboard-node`:
 | `SWITCHBOARD_NODE_API_FORWARD` | On a paired computer, the address that leads to the home computer's server, or `off`. | `127.0.0.1:8130` |
 | `SWITCHBOARD_NODE_HUB_FORWARD` | On a paired computer, the address that leads to the home computer's hub, or `off`. | `127.0.0.1:8132` |
 
-Each of the five addresses has to be on the computer itself, such as `127.0.0.1` and a port.
+Each of the five addresses, from `SWITCHBOARD_NODE_CONTROL` down, has to be on the computer itself, such as
+`127.0.0.1` and a port.
 
 ### The installers
 

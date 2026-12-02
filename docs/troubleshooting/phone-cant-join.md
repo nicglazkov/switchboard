@@ -7,11 +7,12 @@ description: The phone app can't join the home computer with a code, or a paired
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    Device keys arrived with Switchboard 0.9.0. The iPhone and Android apps that pair are not
-    released yet.
+    The iPhone and Android apps that pair are not released yet.
 
 The app on your phone doesn't get past **Join your home computer**, or a phone that was paired says **Can't
-reach home**. Find the message the app shows below.
+reach home**. Find the message the app shows below. The home computer is the one of your computers that runs
+Switchboard itself, and a relay is a small server that two of your devices meet at when they can't reach each
+other directly.
 
 ## The phone can't join
 

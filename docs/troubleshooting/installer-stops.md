@@ -8,7 +8,7 @@ description: The installer for the home computer or for a computer's helper stop
 
 The installer stops before it is done and prints one of the messages below. This can be the installer for your
 home computer, the one of your computers that runs Switchboard itself, or the line you pasted on a computer you
-are adding.
+are adding, which installs the helper, the small program that reports that computer's chats.
 
 The home computer's installer keeps its full output in `~/.local/share/switchboard/logs/install.log`. It also
 shows the last lines of the step that failed.
@@ -23,7 +23,7 @@ shows the last lines of the step that failed.
    package manager. On Windows, run `winget install -e --id Python.Python.3.12`.
 2. Run the installer again.
 
-Since version 0.9.0, the installers bring Python of their own, and this message goes away.
+Installers from version 0.9.0 on bring Python of their own and don't print this message.
 
 ## "no server kit to install from"
 

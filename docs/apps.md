@@ -1,5 +1,5 @@
 ---
-description: The Switchboard desktop app for macOS, Windows and Linux, what it can do on each, how to get it and remove it, and where the iPhone and Android apps stand today.
+description: How to get, connect, update and remove the Switchboard desktop app for macOS, Windows and Linux, and where the iPhone and Android apps stand.
 ---
 
 # The apps
@@ -9,16 +9,9 @@ description: The Switchboard desktop app for macOS, Windows and Linux, what it c
 !!! note ""
     The desktop app is available for macOS, Windows and Linux. There is no phone app to download today.
 
-The app lets you see and run your chats from any of your computers. It shows the board that your home computer
-keeps. The home computer is the computer that runs Switchboard itself.
-
-## Benefits
-
-- **The same app everywhere**: the board, terminals, History, Files, Library and Settings work the same on macOS,
-  Windows and Linux.
-- **Nothing to sign in to**: the app finds your home computer on your network and has no account.
-- **No administrator password**: the app installs for your user account only.
-- **It checks for updates**: the app looks for a new version once a day and asks before it installs anything.
+This page covers getting, connecting, updating and removing the desktop app, and where the phone apps stand. The
+app shows the board, the view of every chat that your home computer keeps. The home computer is the one of your
+computers that runs Switchboard itself.
 
 ## What each app can do today
 
@@ -30,25 +23,17 @@ keeps. The home computer is the computer that runs Switchboard itself.
 | iPhone | Exists, but you can't get it | Not on the App Store or TestFlight |
 | Android | Being written | Nothing to install |
 
-The desktop app does the same on all three systems. The one difference comes from the home computer:
-a chat's terminal needs a home computer on a Mac or Linux. For more information, see
+The board, terminals, History, Files, Library and Settings work the same on macOS, Windows and Linux. The one
+difference comes from the home computer: a chat's terminal needs a home computer on a Mac or Linux. See
 [Terminals](terminals.md).
 
 ## Get the desktop app
 
-To get the desktop app:
-
-1. Download the app.
-2. Install it.
-3. Connect it to your home computer.
-
 ### Prerequisites
 
-Before you use the app, you need to:
-
-- Have a home computer, or be ready to make this computer the home computer. See
+- A home computer, or this computer if you are ready to make it the home computer. See
   [Install Switchboard](install.md).
-- Have one of these: macOS 11 or later on Apple silicon or Intel, 64-bit Windows, or x86_64 Linux with a Vulkan
+- One of these: macOS 11 or later on Apple silicon or Intel, 64-bit Windows, or x86_64 Linux with a Vulkan
   driver, libxkbcommon, and X11 or Wayland.
 
 ### Download the app
@@ -93,19 +78,20 @@ Download the file for your system from the
 
 ### Connect it to your home computer
 
-When it first opens, the app searches your network for a home computer and connects to the one it finds. If it
-finds none, it offers two choices:
+When it first opens, the app searches your network for a home computer and connects to the one it finds. There
+is no account to sign in to. If it finds none, it offers two choices:
 
-- **Type an address**: enter your home computer's address, such as `http://192.0.2.10:8130`, and click
-  **Connect**. Replace `192.0.2.10` with your home computer's address.
-- **Run the server on this computer**: makes this computer the home computer.
+**Type an address**
+:   Enter your home computer's address, such as `http://192.0.2.10:8130`, and click **Connect**. Replace
+    `192.0.2.10` with your home computer's address.
 
-See [Install Switchboard](install.md).
+**Run the server on this computer**
+:   Makes this computer the home computer. See [Install Switchboard](install.md).
 
 ## Update the app
 
 The app looks for a new version once a day, through your home computer, and shows **Update ready** at the top of
-the window. See [Updates](updates.md).
+the window. It installs nothing until you say so. See [Updates](updates.md).
 
 ## Remove the app
 
@@ -129,15 +115,15 @@ Removing the app doesn't remove the home computer's software or the helper on yo
 
 An iPhone app exists, with the board, terminals, History, Files, Library, usage and widgets. You can't get it
 today. It isn't on the App Store or TestFlight, there is no download, and its source isn't in the public
-repository.
+repository. Where these docs mention the iPhone, they apply once you have the app.
 
-Where these docs mention the iPhone, they apply once you have the app. Away from home, the iPhone app needs a VPN
-(virtual private network) to reach your home computer, like the desktop app. See
+The iPhone app pairs with the home computer by a device key, a key the phone makes for itself. You scan a code
+once, and the iPhone finds the home computer from any network with no VPN (virtual private network). See
+[Pair a phone](features/pair-a-phone.md).
+
+**Connect by address** stays in the app, and the widgets use addresses. By address, the iPhone reaches the home
+computer away from home only over a VPN, like the desktop app. See
 [Install Switchboard](install.md#away-from-home).
-
-Since version 0.9.0, the iPhone app pairs with the home computer by a device key. You scan a code once, and the
-iPhone finds the home computer from any network with no VPN. **Connect by address** stays in the app, and the
-widgets still use addresses. See [Pair a phone](features/pair-a-phone.md).
 
 ### Set up iPhone notifications {#iphone-notifications}
 
@@ -145,7 +131,7 @@ Your home computer can send notifications to the iPhone app through Apple's push
 Notification service key from your own Apple Developer account, made for the app's bundle ID. Until the key is in
 place, the app says that iPhone notifications aren't set up.
 
-To set up iPhone notifications, on the home computer:
+On the home computer:
 
 1. Put the key file, `AuthKey_<key id>.p8`, in `~/.config/switchboard/apns/`.
 2. Write `~/.config/switchboard/apns.json`:
@@ -174,8 +160,8 @@ and, when they don't, what is wrong: the iPhone's own switch for the app, a phon
 key on the home computer. Select **Send a test** to get one notification on every registered phone. A fix
 you make on the home computer takes effect within a minute.
 
-Sending needs a `curl` with HTTP/2 on the home computer, and nothing else: since version 0.9.1 the server signs
-Apple's token itself. If the key or `curl` can't be used, the server's log says `push disabled` and why.
+Sending needs a `curl` with HTTP/2 on the home computer, and nothing else. If the key or `curl` can't be used,
+the server's log says `push disabled` and why.
 
 For what the notifications are and what they carry, see [Notifications](features/notifications.md).
 
@@ -189,14 +175,12 @@ or opening a link. See [Pair a phone](features/pair-a-phone.md).
 
 ## Limitations
 
-- **No phone app to download**: the desktop app is the only app you can install today.
-- **Linux is x86_64 only**: there is no build for ARM.
-- **The app needs a home computer**: it shows nothing until it's connected to one.
-- **Away from home needs a VPN**: the app reaches the home computer only on your own network or over a VPN.
-  Device keys, which arrived with version 0.9.0, remove this limit for a paired computer or phone. See
-  [Pair a computer](features/pair-a-computer.md).
-- **No file picker on some Linux desktops**: without `xdg-desktop-portal`, a terminal can't open a file picker, so
-  drag files in instead.
+- Linux is x86_64 only. There is no build for ARM.
+- The app shows nothing until it's connected to a home computer.
+- By address, the app reaches the home computer only on your own network or over a VPN. A paired computer or
+  phone has no such limit. See [Pair a computer](features/pair-a-computer.md).
+- On a Linux desktop without `xdg-desktop-portal`, a terminal can't open a file picker, so drag files in
+  instead.
 
 ## Troubleshooting
 

@@ -1,5 +1,5 @@
 ---
-description: What still works when the home computer is off or out of reach. Each paired computer answers for its own chats, the board says what is missing, and you can block a device on one computer.
+description: What still works when the home computer is off or out of reach, what the board shows, and how to block a device on one computer.
 ---
 
 # When the home computer is away
@@ -7,36 +7,24 @@ description: What still works when the home computer is off or out of reach. Eac
 <p class="sb-meta">Last validated: Nov 24, 2026</p>
 
 !!! note ""
-    This arrived with device keys, in Switchboard 0.9.0. It needs keys turned on and every
-    computer on that release.
+    This needs device keys turned on, and every computer on Switchboard 0.9.0 or later.
 
-When the home computer, the computer that runs Switchboard itself, is off or can't be reached, your other
-computers answer for their own chats. You still see those chats, open their terminals and reply to them.
-What only the home computer holds waits until it is back.
+This page explains what you can still do when the home computer, the one of your computers that runs Switchboard
+itself, is off, asleep or out of reach. Your other computers answer for their own chats, so you still see those
+chats, open their terminals and reply to them. What only the home computer holds waits until it is back.
 
-## Why it matters
-
-Without this, one computer that is asleep, restarting or offline hides every chat on every other computer.
-With it, a chat is out of reach only when the computer it runs on is.
-
-## Benefits
-
-- **Chats stay in reach**: a chat that runs on a computer you can reach is on the board, whether or not the home
-  computer answers.
-- **Nothing to switch on**: the board switches over automatically about 20 seconds after the home computer stops
-  answering, and changes back when it answers again.
-- **The same trust**: a computer answers only the devices on the home computer's list, exactly as the home
-  computer would.
+There is nothing to switch on. The board changes over about 20 seconds after the home computer stops answering,
+and changes back when it answers again.
 
 ## How it works
 
 The home computer keeps the list of paired devices. Each time the list changes, the home computer signs it with
-its device key and every paired computer and phone takes a copy. For more information, see
+its device key and every paired computer and phone takes a copy. See
 [Device keys and pairing](../concepts/device-keys-and-pairing.md).
 
-When a computer's helper hasn't heard from the home computer for 20 seconds, it stops waiting. It shows the app
-on that computer its own chats, and asks the other computers on the list for theirs. A phone does the same from
-the app.
+When a computer's helper, the small program that reports its chats, hasn't heard from the home computer for 20
+seconds, it stops waiting. It shows the app on that computer its own chats, and asks the other computers on the
+list for theirs. A phone does the same from the app.
 
 A computer answers a device only when all of these are true:
 
@@ -64,7 +52,7 @@ A computer whose chats aren't showing keeps its row, with the reason in it:
 |---|---|
 | **Away** | It is the home computer |
 | **Not reachable** | It is off, asleep or on a network this device can't reach |
-| **Needs an update** | Its helper is older than the release that brings this |
+| **Needs an update** | Its helper is too old to answer while the home computer is away |
 | **Not answering** | It is on the list, and it refuses this device. This device is blocked there, or its copy of the list is too old |
 
 ## What works, and what waits
@@ -88,8 +76,8 @@ to a day.
 
 ## Block a device on one computer
 
-Removing a device needs the home computer. When the home computer is away and you no longer trust a device, for
-example a lost laptop, block it on each computer that should stop answering it.
+Removing a device needs the home computer. When the home computer is away and you no longer trust a device,
+such as a lost laptop, block it on each computer that should stop answering it.
 
 ### In the desktop app
 
@@ -138,8 +126,7 @@ The home computer and the computer you are at can't be blocked.
 ### The banner says no other computer can be reached
 
 The other computers are off, on a network this device can't reach without a relay, or on an older release.
-Check each row for its reason. For more about relays, see
-[Connections](../concepts/connections.md).
+Check each row for its reason. For relays, see [Connections](../concepts/connections.md).
 
 ### A computer says it needs an update
 

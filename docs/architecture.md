@@ -6,8 +6,8 @@ description: For developers. The programs that make up Switchboard, the protocol
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Switchboard is four programs. This page says what each one does and how they talk, so you know where to look when
-you change something. It uses the names in the code: the server is what the other pages call the home
+This page is for people who change Switchboard's code. Switchboard is four programs, and the page says what
+each one does and how they talk. It uses the names in the code: the server is what the other pages call the home
 computer's software, a machine is a computer, and a node is the helper program `switchboard-node`.
 
 - **The app** (`sb-desktop`) talks HTTP to the server on port 8130, and WebSocket to the hub on port 8132 for
@@ -29,9 +29,9 @@ Python, standard library only, one process. It runs on the computer that stays o
 Module map: `server.py` (HTTP routes, the poller), `fleet.py` (calls to the computers), `nodes.py` (computers linked
 through the hub), `term.py` (terminal tickets), `features.py` (cleanup, threads, picking a computer, dispatch),
 `budget.py` (the usage budget), `library.py` (tools shared between computers), `flags.py`, `notes.py`,
-`bonjour.py` (finding the server on the local network), `addresses.py` (the addresses it tells the apps to keep).
-Version 0.9.0 added `keys.py` (the keys mode, and whether keys only is safe), `pushcrypto.py` (signing and
-sealing pushes for the gateway) and `downloads.py` (port 8131).
+`bonjour.py` (finding the server on the local network), `addresses.py` (the addresses it tells the apps to keep),
+`keys.py` (the keys mode, and whether keys only is safe), `pushcrypto.py` (signing and sealing pushes for the
+gateway) and `downloads.py` (port 8131).
 
 ## The helper: `agent/sb.py`
 
@@ -58,7 +58,7 @@ never by a full path:
   that looks like a key or a secret is listed but never read.
 - **Folders outside home.** These come only from a place added at the computer, never from the server or an app.
   The server can already move the Claude folder anywhere in home, so "Anywhere in home" gives an app nothing new.
-- **Trust.** Inside the Claude folder, chats start without a question, as before. Elsewhere Claude goes only into
+- **Trust.** Inside the Claude folder, chats start without a question. Elsewhere Claude goes only into
   a folder it was already let into. For any other folder, `/api/new` and `/api/continue` answer 409 with
   `need: "trust"` and the folder. The app then shows the folder and sends `trust: true` once the user says yes,
   which writes the same answer that accepting Claude's own prompt would. A folder the user once said no to is
@@ -112,14 +112,13 @@ its computer. It also holds the links from `switchboard-node` and the pairing co
 A small Rust program on computers added with a code. It keeps one outgoing WebSocket open to the hub, so the
 service can reach that computer without ssh.
 
-Since version 0.9.0 it also holds the computer's device key and runs the tunnel and the control API, described
-under [Device keys and the tunnel](#device-keys-and-the-tunnel).
+It also holds the computer's device key and runs the tunnel and the control API, described under
+[Device keys and the tunnel](#device-keys-and-the-tunnel).
 
 ## Device keys and the tunnel
 
 !!! note ""
-    This section describes what came with version 0.9.0. Keys are off until
-    `switchboard keys on` turns them on.
+    Keys are off until `switchboard keys on` turns them on.
 
 With keys on, a paired computer reaches home by its key, not by an address. Nothing in the app, the server or
 `sb.py` changes for this: they keep talking plain HTTP and WebSocket to a port on their own computer, and
@@ -323,7 +322,7 @@ never on the board, only in the tab row, and it is not saved with the tabs for t
   group is not the shell's; Windows cannot tell, so it never asks). A dropped file types its path at the cursor.
 - **Opening one.** Cmd+T (Ctrl+Shift+T on Windows and Linux) opens the default shell. The command palette (Cmd+K)
   lists a "New terminal" row per shell first, so Cmd+K then Enter does the same, and the chevron beside "+" lists
-  them too. Cmd+O (Ctrl+Shift+O) finds a chat to open in a terminal, which Cmd+T used to do.
+  them too. Cmd+O (Ctrl+Shift+O) finds a chat to open in a terminal.
 
 ## Updates
 
@@ -370,7 +369,7 @@ it out. The log folder is `~/Library/Logs/Switchboard` on macOS, `%LOCALAPPDATA%
   The default is `info`.
 - Lines never hold the home folder (it is written as `~`) or a token in a URL, and the app does not log chat text.
 - A panic (`src/panics.rs`) goes to the log and to `crash-<time>.txt` in the same folder, the 10 newest kept, and
-  then ends the process as before. To read its backtrace, see
+  then ends the process. To read its backtrace, see
   [Building and releasing](building.md).
 - About has Show log (opens the folder), Copy diagnostics (version, build, OS and the last 200 log lines, without the
   server address) and Open source licenses.
@@ -408,7 +407,7 @@ app's color tokens from `sb-desktop/src/theme.rs` and uses its fonts and icons.
 | 8130 | The server's API |
 | 8131 | Downloads for adding a computer |
 | 8132 | The hub: terminals and linked computers |
-| 8136 | Since version 0.9.0: the hub's tunnel listener, on `127.0.0.1` only, while keys are on |
-| 8137 | Since version 0.9.0: the node's control API, on `127.0.0.1` only |
+| 8136 | The hub's tunnel listener, on `127.0.0.1` only, while keys are on |
+| 8137 | The node's control API, on `127.0.0.1` only |
 
 None of them has a password. See [Privacy and security](privacy.md).

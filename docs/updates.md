@@ -6,28 +6,19 @@ description: How each part of Switchboard updates, the app, the home computer an
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Each part of Switchboard updates separately. The app tells you when a new version is out and installs it when
-you say so. You update the home computer, the one of your computers that runs Switchboard
-itself, with one button in the app, and the helper on each computer with one command.
-
-## Benefits
-
-- **Nothing installs on its own**: the app tells you a new version is ready, and you choose when to install it.
-- **A release can't be swapped**: the app checks every release against a key built into it, so nothing between
-  the release and your computer can change what you install.
-- **A bad update undoes itself**: when a new version of the app or of the home computer doesn't start,
-  Switchboard puts the previous version back.
-- **Your setup stays**: an update never changes your settings, your computers or your history.
-
-## How it works
-
-Switchboard has three parts, and each one updates in its own way.
+This page is for anyone who runs Switchboard and wants to update it. Switchboard has three parts, and each one
+updates separately. Nothing installs on its own, and an update never changes your settings, your computers or
+your history.
 
 | Part | Where it runs | How it updates |
 |---|---|---|
 | The app | The computer you look at the board from | It looks for a new version once a day and offers it at the top of the window. |
-| The home computer's software | Your home computer | You click **Update server** in the app's Settings. |
+| The home computer's software | Your home computer, the one of your computers that runs Switchboard itself | You click **Update server** in the app's Settings. |
 | The helper, `sb.py`, and the link program, `switchboard-node` | Every computer you added | You run the install line again on that computer. |
+
+The helper is the small program on each computer that reports its chats to the home computer.
+
+## How it works
 
 ### Where updates come from {#where-updates-come-from}
 
@@ -47,19 +38,19 @@ passes it on unchanged, and the app is the one that checks it.</figcaption>
 4. The home computer passes both to the app exactly as it received them.
 5. The app checks the signature with its update key and decides whether to offer the version.
 
-The download takes the same path. The app downloads the new version through the home computer, which fetches the
-file from the GitHub release. The figure doesn't draw this second trip.
+The download takes the same path, which the figure doesn't draw: the app downloads the new version through the
+home computer, which fetches the file from the GitHub release.
 
 ### Why you can trust an update {#why-you-can-trust-an-update}
 
 Every release is signed with a private key that only the publisher holds. The matching public key, known as the
 update key, is built into the app. The app uses it in three checks:
 
-1. **The signature**: the app ignores a list that isn't signed with the release key.
-2. **The version**: the app offers a build only when its version isn't older and its build number is newer, so
+1. The signature. The app ignores a list that isn't signed with the release key.
+2. The version. The app offers a build only when its version isn't older and its build number is newer, so
    nothing can move you back to an old release.
-3. **The file**: the app compares the downloaded file's size and SHA-256 with the signed list, and deletes the
-   file if either is wrong.
+3. The file. The app compares the downloaded file's size and SHA-256 with the signed list, and deletes the file
+   if either is wrong.
 
 So neither your home computer nor GitHub can change what the app installs. The home computer's own update
 relies on the same check: the app reads the expected SHA-256 from the signed list, and the home computer installs
@@ -76,18 +67,11 @@ The apps on the releases page have the key. If you build the app yourself, see
 
 ## Update the app
 
-To update the app:
-
-1. Check for a new version.
-2. Choose when to install it.
-
 ### Prerequisites
 
-Before you can update the app, you need to:
-
-- Run an app that has an update key. The apps on the releases page do.
-- Have the app connected to your home computer, and the home computer able to reach GitHub.
-- Keep the app in a folder that your account can change. If it can't write there, the app says so before it
+- The app has an update key. The apps on the releases page do.
+- The app is connected to your home computer, and the home computer can reach GitHub.
+- The app is in a folder that your account can change. If it can't write there, the app says so before it
   downloads anything.
 
 ### Check for a new version
@@ -99,9 +83,9 @@ and click **Check now**. When there is a new version, **Update ready** appears a
 
 Click **Update ready**, then pick one:
 
-- **Restart to update**: downloads the new version, installs it and opens Switchboard again.
-- **Install on quit**: downloads the new version now and installs it the next time you quit.
-- **Later**: closes the panel without downloading anything.
+- **Restart to update** downloads the new version, installs it and opens Switchboard again.
+- **Install on quit** downloads the new version now and installs it the next time you quit.
+- **Later** closes the panel without downloading anything.
 
 **What's new** in the same panel opens the release's notes. While the update is in progress, the label at the top
 of the window says **Downloading** with a percentage, **Installing** or **Installs on quit**. A download that was
@@ -111,9 +95,9 @@ Your chats keep running during an update, because they run on their own computer
 
 ## Update the home computer {#the-server}
 
-Open **Settings** and select **Server**. When the newest release has a newer version of the home computer's
-software, the **Updates** group says **Version 0.9.0 is ready**, with the real version number. Click
-**Update server**.
+1. Open **Settings** and select **Server**. When the newest release has a newer version of the home computer's
+   software, the **Updates** group says **Version 0.9.0 is ready**, with the real version number.
+2. Click **Update server**.
 
 The page shows four steps: **Download**, **Check**, **Install** and **Restart**. Your chats keep running, and the
 app reconnects automatically when the home computer is back. **What's new** opens the release's notes.
@@ -155,8 +139,8 @@ After the home computer is updated, the files it hands to computers you add are 
 
 ## Update the helper on a computer
 
-The helper on each computer doesn't update automatically. The installer keeps a helper that is already there unless
-you add `--update`.
+The helper doesn't update automatically, and the installer keeps a helper that is already there unless you add
+`--update`.
 
 === "macOS and Linux"
 
@@ -186,17 +170,15 @@ you added it, pass the same name again. See [Add your computers](machines.md).
 Switchboard puts the old version back automatically when a new one doesn't start. There is no button that goes
 back to an older release.
 
-- **The app**: Switchboard keeps the old version until the new one has run for 20 seconds. If the new one
-  crashes or won't start before then, the next launch puts the old one back and opens it. The app tells you once,
-  and it doesn't offer that build again on its own. To try it anyway, open **Settings**, select **Updates**, and click
+- The app: Switchboard keeps the old version until the new one has run for 20 seconds. If the new one crashes
+  or won't start before then, the next launch puts the old one back and opens it. The app tells you once and
+  doesn't offer that build again on its own. To try it anyway, open **Settings**, select **Updates**, and click
   **Try it again**.
-- **The home computer**: Switchboard keeps the old version until the new one answers. If the new one hasn't
+- The home computer: Switchboard keeps the old version until the new one answers. If the new one hasn't
   answered after a minute, it puts the old one back and starts it again, and **Settings**, **Server** says what
-  happened.
-  **Update server** tries again.
+  happened. **Update server** tries again.
 
-An update replaces only the program and leaves your settings alone, so a version that was put back finds them
-as they were.
+An update replaces only the program, so a version that was put back finds your settings as they were.
 
 To go back to an older version of the app on purpose, uninstall the app and install the older release. The
 installer refuses to replace a newer version with an older one.
@@ -206,21 +188,14 @@ installer refuses to replace a newer version with an older one.
 By default the home computer reads the releases of `nicglazkov/switchboard` on GitHub. You can change that on the
 home computer:
 
-- **Another GitHub repository**: set the environment variable `SWITCHBOARD_RELEASES` to `owner/name`.
-- **No look at GitHub**: set `SWITCHBOARD_RELEASES` to `off`.
-- **Your own download page**: write `{"url": "http://192.0.2.10/app"}` to `~/.config/switchboard/downloads.json`.
-  The home computer then reads `latest.json` and `latest.json.sig` from that page instead of GitHub.
+- To read another GitHub repository, set the environment variable `SWITCHBOARD_RELEASES` to `owner/name`.
+- To never look at GitHub, set `SWITCHBOARD_RELEASES` to `off`.
+- To use your own download page, write `{"url": "http://192.0.2.10/app"}` to
+  `~/.config/switchboard/downloads.json`. The home computer then reads `latest.json` and `latest.json.sig` from
+  that page instead of GitHub.
 
 Replace `192.0.2.10/app` with the address of your page. The app still accepts only a list that is signed with its
 own update key, wherever the list comes from. See [Building and releasing](building.md#updates).
-
-## Limitations
-
-- **No single update for everything**: the app, the home computer and each computer's helper update separately.
-- **The helper has no update button**: you run a command on each computer.
-- **A Windows home computer can't update from the app**: you run its installer again.
-- **Updates need the home computer**: the app looks for new versions through it, so an app that isn't connected
-  doesn't find any.
 
 ## Troubleshooting
 

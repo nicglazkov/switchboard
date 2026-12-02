@@ -1,6 +1,6 @@
 [package]
 name = "sb-hub"
-description = "Switchboard hub: terminals in the browser and the apps. A PTY per terminal running ssh to the machine, relayed over a WebSocket."
+description = "Switchboard hub: carries terminals to the apps over a WebSocket and holds the links from each computer's node."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

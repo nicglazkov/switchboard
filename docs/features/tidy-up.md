@@ -6,37 +6,13 @@ description: Switchboard puts idle Claude Code chats to sleep, asks about the on
 
 <p class="sb-meta">Last validated: Dec 1, 2026</p>
 
-Tidy up keeps idle chats from piling up on your computers. Switchboard puts to sleep the chats that cost
-nothing to close, asks you about the rest, and leaves alone any chat that you starred, marked
-**Keep running**, or that still has something to do. A chat that was waiting on you keeps its question while
-it sleeps.
+A Claude Code chat that sits open doing nothing still holds memory on its computer. This page explains how
+Switchboard puts idle chats to sleep, which chats it asks you about, which it never touches, and how to change
+the wait.
 
-## Why it matters
-
-A chat that sits open doing nothing still holds memory on its computer. A few of them are harmless. A week's
-worth can slow a computer down, and a list of processes doesn't tell you which ones are safe to end.
-
-## Benefits
-
-- **Memory is given back automatically**: Switchboard puts a chat to sleep 30 minutes after its cache goes
-  cold, once it has finished its reply.
-- **Chats wake up on their own**: open a sleeping chat or reply to it, and it picks up where it was.
-- **Nothing is lost**: a sleeping chat keeps its whole history.
-- **No extra cost**: Switchboard only puts a chat to sleep once a reply to it would have to read the whole chat
-  again anyway, so waking it costs what replying would have cost.
-- **You decide**: a star or **Keep running** protects a chat for as long as you want.
-
-## Use cases
-
-- **A computer that stays on**: chats from last week don't pile up on the computer in the closet.
-- **A long-running helper**: a chat that runs a server stays up because you marked it **Keep running**.
-- **A chat that looks stuck**: a chat that has said "working" for half a day shows up for review, with
-  **Stop** beside it. After a full day of nothing, Switchboard puts it to sleep.
-- **A question you never answered**: the chat goes to sleep, its card still shows the question, and your answer
-  wakes it up.
-- **A forgotten dev server**: a chat that only a leftover command keeps up is put to sleep after a day, once a
-  check finds that the command isn't in use.
-- **A clean board**: you dismiss the chats you're done with, and they stay hidden until they're used again.
+A sleeping chat keeps its whole history and wakes up when you open it or reply to it. Switchboard only puts a
+chat to sleep once a reply to it would have to read the whole chat again anyway, so waking it costs what
+replying would have cost.
 
 ## How it works
 
@@ -56,63 +32,64 @@ A chat that was replaced by a newer chat, or archived in the Claude app, waits j
 
 Four more kinds are handled automatically. Each needs version 0.9.6 or later on the chat's computer.
 
-- **A chat that asked you something**: it waits as long as a finished chat. Its computer saves the question
-  first. The sleeping chat still says **Asked**, with its question. When you answer, the chat wakes up and
-  Claude is told what it had asked.
-- **A chat that says it is working**: it is put to sleep after a day in which nothing was written in it or
-  under it and none of its processes used the processor. If a command runs anywhere under the chat, or the
-  processor use can't be read, the chat is left alone. When it wakes up, Claude is told that its work was cut
-  off.
-- **A chat held only by a leftover command**: a command such as a dev server that the chat started and never
-  ended. Claude Code reports such a chat as busy for as long as the command runs, even though Claude finished
-  its reply long ago. After the wait you set (one day by default), the chat's computer checks whether the
-  command is in use. If the command wrote any output during the wait, it is in use. Otherwise a small model
-  takes a look. If the command isn't in use, the chat is put to sleep and the command is ended. If it is in
-  use, or the check can't tell, the chat is left alone and the model isn't asked again for a day. See
-  [Check before putting a chat to sleep](#check-before-putting-a-chat-to-sleep).
-- **A leftover process that Claude started**: a helper process that no chat owns, 6 hours old or more. Only a
-  process that is certainly Claude's own counts: a background helper of Claude Code, or a run that Switchboard
-  started itself. It is left alone while it uses the processor.
+| Kind | What happens |
+|---|---|
+| A chat that asked you something | It waits as long as a finished chat. Its computer saves the question first. The sleeping chat still says **Asked**, with its question. When you answer, the chat wakes up and Claude is told what it had asked. |
+| A chat that says it is working | It is put to sleep after a day in which nothing was written in it or under it and none of its processes used the processor. If a command runs anywhere under the chat, or the processor use can't be read, the chat is left alone. When it wakes up, Claude is told that its work was cut off. |
+| A chat held only by a leftover command | See below. |
+| A leftover process that Claude started | A helper process that no chat owns, 6 hours old or more. Only a process that is certainly Claude's own counts: a background helper of Claude Code, or a run that Switchboard started itself. It is left alone while it uses the processor. |
 
-Before it puts anything to sleep, the home computer (the one computer that keeps the board) checks the chat,
-asks the chat's own computer for a fresh report, and checks again. The chat's own computer then makes the
-final call: it only goes ahead if nothing would be cut off at that moment.
+A leftover command is a command, such as a dev server, that a chat started and never ended. Claude Code reports
+such a chat as busy for as long as the command runs, even though Claude finished its reply long ago. After the
+wait you set (one day by default), the chat's computer checks whether the command is in use:
+
+- If the command wrote any output during the wait, it is in use.
+- Otherwise a small model takes a look. See
+  [Check before putting a chat to sleep](#check-before-putting-a-chat-to-sleep).
+- If the command isn't in use, the chat is put to sleep and the command is ended.
+- If it is in use, or the check can't tell, the chat is left alone and the model isn't asked again for a day.
+
+Before it puts anything to sleep, the home computer (the one of your computers that runs Switchboard itself
+and keeps the board) checks the chat, asks the chat's own computer for a fresh report, and checks again. The
+chat's own computer then makes the final call: it only goes ahead if nothing would be cut off at that moment.
+
+Switchboard closes at most two chats a minute, so a long backlog takes a while to clear.
 
 A finished chat that Claude started from another chat goes sooner, two minutes after its report. See
 [Chats sent by Claude](chats-sent-by-claude.md).
 
 ### Asked about
 
-For other chats, a strip under the top line says how many chats are open but not in use, and how much memory
-they hold. Nothing on the strip stops until you click **Stop**. The strip leaves out any chat that
+For other chats, a strip under the board's top line says how many chats are open but not in use, and how much
+memory they hold. Nothing on the strip stops until you click **Stop**. The strip leaves out any chat that
 **Put idle chats to sleep** will put to sleep automatically. It lists:
 
-- **Idle chats**: background chats that have done nothing for 3 days.
-- **Stuck chats**: chats that say they are working, with nothing happening for 12 hours.
-- **Replaced chats**: chats that a newer chat took over from, an hour or more ago.
-- **Archived chats**: chats you archived in the Claude app, an hour or more ago.
-- **Chats held by a leftover command**: the row says how long the command has been running.
-- **Claude started outside Switchboard**: a Claude session that someone started in a terminal that is now
-  gone, or that a script or a scheduler started, 6 hours old or more. The row shows its command. It is never
-  stopped without your click. Any Claude process that Switchboard can't prove is Claude's own is listed here.
-- **Leftover Claude helpers**: processes that Claude started and no chat owns. Switchboard cleans these up
-  automatically, so the strip lists them only when **Show sessions started by Claude** is on, or when
-  **Put idle chats to sleep** is set to **Never**.
+| On the strip | What it is |
+|---|---|
+| Idle chats | Background chats that have done nothing for 3 days. |
+| Stuck chats | Chats that say they are working, with nothing happening for 12 hours. |
+| Replaced chats | Chats that a newer chat took over from, an hour or more ago. |
+| Archived chats | Chats you archived in the Claude app, an hour or more ago. |
+| Chats held by a leftover command | The row says how long the command has been running. |
+| Claude started outside Switchboard | A Claude session that someone started in a terminal that is now gone, or that a script or a scheduler started, 6 hours old or more. The row shows its command. It is never stopped without your click. Any Claude process that Switchboard can't prove is Claude's own is listed here. |
+| Leftover Claude helpers | Processes that Claude started and no chat owns. Switchboard cleans these up automatically, so the strip lists them only when **Show sessions started by Claude** is on, or when **Put idle chats to sleep** is set to **Never**. |
 
 ### Check before putting a chat to sleep
 
 Two decisions need a look at what a chat is doing. A small model on the chat's own computer takes that look,
 on your Claude plan, at most once a day for each chat.
 
-- **Is a leftover command in use?** The model reads the command lines under the chat, how much processor
-  they use, whether they listen on a port, and the last lines of their output. Its answer holds only for the
-  commands it looked at. If other commands run under the chat later that day, the chat is left alone.
-- **Does a chat with a scheduled task need you?** Switchboard never puts a chat with a scheduled task to
-  sleep, because the task lives only in the running chat. Once the chat has been quiet for a day, the model
-  reads what the task did. If you need to do or know something, the chat's card says so and you get one
-  notification. If the tasks look finished, the card says that too, and you decide whether to stop the chat.
-  The model's answer never stops a chat with a scheduled task. This look happens even when
-  **Put idle chats to sleep** is set to **Never**.
+Is a leftover command in use?
+:   The model reads the command lines under the chat, how much processor they use, whether they listen on a
+    port, and the last lines of their output. Its answer holds only for the commands it looked at. If other
+    commands run under the chat later that day, the chat is left alone.
+
+Does a chat with a scheduled task need you?
+:   Switchboard never puts a chat with a scheduled task to sleep, because the task lives only in the running
+    chat. Once the chat has been quiet for a day, the model reads what the task did. If you need to do or know
+    something, the chat's card says so and you get one notification. If the tasks look finished, the card says
+    that too, and you decide whether to stop the chat. The model's answer never stops a chat with a scheduled
+    task. This look happens even when **Put idle chats to sleep** is set to **Never**.
 
 You turn the look on or off with the **Check before putting a chat to sleep** setting. When it is off, nothing
 is sent to Claude, and a chat with a leftover command or a scheduled task is left running.
@@ -125,7 +102,7 @@ Switchboard never puts a chat to sleep, or offers to stop it, when:
 - A message you sent to it is held.
 - You starred it or marked it **Keep running**.
 - A terminal is attached to it: the terminal tab in front in an app, or a terminal on its own computer. A
-  tab that is only open in the tab row no longer keeps a chat up.
+  tab that is only open in the tab row doesn't keep a chat up.
 - It has a scheduled task.
 
 A chat that is waiting for your answer is never offered on the strip. Switchboard only puts it to sleep as
@@ -144,18 +121,7 @@ ends it automatically.
 
 ## Use tidy up
 
-To keep your computers tidy:
-
-1. Review the chats that are not in use.
-2. Protect the chats you want to keep.
-3. Stop or dismiss a chat yourself.
-4. Wake a sleeping chat up.
-
-### Prerequisites
-
-Before you can tidy up, you need to:
-
-- Have the chat's computer online. A chat on an offline computer can't be stopped or woken up.
+The chat's computer has to be online. A chat on an offline computer can't be stopped or woken up.
 
 ### Review the chats that are not in use
 
@@ -184,10 +150,10 @@ there again when you next open the app.
 
 Right-click a card and select one of:
 
-- **Stop**: ends a running background chat. It wakes up when you open it.
-- **Dismiss**: hides the chat from the board until it is used again. On a running background chat it also
-  stops the chat. On a chat that is open in a terminal on its own computer it only hides the chat, and the
-  terminal stays open.
+| Action | What it does |
+|---|---|
+| **Stop** | Ends a running background chat. It wakes up when you open it. |
+| **Dismiss** | Hides the chat from the board until it is used again. On a running background chat it also stops the chat. On a chat that is open in a terminal on its own computer it only hides the chat, and the terminal stays open. |
 
 ### Wake a chat up
 
@@ -213,14 +179,10 @@ default is **1 day**.
 
 ## Limitations
 
-- **Background chats only**: Switchboard never closes a chat that is open in a terminal on its own computer.
-  Close it in that terminal.
-- **Never while the cache is warm**: the shortest wait is 30 minutes after the cache went cold. A warm chat is
-  cheap to reply to, and closing it would throw that away.
-- **A sleeping chat isn't reachable from the Claude phone app**: open it in Switchboard first.
-- **Waking reads the whole chat again**: by the time a chat is put to sleep, a reply to it would have done
-  the same.
-- **A few at a time**: Switchboard closes at most two chats a minute, so a long backlog takes a while to clear.
+- Switchboard never closes a chat that is open in a terminal on its own computer. Close it in that terminal.
+- The shortest wait is 30 minutes after the cache went cold. A warm chat is cheap to reply to, and closing it
+  would throw that away.
+- A sleeping chat isn't reachable from the Claude phone app. Open it in Switchboard first.
 
 ## Troubleshooting
 
@@ -247,4 +209,4 @@ closing it ends the watch.
 ### The strip keeps coming back
 
 The strip returns while any listed chat is still open and not in use. Stop the chats, or click **Keep** on the
-ones you want. **Not now** only puts the list away.
+ones you want.

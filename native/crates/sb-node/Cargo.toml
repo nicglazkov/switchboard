@@ -1,6 +1,6 @@
 [package]
 name = "sb-node"
-description = "Switchboard node: links a machine to the hub with one outgoing WebSocket, so the hub needs no SSH into it."
+description = "Switchboard node: links a computer to the hub with one outgoing WebSocket, so the hub needs no ssh into it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

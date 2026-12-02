@@ -6,7 +6,8 @@ description: Short answers to common questions about Switchboard, including what
 
 <p class="sb-meta">Last validated: Dec 1, 2026</p>
 
-Short answers to the questions people ask most. Each answer links to the page that covers the subject in full.
+Short answers for anyone deciding whether to use Switchboard or getting started with it. Each answer links to the
+page that covers the subject in full.
 
 ## About Switchboard
 
@@ -23,7 +24,7 @@ same as they would without Switchboard.
 ### Does it replace Claude Code?
 
 No. Your chats still run in Claude Code, on the computers where you started them. Switchboard reads what Claude
-Code reports and puts it on one board. See [What is Switchboard?](concepts/what-is-switchboard.md).
+Code reports and shows every chat on one board. See [What is Switchboard?](concepts/what-is-switchboard.md).
 
 ### Does it change how Claude Code works?
 
@@ -40,21 +41,23 @@ what a reply would cost. See [Install Switchboard](install.md).
 
 ### Which computer should be the home computer?
 
-Pick one that stays on and that your other computers can reach, such as a desktop that never sleeps. The home
-computer is the one that runs Switchboard itself and keeps the board. A laptop works until it sleeps, and
-while it sleeps nothing else can reach the board. See [Install Switchboard](install.md).
+The home computer is the one that runs Switchboard itself and keeps the board. Pick one that stays on and that
+your other computers can reach, such as a desktop that never sleeps. A laptop works, but while it sleeps nothing
+else can reach the board. See [Install Switchboard](install.md).
 
 ### Can the home computer run Windows?
 
-Yes, with less. Before version 0.9.0 a Windows home computer had no chat terminals and couldn't add computers
-with a code. Since 0.9.0 the installer puts the hub on Windows too. See
+Yes, when you install it from the server kit, which carries the hub, the part that runs terminals and adds
+computers with a code. From a plain copy of the repository there is no hub, so no terminals, and computers are
+added over ssh only. Either way it can't update itself from the app. See
 [Install Switchboard](install.md#a-windows-server).
 
 ### Does it work away from home?
 
-Today, only over a VPN (virtual private network), such as Tailscale, on the home computer and on the device you
-carry. Since version 0.9.0, a paired computer or phone reaches the home computer by its device key with no
-VPN. See [Install Switchboard](install.md#away-from-home).
+Yes, in one of two ways. A device that connects by address needs a VPN (virtual private network), such as
+Tailscale, on the home computer and on the device. A computer or phone paired with a device key reaches the home
+computer from any network with no VPN. Device keys are off until you turn them on. See
+[Install Switchboard](install.md#away-from-home).
 
 ### Do I have to keep the app open?
 
@@ -88,8 +91,8 @@ If the chat is large and has gone cold, Switchboard holds the message and asks y
 ### Will Switchboard stop my chats?
 
 It puts idle chats to sleep, and only ones that lose nothing by it. A chat that finished its reply sleeps 30
-minutes after its cache goes cold, and wakes up when you open it or reply to it. You don't need to do anything.
-See [Tidy up](features/tidy-up.md).
+minutes after its cache goes cold, and wakes up when you open it or reply to it. See
+[Tidy up](features/tidy-up.md).
 
 ### What happens to a question a sleeping chat had asked?
 
@@ -98,14 +101,14 @@ question. When you answer, the chat wakes up and Claude is told what it had aske
 
 ### Does an open tab keep a chat running?
 
-Only the tab in front does, because its terminal is attached to the chat. To keep a chat up for as long as you
-want, star it or mark it **Keep running**.
+Only the tab in front does, because its terminal is attached to the chat. To keep a chat running for as long as
+you want, star it or mark it **Keep running**.
 
 ### Will Switchboard stop a chat that runs a scheduled task?
 
-No. The task exists only in the running chat. Once a day a small model looks at what the task did, and you get
-one notification if there's something you need to do or know, or if the tasks look finished. You decide whether
-to stop the chat. This daily look is the **Check before putting a chat to sleep** setting.
+No, because the task exists only in the running chat. Once a day a small model looks at what the task did. You
+get one notification if there is something you need to do or know, or if the tasks look finished, and you decide
+whether to stop the chat. The setting for this daily look is **Check before putting a chat to sleep**.
 
 ### Where do the numbers for my plan come from?
 
@@ -132,14 +135,14 @@ No. Switchboard runs on your own computers and has no account.
 
 ### Is there an iPhone or Android app?
 
-Not one you can download today. An iPhone app exists, but it isn't on the App Store or TestFlight. There is no
-Android app to install. Since version 0.9.0, both apps pair with the home computer by a code. See
-[The apps](apps.md#iphone) and [Pair a phone](features/pair-a-phone.md).
+Not one you can download. An iPhone app exists, but it isn't on the App Store or TestFlight. An Android app is
+being written, and there is nothing to install. See [The apps](apps.md#iphone) and
+[Pair a phone](features/pair-a-phone.md).
 
 ### How do I update Switchboard?
 
-The app offers a new version on its own. You update the home computer from the app's Settings and the helper on
-each computer with one command. See [Updates](updates.md).
+The app offers a new version on its own. You update the home computer from the app's Settings, and the helper,
+the small program on each computer that reports its chats, with one command. See [Updates](updates.md).
 
 ### Where do I report a bug?
 

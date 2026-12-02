@@ -7,12 +7,17 @@ description: With device keys, two computers connect directly when they can and 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    Device keys arrived with Switchboard 0.9.0 and are off until you turn them on.
+    Device keys are off until you turn them on.
+
+This page explains how your computers reach each other once device keys are on, what a relay can see, and the
+setting that decides how devices may connect. A device key is the secret that identifies one device. See
+[Device keys and pairing](device-keys-and-pairing.md).
 
 A connection is the encrypted link between the helper on one of your computers and the helper on the home
-computer, the one of your computers that runs Switchboard itself. It is either direct, straight between the two
-computers, or relayed, through a small server that both can reach. A paired phone connects the same way, with
-the app doing the helper's part.
+computer, the one of your computers that runs Switchboard itself. The helper is the small program on each
+computer that reports its chats. A connection is either direct, straight between the two computers, or
+relayed, through a small server that both can reach. A paired phone connects the same way, with the app doing
+the helper's part.
 
 ## Direct and relayed
 
@@ -31,8 +36,8 @@ the way.</figcaption>
 no direct path exists.</figcaption>
 </figure>
 
-The figures don't draw the encryption. In both, everything is encrypted from one helper to the other, with keys
-that only those two computers hold.
+In both figures, everything is encrypted from one helper to the other, with keys that only those two computers
+hold.
 
 A connection can change from one to the other while it is open. It often begins at the relay and moves to a
 direct path a moment later.
@@ -42,9 +47,9 @@ direct path a moment later.
 The helper's status says **connected directly** for any path that doesn't pass through the relay. The desktop
 app and the phone apps say **Direct**. That covers more than one kind of network:
 
-- **Your home network**: both computers are on the same router.
-- **Tailscale**: a private network between your own devices. Switchboard counts a Tailscale path as direct.
-- **Any address that reaches**: for example a home computer with a public address.
+- Your home network, where both computers are on the same router.
+- Tailscale, a private network between your own devices.
+- Any address that reaches, for example a home computer with a public address.
 
 ## What Through the relay means
 
@@ -58,9 +63,9 @@ Neither computer needs a port opened on its router for this, because both connec
 
 The relay passes sealed traffic between two devices. What it can see:
 
-- **Which device ids talk to each other**: the public halves of their keys.
-- **Where from**: the network address each device connects from.
-- **How much**: the amount of traffic, and when.
+- Which device ids talk to each other. An id is the public half of a device's key.
+- The network address each device connects from.
+- The amount of traffic, and when.
 
 What it can't see is anything inside: your chats, your files, your terminal, the names of your computers or the
 commands Switchboard sends. It also can't join in. The home computer accepts only the keys on its paired list,
@@ -90,11 +95,11 @@ One setting on the home computer decides how your devices may connect. It is `ke
 
 | Value | What it means |
 |---|---|
-| `off` | By address only, as before keys. This is what you have until you change it. |
+| `off` | By address only. This is what you have until you change it. |
 | `both` | By address and by key. Paired computers use their keys, and everything else keeps working. |
 | `only` | By key only. The home computer answers nothing but itself and its paired devices. |
 
-In `only`, the home computer stops listening on your network altogether. It no longer announces itself there,
+In `only`, the home computer stops listening on your network altogether. It doesn't announce itself there,
 and the downloads for adding a computer by address are not served. A value that Switchboard doesn't recognize
 counts as `only`, so a typing mistake closes the network port and can't leave it open.
 
@@ -118,11 +123,11 @@ switchboard keys status
 
 It lists each computer and says "Ready for keys only." when both of these hold:
 
-- **Every other computer is paired** and has connected with its key since the home computer's helper started.
-- **Nothing has connected by address for 7 days**, and the home computer has been watching for that long.
+- Every other computer is paired and has connected with its key since the home computer's helper started.
+- Nothing has connected by address for 7 days, and the home computer has been watching for that long.
 
-Otherwise it says "Not ready for keys only yet:" and lists each thing that stands in the way, in plain words,
-such as a computer that isn't paired yet or the iPhone app that connected by address two hours ago. It doesn't
+Otherwise it says "Not ready for keys only yet:" and lists each thing that stands in the way, such as a
+computer that isn't paired yet or the iPhone app that connected by address two hours ago. It doesn't
 wait for a computer you removed.
 
 `switchboard keys only` refuses while something would be cut off, and changes nothing. `--force` switches anyway.
@@ -141,9 +146,13 @@ The 7 days are a setting, `keys_ready_days` in `~/.config/switchboard/server.jso
 While the mode is `both`, **Settings**, **Devices** has a card named **Moving to keys**. It lists what still
 stands in the way, in the same words as the command.
 
-When nothing does, the card's title is **Ready to close the network port**. Select **Close the network port**,
-then **Click again to close the port**. The home computer restarts its server, and from then on it answers paired
-devices only. Paired devices stay connected throughout.
+When nothing does, the card's title is **Ready to close the network port**.
+
+1. Select **Close the network port**.
+2. Select **Click again to close the port**.
+
+The home computer restarts its server, and from then on it answers paired devices only. Paired devices stay
+connected throughout.
 
 A home computer whose server can't restart itself, such as a Windows one, shows the command to run in place of
 the switch.

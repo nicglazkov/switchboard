@@ -6,9 +6,10 @@ description: A chat is warm while Claude still holds a ready copy of it, and col
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-A chat is warm while Claude still holds a ready copy of it, called the cache. A chat is cold once that copy
-has run out. A message to a warm chat is cheap. A message to a cold chat makes Claude read most of the chat
-again, which uses more of your plan.
+This page explains why the same message to a Claude Code chat can be cheap or expensive, and how Switchboard
+tells which. A chat is warm while Claude still holds a ready copy of it, called the cache, and cold once that
+copy has run out. A message to a warm chat is cheap. A message to a cold chat makes Claude read most of the
+chat again, which uses more of your Claude plan.
 
 ## The cache
 
@@ -17,9 +18,6 @@ point: your messages, its replies, and everything its tools returned.
 
 To keep that affordable, Claude keeps a ready copy of what it has already read. Reading a chat from that copy
 counts at about a tenth of the price of reading it new. That copy is the cache.
-
-It's like a book left open on your desk. While it lies there, you pick up where you left off. Once it's back
-on the shelf, you have to find your place again from the first page.
 
 ## How long a chat stays warm
 
@@ -58,8 +56,9 @@ Going cold costs little for a short chat and a lot for a long one. Switchboard s
 | 80k to 150k | Reads it all again. **Start fresh** is cheaper if you don't need the whole history. |
 | 150k or more | Reads it all again at full price. The guard holds your message first. |
 
-On the board, only a cold chat of 150k or more moves to the <span class="sb-pill cold">Gone cold</span> column.
-A smaller cold chat stays in **Quiet**, and its details still say it is cold.
+On the board, the app's main view of every chat, only a cold chat of 150k or more moves to the
+<span class="sb-pill cold">Gone cold</span> column. A smaller cold chat stays in **Quiet**, and its details still
+say it is cold.
 
 See [What a chat costs](what-a-chat-costs.md).
 
@@ -76,11 +75,10 @@ before, 5 minutes or 1 hour, counted from the last reply.
 
 ## Where you see it
 
-- **A card on the board**: a warm chat sits in <span class="sb-pill warm">Warm now</span> and counts down,
-  for example **Cache good for 4:12**. A cold one says **Next message re-reads 290k**.
-- **The strip above a chat's terminal**: **Warm 4:12** on the right, amber in the last minute, then **Cold,
-  re-reads 290k**, or **Cache ?** when it isn't known.
-- **Claude Code's status line**: Switchboard has it redraw every 15 seconds, so what it says about the cache
-  stays true while nobody types.
+| Place | What it shows |
+|---|---|
+| A card on the board | A warm chat sits in <span class="sb-pill warm">Warm now</span> and counts down, for example **Cache good for 4:12**. A cold one says **Next message re-reads 290k**. |
+| The strip above a chat's terminal | **Warm 4:12** on the right, amber in the last minute, then **Cold, re-reads 290k**, or **Cache ?** when it isn't known. |
+| Claude Code's status line | Switchboard has it redraw every 15 seconds, so what it says about the cache stays true while nobody types. |
 
 For what to do with a cold chat, see [Resume or start fresh](../features/resume-or-start-fresh.md).

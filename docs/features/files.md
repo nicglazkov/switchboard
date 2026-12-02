@@ -6,31 +6,18 @@ description: Files browses the folders on each of your computers from the Switch
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-Files lets you look through the folders on any of your computers without opening a terminal there. You can read
-a text file, find the chats that work in a folder, and start a new chat in it.
+Files is a window in the Switchboard app that shows the folders on any of your computers without opening a
+terminal there. You can read a text file, find the chats that work in a folder, and start a new chat in it.
 
 ![The Files window: places on the left, a folder's files in the middle, and the chats in that folder on the right](../screenshots/files-light.png){ .shot }
 ![The Files window: places on the left, a folder's files in the middle, and the chats in that folder on the right](../screenshots/files-dark.png){ .shot }
 
-## Benefits
-
-- **Every computer in one window**: switch between your computers' folders with one click.
-- **Start where the work is**: **New chat here** starts a chat in the folder you're looking at, on that computer.
-- **See who is working there**: each folder lists the chats that use it, with their terminal one click away.
-- **Private things stay private**: Files never lists hidden files or private folders, and never opens a file
-  that looks like a key or a secret.
-
-## Use cases
-
-- **Check a result**: read the file a chat just wrote on another computer.
-- **Point a chat at a file**: paste a file's path into a chat instead of typing it.
-- **Find a project**: look for the folder a project lives in before you start a chat there.
-
 ## How it works
 
-Files shows what a small helper on each computer reports. The helper is the part of Switchboard that runs on
-every computer you add. It lists a folder or reads the start of a file only when you ask for it. It doesn't copy
-anything to the home computer, and it keeps nothing after you close the window.
+Files shows what the helper on each computer reports. The helper is the small program on each computer that
+reports its chats to the home computer, the one of your computers that runs Switchboard itself. It lists a
+folder or reads the start of a file only when you ask for it. It doesn't copy anything to the home computer,
+and it keeps nothing after you close the window.
 
 The helper decides what to show. An app can name only a folder under one of that computer's places, and the
 helper refuses hidden and private folders whatever the app asks for. See
@@ -38,21 +25,15 @@ helper refuses hidden and private folders whatever the app asks for. See
 
 ## Use Files
 
-1. Open Files and pick a computer.
-2. Pick a place and move through its folders.
-3. Preview a file.
-4. Start or open a chat in the folder.
-
 ### Prerequisites
 
-Before you can browse a computer, you need to:
-
-- Have the computer on the board and online. See [Add your computers](../machines.md).
+The computer you want to browse has to be on the board and online. See [Add your computers](../machines.md).
 
 ### Open Files and pick a computer
 
-Select **Files** in the footer of the board, or press ++cmd+k++ (++ctrl+k++ on Windows and Linux) and select
-**Files**. Files opens in a window of its own. Pick the computer at the top of the sidebar.
+1. Select **Files** in the footer of the board, or press ++cmd+k++ (++ctrl+k++ on Windows and Linux) and select
+   **Files**. Files opens in a window of its own.
+2. Pick the computer at the top of the sidebar.
 
 ### Pick a place and move through its folders
 
@@ -110,7 +91,6 @@ The computer that holds the files enforces these rules. If the app enforced them
 ## Limitations
 
 - Files only reads. It can't edit, move, delete, upload or download a file.
-- A preview is the first 64 KB of a text file.
 - A folder lists up to 400 folders and 400 files.
 - A folder outside the home folder shows only if someone added it as a place at that computer.
 - You can't browse a computer that is offline.
@@ -119,9 +99,13 @@ The computer that holds the files enforces these rules. If the app enforced them
 
 ### A place says No permission
 
-macOS hasn't let the helper read that folder. Select **Open the switch on** followed by the Mac's name, turn the
-switch on at that Mac, then select **Check again**. See
-[Places and folders](../concepts/places-and-folders.md).
+macOS hasn't let the helper read that folder.
+
+1. Select **Open the switch on** followed by the Mac's name.
+2. Turn the switch on at that Mac.
+3. Select **Check again**.
+
+See [Places and folders](../concepts/places-and-folders.md).
 
 ### A place says Missing
 

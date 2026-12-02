@@ -6,24 +6,14 @@ description: The guard holds a message you type into a big chat whose cache has 
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-The guard holds a message you type into a big chat that has gone cold. It shows what sending the message would
-cost and lets you choose: send it anyway, or carry it into a new chat that starts from a summary.
+The cold chat guard is the part of Switchboard that holds a message you type into a big Claude Code chat that
+has gone cold. It shows what sending the message would cost and lets you choose: send it anyway, or carry it
+into a new chat that starts from a summary. This page explains when the guard holds a message and how to
+answer it.
 
 A chat is cold when Claude no longer keeps a ready copy of it, so the next message reads the whole chat again.
-See [Warm and cold](../concepts/warm-and-cold.md).
-
-## Why it matters
-
-Nothing in Claude Code tells you that a chat went cold while you were away. You type one line into a chat of
-250k tokens, and that line costs as much as a long working session. The guard holds that message once and asks
-you first.
-
-## Benefits
-
-- **No expensive surprise**: you see the cost before the message is sent.
-- **Your message is kept**: whichever you choose, the message you typed goes through and you don't retype it.
-- **It asks once**: after you send the message anyway, the chat is warm again and the guard leaves it alone.
-- **Unattended work keeps going**: prompts that nobody typed pass straight through.
+Nothing in Claude Code tells you that a chat went cold while you were away. See
+[Warm and cold](../concepts/warm-and-cold.md).
 
 ## How it works
 
@@ -41,10 +31,10 @@ is delivered.</figcaption>
 
 1. You send a message to a chat of 150k tokens or more whose cache has gone cold.
 2. The guard holds the message. It answers in the chat with the size of the chat, how long it has been idle,
-   and what **Resume** and **Start fresh** would each cost. On the board the chat moves to
-   <span class="sb-pill need">Needs you</span> with **Message on hold**.
-3. If you choose **Send anyway**, the message goes to the same chat. Claude reads the whole chat again once,
-   and the chat is warm from then on.
+   and what **Resume** and **Start fresh** would each cost. On the board, the app's main view of every chat,
+   the chat moves to <span class="sb-pill need">Needs you</span> with **Message on hold**.
+3. If you choose **Send anyway**, the message goes to the same chat. Claude reads the whole chat again once.
+   The chat is warm from then on, and the guard leaves it alone.
 4. If you choose **Start fresh** instead, Switchboard writes a summary of the chat and opens a new chat with
    the summary and your held message.
 
@@ -64,7 +54,7 @@ for each held message. See [Notifications](notifications.md).
 | Any message to a warm chat, or to a chat under 150k tokens | No |
 
 The guard lets prompts that nobody typed through, because nobody is there to answer it. Holding one would
-stall the work until you came back.
+stall the work until you came back. Such a prompt can wake a cold chat at full price.
 
 A chat whose subagents or background commands wrote something within the last hour counts as working, not
 cold, and its messages aren't held.
@@ -93,8 +83,10 @@ loads it in the new chat and carries your held message over.
 
 Open the chat's details on [the board](../board.md). They offer two actions:
 
-- **Send anyway**: sends the held message to the same chat.
-- **Start fresh**: opens a new chat with your notes and the held message.
+| Action | What it does |
+|---|---|
+| **Send anyway** | Sends the held message to the same chat. |
+| **Start fresh** | Opens a new chat with your notes and the held message. |
 
 For what Start fresh does, see [Resume or start fresh](resume-or-start-fresh.md).
 
@@ -105,18 +97,16 @@ off **Held messages**.
 
 ## Limitations
 
-- **It only sees chats on computers that run Switchboard.** A chat in the Claude apps is never held.
-- **A hold doesn't wait forever.** After 6 hours without an answer the board stops showing the chat as held.
-  The message was never sent, so type it again.
-- **The costs it shows are estimates.** See [What a chat costs](../concepts/what-a-chat-costs.md).
-- **A scheduled prompt can wake a cold chat at full price.** The guard never holds a prompt that nobody is
-  there to answer.
+- The guard only sees chats on computers that run Switchboard. A chat in the Claude apps is never held.
+- After 6 hours without an answer, the board stops showing the chat as held. The message was never sent, so
+  type it again.
+- The costs it shows are estimates. See [What a chat costs](../concepts/what-a-chat-costs.md).
 
 ## Troubleshooting
 
 ### My message was held but the chat feels recent
 
-The cache lasts 5 minutes or 1 hour after the last reply, whichever Claude Code gave that chat. A chat you
+The cache lasts 5 minutes or 1 hour after the last reply, whichever Claude Code gave that chat, so a chat you
 answered ten minutes ago can already be cold. Send the same message again to carry on.
 
 ### I typed go and nothing was sent

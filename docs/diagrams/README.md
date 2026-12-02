@@ -1,8 +1,11 @@
 # Writing and drawing the docs
 
-The site follows one model closely: short definitions, a fixed order of sections, plain second-person
-sentences, one kind of callout, and drawn figures in a single quiet style. The reference page is
-`docs/concepts/what-is-switchboard.md`; open it beside whatever you write. This file is not part of the site.
+This is the style guide for the pages in `docs/` and the figures in `docs/diagrams/`, for anyone who writes or
+edits them. It is not part of the site.
+
+Every page is written for a reader who has never seen Switchboard: a short definition first, a fixed order of
+sections, plain second-person sentences, one kind of callout, and drawn figures in one style. The reference page
+is `docs/concepts/what-is-switchboard.md`; open it beside whatever you write.
 
 Preview: `SB_MKDOCS=<path to mkdocs> design-lab/docs-preview.sh` builds the site and puts it on the lab at
 `/docs/`. Shoot a page with `design-lab/shots.sh <out> "/docs/<path>/|name.png|1280|2400|light"` (and `|dark`),
@@ -21,16 +24,17 @@ not say it does. Menu names, button labels, column names, defaults and limits ar
 would be empty:
 
 1. An availability callout if it applies ("Terminals need a Mac or Linux home computer.").
-2. One to three sentences that define the thing: "X lets you ...".
-3. `## Why it matters` (optional, short).
-4. `## Benefits`, bullets shaped "**Bold lead**: one sentence."
-5. `## Use cases`, same shape.
-6. `## How it works`, with a figure when there is something to draw.
-7. `## Get started` or `## Use X`: an overview list of the steps, `### Prerequisites` ("Before you can ..., you
-   must:"), then one `###` heading per step, written as an instruction ("Open the chat's terminal").
-8. `## Change ...`, `## Turn off ...` where they exist.
-9. `## Limitations`.
-10. `## Troubleshooting`, one `###` per symptom, when the feature has known ones.
+2. One or two sentences that say what the page covers and who needs it: "X lets you ...".
+3. `## How it works`, with a figure when there is something to draw.
+4. `## Get started` or `## Use X`: `### Prerequisites` ("Before you can ..., you must:"), then one `###` heading
+   per step, written as an instruction ("Open the chat's terminal"). Steps are numbered, one action each.
+5. `## Change ...`, `## Turn off ...` where they exist.
+6. `## Limitations`.
+7. `## Troubleshooting`, one `###` per symptom, when the feature has known ones.
+
+A page has no section that sells the feature (benefits, use cases, why it matters). A fact that would have gone
+there goes in the opening or in the section it belongs to. A page says how the product works today and leaves
+what changed, and in which version, to the changelog.
 
 **Concept page** (an idea: warm and cold, chat states, the home computer). A lead paragraph that defines the
 term, an `##` per part, at most one analogy on the page, at most one callout for what happens when it fails. No
@@ -68,10 +72,9 @@ The definition sentence.
 - Define a term the first time a page uses it, every page: "one of your computers, known as the home
   computer". Expand an abbreviation in brackets the first time.
 - Say why right after a restriction: "This is because ...".
-- Cross-reference only as "For more information, refer to [Page title](path.md)." or "Refer to [Page
-  title](path.md)." The link text is the page's title. Never "see", never "click here".
+- Cross-reference as `See [Page title](path.md).` The link text is the page's title, never "click here".
 - Sentence case headings. Instruction headings for tasks. Interface labels in **bold**, exactly as the app
-  spells them. Commands, flags, paths and values in `code`.
+  spells them, and nothing else in bold. Commands, flags, paths and values in `code`.
 - One command per code block, no `$`. Example values that cannot be real (`192.0.2.10`, `example-mac`). After
   it, say what to replace: "Replace `example-mac` with your computer's name."
 - No em dashes, no exclamation marks, no emoji. Say "computer" (not machine or node), "home computer" (not
