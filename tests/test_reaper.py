@@ -357,7 +357,7 @@ class AutoStopTest(unittest.TestCase):
     """"Stop idle chats": a finished, cold chat left alone for hours stops by itself, and nothing else ever does."""
     make, calls = CleanupTest.make, CleanupTest.calls
 
-    def auto(self, prefs=None, features=('busy', 'stop_if_idle'), **kw):
+    def auto(self, prefs=None, features=('busy', 'stop_if_idle', 'wake_check'), **kw):
         app = self.make(**kw)
         self.m.features = features
         if prefs is not None:
@@ -372,7 +372,8 @@ class AutoStopTest(unittest.TestCase):
 
     def test_an_idle_cold_chat_stops_after_the_wait_and_says_so(self):
         app = self.auto()
-        self.assertEqual(app.prefs()['auto_stop_h'], 6, 'on, six hours, with no setting touched')
+        self.assertEqual(app.prefs()['auto_stop_h'], 0.5, 'on, half an hour after it goes cold, with no setting touched')
+        app.post('/api/prefs', {'auto_stop_h': 6})
         self.m.sessions['desk'] = [cold(1, 7), cold(2, 5)]
         self.assertEqual(self.look(app), [sid(1)])
         self.assertEqual(self.calls('stop'), [{'verb': 'stop', 'sid': sid(1), 'if_idle': True, 'idle_s': 6 * H}],
@@ -386,6 +387,30 @@ class AutoStopTest(unittest.TestCase):
         self.assertEqual([(x['sid'], x['by']) for x in snap['cleanup']['stopped']], [(sid(1), 'auto')], 'listed with Resume')
         self.assertEqual(snap['prefs']['auto_stop_h'], 6)
         self.assertEqual(self.look(app), [sid(1)], 'and only once')
+
+    def test_the_wait_counts_from_when_the_cache_went_cold(self):
+        app = self.auto()
+        t = NOW - 0.7 * H
+        self.m.sessions['desk'] = [
+            cold(1, 1.6),                                    # cold for 36 minutes
+            cold(2, 1.3),                                    # cold for 18 minutes: not yet
+            cold(3, 0.7, cache_expires_at=t + 300),          # a five minute cache: cold for 37 minutes
+            bg(4, 'idle', 1.6, last_ts=NOW - 1.6 * H, state='done', cold=True, mb=600),  # an older agent: cold, not since when
+            bg(5, 'idle', 1.3, last_ts=NOW - 1.3 * H, state='done', cold=True, mb=600),
+        ]
+        self.assertEqual(sorted(self.look(app)), [sid(1), sid(3)], 'two in one look')
+        self.assertEqual({c['idle_s'] for c in self.calls('stop')}, {0.5 * H})
+        self.assertEqual(self.look(app)[2:], [sid(4)], 'with no time given, the cache is taken to last an hour')
+        self.assertEqual(sorted(self.look(app, 0.3 * H)[3:]), [sid(2), sid(5)])
+
+    def test_a_machine_that_cannot_see_a_wake_up_timer_keeps_the_old_two_hours(self):
+        # 0.9.4's helper stops whatever it is told to, and knows nothing of a chat's "wake me in an hour"
+        app = self.auto(features=('busy', 'stop_if_idle'))
+        t = NOW - 0.7 * H
+        self.m.sessions['desk'] = [cold(1, 1.6), cold(3, 0.7, cache_expires_at=t + 300), cold(4, 3.1)]
+        self.assertEqual(self.look(app), [sid(4)])
+        self.assertEqual(self.look(app, 0.9 * H)[1:], [], 'neither has been cold for two hours')
+        self.assertEqual(sorted(self.look(app, 0.6 * H)[1:]), [sid(1), sid(3)], 'two hours after they went cold')
 
     def test_what_never_stops_by_itself(self):
         app = self.auto(opened=[('desk', sid(20)[:8])])
@@ -443,12 +468,12 @@ class AutoStopTest(unittest.TestCase):
         self.assertEqual(self.look(app), [])
         self.assertEqual(app.post('/api/prefs', {'auto_stop_h': 2})['auto_stop_h'], 2)
         self.assertEqual(self.look(app), [sid(1)])
-        for bad in (1, -3, 'soon', True, 100000, None):
+        for bad in (0.25, -3, 'soon', True, 100000, None):
             with self.assertRaises(server.HttpError, msg=bad) as cm:
                 app.post('/api/prefs', {'auto_stop_h': bad})
             self.assertEqual(cm.exception.code, 400, bad)
         self.assertEqual(app.prefs()['auto_stop_h'], 2)
-        self.assertEqual([features.auto_hours(v) for v in (None, 'x', True, 1, 0, 12, 9999)], [6, 6, 6, 6, 0, 12, 6])
+        self.assertEqual([features.auto_hours(v) for v in (None, 'x', True, 0.25, 0, 12, 9999)], [0.5, 0.5, 0.5, 0.5, 0, 12, 0.5])
 
     def test_a_machine_that_finds_something_running_is_believed_and_not_asked_again_at_once(self):
         app = self.auto()
@@ -487,7 +512,7 @@ class AutoStopTest(unittest.TestCase):
 
     def test_a_chat_resumed_or_relaunched_is_left_for_the_whole_wait_again(self):
         for kind in ('resume', 'relaunch', 'start'):
-            app = self.auto()
+            app = self.auto({'auto_stop_h': 6})
             self.m.sessions['desk'] = [cold(1, 9)]
             job = {'kind': kind, 'machine': 'desk', 'state': 'done', 'finished': self.now[0], 'plan': {'req': {'verb': kind}}}
             job.update({'sid': sid(1)} if kind == 'start' else {'plan': {'req': {'verb': kind, 'sid': sid(1)}}})
@@ -523,7 +548,7 @@ class AutoStopTest(unittest.TestCase):
         self.assertEqual({c['idle_s'] for c in self.calls('stop')}, {24 * H})
 
     def test_a_few_at_a_time_and_replaced_and_archived_ones_too(self):
-        app = self.auto()
+        app = self.auto({'auto_stop_h': 6})
         self.m.sessions['desk'] = [cold(n, 9, mb=100 * n) for n in (1, 2, 3)] + [cold(4, 7, archived=NOW - 6.5 * H)]
         self.m.replaced['desk'] = [cold(5, 7, mb=50), cold(6, 5, mb=50)]
         self.assertEqual(self.look(app), [sid(4), sid(3)], 'two in one look, the most memory first')

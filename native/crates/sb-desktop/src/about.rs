@@ -19,6 +19,17 @@ use crate::ui;
 /// What each version changed, newest first. Add an entry with every version bump.
 pub const RELEASES: &[(&str, &[&str])] = &[
     (
+        "0.9.5",
+        &[
+            "Opening and closing chats is now Switchboard's job. A finished chat is stopped 30 minutes after its cache goes cold, to free its memory: by then a reply reads the whole chat again whether it is running or not. The wait used to be 6 hours. Settings, Chats, Stop idle chats changes it.",
+            "A stopped chat comes back by itself. Open its tab, reply from its card, or just start typing: the chat is brought back first and what you typed is sent when it is up. This costs nothing until you send a message. The desktop app and Android used to ask with Resume and open; the iPhone already did this.",
+            "A reply sent from a card to a chat that was not running is delivered. It used to be dropped without a word.",
+            "A chat that set a timer to wake itself is not stopped before the timer runs out.",
+            "iPhone: the conversation no longer jitters between two widths. A long cache label next to Start fresh in the hidden terminal's header was pushing the whole page wider than the screen, on and off.",
+            "Android: Send in the terminal view of a chat that is not running now brings it back and sends. The button used to do nothing.",
+        ],
+    ),
+    (
         "0.9.4",
         &[
             "Stop idle chats works again. Claude Code writes to a chat nobody is using (bookkeeping lines, a note when Remote Control reconnects), and the chat's own computer took every such write for use, so idle chats were turned down every half hour and stayed in memory until someone stopped them from the card. It now goes by the chat's last message. A chat still watching a page for comments is left for three days.",

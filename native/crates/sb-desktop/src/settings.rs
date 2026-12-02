@@ -114,10 +114,10 @@ fn in_sidebar(s: Section, keys: &sb_core::keys::Keys) -> bool {
 /// (about.rs), also at Switchboard > About Switchboard.
 const NAV_FOOT: [Section; 1] = [Section::Updates];
 
-/// Stop idle chats: the waits offered, in hours (0 is never).
-pub(crate) const IDLE_STOP_CHOICES: [(f64, &str); 4] =
-    [(0., "Never"), (2., "2 hours"), (6., "6 hours"), (24., "1 day")];
-const IDLE_STOP_NOTE: &str = "Every computer. A chat that finished its reply and has been left alone this long is stopped to free its memory, and Resume brings it back where it was. Its cache has run out by then, so resuming costs what replying to it would have. Never a chat that is working, waiting on you, running a command or a scheduled task, starred, set to Keep running, or open in a tab.";
+/// Stop idle chats: the waits offered, in hours (0 is never). The wait counts from when the chat's cache went cold.
+pub(crate) const IDLE_STOP_CHOICES: [(f64, &str); 5] =
+    [(0., "Never"), (0.5, "30 minutes"), (2., "2 hours"), (6., "6 hours"), (24., "1 day")];
+const IDLE_STOP_NOTE: &str = "Every computer. A chat that finished its reply is stopped to free its memory once its cache has been cold this long. The cache goes cold about an hour after the chat's last message, or five minutes on some plans. A stopped chat comes back by itself when you open it or reply to it. Bringing it back costs nothing until you send a message, and that message costs what it would have anyway, because the cache was already cold. Never a chat that is working, waiting on you, running a command or a scheduled task, starred, set to Keep running, or open in a tab.";
 
 /// A "Click again to ..." button stays armed this long (seconds), then goes back to its first label.
 pub(crate) const ARM_FOR: f64 = 4.;
@@ -3093,6 +3093,18 @@ fn pct(x: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stop_idle_chats_offers_five_waits_from_never_to_a_day() {
+        let c = super::IDLE_STOP_CHOICES;
+        assert_eq!(c.map(|(h, _)| h), [0., 0.5, 2., 6., 24.]);
+        assert_eq!(c.map(|(_, l)| l), ["Never", "30 minutes", "2 hours", "6 hours", "1 day"]);
+        // the note says the new rule in plain words
+        let n = super::IDLE_STOP_NOTE;
+        assert!(n.contains("cache has been cold") && n.contains("comes back by itself"));
+        assert!(n.contains("costs nothing until you send a message"));
+        assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
+    }
+
     use super::*;
 
     #[test]

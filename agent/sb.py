@@ -3212,7 +3212,36 @@ def has_schedule(path):
     return made > gone
 
 
-IDLE_STOP_MIN = 2 * 3600  # the shortest wait the server ever uses, and the one assumed when it names none
+IDLE_STOP_MIN = 2 * 3600  # the wait assumed when the server names none (an older server never used less)
+WAKE_MAX = 3600           # the longest Claude Code lets a chat sleep before it wakes itself (ScheduleWakeup)
+WAKE_GRACE = 600          # a wake-up that is this late is not coming
+
+
+def wake_due(path, now):
+    """True while the chat's last "wake me in N seconds" (ScheduleWakeup) has not come due, or its transcript cannot
+    be read. The timer lives only in the running chat, so a stop would drop it without a word."""
+    try:
+        lines = _read_tail_lines(path, 512 * 1024)
+    except OSError:
+        return True
+    for raw in reversed(lines):
+        if b'ScheduleWakeup' not in raw or b'tool_use' not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+            parts = (d.get('message') or {}).get('content')
+        except (ValueError, AttributeError):
+            continue
+        for c in reversed(parts if isinstance(parts, list) else []):
+            if isinstance(c, dict) and c.get('type') == 'tool_use' and c.get('name') == 'ScheduleWakeup':
+                arg = c.get('input') if isinstance(c.get('input'), dict) else {}
+                at, sec = _ts(d.get('timestamp') if isinstance(d.get('timestamp'), str) else None), arg.get('delaySeconds')
+                if arg.get('stop') is True:
+                    return False  # it ended its own loop
+                if not at or isinstance(sec, bool) or not isinstance(sec, (int, float)):
+                    return True
+                return now < at + min(max(sec, 60), WAKE_MAX) + WAKE_GRACE
+    return False
 WATCH_KEEP = 72 * 3600   # a chat still watching a page's comments is left this long after its last message
 HELD_FOR = 6 * 3600  # a held message nobody answered counts for this long, as on the server (guard.py)
 ATTACH_HOSTS = ('node', 'bun')  # what else a `claude attach` can show up as in the process list (Windows)
@@ -3301,6 +3330,8 @@ def idle_stop_refusal(sid, a, now, agents, idle_s=None):
         return 'It is open in a terminal.'
     if has_schedule(tp):
         return 'It has a scheduled task.'
+    if wake_due(tp, now):
+        return 'It is about to wake itself.'
     return None
 
 
@@ -9186,7 +9217,7 @@ def mcp_servers():
 
 
 AGENT_FEATURES = ('places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
-                  'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle',
+                  'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'compact_at', 'spend', 'transcript')  # the server checks before it uses one
 
 

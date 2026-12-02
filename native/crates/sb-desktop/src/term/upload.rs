@@ -76,6 +76,32 @@ fn done_line(path: &str, pasted: bool) -> String {
     }
 }
 
+/// What a reply that waits for its chat's tab does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyStep {
+    /// Attached: type it.
+    Type,
+    /// On its way (connecting, a resume running, a dropped link coming back): look again in a moment.
+    Wait,
+    /// The server says the chat is not running: bring it back, then wait for that.
+    Resume,
+    /// It will not open by itself (the resume failed, the computer is offline, it took too long): the card says
+    /// the reply was not sent.
+    GiveUp,
+}
+
+/// `reconnecting`: the tab's link dropped and is coming back by itself. `resumed`: this reply already brought the
+/// chat back once (a second "not running" is not answered with another resume). `ticks`: half-second looks so far.
+pub(crate) fn reply_step(phase: &Phase, reconnecting: bool, resumed: bool, ticks: u32) -> ReplyStep {
+    match phase {
+        Phase::Open => ReplyStep::Type,
+        _ if ticks >= super::OPEN_WAIT_TICKS => ReplyStep::GiveUp,
+        p if p.connecting() || reconnecting => ReplyStep::Wait,
+        Phase::Need { need: sb_core::term::Need::Resume, .. } if !resumed => ReplyStep::Resume,
+        _ => ReplyStep::GiveUp,
+    }
+}
+
 impl TermTab {
     /// Files dropped on the terminal or picked with Attach.
     pub fn send_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -188,8 +214,13 @@ impl TermTab {
 
     /// "Reply: <suggested reply>" from the details sheet: once the tab is attached, the reply goes in the same way a
     /// sent file's path does (a bracketed paste, as if typed), then Enter. A tab that was still connecting waits for
-    /// Claude Code to draw its prompt first. Gives up after a minute. `done` always hears whether it went in, also
-    /// when the tab closed meanwhile.
+    /// Claude Code to draw its prompt first. A chat that is not running is brought back first, and the reply waits
+    /// for that (`reply_step`). `done` always hears whether it went in, also when the tab closed meanwhile or its
+    /// terminal would not open.
+    ///
+    /// The reply goes in alone: keys typed at the stopped chat before it are thrown away, and none are held while
+    /// it is on its way (revive.rs `flush`). Held keys and the reply would otherwise land in one prompt line and be
+    /// sent as one message.
     pub fn reply_when_open(
         &mut self,
         text: String,
@@ -197,22 +228,29 @@ impl TermTab {
         cx: &mut Context<Self>,
     ) {
         let was_live = self.live();
+        self.replies += 1;
+        self.ahead.clear();
+        self.settling = None;
         cx.spawn(async move |this, cx| {
             let went_in = async {
                 if !was_live {
-                    let mut live = false;
-                    for _ in 0..120 {
-                        match this.update(cx, |t, _| t.live()) {
-                            Ok(true) => {
-                                live = true;
-                                break;
+                    let (mut ticks, mut resumed) = (0, false);
+                    loop {
+                        let step = this.update(cx, |t, cx| {
+                            let step = reply_step(&t.phase, t.reconnect.is_some(), resumed, ticks);
+                            if step == ReplyStep::Resume {
+                                t.resume(cx);
                             }
-                            Ok(false) => cx.background_executor().timer(Duration::from_millis(500)).await,
-                            Err(_) => return false,
+                            step
+                        });
+                        match step {
+                            Ok(ReplyStep::Type) => break,
+                            Ok(ReplyStep::Resume) => resumed = true,
+                            Ok(ReplyStep::Wait) => {}
+                            Ok(ReplyStep::GiveUp) | Err(_) => return false,
                         }
-                    }
-                    if !live {
-                        return false;
+                        cx.background_executor().timer(Duration::from_millis(500)).await;
+                        ticks += 1;
                     }
                     cx.background_executor().timer(Duration::from_millis(1200)).await;
                 }
@@ -231,6 +269,7 @@ impl TermTab {
                 this.update(cx, |t, cx| t.typed(b"\r".to_vec(), cx)).is_ok()
             }
             .await;
+            let _ = this.update(cx, |t, _| t.replies = t.replies.saturating_sub(1));
             cx.update(|cx| done(went_in, cx));
         })
         .detach();
@@ -408,5 +447,51 @@ mod quote_tests {
         assert!(read_file(&dir).unwrap_err().starts_with("Folders can't be attached"));
         assert!(read_file(&dir.join("missing")).unwrap_err().starts_with("Couldn't read it"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sb_core::term::Need;
+
+    use super::super::OPEN_WAIT_TICKS;
+    use super::{Phase, ReplyStep, reply_step};
+
+    fn need(need: Need) -> Phase {
+        Phase::Need { need, message: String::new() }
+    }
+
+    #[test]
+    fn a_reply_to_a_stopped_chat_waits_for_its_resume() {
+        // the tab was opened with a resume: the job, the ticket, the dial, then attached
+        for p in [Phase::Job(String::new()), Phase::Job("j1".into()), Phase::Ticket, Phase::Dial, Phase::Hub] {
+            assert_eq!(reply_step(&p, false, false, 0), ReplyStep::Wait, "{p:?}");
+            // a slow resume (over a minute) is still waited for
+            assert_eq!(reply_step(&p, false, true, 160), ReplyStep::Wait, "{p:?}");
+        }
+        assert_eq!(reply_step(&Phase::Open, false, true, 160), ReplyStep::Type);
+    }
+
+    #[test]
+    fn a_reply_brings_a_chat_back_once() {
+        // the list said it was running, the server says it is not: the reply resumes it instead of being dropped
+        assert_eq!(reply_step(&need(Need::Resume), false, false, 1), ReplyStep::Resume);
+        // resumed, and the server still says it is not running: no second go, the card says not sent
+        assert_eq!(reply_step(&need(Need::Resume), false, true, 60), ReplyStep::GiveUp);
+    }
+
+    #[test]
+    fn a_reply_that_cannot_go_in_says_so_at_once() {
+        let ended = Phase::Ended { note: String::new(), retry: true, code: None };
+        for p in [Phase::Failed("The resume failed.".into()), need(Need::Offline), need(Need::Terminal), ended] {
+            assert_eq!(reply_step(&p, false, false, 3), ReplyStep::GiveUp, "{p:?}");
+        }
+        // a dropped link that is coming back by itself is waited for
+        assert_eq!(reply_step(&Phase::Ticket, true, false, 3), ReplyStep::Wait);
+        // never for ever
+        assert_eq!(reply_step(&Phase::Job("j1".into()), false, true, OPEN_WAIT_TICKS), ReplyStep::GiveUp);
+        assert_eq!(reply_step(&Phase::Open, false, true, OPEN_WAIT_TICKS), ReplyStep::Type, "it made it just then");
+        // covers a resume of over a minute and the attach after it
+        const { assert!(OPEN_WAIT_TICKS / 2 >= 120) };
     }
 }

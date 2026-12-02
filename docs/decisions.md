@@ -213,3 +213,9 @@ usage that will expire unused protects nothing.
 - 2026-11-21: switchboard-node uninstall on a Mac and on Linux removes the files first and stops the node last, and
   prints each line as it goes: run from a terminal the node opened, stopping the node ends the uninstaller too.
   Windows still stops the node first, since it cannot delete a program that is running.
+- 2026-12-01: Opening and closing chats is Switchboard's job, not the user's. A finished chat is stopped 30 minutes
+  after its cache goes cold (the wait used to be 6 hours after its last message, and never under 2): by then a
+  reply re-reads the whole chat whether it is running or not, so keeping it up buys nothing. Every app brings a
+  stopped chat back by itself when it is opened or replied to, since a plain resume costs no tokens. What still
+  never stops by itself: a chat with anything running under it, one that asked a question, one about to wake
+  itself, one with a scheduled task, a starred or kept one, and one open in a tab.

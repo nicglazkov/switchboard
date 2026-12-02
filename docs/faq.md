@@ -88,8 +88,8 @@ If the chat is large and has gone cold, Switchboard holds the message and asks y
 
 ### Will Switchboard stop my chats?
 
-Only a chat that loses nothing by it. A chat that finished its reply and has been left alone for 6 hours is
-stopped to free its memory, and **Resume** brings it back. Refer to [Tidy up](features/tidy-up.md).
+Only a chat that loses nothing by it. A chat that finished its reply is stopped 30 minutes after its cache goes
+cold, to free its memory. It comes back by itself when you open it or reply to it. Refer to [Tidy up](features/tidy-up.md).
 
 ### Where do the numbers for my plan come from?
 

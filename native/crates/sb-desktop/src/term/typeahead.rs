@@ -1,11 +1,15 @@
 //! Keys typed while a chat's link is coming back. They used to vanish: the tab took the key and sent it nowhere.
 //! Now they wait here and go out, in order, when the link is back, if that is soon. Kept for longer they are thrown
 //! away instead (and the bar says so): an Enter typed at a screen that has since changed should not land blind.
+//! A stopped chat that is being brought back takes longer than a dropped link, and comes back at its prompt: what is
+//! typed meanwhile waits for it for `REVIVE_KEEP`.
 
 use std::time::{Duration, Instant};
 
 /// What is typed waits at most this long for the link, counted from the first key.
 pub const KEEP: Duration = Duration::from_secs(5);
+/// While a stopped chat is brought back (a resume, about 20 s, at worst a little over a minute, then the attach).
+pub const REVIVE_KEEP: Duration = Duration::from_secs(120);
 /// And at most this much of it: a few lines of typing. More means something is leaning on the keyboard.
 pub const MAX: usize = 4096;
 
@@ -24,11 +28,24 @@ pub struct Typeahead {
     bytes: Vec<u8>,
     since: Option<Instant>,
     dropped: bool,
+    /// How long these keys wait, when not `KEEP`.
+    keep: Option<Duration>,
 }
 
 impl Typeahead {
+    /// How long what is typed waits, counted from the first key.
+    pub fn keep(&self) -> Duration {
+        self.keep.unwrap_or(KEEP)
+    }
+
+    /// The wait that starts now is a longer one (a chat being brought back): keys wait up to `keep` for it. Keys
+    /// already held stay. `clear` and `open` put the usual wait back.
+    pub fn wait_up_to(&mut self, keep: Duration) {
+        self.keep = Some(keep);
+    }
+
     fn late(&self, now: Instant) -> bool {
-        self.since.is_some_and(|t| now.saturating_duration_since(t) >= KEEP)
+        self.since.is_some_and(|t| now.saturating_duration_since(t) >= self.keep())
     }
 
     /// A key typed at `now` while the link is away. False when it is not kept (and nothing typed before it either).
@@ -126,6 +143,31 @@ mod tests {
         assert!(!t.key(b"b", t0 + KEEP));
         t.clear();
         assert_eq!(t.state(t0 + KEEP), Held::Nothing);
+    }
+
+    #[test]
+    fn keys_typed_while_a_chat_is_brought_back_wait_for_the_resume() {
+        let mut t = Typeahead::default();
+        let t0 = Instant::now();
+        t.wait_up_to(REVIVE_KEEP);
+        assert!(t.key(b"go on", t0));
+        // a resume takes far longer than a dropped link
+        assert_eq!(t.state(t0 + Duration::from_secs(70)), Held::Waiting);
+        assert!(t.key(b"\r", t0 + Duration::from_secs(71)));
+        assert_eq!(t.open(t0 + Duration::from_secs(75)).as_deref(), Some(&b"go on\r"[..]));
+        // the next drop is an ordinary one again
+        assert_eq!(t.keep(), KEEP);
+        assert!(t.key(b"a", t0));
+        assert_eq!(t.state(t0 + KEEP), Held::Dropped);
+        // and a resume that never came back does not hold them for ever
+        let mut t = Typeahead::default();
+        t.wait_up_to(REVIVE_KEEP);
+        assert!(t.key(b"y\r", t0));
+        assert_eq!(t.state(t0 + REVIVE_KEEP), Held::Dropped);
+        assert_eq!(t.open(t0 + REVIVE_KEEP), None);
+        t.wait_up_to(REVIVE_KEEP);
+        t.clear();
+        assert_eq!(t.keep(), KEEP, "another attach starts with the usual wait");
     }
 
     #[test]

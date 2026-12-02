@@ -85,8 +85,11 @@ OPEN_TRUST = 300         # while the hub does not answer, the terminals it last 
 REAPED_KEEP = 200
 STOPPED_SHOW = 86400     # a chat stopped from the card stays there for a day, with Resume
 PUSH_EVERY = 86400       # the "not in use" notification comes at most once a day
-AUTO_H = 6               # "Stop idle chats": hours a finished, cold chat is left alone before it is stopped (0 is off)
-AUTO_MIN_H = 2           # never sooner: Claude Code's own wake-ups are at most an hour apart, and the cache lasts one
+AUTO_H = 0.5             # "Stop idle chats": hours a finished chat stays up after its cache went cold (0 is off)
+AUTO_MIN_H = 0.5         # never sooner: a cold chat costs the same to bring back as to reply to, a warm one does not
+COLD_AFTER = 3600        # with no word on when a chat's cache went cold, it is taken to last this long after its last use
+OLD_AGENT_COLD = 2 * 3600  # a machine that cannot see a chat's own wake-up timer (no 'wake_check'): cold this long first,
+                           # since Claude Code's wake-ups are at most an hour apart and a cache can be cold in five minutes
 AUTO_MAX_H = 30 * 24
 AUTO_EVERY = 60          # seconds between two looks
 AUTO_BATCH = 2           # chats looked at closely (their machine asked) in one look
@@ -124,7 +127,8 @@ def span(sec):
 
 
 def auto_hours(v):
-    """The "Stop idle chats" wait as stored: 0 (off) or AUTO_MIN_H to AUTO_MAX_H hours; anything else is the default."""
+    """The "Stop idle chats" wait as stored: 0 (off) or AUTO_MIN_H to AUTO_MAX_H hours after the chat's cache went
+    cold; anything else is the default."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return AUTO_H
     if v == 0:
@@ -334,9 +338,10 @@ class Reaper:
             return 0
 
     @staticmethod
-    def auto_refusal(m, s, now):
+    def auto_refusal(m, s, now, cold_s=0):
         """Why this chat must not stop by itself, from what the apps show of it. None: nothing here speaks against
-        it (its machine still has the last word, see auto). Anything unknown or missing is a reason."""
+        it (its machine still has the last word, see auto). Anything unknown or missing is a reason. cold_s: how
+        long its cache must have been cold (the setting's wait)."""
         feats = m.get('features') or []
         if not m.get('online') or m.get('agents_ok') is False:
             return 'its machine has not said what is running'
@@ -353,6 +358,11 @@ class Reaper:
             return 'it is working or waiting on you'
         if s.get('cache') != 'cold':
             return 'its cache is not known to be cold'
+        cold_at = s.get('cold_at') if isinstance(s.get('cold_at'), (int, float)) and not isinstance(s.get('cold_at'), bool) else None
+        if 'wake_check' not in feats:
+            cold_s = max(cold_s, OLD_AGENT_COLD)
+        if now - (cold_at if cold_at is not None else last_use(s) + COLD_AFTER) < cold_s:
+            return 'its cache went cold a short while ago'
         return None
 
     def auto_waited_on(self, machine, sid):
@@ -373,7 +383,8 @@ class Reaper:
         return False
 
     def auto_cfg(self, cfg):
-        """The rules with the setting's wait: an idle chat waits that long, and a replaced or archived one never less."""
+        """The rules with the setting's wait: an idle chat has been left alone at least that long (and cold that
+        long, see auto_refusal), and a replaced or archived one never less."""
         wait = max(self.auto_wait(), AUTO_MIN_H)
         return dict(cfg, idle_h=wait, archived_h=max(cfg['archived_h'], wait), replaced_h=max(cfg['replaced_h'], wait))
 
@@ -417,7 +428,7 @@ class Reaper:
         out = []
         for d in pick(snap['machines']):
             m, r = rows.get((d['machine'], d['sid']), (None, None))
-            if (r is not None and self.auto_refusal(m, self.seen(m, r, now), now) is None
+            if (r is not None and self.auto_refusal(m, self.seen(m, r, now), now, acfg['idle_h'] * 3600) is None
                     and not self.auto_waited_on(d['machine'], d['sid'])):
                 out.append(d)
         return out

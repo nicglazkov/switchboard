@@ -385,7 +385,7 @@ class KeepAndTabsTest(unittest.TestCase):
         self.m.sessions['desk'] = [cold(1, 30)]
         (self.state / 'prefs.json').write_bytes(b'{"auto_stop_h": 0, "migr')  # no copy: this was its second write
         (self.state / 'prefs.json.bak').unlink()
-        self.assertEqual(app.prefs()['auto_stop_h'], 6, 'read as the default, which is on')
+        self.assertEqual(app.prefs()['auto_stop_h'], 0.5, 'read as the default, which is on')
         self.assertEqual(self.look(app), [], 'but it may have been off')
         app.post('/api/prefs', {'auto_stop_h': 6})
         self.assertEqual(self.look(app), [sid(1)])

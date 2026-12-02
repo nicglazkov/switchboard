@@ -326,6 +326,28 @@ class StopIfIdleTest(unittest.TestCase):
         self.age(self.t, 3 * 3600)
         self.assertTrue(self.stop(idle_s=None)['ok'])
 
+    def test_a_chat_about_to_wake_itself_is_left_until_the_wake_up_is_past(self):
+        # a five minute cache is cold long before an hour's sleep is over: the timer lives only in the running chat
+        def wake(ago, **arg):
+            row = self.tool('ScheduleWakeup', self.said(ago))
+            row['message']['content'][0]['input'] = arg
+            return [user(self.said(ago + 5), 'Keep an eye on it.'), row, dict(self.rows[1], timestamp=self.said(ago))]
+        self.write(wake(40 * 60, delaySeconds=3600, reason='the build', prompt='Check the build.'))
+        r = self.stop()
+        self.assertEqual((r['ok'], r['error']), (False, 'It is about to wake itself.'))
+        self.write(wake(40 * 60, delaySeconds=900, prompt='Check the build.'))  # due 25 minutes ago and never came
+        self.assertTrue(self.stop()['ok'])
+        self.stopped.clear()
+        self.write(wake(40 * 60, delaySeconds=86400, prompt='x'))  # Claude Code never sleeps longer than an hour
+        self.assertFalse(self.stop()['ok'])
+        self.write(wake(80 * 60, delaySeconds=86400, prompt='x'))
+        self.assertTrue(self.stop()['ok'])
+        self.write(wake(10 * 60 + 1800, stop=True))  # it ended its own loop
+        self.assertTrue(self.stop()['ok'])
+        self.write(wake(40 * 60, prompt='x'))  # no time given: no proof
+        self.assertFalse(self.stop()['ok'])
+        self.assertTrue(self.sb.wake_due(self.t + '.gone', self.now), 'a transcript that cannot be read is no proof')
+
     def said(self, ago):
         return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now - ago))
 

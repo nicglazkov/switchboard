@@ -1137,14 +1137,7 @@ impl BoardView {
             let app = self.app.read(cx);
             match app.snap.session(&key) {
                 Some(s) if s.alive && s.background() => Some(false),
-                Some(s)
-                    if !s.alive
-                        && acts::for_session(s, &app.snap, AppState::now())
-                            .iter()
-                            .any(|a| a.id == ActionId::Resume && !a.disabled) =>
-                {
-                    Some(true)
-                }
+                Some(s) if !s.alive && can_resume(s, &app.snap) => Some(true),
                 _ => None,
             }
         };
@@ -1369,15 +1362,26 @@ impl BoardView {
     // ---------- terminal tabs ----------
 
     /// Opens a chat's terminal in a tab, or goes to the tab it already has (reconnecting one that ended).
-    /// `resume`: the chat is stopped; resume it first.
+    /// `resume`: the caller knows the chat is stopped; resume it first. Whatever the caller says, a chat the list
+    /// has as stopped is resumed first when it can be (`resume_first`), so nobody is left at a card that asks: the
+    /// inspector, Lanes, a notice and a reply all get the chat back by itself.
     pub fn open_terminal(&mut self, key: String, resume: bool, cx: &mut Context<Self>) {
         self.menu = None;
         self.overlay = Overlay::None;
         self.cont_open = None;
         self.app.update(cx, |s, cx| s.call_off_stops(&key, cx));
+        let resume = resume || {
+            let app = self.app.read(cx);
+            app.snap.session(&key).is_some_and(|s| {
+                let offline = app.snap.machine(&s.machine).is_some_and(|m| m.is_offline());
+                resume_first(s.alive, can_resume(s, &app.snap), offline)
+            })
+        };
         if let Some(i) = self.tab_for(&key, cx) {
             let tab = self.tabs[i].clone();
             tab.update(cx, |t, cx| {
+                // asked for by the person: a tab whose chat was stopped again may bring it back again
+                t.asked_for(cx);
                 if t.ended() {
                     if resume { t.resume(cx) } else { t.connect(cx) }
                 }
@@ -1567,8 +1571,9 @@ impl BoardView {
         cx.notify();
     }
 
-    /// "Reply: <suggested reply>": opens the chat's terminal tab and types the reply there, then Enter. The card
-    /// says Sent only once it went in.
+    /// "Reply: <suggested reply>": opens the chat's terminal tab and types the reply there, then Enter. A chat that
+    /// is not running is brought back first (open_terminal, and reply_when_open for one the list still had as
+    /// running). The card says Sent only once it went in, and says so when it did not.
     pub fn reply_with(&mut self, key: String, text: String, cx: &mut Context<Self>) {
         self.open_terminal(key.clone(), false, cx);
         let me = cx.entity().downgrade();
@@ -1656,8 +1661,8 @@ impl BoardView {
     }
 
     /// Reopens the tabs that were open when Switchboard last closed. A chat that has since stopped or left the board
-    /// is skipped (reopening it would mean resuming it, which costs tokens; that stays a click), except a starred
-    /// one: its tab comes back saying it stopped, with Resume.
+    /// is skipped (its tab would bring it back, and a chat nobody asked for should stay stopped), except a starred
+    /// one: its tab comes back, and brings the chat back by itself once it is the tab in front.
     fn restore_tabs(&mut self, cx: &mut Context<Self>) {
         let (keys, at) = {
             let s = self.app.read(cx);
@@ -1698,6 +1703,13 @@ impl BoardView {
                 }
                 Reopen::Stopped => {
                     let tab = cx.new(|cx| TermTab::new(Start::Stopped(key.clone()), cx));
+                    if !live {
+                        // On the saved list's word: the chat may have been started fresh, archived, unstarred or
+                        // resumed elsewhere since. The tab resumes nothing until the server's list has it as
+                        // still there and stopped (restore_late, and the tab's own look at the list).
+                        tab.update(cx, |t, _| t.await_check());
+                        self.restore_check.push(key.clone());
+                    }
                     self.add_tab(tab, cx);
                 }
             }
@@ -1726,11 +1738,14 @@ impl BoardView {
             let Some(i) = self.tabs.iter().position(|t| t.read(cx).key.as_deref() == Some(key.as_str())) else {
                 continue;
             };
-            let attached = self.tabs[i].read(cx).live();
+            // attached, or on its way back from a resume the person started meanwhile
+            let attached = self.tabs[i].read(cx).live() || self.tabs[i].read(cx).coming_back();
             if keeps_tab(known, attached) {
+                let alive = matches!(known, Some((true, _)));
                 if !attached && matches!(known, Some((false, _))) {
                     // It stays (starred, or cut off when its machine restarted), but it is not running: the tab
-                    // that was trying to attach becomes the one that says so, with Resume, in the same place.
+                    // that was trying to attach becomes the stopped one, in the same place. That one brings the
+                    // chat back by itself once it is the tab in front.
                     let old = std::mem::replace(
                         &mut self.tabs[i],
                         cx.new(|cx| TermTab::new(Start::Stopped(key.clone()), cx)),
@@ -1739,6 +1754,8 @@ impl BoardView {
                     self.unwatch_tab(&old);
                     let new = self.tabs[i].clone();
                     self.watch_tab(&new, cx);
+                } else {
+                    self.tabs[i].update(cx, |t, cx| t.checked(alive, cx));
                 }
                 continue;
             }
@@ -4000,10 +4017,10 @@ const FRAME_LATE: std::time::Duration = std::time::Duration::from_secs(5);
 enum Reopen {
     /// Its chat runs: the terminal opens.
     Open,
-    /// Its chat stopped and is starred, or was cut off when its machine restarted: the tab comes back saying so,
-    /// with Resume.
+    /// Its chat stopped and is starred, or was cut off when its machine restarted: the tab comes back, and resumes
+    /// the chat by itself once it is the tab in front (term/revive.rs).
     Stopped,
-    /// Its chat stopped or left the board: no tab (reopening would mean resuming it, which costs tokens).
+    /// Its chat stopped or left the board: no tab (it would bring the chat back, and nobody asked for it).
     Skip,
     /// The saved snapshot does not know it and the server has not answered yet: it waits for the server.
     Wait,
@@ -4019,6 +4036,18 @@ fn reopen(known: Option<(bool, bool)>, live: bool) -> Reopen {
         None if live => Reopen::Skip,
         None => Reopen::Wait,
     }
+}
+
+/// A chat the list has as stopped is resumed first when its tab is asked for, whoever asks. Not one that is running
+/// (its tab attaches), one that cannot be resumed, or one on a computer that is offline (its tab says so, with Try
+/// again, as before).
+fn resume_first(alive: bool, can_resume: bool, offline: bool) -> bool {
+    !alive && can_resume && !offline
+}
+
+/// The chat's own actions offer a resume now (actions.rs: not while it is running).
+fn can_resume(s: &sb_core::Session, snap: &sb_core::Snapshot) -> bool {
+    acts::for_session(s, snap, AppState::now()).iter().any(|a| a.id == ActionId::Resume && !a.disabled)
 }
 
 /// A tab reopened from the saved snapshot, once the server has answered: whether it stays.
@@ -4071,8 +4100,17 @@ impl Debounce {
 mod tests {
     use super::{
         Debounce, KeyState, Reopen, close_asks_again, job_selects, keeps_tab, letter_keys_ok, nav_keys_ok,
-        quit_confirm, reopen, restart_confirm, saved_keys, sel_gone,
+        quit_confirm, reopen, restart_confirm, resume_first, saved_keys, sel_gone,
     };
+
+    #[test]
+    fn a_stopped_chat_is_resumed_first_whoever_opens_its_tab() {
+        assert!(resume_first(false, true, false), "stopped and resumable: no card that asks");
+        assert!(!resume_first(true, false, false), "running: attach");
+        assert!(!resume_first(true, true, false));
+        assert!(!resume_first(false, false, false), "cannot be resumed: as before");
+        assert!(!resume_first(false, true, true), "its computer is offline: the tab says so, with Try again");
+    }
 
     /// The board, idle: every plain key is live.
     fn idle() -> KeyState {

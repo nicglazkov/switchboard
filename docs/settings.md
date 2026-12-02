@@ -61,7 +61,7 @@ notifications aren't set up**. For more information, refer to [Notifications](fe
 |---|---|---|---|
 | **Who writes them**, under **Summaries** | **Opus**, **Sonnet** | **Opus** | Picks the model that writes the summary when a chat starts fresh or a thread is compacted. Opus is the most careful. Sonnet is quicker and uses less of your plan |
 | **Saved setups** | **Remove** for each | None saved | Lists the setups you saved when starting a chat: a model, effort, mode and flags. **Remove** asks you to click again |
-| **Stop idle chats** | **Never**, **2 hours**, **6 hours**, **1 day** | **6 hours** | Stops a chat that finished its reply and has been left alone this long, to free its memory. **Resume** brings it back |
+| **Stop idle chats** | **Never**, **30 minutes**, **2 hours**, **6 hours**, **1 day** | **30 minutes** | Stops a chat that finished its reply, this long after its cache went cold, to free its memory. The chat comes back when you open it or reply to it |
 
 **Stop idle chats** applies to every computer. It never stops a chat that is working, waiting on you, running a
 command or a scheduled task, starred, set to **Keep running**, or open in a tab. For more information, refer to

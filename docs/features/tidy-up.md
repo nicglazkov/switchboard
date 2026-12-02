@@ -17,7 +17,8 @@ of them can slow a computer down, and it is hard to tell from a list of processe
 
 ## Benefits
 
-- **Memory comes back by itself**: a chat that finished its reply and was left alone is stopped after 6 hours.
+- **Memory comes back by itself**: a chat that finished its reply is stopped 30 minutes after its cache goes cold.
+- **Chats come back by themselves**: open a stopped chat or reply to it, and it starts again where it was.
 - **Nothing is lost**: a stopped chat keeps its whole history, and **Resume** brings it back where it was.
 - **No extra cost**: a chat is stopped by itself only once a reply to it would have to read the whole chat
   again anyway, so resuming it costs what replying would have cost.
@@ -40,8 +41,10 @@ Switchboard tidies up in two ways. One happens by itself, and one waits for you.
 A chat is stopped by itself when all of these are true:
 
 - It runs in the background, not in a terminal that someone has open.
-- It finished its reply and has been left alone for the wait you set. The default is 6 hours.
-- A reply to it would read the whole chat again. Refer to [Warm and cold](../concepts/warm-and-cold.md).
+- It finished its reply.
+- Its cache went cold, so a reply to it would read the whole chat again anyway. Refer to
+  [Warm and cold](../concepts/warm-and-cold.md).
+- It has stayed that way for the wait you set. The default is 30 minutes after the cache went cold.
 
 A chat that was replaced by a newer chat, or archived in the Claude app, waits just as long.
 
@@ -75,6 +78,7 @@ Switchboard never stops or offers to stop a chat when:
 A chat is also never stopped by itself when:
 
 - It runs a subagent, a background command or a scheduled task, or holds a result it hasn't delivered.
+- It set a timer to wake itself and the timer hasn't run out.
 - Another chat is waiting for its report.
 - It was resumed or restarted within the wait.
 - Its computer is offline or can't say what is running. This is because Switchboard doesn't stop a chat on a
@@ -135,8 +139,8 @@ Right-click a card and select one of:
 Click **Stopped today** at the right end of the top line. It lists every chat stopped in the last day, with how
 long ago and how much memory was freed. Click **Resume** beside a chat.
 
-A chat that was stopped by itself also stays in the **Quiet** column, with **Stopped** before its time. Select
-it and press ++r++, or double-click it, to resume it. For what a resume costs, refer to
+A chat that was stopped by itself also stays in the **Quiet** column, with **Stopped** before its time. Open it
+or reply to it, and Switchboard brings it back first. Bringing a chat back costs nothing until you send a message. For what a resume costs, refer to
 [Resume or start fresh](resume-or-start-fresh.md).
 
 ## Change the wait or turn it off
@@ -145,7 +149,8 @@ To change how long a finished chat is left alone before it is stopped by itself:
 
 1. Open **Settings**.
 2. Select **Chats**.
-3. Under **Stop idle chats**, select **2 hours**, **6 hours** or **1 day**.
+3. Under **Stop idle chats**, select **30 minutes**, **2 hours**, **6 hours** or **1 day**. The wait counts from
+   when the chat's cache went cold.
 
 Select **Never** to turn it off. The setting is kept on the home computer, so it applies to every computer.
 For more information, refer to [Settings](../settings.md).
@@ -154,8 +159,8 @@ For more information, refer to [Settings](../settings.md).
 
 - **Background chats only**: a chat that is open in a terminal on its own computer is never stopped. Close it
   in that terminal.
-- **Two hours at the least**: the shortest wait is 2 hours. This is because a chat can still wake by itself, or
-  be cheap to reply to, for about an hour after it goes idle.
+- **Never while the cache is warm**: the shortest wait is 30 minutes after the cache went cold. This is because a
+  warm chat is cheap to reply to, and stopping it would throw that away.
 - **A stopped chat isn't reachable from the Claude phone app**: resume it in Switchboard first.
 - **Resuming reads the whole chat again**: by the time a chat is stopped, a reply to it would have done the
   same.
