@@ -19,6 +19,16 @@ use crate::ui;
 /// What each version changed, newest first. Add an entry with every version bump.
 pub const RELEASES: &[(&str, &[&str])] = &[
     (
+        "0.9.7",
+        &[
+            "Stopped today is gone, with its count, its list and the chat that flew to it. You do not have to think about which chats are running.",
+            "A chat Switchboard put to rest looks like any quiet chat: it sits with the quiet ones by when it was last used, and comes back when you open it or reply to it. Its row, its details and its tab no longer say that it was stopped or why, and there is no Resume step before opening it.",
+            "A chat that was in the middle of something shows what under Where it left off in its details. A chat that asked you something still says Asked, with its question.",
+            "Stop is still there for the times you want it. It confirms as before and then the chat settles with the quiet ones.",
+            "Not now on the card for chats that are open but not in use puts the card away for four hours, or until something new joins it.",
+        ],
+    ),
+    (
         "0.9.6",
         &[
             "A chat open in a tab is stopped when idle like any other, unless its tab is the one in front. A tab that has been out of sight for five minutes lets go of its chat and keeps its screen. Open the tab again and it is back at once; if the chat was stopped meanwhile it comes back by itself. A tab left open used to keep its chat in memory for good.",

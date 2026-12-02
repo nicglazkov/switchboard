@@ -90,7 +90,7 @@ A card in **Needs you** also shows what Claude asked and one button to answer. F
 [Answer from the board](features/answer-from-the-board.md).
 
 A row in **Quiet** shows only the name, a `cold` pill for a small chat that has gone cold, and how long ago the
-chat was last active. A chat that Switchboard stopped says **Stopped** before the time.
+chat was last active.
 
 ### The top line
 
@@ -103,9 +103,6 @@ Above the grid, one line tells you what to look at first. Switchboard picks the 
 5. How the week is going.
 
 The last three come with **Plan details**. When none applies, the line says "Nothing needs you right now."
-
-At the right end of the top line, **Stopped today** lists the chats that were stopped today, each with
-**Resume**. For more information, refer to [Tidy up](features/tidy-up.md).
 
 ### A computer's row
 

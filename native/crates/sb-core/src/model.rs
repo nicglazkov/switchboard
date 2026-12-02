@@ -450,21 +450,6 @@ impl Reaped {
     pub fn auto(&self) -> bool {
         self.by.as_deref() == Some("auto")
     }
-    /// "Stopped after 26 h idle to free memory. Resume continues it."
-    pub fn text(&self) -> String {
-        let h = self.idle_h;
-        let span = if h >= 48.0 {
-            format!("{} days", (h / 24.0).round() as u64)
-        } else {
-            format!("{} h", h.round().max(1.0) as u64)
-        };
-        match self.reason.as_str() {
-            "stalled" => format!("Stopped after {span} stuck on one step, to free memory. Resume continues it."),
-            "command" => format!("Stopped after {span} with only a leftover command running. Resume continues it."),
-            "replaced" => "Stopped to free memory once a newer chat took over. Resume continues it.".into(),
-            _ => format!("Stopped after {span} idle to free memory. Resume continues it."),
-        }
-    }
 }
 
 impl Session {
@@ -603,16 +588,16 @@ impl Session {
     pub fn auto_stopped(&self) -> bool {
         !self.alive && self.reaped.as_ref().is_some_and(|r| r.auto())
     }
-    /// One quiet line for a chat Switchboard stopped in the middle of something: (the label, what it was at).
-    /// None for one stopped while it waited for an answer (its question shows instead) and for any other chat.
-    pub fn stop_line(&self) -> Option<(&'static str, &str)> {
+    /// What a chat that is not running was in the middle of when it last ran: the saved text alone (what it was
+    /// doing, or the command it had left running), to show under a quiet label. It says nothing of a stop. None
+    /// for one that waited for an answer (its question shows instead), for one with nothing saved, and for a
+    /// running chat.
+    pub fn left_off(&self) -> Option<&str> {
         let n = self.stop_note.as_ref().filter(|_| !self.alive)?;
-        let label = match n.kind.as_str() {
-            "working" => "Stopped while it was working",
-            "command" => "Stopped with a command left running",
-            _ => return None,
-        };
-        Some((label, n.text.as_str()))
+        if !matches!(n.kind.as_str(), "working" | "command") {
+            return None;
+        }
+        Some(n.text.trim()).filter(|t| !t.is_empty())
     }
     /// A running chat's scheduled-task check found something for the person: its sentence or two. None on a
     /// chat that is not running, or held (its message comes first).
@@ -628,11 +613,8 @@ impl Session {
         if self.asked_cold(now) {
             return if self.parked(now) { "Parked" } else { "Asked" };
         }
-        if self.reaped_note() && self.lamp(now) == Lamp::Idle { "Stopped" } else { self.lamp(now).word() }
-    }
-    /// The reaper stopped it and nothing has used it since: say so instead of the usual words.
-    pub fn reaped_note(&self) -> bool {
-        self.reaped.is_some() && !self.alive && !self.held && !self.asked()
+        // one that is not running reads as the quiet chat it is: it comes back when it is used
+        self.lamp(now).word()
     }
     /// v2: can it be marked Keep running? Only a running background chat can be stopped by the reaper.
     pub fn can_keep(&self) -> bool {
@@ -785,7 +767,6 @@ impl Session {
                 }
             }
             Lamp::Stall => format!("Stalled {}", fmt::sago(self.active, now)),
-            Lamp::Idle if self.reaped_note() => "Stopped to free memory".into(),
             Lamp::Idle => {
                 if self.alive && !self.background() {
                     "Open, idle".into()
@@ -804,9 +785,7 @@ impl Session {
         let l = self.lamp(now);
         let kk = self.ctx_label();
         let mut r = Runs::default();
-        if let (true, Some(rp)) = (self.reaped_note(), &self.reaped) {
-            r.t(&rp.text());
-        } else if self.ctx == 0 && !self.asked() && matches!(l, Lamp::Run | Lamp::Warm | Lamp::Idle) {
+        if self.ctx == 0 && !self.asked() && matches!(l, Lamp::Run | Lamp::Warm | Lamp::Idle) {
             r.t(if l == Lamp::Run {
                 "Starting. Claude is working on the first reply."
             } else {
@@ -1062,9 +1041,6 @@ impl Replaced {
     /// v2: a thread link (not a rename or a resume), so "Not the same topic" can split it off.
     pub fn can_split(&self) -> bool {
         matches!(self.how.as_deref(), Some("same-topic" | "linked" | "handoff"))
-    }
-    pub fn reaped_note(&self) -> bool {
-        self.reaped.is_some() && !self.alive
     }
 }
 
@@ -1722,7 +1698,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
         server_now: raw.now,
         web: raw.web.clone(),
         v: raw.v,
-        cleanup: raw.cleanup.clone().filter(|c| !c.items.is_empty() || !c.stopped.is_empty()),
+        cleanup: raw.cleanup.clone().filter(|c| !c.items.is_empty()),
         groups: crate::groups::from_api(&raw.groups),
         budget: raw.budget.clone(),
         addresses: s.addresses.as_ref().map(|a| a.list.clone()).unwrap_or_default(),
@@ -2331,10 +2307,10 @@ mod tests {
         assert!(!s.alive && s.asked() && s.stopped_asked() && s.auto_stopped());
         // exactly as a cold asked chat that still runs: never Stopped, never Parked, never "Waiting 3 days"
         assert_eq!((s.lamp(NOW), s.word(NOW)), (Lamp::Idle, "Asked"));
-        assert!(!s.parked(NOW) && !s.reaped_note());
+        assert!(!s.parked(NOW));
         assert_eq!(s.phrase(NOW), "Asked: pick a name");
         assert_eq!(s.wait_line(NOW, None).as_deref(), Some("Asked: pick a name"));
-        assert_eq!(s.stop_line(), None, "its question is the line; no second one");
+        assert_eq!(s.left_off(), None, "its question is the line; no second one");
         let said: String = s.explain(NOW).iter().map(|r| r.text.as_str()).collect();
         assert!(said.starts_with("Claude asked something and is waiting for your answer, on Studio."), "{said}");
         assert!(!said.contains("Stopped"), "{said}");
@@ -2392,21 +2368,26 @@ mod tests {
         };
         let snap = row("working", "Running the test suite");
         let s = snap.session("studio:w1").unwrap();
-        assert_eq!(s.word(NOW), "Stopped", "the word stays");
-        assert_eq!(s.stop_line(), Some(("Stopped while it was working", "Running the test suite")));
+        // the saved text alone, and the word any quiet chat has: nothing names a stop
+        assert_eq!((s.word(NOW), s.left_off()), ("Idle", Some("Running the test suite")));
+        assert!(!s.phrase(NOW).contains("Stopped") && !plain_text(&s.explain(NOW)).contains("Stopped"));
         let snap = row("command", "npm run dev");
         let s = snap.session("studio:w1").unwrap();
-        assert_eq!(
-            (s.word(NOW), s.stop_line()),
-            ("Stopped", Some(("Stopped with a command left running", "npm run dev")))
-        );
+        assert_eq!((s.word(NOW), s.left_off()), ("Idle", Some("npm run dev")));
         assert!(s.auto_stopped() && !s.stopped_asked());
-        // a kind this app does not know says nothing, and a row without a note is as before
-        assert_eq!(row("later", "x").session("studio:w1").unwrap().stop_line(), None);
+        assert_eq!(
+            board::build(&snap, NOW, &Default::default(), None).locate("studio:w1").map(|x| x.1),
+            Some(board::Column::Quiet),
+            "with the quiet ones"
+        );
+        // a kind this app does not know says nothing, nor does a note with no text, and a row without a note is
+        // as before
+        assert_eq!(row("later", "x").session("studio:w1").unwrap().left_off(), None);
+        assert_eq!(row("working", "  ").session("studio:w1").unwrap().left_off(), None);
         let plain =
             fleet(r#"{"sid":"w1","title":"Build it","kind":"background","status":"stopped","stop_note":7}"#, true);
         let p = plain.session("studio:w1").unwrap();
-        assert!(p.stop_note.is_none() && p.stop_line().is_none() && !p.auto_stopped());
+        assert!(p.stop_note.is_none() && p.left_off().is_none() && !p.auto_stopped());
     }
 
     #[test]

@@ -19,7 +19,7 @@ of them can slow a computer down, and it is hard to tell from a list of processe
 
 - **Memory comes back by itself**: a chat that finished its reply is stopped 30 minutes after its cache goes cold.
 - **Chats come back by themselves**: open a stopped chat or reply to it, and it starts again where it was.
-- **Nothing is lost**: a stopped chat keeps its whole history, and **Resume** brings it back where it was.
+- **Nothing is lost**: a stopped chat keeps its whole history, and opening it brings it back where it was.
 - **No extra cost**: a chat is stopped by itself only once a reply to it would have to read the whole chat
   again anyway, so resuming it costs what replying would have cost.
 - **You have the last word**: a star or **Keep running** protects a chat for as long as you want.
@@ -163,8 +163,7 @@ Before you can tidy up, you must:
 5. Click **Stop all 3** (the button names how many) to stop every listed chat with one confirmation, or
    **Not now** to put the list away.
 
-Chats you put off with **Not now** move under **Stopped today**, where **Show on the board** brings the strip
-back.
+Chats you put off with **Not now** leave the strip and come back to it later if they are still not in use.
 
 ### Protect a chat
 
@@ -187,11 +186,8 @@ Right-click a card and select one of:
 
 ### Bring a stopped chat back
 
-Click **Stopped today** at the right end of the top line. It lists every chat stopped in the last day, with how
-long ago and how much memory was freed. Click **Resume** beside a chat.
-
-A chat that was stopped by itself also stays in the **Quiet** column, with **Stopped** before its time. Open it
-or reply to it, and Switchboard brings it back first. Bringing a chat back costs nothing until you send a message. For what a resume costs, refer to
+A stopped chat stays in the **Quiet** column and looks like any other quiet chat. Open it or reply to it, and
+Switchboard brings it back first. Bringing a chat back costs nothing until you send a message. For what a resume costs, refer to
 [Resume or start fresh](resume-or-start-fresh.md).
 
 ## Change the wait or turn it off
@@ -225,7 +221,7 @@ default is **1 day**.
 
 ### A chat I wanted was stopped
 
-Resume it from **Stopped today** or from the **Quiet** column. Then mark it **Keep running** or star it so that
+Open it from the **Quiet** column, and it comes back. Then mark it **Keep running** or star it so that
 it isn't stopped again.
 
 ### An idle chat is never stopped

@@ -1,6 +1,6 @@
 //! The two-step stop: the first click morphs the button into "Confirm stop" with a visible three-second countdown and
 //! a draining bar; it puts itself back when the time runs out, on Esc, or on a click anywhere else. Never "click again
-//! to stop". A confirmed stop sends the chat flying to "Stopped today", where the freed memory ticks up.
+//! to stop". A confirmed stop shows nothing more: the chat's row settles with the quiet ones.
 
 use std::time::Duration;
 
@@ -9,7 +9,6 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, relative,
 };
 
-use crate::theme::Theme;
 use crate::ui;
 use crate::view::{BoardView, Ctx};
 
@@ -30,17 +29,6 @@ pub struct Armed {
     pub id: String,
     pub at: f64,
 }
-
-/// A chat on its way to "Stopped today".
-#[derive(Clone, Debug)]
-pub struct Flight {
-    pub title: String,
-    pub mb: Option<f64>,
-    pub from: (f32, f32),
-    pub at: f64,
-}
-
-pub const FLIGHT_MS: u64 = 780;
 
 impl BoardView {
     pub fn armed(&self, id: &str, now: f64) -> Option<f64> {
@@ -80,14 +68,12 @@ impl BoardView {
         cx.notify();
     }
 
-    /// A Stop button for `id`. The second click (while armed) runs `go` and starts the flight from where it was clicked.
+    /// A Stop button for `id`. The second click (while armed) runs `go`.
     pub fn stop_btn(
         &self,
         c: &Ctx,
         id: String,
         label: &str,
-        title: String,
-        mb: Option<f64>,
         go: impl Fn(&mut BoardView, &mut Context<BoardView>) + 'static,
     ) -> AnyElement {
         let t = c.t;
@@ -147,7 +133,7 @@ impl BoardView {
                                 move |d, k| d.w(relative(frac0 * (1. - k))),
                             ),
                     )
-                    .on_click(c.cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         // Too soon after the first click (a double-click), or just timed out: nothing stops.
                         let now = crate::state::AppState::now();
@@ -155,25 +141,8 @@ impl BoardView {
                             return;
                         }
                         this.stop_armed = None;
-                        let p = ev.position();
-                        this.flight = Some(Flight {
-                            title: title.clone(),
-                            mb,
-                            from: (f32::from(p.x), f32::from(p.y)),
-                            at: crate::state::AppState::now(),
-                        });
                         go(this, cx);
-                        let at = this.flight.as_ref().map(|f| f.at);
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(Duration::from_millis(FLIGHT_MS + 120)).await;
-                            let _ = this.update(cx, |v, cx| {
-                                if v.flight.as_ref().map(|f| f.at) == at {
-                                    v.flight = None;
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .detach();
+                        cx.notify();
                     }))
                     .with_animation(
                         SharedString::from(format!("morph-{start}")),
@@ -193,50 +162,6 @@ impl BoardView {
                 }))
                 .into_any_element(),
         }
-    }
-
-    /// The flying pill, from the stop button to "Stopped today" (`to`, in window coordinates).
-    pub fn flight_layer(&self, c: &Ctx, to: (f32, f32)) -> Option<AnyElement> {
-        let f = self.flight.clone()?;
-        let t = c.t;
-        let (fx, fy) = (f.from.0 - 120., f.from.1 - 16.);
-        let (tx, ty) = (to.0 - 120., to.1 - 16.);
-        let lift = ((tx - fx).abs() * 0.15 + 30.).min(90.);
-        Some(
-            div()
-                .absolute()
-                .left(px(fx))
-                .top(px(fy))
-                .w(px(240.))
-                .h(px(32.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .rounded_full()
-                .bg(t.panel2)
-                .shadow(t.drop())
-                .shadow(vec![Theme::ring(t.line2)])
-                .text_size(px(12.5))
-                .text_color(t.ink)
-                .child(div().flex_none().size(px(7.)).rounded_full().bg(t.idle))
-                .child(ui::line(f.title.clone()).flex_1())
-                .children(f.mb.map(|m| {
-                    div().flex_none().font_weight(FontWeight::BOLD).text_color(t.warm).child(sb_core::fmt::mem(m))
-                }))
-                .with_animation(
-                    SharedString::from(format!("fly-{}", f.at)),
-                    Animation::new(Duration::from_millis(FLIGHT_MS)),
-                    move |d, k| {
-                        // Up and over in an arc, shrinking as it lands.
-                        let e = 1. - (1. - k).powi(3);
-                        let x = fx + (tx - fx) * e;
-                        let y = fy + (ty - fy) * e - lift * (4. * e * (1. - e));
-                        d.left(px(x)).top(px(y)).opacity(1. - 0.85 * k * k)
-                    },
-                )
-                .into_any_element(),
-        )
     }
 }
 

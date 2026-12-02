@@ -1,11 +1,11 @@
 //! The Lanes board: machines down the left, states across (Needs you, Working, Warm
-//! now, Gone cold, Quiet). Above it, the status line (the server's note, from notes.py) with "Stopped today" on its
-//! right, and, only while it matters, a slim strip for chats that are open but not in use. Details float in a sheet
-//! over the board.
+//! now, Gone cold, Quiet). Above it, the status line (the server's note, from notes.py) and, only while it matters, a
+//! slim strip for chats that are open but not in use. Details float in a sheet over the board. A chat that is not
+//! running sits where a quiet chat of its age does; nothing on the board says who stopped what.
 
 use gpui::{
-    AnimationExt, AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
+    AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
 };
 use sb_core::api::ApiCleanItem;
 use sb_core::board::{self, Column};
@@ -277,7 +277,7 @@ impl BoardView {
             .into_any_element()
     }
 
-    /// The status line: the server's note (or a calm word), its one action, and "Stopped today" on the right.
+    /// The status line: the server's note (or a calm word) and its one action.
     fn sub_bar(&self, c: &Ctx, g: Geo) -> AnyElement {
         let t = c.t;
         let cx = c.cx;
@@ -339,7 +339,6 @@ impl BoardView {
                     }))
                     .into_any_element()
             }))
-            .child(self.stopped_pill(c))
             .into_any_element()
     }
 
@@ -380,94 +379,6 @@ impl BoardView {
             )
     }
 
-    /// "Stopped today 3, freed 1.2 GB": where stopped chats land. The freed memory ticks up as one arrives.
-    fn stopped_pill(&self, c: &Ctx) -> AnyElement {
-        let t = c.t;
-        let cl = c.app.snap.cleanup.as_ref();
-        let mine = |m: &str| self.solo.as_deref().is_none_or(|s| s == m);
-        let stopped: Vec<_> = cl.map(|cl| cl.stopped.iter().filter(|d| mine(&d.machine)).collect()).unwrap_or_default();
-        let freed: f64 = stopped.iter().filter_map(|d| d.mb).sum();
-        let prev = self.freed_seen.get();
-        self.freed_seen.set(freed);
-        // Ticks up when a stop lands (not on the first frame, which only learns the total).
-        if freed > prev + 0.5 && self.stopped_seen.get().is_some() {
-            self.freed_from.set((prev, c.now));
-        }
-        let (from, since) = self.freed_from.get();
-        let n = stopped.len();
-        let seen = self.stopped_seen.get();
-        if seen.is_some_and(|s| n > s) {
-            self.stopped_flash.set(c.now);
-        }
-        self.stopped_seen.set(Some(n));
-        let flash = self.stopped_flash.get();
-        let accent = t.accent;
-        let pill = div()
-            .id("stopped-pill")
-            .flex_none()
-            .h(px(32.))
-            .px(px(14.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded_full()
-            .bg(t.panel)
-            .shadow(vec![Theme::ring(t.line2)])
-            .text_size(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.ink2)
-            .cursor_pointer()
-            // It is a button: it answers the pointer like the others (a little ink over its own fill).
-            .when(!self.stopped_open, |d| {
-                let (over, down) = (crate::theme::mix(t.panel, t.ink, 0.05), crate::theme::mix(t.panel, t.ink, 0.09));
-                d.hover(move |s| s.bg(over)).active(move |s| s.bg(down))
-            })
-            .when(self.stopped_open, |d| d.bg(t.press))
-            .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.stopped_open = !this.stopped_open;
-                cx.notify();
-            }))
-            .child(ui::icon("stop", 14., t.faint))
-            .child("Stopped today")
-            .child(div().font_weight(FontWeight::BOLD).text_color(t.ink).child(n.to_string()))
-            .when(freed > 0., |d| {
-                let ticking = c.now - since < 1.2;
-                d.child(if ticking {
-                    div()
-                        .text_color(t.warm)
-                        .with_animation(
-                            SharedString::from(format!("freed-{since}")),
-                            gpui::Animation::new(std::time::Duration::from_millis(900)),
-                            move |d, k| {
-                                let e = 1. - (1. - k as f64).powi(3);
-                                d.child(format!("freed {}", fmt::mem(from + (freed - from) * e)))
-                            },
-                        )
-                        .into_any_element()
-                } else {
-                    div().text_color(t.warm).child(format!("freed {}", fmt::mem(freed))).into_any_element()
-                })
-            });
-        if flash > 0. && c.now - flash < 3. {
-            pill.with_animation(
-                SharedString::from(format!("landed-{flash}")),
-                gpui::Animation::new(std::time::Duration::from_millis(1600)),
-                move |d, k| {
-                    let a = if k < 0.2 { k / 0.2 } else { 1. - (k - 0.2) / 0.8 };
-                    d.bg(accent.alpha(0.22 * a))
-                },
-            )
-            .into_any_element()
-        } else {
-            pill.into_any_element()
-        }
-    }
-
-    /// Where "Stopped today" sits, for the stop flight to land on.
-    pub fn stopped_target(&self, w: f32, g: Geo) -> (f32, f32) {
-        (w - g.pad - 90., ui::header() + 26.)
-    }
-
     /// "N chats are open but not in use": only when there are some (and they were not put off with "Not now"). Review
     /// lists them with a Stop each.
     fn spare_strip(&self, c: &Ctx, g: Geo) -> Option<AnyElement> {
@@ -480,7 +391,7 @@ impl BoardView {
             return None;
         }
         let keys: Vec<String> = items.iter().map(clean_key).collect();
-        if keys.iter().all(|k| c.app.clean_later.contains(k)) {
+        if crate::state::put_off(&c.app.clean_later, &keys, c.now) {
             return None;
         }
         let n = items.len();
@@ -536,17 +447,10 @@ impl BoardView {
                     )
                     .when(open && n > 1, |d| {
                         let all = items.clone();
-                        d.child(self.stop_btn(
-                            c,
-                            "spare-all".into(),
-                            &format!("Stop all {n}"),
-                            format!("{n} chats"),
-                            Some(mb),
-                            move |this, cx| {
-                                let all = all.clone();
-                                this.app.update(cx, |s, cx| s.clean_stop(all, cx));
-                            },
-                        ))
+                        d.child(self.stop_btn(c, "spare-all".into(), &format!("Stop all {n}"), move |this, cx| {
+                            let all = all.clone();
+                            this.app.update(cx, |s, cx| s.clean_stop(all, cx));
+                        }))
                     })
                     .when(open, |d| {
                         let later = keys.clone();
@@ -558,7 +462,7 @@ impl BoardView {
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     let k = later.clone();
                                     this.spare_open = false;
-                                    this.app.update(cx, |s, cx| s.clean_fold(k, true, cx));
+                                    this.app.update(cx, |s, cx| s.clean_later(k, cx));
                                 })),
                         )
                     })
@@ -642,9 +546,7 @@ impl BoardView {
                             c.cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(bk.clone()), cx)),
                         )
                     })
-                    .child(
-                        ui::wrap(title.clone()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink),
-                    )
+                    .child(ui::wrap(title).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
                     .children(
                         cmd.map(|c| ui::wrap(c).font_family(crate::theme::NUM).text_size(px(11.5)).text_color(t.dim)),
                     )
@@ -663,7 +565,7 @@ impl BoardView {
             .child(if busy {
                 div().text_size(px(12.5)).text_color(t.faint).child("Stopping").into_any_element()
             } else {
-                self.stop_btn(c, format!("sp-{k}"), "Stop", title, d.mb, move |this, cx| {
+                self.stop_btn(c, format!("sp-{k}"), "Stop", move |this, cx| {
                     let d = stop.clone();
                     this.app.update(cx, |s, cx| s.clean_stop(vec![d], cx));
                 })
@@ -895,7 +797,7 @@ impl BoardView {
             .child(div().flex_none().w(px(96.)).flex().justify_end().child(if busy {
                 div().text_size(px(12.5)).text_color(t.faint).child("Stopping").into_any_element()
             } else if s.background() && s.alive {
-                self.stop_btn(c, format!("sent-{}", s.key), "Stop", s.topic.clone(), None, move |this, cx| {
+                self.stop_btn(c, format!("sent-{}", s.key), "Stop", move |this, cx| {
                     let k = k2.clone();
                     this.app.update(cx, |a, cx| a.act(sb_core::ActionId::Stop, &k, cx));
                 })
@@ -1343,7 +1245,7 @@ impl BoardView {
     }
 
     /// One line: the name (cut short with an ellipsis), a cold pill for a small chat gone cold, and how long ago it
-    /// was last active ("Stopped" first when the reaper stopped it). The full time is in its tooltip.
+    /// was last active. The full time is in its tooltip. A chat that is not running reads the same as one that is.
     fn quiet_row(&self, c: &Ctx, s: &Session) -> AnyElement {
         let t = c.t;
         let on = self.sel.as_deref() == Some(s.key.as_str());
@@ -1353,7 +1255,7 @@ impl BoardView {
         let full = fmt::when(s.active, c.now);
         let check = s.check_line().map(check_text);
         let said = s.asked_cold(c.now).then(|| s.phrase(c.now)).or_else(|| check.clone());
-        let tip = quiet_tip(said, s.reaped_note(), &full);
+        let tip = quiet_tip(said, &full);
         let live = c.app.live_of(s, c.now, None);
         let (pill, pill_c) = (live.pill, crate::chrome::pill_color(&t, &live));
         div()
@@ -1389,11 +1291,7 @@ impl BoardView {
             .when(pill == Some("cold"), |d| d.child(ui::state_pill(&t, "cold", pill_c).flex_none()))
             // a scheduled-task check with something for you: the word here, its text in the tooltip
             .when(check.is_some(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.dim).child("Check")))
-            .child(div().flex_none().text_size(px(12.)).text_color(t.faint).child(if s.reaped_note() {
-                format!("Stopped {age}")
-            } else {
-                age
-            }))
+            .child(div().flex_none().text_size(px(12.)).text_color(t.faint).child(age))
             .into_any_element()
     }
 
@@ -1463,10 +1361,10 @@ impl BoardView {
     }
 }
 
-/// A Quiet row's tooltip: when it was last active, "Stopped" first when the reaper stopped it. A chat that asked
-/// something and went cold has only its name and a cold pill on the row, so what it asked leads here.
-fn quiet_tip(asked: Option<String>, stopped: bool, full: &str) -> String {
-    let last = if stopped { format!("Stopped, last active {full}") } else { format!("Last active {full}") };
+/// A Quiet row's tooltip: when it was last active. A chat that asked something and went cold has only its name and
+/// a cold pill on the row, so what it asked leads here. Whether it is running is not said: it comes back when used.
+fn quiet_tip(asked: Option<String>, full: &str) -> String {
+    let last = format!("Last active {full}");
     match asked {
         Some(a) => format!("{}. {last}", a.trim_end_matches('.')),
         None => last,
@@ -1529,10 +1427,9 @@ mod tests {
 
     #[test]
     fn a_quiet_row_that_asked_says_what_it_asked_in_its_tooltip() {
-        assert_eq!(quiet_tip(None, false, "today at 14:02"), "Last active today at 14:02");
-        assert_eq!(quiet_tip(None, true, "today at 14:02"), "Stopped, last active today at 14:02");
+        assert_eq!(quiet_tip(None, "today at 14:02"), "Last active today at 14:02");
         assert_eq!(
-            quiet_tip(Some("Asked: which branch to merge.".into()), false, "today at 14:02"),
+            quiet_tip(Some("Asked: which branch to merge.".into()), "today at 14:02"),
             "Asked: which branch to merge. Last active today at 14:02"
         );
     }

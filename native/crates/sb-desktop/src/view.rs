@@ -299,12 +299,8 @@ pub struct BoardView {
     pub spare_open: bool,
     /// Machines whose "Sent by Claude" line is open. Shut on every start: the line is there to stay out of the way.
     pub sent_open: HashSet<String>,
-    /// The two-step stop armed now, and a stopped chat on its way to "Stopped today".
+    /// The two-step stop armed now.
     pub stop_armed: Option<crate::stop::Armed>,
-    pub flight: Option<crate::stop::Flight>,
-    /// Freed memory last frame, and (from, since) while it ticks up to the new total.
-    pub freed_seen: std::cell::Cell<f64>,
-    pub freed_from: std::cell::Cell<(f64, f64)>,
     /// The header's "+" menu (from the chevron beside "+": with the local shells first), and the update popover.
     pub add_open: bool,
     pub add_terms: bool,
@@ -441,11 +437,10 @@ pub struct BoardView {
     pub board_scroll: ScrollHandle,
     /// The board's sideways scroll, in a window too narrow for its five columns (lanes.rs).
     pub lanes_x: ScrollHandle,
-    /// The details panel, the flags drawer, the notices tray and the stopped list: each wears the shared scrollbar.
+    /// The details panel, the flags drawer and the notices tray: each wears the shared scrollbar.
     pub ins_scroll: ScrollHandle,
     pub flags_scroll: ScrollHandle,
     pub tray_scroll: ScrollHandle,
-    pub clean_scroll: ScrollHandle,
     pub usage_scroll: ScrollHandle,
     pub arc_scroll: gpui::UniformListScrollHandle,
     /// The open dropdown on the board (the flags drawer's effort or permissions), if any.
@@ -480,15 +475,10 @@ pub struct BoardView {
     pub pal_chats: bool,
     /// "This continues..." was picked where there is no window to build its sheet: the next frame opens it.
     pending_link: Option<String>,
-    /// "Stopped today" in the status bar: its popover is open; how many it held last frame, and when it last grew
-    /// (it pulses then).
-    pub stopped_open: bool,
     /// The Notices tray is open (notices.rs).
     pub notices_open: bool,
     /// The tray row whose Ignore asks for its confirm ("all" for Clear all).
     pub ignore_armed: Option<String>,
-    pub stopped_seen: std::cell::Cell<Option<usize>>,
-    pub stopped_flash: std::cell::Cell<f64>,
     shot: Option<String>,
     /// Each terminal tab's events (tabs in the row and the floating sheet), dropped when it closes or leaves.
     tab_subs: HashMap<gpui::EntityId, Subscription>,
@@ -764,9 +754,6 @@ impl BoardView {
             spare_open: false,
             sent_open: HashSet::new(),
             stop_armed: None,
-            flight: None,
-            freed_seen: std::cell::Cell::new(0.),
-            freed_from: std::cell::Cell::new((0., 0.)),
             add_open: false,
             tabs_open: false,
             add_terms: false,
@@ -850,7 +837,6 @@ impl BoardView {
             ins_scroll: ScrollHandle::new(),
             flags_scroll: ScrollHandle::new(),
             tray_scroll: ScrollHandle::new(),
-            clean_scroll: ScrollHandle::new(),
             usage_scroll: ScrollHandle::new(),
             arc_scroll: gpui::UniformListScrollHandle::new(),
             drop: ui::Drop::default(),
@@ -868,11 +854,8 @@ impl BoardView {
             focus_tab: false,
             pal_chats: false,
             pending_link: None,
-            stopped_open: false,
             notices_open: false,
             ignore_armed: None,
-            stopped_seen: std::cell::Cell::new(None),
-            stopped_flash: std::cell::Cell::new(0.),
             shot,
             tab_subs: HashMap::new(),
             sheet_sub: None,
@@ -1242,8 +1225,6 @@ impl BoardView {
             self.update_open = false;
         } else if self.plan_open {
             self.plan_open = false;
-        } else if self.stopped_open {
-            self.stopped_open = false;
         } else if self.confirm.is_some() {
             self.drop_confirm();
         } else if self.tools_pick.is_some() {
@@ -2174,7 +2155,6 @@ impl BoardView {
                     }
                 }
                 "appmenu" => self.app_menu_open = true,
-                "stopped" => self.stopped_open = true,
                 "files" => cx.defer(crate::files::open_files),
                 // newin=<machine>/<folder>: New in that folder, as Files' New chat here does.
                 "newin" => {
@@ -2962,7 +2942,6 @@ impl Render for BoardView {
             .font_family(UI)
             .text_size(px(13.))
             .child(self.titlebar(&c, decorations, active, maxed));
-        root = root.children(self.flight_layer(&c, self.stopped_target(w, g)));
         let on_board = term_tab.is_none();
         root = match term_tab {
             Some(tab) => root.child(div().flex_1().min_h_0().flex().flex_col().child(tab)),
@@ -3018,9 +2997,6 @@ impl Render for BoardView {
                         |d, e| d.opacity(e).mr(px(-28. * (1. - e))),
                     ),
             );
-        }
-        if self.stopped_open {
-            root = root.children(self.stopped_popover(&c));
         }
         if self.plan_open {
             // Under the Week chip and the gear, which move left when the header holds window buttons (Linux CSD 82,

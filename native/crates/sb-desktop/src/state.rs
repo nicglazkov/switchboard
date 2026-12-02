@@ -598,7 +598,8 @@ pub struct AppState {
     pub busy_ask: Option<BusyAsk>,
     /// A move to a folder Claude was never let into: asked before it is sent again.
     pub trust_ask: Option<TrustAsk>,
-    pub clean_later: HashSet<String>,
+    /// Cleanup items put off with "Not now", each with when it may be offered again.
+    pub clean_later: HashMap<String, f64>,
     /// v2: the New sheet's memory (last used, presets) and the flags the server passes; fetched when the sheet opens.
     pub prefs: Option<ApiPrefs>,
     /// The models the machines' Claude Code takes (GET /api/models), read with the prefs; None from an older server.
@@ -707,6 +708,37 @@ fn remember_os(snap: &Snapshot) {
     );
 }
 
+#[cfg(test)]
+mod clean_later_tests {
+    use super::{CLEAN_LATER_S, put_off};
+    use std::collections::HashMap;
+
+    #[test]
+    fn not_now_puts_the_card_away_until_its_time_is_over_or_something_new_joins() {
+        let now = 1_000_000.0;
+        let keys = vec!["studio/a".to_string(), "studio/pid:42".to_string()];
+        let mut later: HashMap<String, f64> = HashMap::new();
+        assert!(!put_off(&later, &keys, now), "nothing was put off");
+        later.extend(keys.iter().map(|k| (k.clone(), now + CLEAN_LATER_S)));
+        assert!(put_off(&later, &keys, now + 60.0));
+        assert!(put_off(&later, &keys, now + CLEAN_LATER_S - 1.0));
+        assert!(!put_off(&later, &keys, now + CLEAN_LATER_S), "the wait is over: they are offered again");
+        let mut more = keys.clone();
+        more.push("tower/b".to_string());
+        assert!(!put_off(&later, &more, now + 60.0), "a new one joined: the card is back with all of them");
+        assert!(!put_off(&later, &[], now), "no items, no card to keep away");
+    }
+}
+
+/// How long "Not now" on the cleanup card puts its items off.
+pub const CLEAN_LATER_S: f64 = 4.0 * 3600.0;
+
+/// The cleanup card stays away: every item it would offer was put off with "Not now" and none of those waits is
+/// over. One new item, or one whose time is up, brings the card back with all of them.
+pub fn put_off(later: &HashMap<String, f64>, keys: &[String], now: f64) -> bool {
+    !keys.is_empty() && keys.iter().all(|k| later.get(k).is_some_and(|until| *until > now))
+}
+
 pub fn clean_key(d: &ApiCleanItem) -> String {
     match (&d.sid, d.pid) {
         (Some(sid), _) => format!("{}/{sid}", d.machine),
@@ -785,7 +817,7 @@ impl AppState {
                 tabs_sending: false,
                 busy_ask: None,
                 trust_ask: None,
-                clean_later: HashSet::new(),
+                clean_later: HashMap::new(),
                 prefs: None,
                 models: None,
                 browser_win: None,
@@ -2035,9 +2067,9 @@ impl AppState {
                             None => format!("Stopped {n}"),
                         };
                         let sub = if mb > 0.0 {
-                            format!("About {} freed. Resume any time today.", fmt::mem(mb))
+                            format!("About {} freed. It comes back when you open it.", fmt::mem(mb))
                         } else {
-                            "Resume any time today.".into()
+                            "It comes back when you open it.".into()
                         };
                         let act = one.and_then(|d| {
                             d.sid.clone().map(|sid| NoticeAct::Resume {
@@ -2077,15 +2109,12 @@ impl AppState {
         );
     }
 
-    /// "Not now" folds the card to one line until something new joins it; "Show" opens it again.
-    pub fn clean_fold(&mut self, keys: Vec<String>, fold: bool, cx: &mut Context<Self>) {
-        if fold {
-            self.clean_later.extend(keys);
-        } else {
-            for k in &keys {
-                self.clean_later.remove(k);
-            }
-        }
+    /// "Not now": the card goes away until something new joins it or the put-off time is over (CLEAN_LATER_S), then
+    /// it offers them again. There is no list of what was put off.
+    pub fn clean_later(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        let now = Self::now();
+        self.clean_later.retain(|_, until| *until > now);
+        self.clean_later.extend(keys.into_iter().map(|k| (k, now + CLEAN_LATER_S)));
         cx.notify();
     }
 

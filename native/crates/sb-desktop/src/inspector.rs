@@ -17,8 +17,8 @@ use crate::theme::{NUM, UI};
 use crate::ui;
 use crate::view::{BoardView, Ctx};
 
-/// The state in a few words, at the top of the sheet: the shared live words (sb_core::live), with the wait in days
-/// and a stopped chat said plainly.
+/// The state in a few words, at the top of the sheet: the shared live words (sb_core::live), with the wait in days.
+/// A chat that is not running reads as the quiet chat it is.
 fn state_text(s: &Session, l: &Live, now: f64) -> String {
     if let Some(a) = &l.stale {
         return format!("{}, {a}", l.word);
@@ -36,7 +36,6 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
         LiveKind::Run => "Working".into(),
         LiveKind::Warm => format!("Warm, {} left", sb_core::live::clock(l.left)),
         LiveKind::Cold => format!("Cold, {} to re-read", s.ctx_label()),
-        LiveKind::Idle if s.reaped_note() => "Stopped".into(),
         LiveKind::Stall | LiveKind::Idle => l.text(),
     };
     // Needing you (or on hold, parked, stalled) never hides the cache: "Needs you, waiting 14m · Warm 4:12".
@@ -48,12 +47,15 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
     }
 }
 
-/// The inspector's one quiet line under the state sentence: (its label, its text). A chat Switchboard stopped while
-/// it was working or with a command left running says what it was at; a running chat whose scheduled-task check
+/// The label over what a chat was doing when it last ran. It names no stop: the chat comes back when used.
+const LEFT_OFF: &str = "Where it left off";
+
+/// The inspector's one quiet line under the state sentence: (its label, its text). A chat that is not running and
+/// was in the middle of something says what, under "Where it left off"; a running chat whose scheduled-task check
 /// found something for the person says so under "Check". None for every other chat.
 fn quiet_note(s: &Session) -> Option<(&'static str, String)> {
-    if let Some((label, text)) = s.stop_line() {
-        return Some((label, text.to_string()));
+    if let Some(text) = s.left_off() {
+        return Some((LEFT_OFF, text.to_string()));
     }
     s.check_line().map(|text| ("Check", text.to_string()))
 }
@@ -88,13 +90,10 @@ fn state_sentence(s: &Session, l: &Live, now: f64, offline: bool) -> String {
             format!("Cold since {}. The next message re-reads {}.", fmt::when(s.cache_until, now), s.ctx_label())
         }
         LiveKind::Cold => format!("Cold. The next message re-reads {}.", s.ctx_label()),
-        LiveKind::Idle => match &s.reaped {
-            Some(r) if s.reaped_note() => r.text(),
-            _ if s.ctx > 0 => {
-                format!("Quiet since {}. Not sure yet if its cache is still warm.", fmt::when(s.active, now))
-            }
-            _ => format!("Quiet since {}.", fmt::when(s.active, now)),
-        },
+        LiveKind::Idle if s.ctx > 0 => {
+            format!("Quiet since {}. Not sure yet if its cache is still warm.", fmt::when(s.active, now))
+        }
+        LiveKind::Idle => format!("Quiet since {}.", fmt::when(s.active, now)),
     };
     match &l.stale {
         Some(a) => format!("{said} This is {a}: {} hasn't reported since.", s.machine_label),
@@ -547,15 +546,9 @@ impl BoardView {
         } else {
             "Writes a summary when you pick it (about a minute), then opens a new chat that starts from it. This one stays in your history."
         };
-        let needs = s.lamp(now).needs_you() || s.asked();
-        // A waiting chat is answered in its card above, so this only opens the terminal.
-        let resume_label = if s.held {
-            "Send anyway"
-        } else if needs || (s.alive && s.background()) {
-            "Open terminal"
-        } else {
-            "Resume"
-        };
+        // A waiting chat is answered in its card above, so this only opens the terminal. Opening a chat that is not
+        // running brings it back: there is no separate step to name.
+        let resume_label = if s.held { "Send anyway" } else { "Open terminal" };
         let resume_id = if s.held {
             ActionId::Pass
         } else if s.alive && s.background() {
@@ -1336,7 +1329,7 @@ impl BoardView {
                             )
                             .child(ui::wrap(frees).text_size(px(12.)).text_color(t.faint)),
                     )
-                    .child(self.stop_btn(c, format!("ins-{}", s.key), "Stop", s.topic.clone(), mb, move |this, cx| {
+                    .child(self.stop_btn(c, format!("ins-{}", s.key), "Stop", move |this, cx| {
                         let k = k3.clone();
                         this.app.update(cx, |s, cx| s.act(ActionId::Stop, &k, cx));
                     })),
@@ -1385,11 +1378,6 @@ impl BoardView {
                     .text_color(t.ink2)
                     .child(ui::runs_text(&runs, t.ink)),
             )
-            .when_some(r.reaped.as_ref().filter(|_| r.reaped_note()), |d, rp| {
-                d.child(
-                    div().mt(px(8.)).text_size(px(13.)).line_height(relative(1.55)).text_color(t.ink2).child(rp.text()),
-                )
-            })
             .child(self.ins_actions(c, &r.key, &acts))
             .child(
                 div()

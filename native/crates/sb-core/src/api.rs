@@ -386,8 +386,6 @@ pub struct ApiChrome {
 pub struct ApiCleanup {
     #[serde(default, deserialize_with = "lenient_vec")]
     pub items: Vec<ApiCleanItem>,
-    #[serde(default, deserialize_with = "lenient_vec")]
-    pub stopped: Vec<ApiCleanStopped>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -459,20 +457,6 @@ impl ApiCleanItem {
         self.by.as_ref()?;
         self.cmd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string)
     }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct ApiCleanStopped {
-    pub machine: String,
-    #[serde(default)]
-    pub label: Option<String>,
-    pub sid: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub at: Option<f64>,
-    #[serde(default)]
-    pub mb: Option<f64>,
 }
 
 /// v2: GET /api/prefs, the New sheet's memory and the flags the server passes on.

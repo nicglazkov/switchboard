@@ -10,7 +10,6 @@ mod assets;
 mod browser;
 mod chrome;
 mod claude_app;
-mod clean;
 mod detached;
 mod files;
 mod firstrun;

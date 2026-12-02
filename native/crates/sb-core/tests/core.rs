@@ -213,11 +213,12 @@ fn actions_match_the_web_app() {
     let open = a.iter().find(|x| x.id == ActionId::Open).unwrap();
     assert!(!open.primary && open.key.is_none() && open.href.is_some());
 
-    // Stopped: Resume and open is the primary, Resume as is stays.
+    // Not running: opening it (which brings it back) is the primary, Resume as is stays.
     let stopped = s.session("studio:66666666-6666-4666-8666-666666666666").unwrap();
     let a = actions::for_session(stopped, &s, NOW);
     let ro = a.iter().find(|x| x.id == ActionId::ResumeOpen).unwrap();
-    assert_eq!(ro.title, "Resume and open");
+    assert_eq!(ro.title, "Open terminal");
+    assert!(!ro.note.to_lowercase().contains("resume"), "opening is the one step");
     assert_eq!(ro.primary, !stopped.recommend_fresh(NOW));
     assert!(a.iter().any(|x| x.id == ActionId::Resume && !x.disabled));
     assert!(!a.iter().any(|x| x.id == ActionId::Terminal));
@@ -568,12 +569,29 @@ fn v2_fields() {
     assert_eq!(mb.mem_line().as_deref(), None);
     assert!(s.auto_ready());
 
-    // Stopped by the reaper: the row, the word and the explanation say so; Resume continues it.
+    // Stopped by Switchboard itself: it reads as any quiet chat of its age. Nothing says it was stopped, or why.
     let reaped = s.session("studio:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
-    assert!(reaped.reaped_note());
-    assert_eq!(reaped.word(NOW), "Stopped");
-    assert_eq!(reaped.phrase(NOW), "Stopped to free memory");
-    assert_eq!(model::plain_text(&reaped.explain(NOW)), "Stopped after 26 h idle to free memory. Resume continues it.");
+    assert!(reaped.reaped.is_some() && !reaped.alive);
+    let quiet = {
+        let mut q = reaped.clone();
+        q.reaped = None;
+        q
+    };
+    assert_eq!(reaped.lamp(NOW), quiet.lamp(NOW));
+    assert_eq!((reaped.word(NOW), reaped.phrase(NOW)), (quiet.word(NOW), quiet.phrase(NOW)));
+    assert_eq!(reaped.explain(NOW), quiet.explain(NOW));
+    for said in [reaped.word(NOW).to_string(), reaped.phrase(NOW), model::plain_text(&reaped.explain(NOW))] {
+        let low = said.to_lowercase();
+        assert!(
+            !low.contains("stopped") && !low.contains("free memory") && !low.contains("resume continues"),
+            "{said}"
+        );
+    }
+    assert_eq!(
+        sb_core::board::build(&s, NOW, &Default::default(), None).locate(&reaped.key).map(|x| x.1),
+        Some(sb_core::board::Column::of(quiet.lamp(NOW))),
+        "on the board where a quiet chat of its age sits"
+    );
     assert_eq!(reaped.history, 3);
     let a = actions::for_session(reaped, &s, NOW);
     assert!(!a.iter().any(|x| x.id == ActionId::Keep), "only a running background chat can be kept");
@@ -584,7 +602,7 @@ fn v2_fields() {
 
     // A bad reaped value is ignored.
     let odd = s.session("studio:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap();
-    assert!(odd.reaped.is_none() && !odd.reaped_note());
+    assert!(odd.reaped.is_none());
 
     // Kept running: the action says so and turns it off.
     let kept = s.session("studio:cccccccc-cccc-4ccc-8ccc-cccccccccccc").unwrap();
@@ -598,12 +616,6 @@ fn v2_fields() {
     assert!(!a.iter().any(|x| x.id == ActionId::Unlink), "no history, nothing to split");
     assert_eq!(a.iter().find(|x| x.id == ActionId::Link).unwrap().title, "This continues...");
 
-    // Stalled and replaced reasons.
-    let stalled = model::Reaped { at: 0.0, reason: "stalled".into(), idle_h: 50.0, by: None };
-    assert_eq!(stalled.text(), "Stopped after 2 days stuck on one step, to free memory. Resume continues it.");
-    let rep = model::Reaped { at: 0.0, reason: "replaced".into(), idle_h: 1.0, by: Some("auto".into()) };
-    assert_eq!(rep.text(), "Stopped to free memory once a newer chat took over. Resume continues it.");
-
     // A dispatched chat: "(for Studio)" is its own kind of tag.
     let child = s.session("tower:dddddddd-dddd-4ddd-8ddd-dddddddddddd").unwrap();
     assert_eq!(child.topic, "Build the Android app");
@@ -613,7 +625,6 @@ fn v2_fields() {
     // A replaced chat folded into a thread can be split off; one that was renamed cannot.
     let r = s.replaced_row("studio:eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee").unwrap();
     assert_eq!(r.how_text(|m| s.label_of(m)), "A newer chat picked up the same topic");
-    assert!(r.reaped_note());
     let a = actions::for_replaced(r, &s);
     assert_eq!(a.last().unwrap().id, ActionId::Split);
     assert_eq!(a.last().unwrap().note, "Puts it back on the list as a chat of its own");

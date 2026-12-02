@@ -389,6 +389,28 @@ fn local_title(reported: &str, name: &str, program: &str) -> String {
     }
 }
 
+/// The body of the card when the server answers this tab that its chat is not running.
+const NOT_RUNNING_BODY: &str =
+    "Bring it back and it opens here. It starts on its machine, and costs nothing until you send a message.";
+
+/// The title of a tab whose chat is not running and comes back when it is used. It names no stop.
+const RESTING: &str = "This chat comes back when you use it";
+/// The one button on such a card. Typing does the same.
+const BRING_BACK: &str = "Bring it back now";
+
+/// The card of a tab that says on the list's word that its chat is not running: (title, body). None of them says
+/// that anything was stopped, or by whom: the tab shows the chat's last screen and brings it back when used.
+fn resting_card(message: &str, label: &str) -> (String, String) {
+    const HOW: &str = "Type, or bring it back now. Nothing is lost, and it costs nothing until you send a message.";
+    if message == STOPPED_STAR {
+        (RESTING.into(), format!("Starred, so its tab came back. {HOW}"))
+    } else if message == STOPPED_CUT {
+        (RESTING.into(), format!("It was open before {label} restarted, so its tab came back. {HOW}"))
+    } else {
+        (RESTING.into(), HOW.into())
+    }
+}
+
 /// The message of a starred tab that came back on launch while its chat had stopped.
 pub const STOPPED_STAR: &str = "stopped-starred";
 /// The same placeholder for a chat its machine's restart ended (a power cut, an update): nobody stopped it.
@@ -2723,39 +2745,23 @@ impl TermTab {
                 if self.key.is_some() && !self.unsent && self.revive.pending(!self.may_revive(cx)) =>
             {
                 if self.revive.front() {
-                    (REVIVING.into(), "It was stopped while idle. Nothing is lost.".into(), None)
+                    (REVIVING.into(), "Nothing is lost.".into(), None)
                 } else {
                     (
-                        "This chat is stopped".into(),
-                        "It was stopped while idle and nothing is lost. It comes back by itself when you're back in this window."
-                            .into(),
-                        Some("Bring it back now"),
+                        RESTING.into(),
+                        "Nothing is lost. It comes back by itself when you're back in this window.".into(),
+                        Some(BRING_BACK),
                     )
                 }
             }
             // These say it in our own words: the server's message repeats the title.
-            Phase::Need { need: Need::Resume, message } if message == STOPPED_STAR => (
-                "Stopped. Resume to continue".into(),
-                "Starred, so its tab came back. Resume starts it on its machine. That costs nothing until you send a message.".into(),
-                Some("Resume"),
-            ),
-            Phase::Need { need: Need::Resume, message } if message == STOPPED_CUT => (
-                format!("Stopped when {label} restarted"),
-                "It was open before the restart, so its tab came back. Resume starts it on its machine. That costs nothing until you send a message."
-                    .into(),
-                Some("Resume"),
-            ),
-            Phase::Need { need: Need::Resume, message } if message == STOPPED_AUTO => (
-                "Stopped to free memory".into(),
-                "Switchboard stopped it while it was idle. Nothing is lost. Resume, or just type, and it comes back. That costs nothing until you send a message."
-                    .into(),
-                Some("Resume"),
-            ),
-            Phase::Need { need: Need::Resume, .. } => (
-                "This chat isn't running".into(),
-                "Resume and open starts it in the background on its machine, then opens it here.".into(),
-                Some("Resume and open"),
-            ),
+            Phase::Need { need: Need::Resume, message } if placeholder(message) => {
+                let (title, body) = resting_card(message, &label);
+                (title, body, Some(BRING_BACK))
+            }
+            Phase::Need { need: Need::Resume, .. } => {
+                ("This chat isn't running".into(), NOT_RUNNING_BODY.into(), Some(BRING_BACK))
+            }
             Phase::Need { need: Need::Terminal, .. } => (
                 format!("It's open in a terminal on {label}"),
                 if self.url.is_some() {
@@ -3982,7 +3988,7 @@ mod link_tests {
 
     #[test]
     fn the_card_says_keys_that_waited_for_a_failed_resume_were_not_sent() {
-        let body = "Resume and open starts it in the background on its machine, then opens it here.".to_string();
+        let body = NOT_RUNNING_BODY.to_string();
         assert_eq!(with_unsent(body.clone(), false), body);
         assert_eq!(with_unsent(body.clone(), true), format!("{body} What you typed was not sent."));
     }
@@ -4109,6 +4115,14 @@ mod park_tests {
             assert!(placeholder(m));
         }
         assert!(!placeholder("This chat is not running."));
+        // and none of their cards names a stop, or asks for a Resume as a step of its own
+        for m in [STOPPED_STAR, STOPPED_CUT, STOPPED_AUTO] {
+            let (title, body) = resting_card(m, "Studio");
+            let said = format!("{title} {body} {BRING_BACK}").to_lowercase();
+            assert!(!said.contains("stop") && !said.contains("resume") && !said.contains("memory"), "{said}");
+            assert!(body.contains("costs nothing until you send a message"));
+        }
+        assert!(resting_card(STOPPED_CUT, "Studio").1.contains("Studio restarted"));
     }
 }
 

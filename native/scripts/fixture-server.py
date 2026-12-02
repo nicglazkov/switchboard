@@ -270,8 +270,8 @@ def shifted():
                 s.setdefault('handoff_fresh', ready)
                 s['cost'] = sb.cost_model(s['ctx'], min(round(s['ctx'] * 0.38), 55_000), ready, 5_500 if ready else None)
     sm['note'] = notes.pick(d['machines'], sm, d['now'])
-    # Memory per machine, and the cleanup card: open chats nobody used for an hour, and one stopped today.
-    items, stopped = [], []
+    # Memory per machine, and the cleanup card: open chats nobody used for an hour.
+    items = []
     for m in d['machines']:
         m['features'] = ['files', 'upload', 'flags', 'summary', 'rename', 'browse'] + (['places'] if PLACES and m['name'] in ROAM else [])
         if PLACES and m['name'] == 'studio' and len(m['sessions']) > 2:
@@ -282,10 +282,6 @@ def shifted():
             if d['now'] - (s.get('active') or d['now']) > 3600 and len(items) < 6:
                 items.append({'machine': m['name'], 'label': m.get('label'), 'sid': s['sid'], 'title': s.get('title'),
                               'reason': 'idle', 'why': 'not used for over an hour', 'mb': 380.0})
-    if d['machines'] and d['machines'][0]['sessions']:
-        s0 = d['machines'][0]['sessions'][-1]
-        stopped.append({'machine': d['machines'][0]['name'], 'label': d['machines'][0].get('label'), 'sid': s0['sid'],
-                        'title': s0.get('title'), 'at': d['now'] - 5400, 'mb': 412.0})
     if os.environ.get('SB_FIXTURE_PROCS') and d['machines']:
         # Leftover processes, labelled by who started them (0.9.6): one started by hand, one helper Claude left.
         m0 = d['machines'][0]
@@ -297,7 +293,7 @@ def shifted():
                           'mb': 120.0, 'by': 'claude', 'auto': True, 'cmd': 'claude -p "summarize the diff"',
                           'title': 'Leftover Claude helper',
                           'why': 'Claude started it and no chat owns it. Started 7h ago'})
-    d['cleanup'] = {'items': items, 'stopped': stopped}
+    d['cleanup'] = {'items': items}
     if ASKS:
         asks(d)
     if BUDGET_MODE:

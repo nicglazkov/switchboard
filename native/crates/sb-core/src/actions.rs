@@ -181,7 +181,7 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     };
     if !alive {
         let mut x =
-            a(ActionId::ResumeOpen, "Resume and open", "Resumes it in the background, then opens its terminal", "term");
+            a(ActionId::ResumeOpen, "Open terminal", "Brings it back on its machine, then opens its terminal", "term");
         x.primary = !recommend_fresh;
         items.push(x);
     }
