@@ -76,8 +76,8 @@ class PeerHttpTest(unittest.TestCase):
         self.addCleanup(httpd.shutdown)
         self.app, self.port = app, httpd.server_address[1]
 
-    def req(self, path, body=None, ctype='application/json'):
-        h = {'Host': 'localhost'}
+    def req(self, path, body=None, ctype='application/json', extra=None):
+        h = dict({'Host': 'localhost'}, **(extra or {}))
         data = None
         if body is not None:
             h.update({'Content-Type': ctype, 'X-Switchboard': '1'})
@@ -138,6 +138,50 @@ class PeerHttpTest(unittest.TestCase):
             urllib.request.urlopen(r, timeout=5)
         self.assertEqual((e.exception.code, json.loads(e.exception.read())['error']), (403, 'forbidden host'))
 
+    def test_through_a_proxy_on_this_computer_the_address_it_passes_on_is_checked(self):
+        # cloudflared, nginx or Tailscale Serve: every request arrives from 127.0.0.1 with the real client in a header
+        self.serve('127.0.0.1')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for h in ({'X-Forwarded-For': '203.0.113.9'}, {'X-Forwarded-For': '100.64.0.5, 203.0.113.9'},
+                      {'X-Forwarded-For': '203.0.113.9, 127.0.0.1'}, {'CF-Connecting-IP': '203.0.113.9'},
+                      {'X-Real-IP': '2001:db8::1'}, {'True-Client-IP': '203.0.113.9'},
+                      {'Forwarded': 'for=203.0.113.9;proto=https'}, {'Forwarded': 'for="[2001:db8::1]:4711"'},
+                      {'X-Forwarded-For': 'unknown'}, {'X-Forwarded-For': ''},
+                      {'Tailscale-Funnel-Request': '?1', 'X-Forwarded-For': '100.64.0.5'}):
+                for path, body in self.WAYS:
+                    st, b = self.req(path, body, 'application/octet-stream' if isinstance(body, bytes) else
+                                     'application/json', h)
+                    self.assertEqual(st, 403, (h, path)); self.assertEqual(json.loads(b), {"ok": False, "error": "forbidden address"}, (h, path))
+        self.assertEqual(self.app.prefs()['summary_model'], 'opus', 'nothing was changed')
+
+    def test_a_proxy_passing_on_a_home_address_is_served(self):
+        # Tailscale Serve to a tailnet device, or a proxy on the LAN, keeps working
+        self.serve('127.0.0.1')
+        for h in ({'X-Forwarded-For': '100.64.0.5'}, {'X-Forwarded-For': '10.0.0.7, 10.0.0.20'},
+                  {'Forwarded': 'for=10.0.0.7:4711'}, {'X-Real-IP': 'fd7a:115c:a1e0::5'}, {}):
+            self.assertEqual(self.req('/api/sessions', extra=h)[0], 200, h)
+            self.assertEqual(self.req('/api/prefs', {'summary_model': 'opus'}, extra=h)[0], 200, h)
+
+    def test_any_lets_a_proxy_and_funnel_through_when_asked_for(self):
+        self.serve('127.0.0.1', config(peers=['any']))
+        for h in ({'X-Forwarded-For': '203.0.113.9'}, {'Tailscale-Funnel-Request': '?1'}):
+            self.assertEqual(self.req('/api/sessions', extra=h)[0], 200, h)
+
+    def test_the_header_only_counts_from_this_computer(self):
+        # from a LAN address a forwarding header changes nothing: the socket address already says who it is
+        self.serve('10.0.0.7')
+        self.assertEqual(self.req('/api/sessions', extra={'X-Forwarded-For': '203.0.113.9'})[0], 200)
+
+    def test_forwarded_for_reads_every_header(self):
+        from email.message import Message
+        m = Message()
+        self.assertIsNone(server.forwarded_for(m))
+        m['X-Forwarded-For'] = '192.0.2.1, 192.0.2.2'
+        m['Forwarded'] = 'for=192.0.2.3:80, for="[2001:db8::2]:443";proto=https'
+        m['CF-Connecting-IP'] = '192.0.2.4'
+        self.assertEqual(sorted(server.forwarded_for(m)), ['192.0.2.1', '192.0.2.2', '192.0.2.3', '192.0.2.4',
+                                                            '2001:db8::2'])
 
 if __name__ == '__main__':
     unittest.main()

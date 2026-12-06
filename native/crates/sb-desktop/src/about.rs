@@ -46,6 +46,14 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.14",
+        &[Fixed(&[
+            "Server: Behind a proxy, cloudflared or Tailscale Funnel on the same machine, every caller looked local and got in. A forwarded request is now refused unless the real caller is one the server lets in.",
+            "The app opens only web, mail and system settings links. A link from the server of any other kind, like a file on disk or another app's link, is refused.",
+            "A small tool bundle with one huge header could make the server or a machine use gigabytes of memory. A bundle is now refused once it unpacks past the size limit.",
+        ])],
+    ),
+    (
         "0.9.13",
         &[Fixed(&[
             "The details panel covered the right end of the \"open but not in use\" strip, hiding its Review button. The panel now starts below the strip.",

@@ -196,6 +196,37 @@ def peer_ok(addr, extra=(), nets=PEER_NETS):
     return any(ip.version == n.version and ip in n for n in tuple(nets) + tuple(extra))
 
 
+# Headers a proxy on this computer adds to say who it is passing a request on for. Behind one (cloudflared, nginx,
+# Tailscale Serve or Funnel) every request reaches the server from 127.0.0.1, so the address check alone would let
+# in whoever reaches the proxy. Nothing of Switchboard's own sends these: the node's tunnel forwards bare requests.
+FORWARD_HEADERS = ('X-Forwarded-For', 'X-Real-IP', 'CF-Connecting-IP', 'True-Client-IP')
+FUNNEL_HEADER = 'Tailscale-Funnel-Request'  # Tailscale Funnel: the request came from the open internet
+
+
+def forwarded_for(headers):
+    """The addresses a proxy says a request came from, or None when no proxy header is there. An address that does
+    not parse is kept as given, so the check refuses it. Forwarded: for=... is read too."""
+    out, seen = [], False
+    for name in FORWARD_HEADERS:
+        for v in headers.get_all(name) or []:
+            seen = True
+            out += [x.strip() for x in v.split(',') if x.strip()]
+    for v in headers.get_all('Forwarded') or []:
+        seen = True
+        for part in re.split(r'[;,]', v):
+            k, _, val = part.strip().partition('=')
+            if k.strip().lower() == 'for':
+                val = val.strip().strip('"')
+                if val.startswith('['):  # for="[2001:db8::1]:4711"
+                    val = val[1:].split(']')[0]
+                elif val.count(':') == 1:  # for=192.0.2.7:4711
+                    val = val.split(':')[0]
+                out.append(val)
+    if not seen:
+        return None
+    return out or ['']  # a header with nothing in it names no address the server answers
+
+
 def _local_addresses():
     """This machine's names and addresses, best effort, for a first start with nothing to go on."""
     names = {socket.gethostname().split('.')[0].lower()}
@@ -2511,7 +2542,16 @@ def make_handler(app):
         def _refused(self):
             """Answers 403 and says True when this request is not for us: it comes from an address outside the
             user's own networks (whatever Host it sends), or it asks for a Host that is not this server's."""
-            if not app.peer_ok(self.client_address[0] if self.client_address else ''):
+            peer = self.client_address[0] if self.client_address else ''
+            fwd = forwarded_for(self.headers) if keys_mod.is_loopback(peer) else None
+            if not app.peer_ok(peer):
+                self._send(403, {'ok': False, 'error': 'forbidden address'})
+            elif keys_mod.is_loopback(peer) and self.headers.get(FUNNEL_HEADER) and \
+                    not (app.server_cfg and app.server_cfg.any_peer):
+                # through Tailscale Funnel: from the open internet, whatever address the proxy puts on it
+                self._send(403, {'ok': False, 'error': 'forbidden address'})
+            elif fwd is not None and not all(app.peer_ok(a) for a in fwd):
+                # a proxy on this computer passed on a request from an address the server does not answer
                 self._send(403, {'ok': False, 'error': 'forbidden address'})
             elif not app.host_ok(self.headers.get('Host')):
                 self._send(403, {'ok': False, 'error': 'forbidden host'})

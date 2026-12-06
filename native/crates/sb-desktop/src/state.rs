@@ -25,9 +25,25 @@ const TOAST_SECS: f64 = 3.8;
 /// While the usage panel is open its numbers are read again this often (seconds).
 const USAGE_EVERY: f64 = 120.0;
 
+/// Whether `open_link` may open this URL. Links come from the server too (a chat's link, "What's new"), and the
+/// app trusts whoever answers. Only web, mail and the system settings panes open; `file:`, custom app handlers and
+/// the rest are refused.
+pub fn link_allowed(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else { return false };
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => rest.starts_with("//") && rest.len() > 2,
+        "mailto" | "x-apple.systempreferences" | "ms-settings" => !rest.is_empty(),
+        _ => false,
+    }
+}
+
 /// Opens a link: a Claude Code session in the Claude desktop app when it is installed, anything else in the browser.
 /// `shots` builds (driven tests) only log it, so a test never opens a tab or the Claude app.
 pub fn open_link(cx: &mut App, url: &str) {
+    if !link_allowed(url) {
+        eprintln!("sb: refused to open a link with a scheme the app doesn't open: {url:.80}");
+        return;
+    }
     let url = &crate::claude_app::link_for(url);
     #[cfg(feature = "shots")]
     {
@@ -3319,6 +3335,32 @@ fn show_all_step(prefs: &mut Option<ApiPrefs>, on: bool) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_web_mail_and_settings_links_open() {
+        for ok in [
+            "https://claude.ai/code/x",
+            "http://10.0.0.10:8131/app/",
+            "mailto:someone@example.com",
+            "x-apple.systempreferences:com.apple.Energy-Saver-Settings.extension",
+            "ms-settings:powersleep",
+            "HTTPS://example.com",
+        ] {
+            assert!(super::link_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "file:///Applications/Calculator.app",
+            "javascript:alert(1)",
+            "vscode://file/etc/passwd",
+            "smb://evil/share",
+            "https:",
+            "https:evil",
+            "/etc/passwd",
+            "",
+        ] {
+            assert!(!super::link_allowed(bad), "{bad}");
+        }
+    }
+
     use super::{JOB_READY_WAITS, LookStep, job_ready_at, look_step};
     use std::time::Duration;
 

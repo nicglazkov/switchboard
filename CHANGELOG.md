@@ -3,6 +3,14 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.14 (2026-12-05)
+
+### Fixed
+
+- Server: Behind a proxy, cloudflared or Tailscale Funnel on the same machine, every caller looked local and got in. A forwarded request is now refused unless the real caller is one the server lets in.
+- The app opens only web, mail and system settings links. A link from the server of any other kind, like a file on disk or another app's link, is refused.
+- A small tool bundle with one huge header could make the server or a machine use gigabytes of memory. A bundle is now refused once it unpacks past the size limit.
+
 ## 0.9.13 (2026-12-02)
 
 ### Fixed

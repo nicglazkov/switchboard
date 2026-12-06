@@ -11449,6 +11449,24 @@ def check_secrets(v):
     return out
 
 
+def _gunzip_capped(data):
+    """The tar inside a bundle, refused once it passes the unpacked cap. tarfile reads a PAX or long-name header
+    whole before any file size is counted, so a few hundred KB of gzip could otherwise ask for gigabytes."""
+    cap = BUNDLE_UNPACKED_MAX + BUNDLE_FILES_MAX * 2048 + 1024 * 1024
+    out, size, rest = [], 0, bytes(data)
+    while rest:
+        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        chunk = d.decompress(rest, cap - size + 1)
+        size += len(chunk)
+        out.append(chunk)
+        if size > cap or d.unconsumed_tail:
+            raise ValueError(f'The tool unpacks to over {BUNDLE_UNPACKED_MAX // (1024 * 1024)} MB.')
+        if not d.eof:
+            raise EOFError('truncated gzip')
+        rest = d.unused_data.lstrip(b'\x00')  # gzip allows zero padding after a member
+    return b''.join(out)
+
+
 def bundle_info(data, tool=None):
     """What a tool bundle (a tar.gz of a plugin folder) holds, after checking it is safe to unpack: plain files and
     folders only, every path inside the folder, under the size and file caps. ValueError says what is wrong."""
@@ -11458,7 +11476,7 @@ def bundle_info(data, tool=None):
         raise ValueError(f'The bundle is over {BUNDLE_MAX // (1024 * 1024)} MB.')
     seen, total, plugin, sbj, mcp, skills = set(), 0, None, {}, None, set()
     try:
-        with tarfile.open(fileobj=io.BytesIO(bytes(data)), mode='r:gz') as tf:
+        with tarfile.open(fileobj=io.BytesIO(_gunzip_capped(data)), mode='r:') as tf:
             for i, m in enumerate(tf):
                 if i >= BUNDLE_FILES_MAX:
                     raise ValueError(f'The bundle has more than {BUNDLE_FILES_MAX} files.')

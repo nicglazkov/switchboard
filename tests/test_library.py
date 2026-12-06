@@ -139,6 +139,22 @@ class BundleTest(unittest.TestCase):
             with mock.patch.object(mod, 'BUNDLE_FILES_MAX', 2):
                 self.assertRaisesRegex(ValueError, 'more than', (mod.bundle_info if mod is self.sb else mod.check_bundle), big)
 
+    def test_a_huge_header_is_refused_before_it_is_read(self):
+        # A PAX header is read whole and never counted as file data. 3 MB of it gzips to a few KB.
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w:gz', format=tarfile.PAX_FORMAT) as tf:
+            ti = tarfile.TarInfo('files/x')
+            ti.pax_headers = {'comment': 'x' * (3 * 1024 * 1024)}
+            tf.addfile(ti, io.BytesIO(b''))
+        bomb = buf.getvalue()
+        self.assertLess(len(bomb), 64 * 1024)
+        for mod in (self.sb, library):
+            with mock.patch.object(mod, 'BUNDLE_UNPACKED_MAX', 1000), mock.patch.object(mod, 'BUNDLE_FILES_MAX', 2):
+                self.assertRaisesRegex(ValueError, 'unpacks', (mod.bundle_info if mod is self.sb else mod.check_bundle), bomb)
+            # Two gzip members and trailing zero padding still read as one bundle.
+            two = tgz([plugin_json()]) + tgz([SKILL]) + b'\x00' * 8
+            self.assertIn(b'"demo"', mod._gunzip_capped(two))
+
     def test_extract_writes_plain_files_and_no_odd_modes(self):
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode='w:gz') as tf:
