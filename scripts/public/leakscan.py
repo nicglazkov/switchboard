@@ -30,8 +30,9 @@ PLACEHOLDER_USERS = {'you', 'yourname', 'shared', 'public', 'runner', 'example'}
 HOME_ROUTES = {'status', 'move', 'backup', 'restore', 'receive', 'commit', 'discard'}
 OK_EMAIL_DOMAINS = ('example.com', 'example.org', 'example.net', 'users.noreply.github.com',
                     'anthropic.com', 'example', '.local', '.lan', '.internal', '.ts.net')
-# GitHub's own address: it commits pull request merge refs and web-UI merges, so it shows up in history.
-OK_EMAILS = {'noreply@github.com'}
+# GitHub's own addresses: it commits pull request merge refs and web-UI merges, and Dependabot's update messages name
+# its support address, so both show up in history.
+OK_EMAILS = {'noreply@github.com', 'support@github.com'}
 OK_TAILNETS = {'example', 'tail0000', 'tail1234', 'your-tailnet'}
 FILE_SUFFIXES = ('.png', '.jpg', '.jpeg', '.svg', '.gif', '.webp', '.ico', '.icns', '.pdf')
 
