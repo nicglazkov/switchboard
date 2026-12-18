@@ -170,6 +170,7 @@ Everything here is off on a newly installed home computer until you turn it on.
 | **Check before putting a chat to sleep** | **Sends chat text to Claude** | Uses your Claude plan to let a small model check before Switchboard puts a chat to sleep: whether the leftover command that keeps it up is in use, and whether a chat with a scheduled task needs you. Command lines, the last lines of their output and the chat's last messages go to Claude, at most once a day for each chat. When off, such chats are left running |
 | **Subagent model rule** | **Changes to each computer's Claude setup** | Adds a short rule to `~/.claude/CLAUDE.md` on each computer: Haiku for single lookups, Sonnet for search and reading, the default model for design and code |
 | **Explore agent on Sonnet** | **Changes to each computer's Claude setup** | Writes `~/.claude/agents/Explore.md` on each computer, so the Explore agent runs on Sonnet and only reads. Your own `Explore.md` is left alone |
+| **Share context between Claude and Codex** | **Changes to each computer's Claude setup** | A Codex chat starts with your Claude Code instructions, memory and skills for its folder, and a Claude Code chat with your Codex ones. Nothing is copied or changed. See [Shared context](features/shared-context.md) |
 
 Turning a setup change off removes only what Switchboard added. Where long chats are compacted is also a change
 to each computer's Claude Code settings. See [Context window](#context-window).

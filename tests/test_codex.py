@@ -282,6 +282,97 @@ class RegistryTest(CodexBase):
         self.assertIn('work: Work (Codex) (not signed in)', out.getvalue())
 
 
+class FindCodexTest(CodexBase):
+    """codex installed with npm under a Node version manager is found though a background PATH never has it (a Mac
+    with Codex under nvm showed "Codex is not installed")."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved_mgr = {k: os.environ.get(k) for k in ('NVM_DIR', 'FNM_DIR', 'N_PREFIX')}
+        for k in self.saved_mgr:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self.saved_mgr.items():
+            if v is not None:
+                os.environ[k] = v
+        super().tearDown()
+
+    def put(self, rel):
+        p = self.home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('#!/bin/sh\n')
+        p.chmod(0o755)
+        return p
+
+    def test_nvm_newest_node_first(self):
+        (self.home / '.nvm/versions/node/v20.5.0/bin').mkdir(parents=True)  # a version without codex
+        old = self.put('.nvm/versions/node/v9.11.2/bin/codex')
+        new = self.put('.nvm/versions/node/v24.19.0/bin/codex')
+        self.assertEqual(self.sb._codex_node_installs(self.home), [new, old])
+
+    def test_nvm_dir_fnm_and_mise(self):
+        os.environ['NVM_DIR'] = str(self.tmp / 'nvm')
+        a = self.tmp / 'nvm/versions/node/v22.1.0/bin/codex'
+        a.parent.mkdir(parents=True)
+        a.write_text('')
+        b = self.put('.local/share/fnm/node-versions/v23.0.0/installation/bin/codex')
+        c = self.put('.local/share/mise/installs/node/21.7.1/bin/codex')
+        self.assertEqual(self.sb._codex_node_installs(self.home), [a, b, c])
+
+    def test_found_without_path_and_its_node_goes_first(self):
+        exe = self.put('.nvm/versions/node/v24.19.0/bin/codex')
+        os.environ.pop('SB_CODEX_EXE')
+        saved = os.environ.get('PATH')
+        os.environ['PATH'] = str(self.tmp / 'empty')
+        try:
+            if any(Path(p).is_file() for p in ('/opt/homebrew/bin/codex', '/usr/local/bin/codex')):
+                self.skipTest('this computer has a codex in a fixed place, which is found first')
+            self.assertEqual(self.sb.codex_exe(), str(exe))
+            env = self.sb.codex_env_home(None)
+            self.assertEqual(env['PATH'].split(os.pathsep)[0], str(exe.parent))
+            a = self.add('Work')
+            self.assertTrue(self.sb.codex_wire_extra(self.sb.any_account(a['id']), {})['installed'])
+        finally:
+            os.environ['PATH'] = saved
+
+    def test_an_install_that_does_not_run_is_passed_over(self):
+        if any(Path(p).is_file() for p in ('/opt/homebrew/bin/codex', '/usr/local/bin/codex')):
+            self.skipTest('this computer has a codex in a fixed place, which is tried first')
+        broken = self.put('.nvm/versions/node/v24.19.0/bin/codex')  # its node was removed: env: node: No such file
+        broken.write_text('#!/bin/sh\necho "env: node: No such file or directory" >&2\nexit 127\n')
+        good = self.put('.nvm/versions/node/v22.22.3/bin/codex')
+        good.write_text('#!/bin/sh\necho codex-cli 0.179.0\n')
+        os.environ.pop('SB_CODEX_EXE')
+        saved = os.environ.get('PATH')
+        os.environ['PATH'] = '/usr/bin:/bin'
+        try:
+            self.assertEqual(self.sb.codex_exe(), str(good))
+            self.assertEqual(self.sb.codex_version(), '0.179.0')
+            self.sb._CODEX_PROBE.clear()  # a new process: the answer comes from the file, nothing is run again
+            broken.write_text('#!/bin/sh\nexit 127\n')
+            os.utime(broken, (1, 1))
+            self.assertEqual(self.sb.codex_exe(), str(good))
+        finally:
+            os.environ['PATH'] = saved
+
+    def test_not_installed_error_goes_once_installed(self):
+        a = self.add('Work')
+        os.environ['SB_CODEX_EXE'] = str(self.tmp / 'nope')
+
+        def missing():
+            raise ValueError(self.sb.CODEX_MISSING)
+        self.sb.refresh_account(NOW, asker=missing, account=a['id'])  # tried while Codex was missing
+        self.assertEqual(self.sb.account_view(a['id'])['error'], self.sb.CODEX_MISSING)
+        os.environ['SB_CODEX_EXE'] = str(self.tmp / 'bin' / 'codex')  # now installed
+        wire = {'usage': self.sb.account_view(a['id'])}
+        extra = self.sb.codex_wire_extra(self.sb.any_account(a['id']), wire)
+        self.assertTrue(extra['installed'])
+        self.assertIsNone(extra['usage']['error'])
+        self.assertIsNone(self.sb.account_view(a['id']))  # the kept failure is gone, and the next poll asks again
+        self.assertTrue(self.sb.account_due(NOW + 1, 60, a['id']))
+
+
 class SecretsTest(CodexBase):
     def test_a_key_lives_in_the_keychain_and_only_reaches_its_own_codex(self):
         self.add(auth='api_key')
@@ -458,10 +549,21 @@ def rollout(path, sid, cwd, prompt='Fix the tests', rl=None, done=True, model='g
 
 
 class ChatsTest(CodexBase):
-    def start(self, **kw):
+    def start(self, signed_in=True, **kw):
         self.sb.codex_alive = lambda runner=None: self.run.alive
+        for a in self.sb.codex_accounts() if signed_in else ():
+            (Path(a['home']) / 'signed-in-marker').write_text('')
         req = dict({'verb': 'start', 'agent': 'codex', 'folder': 'proj', 'prompt': 'Fix the tests'}, **kw)
         return self.sb.codex_start(req, NOW, runner=self.run, trust=lambda home, folder: None, wait_sid=0)
+
+    def test_a_signed_out_account_is_asked_to_sign_in_first(self):
+        self.add()
+        with self.assertRaises(ValueError) as e:
+            self.start(signed_in=False)
+        self.assertIn("isn't signed in", str(e.exception))
+        self.assertEqual(self.run.calls, [])  # no tmux, no Codex login screen in a background terminal
+        (self.chome('personal') / 'signed-in-marker').write_text('')  # signed in since: the kept "no" is asked again
+        self.assertTrue(self.start(signed_in=False)['ok'])
 
     def test_a_start_runs_codex_in_switchboards_own_tmux(self):
         self.add()
@@ -536,6 +638,28 @@ class ChatsTest(CodexBase):
         inp = dict({'session_id': SID_X, 'hook_event_name': ev, 'cwd': str(self.root / 'proj'), 'model': 'gpt-5.5-codex',
                     'transcript_path': None, 'permission_mode': 'default'}, **kw)
         return self.sb.codex_hook(inp, NOW, env=env, ping=self.pings.append, budget={'blocking': False, 'block': None})
+
+    def test_a_turn_that_ended_in_an_error_is_not_left_busy(self):
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        tp = rollout(self.chome('personal') / 'sessions' / '2026' / '12' / '18' / f'rollout-x-{SID_X}.jsonl', SID_X, str(self.root / 'proj'))
+        self.hook('SessionStart', run, source='startup', transcript_path=tp)
+        self.hook('UserPromptSubmit', run, prompt='Fix the tests', transcript_path=tp)
+        os.utime(tp, (NOW - 5, NOW - 5))  # the transcript is from before the prompt: the turn is still starting
+        self.assertEqual(self.sb.codex_rows(NOW, alive={run})[0]['status'], 'busy')
+        rec = self.sb.codex_run_get(run)
+        self.assertTrue(self.sb.rpc_codex('busy', {}, NOW, rec, alive={run})['live'])
+        os.utime(tp, (NOW + 5, NOW + 5))  # then task_complete with no Stop hook (a 401 from the API, seen live)
+        self.assertEqual(self.sb.codex_rows(NOW + 6, alive={run})[0]['status'], 'idle')
+        self.assertFalse(self.sb.rpc_codex('busy', {}, NOW + 6, rec, alive={run})['live'])  # so Stop just stops it
+
+    def test_the_server_says_codex_for_a_codex_reply(self):
+        b = {'live': True, 'replying': True, 'subagents': [], 'commands': [], 'pending': [], 'lasting': [],
+             'summary': 'Codex is still replying.'}
+        me = type('M', (), {'busy': lambda self, *a: b, '_stays_up': staticmethod(lambda b: False)})()
+        r = server.App.busy_need(me, 'm', SID_X, None, server.BUSY_THEN['stop'])
+        self.assertEqual(r['error'], 'Codex is still replying. Stop it when Codex finishes, or now, which cuts the reply off.')
 
     def test_hooks_say_what_a_chat_is_doing(self):
         self.add()
@@ -837,6 +961,14 @@ class ServerCodexTest(unittest.TestCase):
         self.assertEqual(sent['codex'], {'model': 'gpt-5.5-codex', 'effort': 'high', 'sandbox': 'workspace-write'})
         self.assertNotIn('flags', sent)
         self.assertNotIn('mode', sent)
+
+    def test_new_codex_chat_with_chrome(self):
+        # the New sheet's Claude in Chrome switch, sent at the top as for a Claude chat, or among the Codex options
+        for body in ({'chrome': True}, {'codex': {'chrome': True}}):
+            self.m.calls.clear()
+            r = self.app.post('/api/new', dict({'machine': 'desk', 'folder': 'proj', 'agent': 'codex', 'prompt': 'hi'}, **body))
+            self.assertTrue(r['ok'])
+            self.assertEqual(self.wait_start()['codex'], {'chrome': True})
 
     def test_a_codex_account_makes_it_a_codex_chat(self):
         self.app.post('/api/new', {'machine': 'desk', 'folder': '', 'account': 'personal'})

@@ -2319,7 +2319,7 @@ def remember_identity(req):
 
 # The opt-in settings, as the server sends them with every poll. Until the first poll says, all are off.
 OPTION_KEYS = ('ai_ask_cards', 'ai_chat_names', 'ai_auto_machine', 'ai_stop_check', 'setup_subagent_rule',
-               'setup_explore_agent', 'setup_compact_window')
+               'setup_explore_agent', 'setup_compact_window', 'setup_shared_context')
 
 
 def option(key):
@@ -2759,6 +2759,9 @@ def handle_hook(inp, now, claude_pid, spawn=None, notify=None, budget=None):
             cat = None
         if cat:
             out = add_context(out, 'SessionStart', cat)
+        ctx = shared_context('claude', inp.get('cwd'))
+        if ctx:
+            out = add_context(out, 'SessionStart', ctx)
     return out
 
 
@@ -15110,6 +15113,7 @@ CODEX_KEY_NAME = 'OPENAI_API_KEY'
 CODEX_PROVIDER = 'switchboard-openai'
 CODEX_LOGIN_METHODS = ('chatgpt', 'device')
 CODEX_MISSING = 'Codex is not installed on this computer. Install it with: npm i -g @openai/codex'
+CODEX_SIGNED_OUT = 'The account "{name}" isn\'t signed in to Codex on this computer. Sign it in from Accounts, then start the chat.'
 CODEX_NO_TMUX = 'Codex chats need tmux on this computer. Install it (brew install tmux, or your package manager).'
 CODEX_RUN_RE = re.compile(r'[0-9a-f]{20}')
 CODEX_MARK_A, CODEX_MARK_B = '# >>> switchboard (managed, do not edit) >>>', '# <<< switchboard <<<'
@@ -15137,19 +15141,111 @@ def codex_own_home():
 
 
 def codex_exe():
-    """The codex command on this computer, or None. SB_CODEX_EXE names it for tests."""
+    """The codex command on this computer, or None. SB_CODEX_EXE names it for tests. Of several installs, the first
+    that answers `codex --version` (one whose Node was removed, say, does not); when none does, the first."""
     v = os.environ.get('SB_CODEX_EXE')
     if v:
         return v if os.path.isfile(v) else None
-    found = shutil.which('codex')
-    if found:
-        return found
+    found = _codex_candidates()
+    if len(found) > 1:
+        for p in found:
+            if _codex_probe(p) is not None:
+                return p
+    return found[0] if found else None
+
+
+def _codex_candidates():
+    """Every codex on this computer, in the order to try them: PATH, the usual folders, then Node version managers."""
     h = user_home()
-    for p in (Path('/opt/homebrew/bin/codex'), Path('/usr/local/bin/codex'), h / '.npm-global/bin/codex',
-              h / '.local/bin/codex', h / '.volta/bin/codex', h / '.bun/bin/codex'):
-        if p.is_file():
-            return str(p)
-    return None
+    out = []
+    w = shutil.which('codex')
+    for p in ([Path(w)] if w else []) + [
+            Path('/opt/homebrew/bin/codex'), Path('/usr/local/bin/codex'), h / '.npm-global/bin/codex',
+            h / '.npm-packages/bin/codex', h / '.local/bin/codex', h / '.volta/bin/codex', h / '.bun/bin/codex'] + \
+            _codex_node_installs(h):
+        if p.is_file() and str(p) not in out:
+            out.append(str(p))
+    return out
+
+
+_CODEX_PROBE = {}
+CODEX_PROBE_S = 86400
+
+
+def _codex_probe(exe, now=None):
+    """`codex --version` of one install (codex-cli 0.178.0 -> 0.178.0), None when it does not run. Kept a day, and
+    asked again when the file changes (an update or reinstall)."""
+    now = time.time() if now is None else now
+    try:
+        mt = os.stat(exe).st_mtime  # follows the npm link: a new install is a new file
+    except OSError:
+        return None
+    hit = _CODEX_PROBE.get(exe)
+    if hit and hit[1] == mt and 0 <= now - hit[2] < CODEX_PROBE_S:
+        return hit[0]
+    p = paths()['state'] / 'codex_version.json'
+    d = _jget(p)
+    d = d if isinstance(d, dict) and d.get('v') == 2 and isinstance(d.get('exes'), dict) else {'v': 2, 'exes': {}}
+    e = d['exes'].get(exe)
+    if isinstance(e, dict) and e.get('mtime') == mt and isinstance(e.get('at'), (int, float)) and 0 <= now - e['at'] < CODEX_PROBE_S:
+        _CODEX_PROBE[exe] = (e.get('version'), mt, e['at'])
+        return e.get('version')
+    try:
+        r = subprocess.run([exe, '--version'], capture_output=True, encoding='utf-8', errors='replace', timeout=15,
+                           env=_codex_path_env(dict(os.environ), exe), stdin=subprocess.DEVNULL)
+        m = re.search(r'(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)', r.stdout or '') if r.returncode == 0 else None
+        ver = m.group(1)[:32] if m else None
+    except (OSError, subprocess.SubprocessError):
+        ver = None
+    _CODEX_PROBE[exe] = (ver, mt, now)
+    d['exes'] = {k: x for k, x in d['exes'].items() if os.path.isfile(k)}
+    d['exes'][exe] = {'version': ver, 'mtime': mt, 'at': now}
+    try:
+        _jput(p, d)
+    except OSError:
+        pass
+    return ver
+
+
+def _codex_path_env(env, exe):
+    """env with the folder codex is in first on PATH: an npm install is a node script, and its own node is there."""
+    d = str(Path(exe).parent)
+    if d not in env.get('PATH', '').split(os.pathsep):
+        env['PATH'] = d + os.pathsep + env.get('PATH', '')
+    return env
+
+
+def _node_ver_key(p):
+    """A node version folder's name (v24.19.0, 22.1.0, node-v20) as numbers to sort by, newest last."""
+    return tuple(int(x) for x in re.findall(r'\d+', p.name)[:3]) or (0,)
+
+
+def _codex_node_installs(h):
+    """codex installed with `npm i -g` under a Node version manager (nvm, fnm, mise, asdf, nodenv, n), newest
+    Node first. A background process never loads the shell setup that puts these on PATH, so they are looked for
+    here. Each one's own node sits beside it, and codex_env_home puts that folder first on PATH: the system node
+    can be too old to run Codex."""
+    roots = []  # (folder holding one folder per Node version, the bin folder inside each)
+    nvm = os.environ.get('NVM_DIR')
+    for d in ([Path(nvm)] if nvm else []) + [h / '.nvm']:
+        roots.append((d / 'versions' / 'node', 'bin'))
+    fnm = os.environ.get('FNM_DIR')
+    for d in ([Path(fnm)] if fnm else []) + [h / '.local/share/fnm', h / 'Library/Application Support/fnm', h / '.fnm']:
+        roots.append((d / 'node-versions', 'installation/bin'))
+    roots += [(h / '.local/share/mise/installs/node', 'bin'), (h / '.asdf/installs/nodejs', 'bin'),
+              (h / '.nodenv/versions', 'bin'), (Path(os.environ.get('N_PREFIX') or '/usr/local') / 'n/versions/node', 'bin')]
+    seen, out = set(), []
+    for root, sub in roots:
+        try:
+            vers = sorted((v for v in root.iterdir() if v.is_dir()), key=_node_ver_key, reverse=True)
+        except OSError:
+            continue
+        for v in vers:
+            p = v / sub / 'codex'
+            if p.is_file() and str(p) not in seen:
+                seen.add(str(p))
+                out.append(p)
+    return out
 
 
 def tmux_exe():
@@ -15183,36 +15279,10 @@ def codex_state():
     return d
 
 
-_CODEX_VER = {}
-
-
 def codex_version(now=None):
-    """`codex --version` (codex-cli 0.178.0 -> 0.178.0), asked once a day; None when Codex is not here."""
-    now = time.time() if now is None else now
+    """The version of the codex Switchboard runs; None when Codex is not here (or does not run)."""
     exe = codex_exe()
-    if not exe:
-        return None
-    hit = _CODEX_VER.get(exe)
-    if hit and now - hit[1] < 86400:
-        return hit[0]
-    p = paths()['state'] / 'codex_version.json'
-    d = _jget(p)
-    if isinstance(d, dict) and d.get('exe') == exe and isinstance(d.get('at'), (int, float)) and 0 <= now - d['at'] < 86400:
-        _CODEX_VER[exe] = (d.get('version'), d['at'])
-        return d.get('version')
-    try:
-        r = subprocess.run([exe, '--version'], capture_output=True, encoding='utf-8', errors='replace', timeout=15,
-                           env=codex_env_home(None), stdin=subprocess.DEVNULL)
-        m = re.search(r'(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)', r.stdout or '')
-        ver = m.group(1)[:32] if m else None
-    except (OSError, subprocess.SubprocessError):
-        ver = None
-    _CODEX_VER[exe] = (ver, now)
-    try:
-        _jput(p, {'exe': exe, 'version': ver, 'at': now})
-    except OSError:
-        pass
-    return ver
+    return _codex_probe(exe, now) if exe else None
 
 
 def codex_env_home(home, key=None, base=None):
@@ -15229,9 +15299,7 @@ def codex_env_home(home, key=None, base=None):
         env[CODEX_KEY_NAME] = key
     exe = codex_exe()
     if exe:  # the npm install is a node script: its own folder (where node usually is) goes first
-        d = str(Path(exe).parent)
-        if d not in env.get('PATH', '').split(os.pathsep):
-            env['PATH'] = d + os.pathsep + env.get('PATH', '')
+        _codex_path_env(env, exe)
     env.setdefault('COLORTERM', 'truecolor')
     if not IS_WIN and not env.get('LANG', '').lower().endswith(('utf-8', 'utf8')):
         env['LANG'] = 'en_US.UTF-8'
@@ -15699,10 +15767,24 @@ def codex_report(resp, now):
     return out
 
 
+def codex_missing_clear(aid):
+    """Codex was installed after a usage try failed for want of it: that failure goes, and the next poll asks again."""
+    c = account_cached(aid)
+    if c.get('error') == CODEX_MISSING:
+        try:
+            _jput(_account_file(aid), dict(c, error=None, tried=0))
+        except OSError:
+            pass
+
+
 def codex_wire_extra(a, wire):
     """What a Codex account adds to account_wire: whether Codex is installed here, and for one on an API key, its
     sign-in state is whether its key is kept."""
     extra = {'installed': bool(codex_exe()), 'models': codex_models(a['id'])}
+    u = wire.get('usage') if isinstance(wire.get('usage'), dict) else None
+    if extra['installed'] and u and u.get('error') == CODEX_MISSING:  # installed since: that error no longer stands
+        extra['usage'] = dict(u, error=None)
+        codex_missing_clear(a['id'])
     if a.get('auth') == 'api_key':
         extra.update(signed_in=bool(wire.get('has_key')), method='api_key')
     rep = (wire.get('usage') or {}) if isinstance(wire.get('usage'), dict) else {}
@@ -15804,7 +15886,7 @@ def codex_opts(o, root=None, account=None):
             out[k] = v
         elif k == 'sandbox' and v in CODEX_SANDBOXES:
             out[k] = v
-        elif k in ('bypass', 'search', 'worktree') and v is True:
+        elif k in ('bypass', 'search', 'worktree', 'chrome') and v is True:
             out[k] = True
         elif k == 'profile' and isinstance(v, str) and CODEX_PROFILE_RE.fullmatch(v):
             out[k] = v
@@ -15842,7 +15924,25 @@ def codex_flags(o):
         f += ['--add-dir', d]
     if o.get('worktree'):
         f.append('--worktree')
+    if o.get('chrome'):
+        f += codex_chrome_flags()
     return f
+
+
+CODEX_CHROME = 'claude_in_chrome'  # the MCP server's name in a Codex chat that asked for Chrome
+
+
+def codex_chrome_flags(exe=None):
+    """Claude in Chrome for a Codex chat: Claude Code serves the same browser tools a Claude chat gets
+    (`claude --claude-in-chrome-mcp`, which talks to the Claude extension in Chrome through its native host), and the
+    chat gets it as an MCP server for this run only. Nothing is written to the account's config.toml. Empty when
+    Claude Code is not on this computer."""
+    exe = exe or _claude_exe()
+    if not exe or not Path(exe).exists():
+        return []
+    k = f'mcp_servers.{CODEX_CHROME}'
+    return ['-c', f'{k}.command={json.dumps(str(exe))}', '-c', f'{k}.args=["--claude-in-chrome-mcp"]',
+            '-c', f'{k}.startup_timeout_sec=30', '-c', f'{k}.tool_timeout_sec=300']
 
 
 def codex_argv(rec, exe):
@@ -15885,6 +15985,8 @@ def codex_start(req, now, runner=None, trust=None, wait_sid=10.0):
         raise ValueError(CODEX_MISSING)
     codex_tmux()  # tmux is here, or the start says so
     a = any_account(acct)
+    if a.get('auth') != 'api_key' and codex_signed_out(acct, now):
+        raise ValueError(CODEX_SIGNED_OUT.format(name=a.get('name') or acct))
     folder = str(cwd)
     outside = outside_root(folder) and not _is_home(folder)
     if outside and folder not in codex_trusted_get() and req.get('trust') is not True:
@@ -15900,9 +16002,21 @@ def codex_start(req, now, runner=None, trust=None, wait_sid=10.0):
                          'opts': opts}, now, runner, wait_sid)
 
 
+def codex_signed_out(aid, now):
+    """Is this Codex account known to be signed out? A kept "no" is asked again first (it may have signed in since);
+    unknown is not signed out, and the chat starts."""
+    st = account_status(aid, now)
+    if isinstance(st, dict) and st.get('signed_in') is False:
+        st = account_status(aid, now, fresh=True)
+    return isinstance(st, dict) and st.get('signed_in') is False
+
+
 def codex_launch(rec, now, runner=None, wait_sid=10.0):
     """Start a run (rec: account, cwd, name, prompt, opts, and resume: the chat's id for a resume) and answer its job:
     the job file is written done at once, since nothing waits in a queue."""
+    a = any_account(rec.get('account')) or {}
+    if a.get('auth') != 'api_key' and codex_signed_out(rec.get('account'), now):  # resume and fork too
+        raise ValueError(CODEX_SIGNED_OUT.format(name=a.get('name') or rec.get('account')))
     run = os.urandom(10).hex()
     rec = dict(rec, run=run, created=now, status='starting', agent=AGENT_CODEX)
     if rec.get('resume'):
@@ -16146,6 +16260,10 @@ def codex_hook(inp, now, env=None, ping=None, budget=None):
         fields['model'] = _acct_str(inp.get('model'))
     if ev == 'UserPromptSubmit' and not out:
         fields['prompt_at'] = now
+    if ev == 'SessionStart' and not env.get('SB_INTERNAL'):
+        ctx = shared_context(AGENT_CODEX, inp.get('cwd'), env.get('CODEX_HOME'))
+        if ctx:
+            out = {'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': ctx}}
     if ev == 'Stop' and tp:
         info = codex_tail_info(tp)
         if info['rl']:
@@ -16165,7 +16283,367 @@ def codex_hook(inp, now, env=None, ping=None, budget=None):
     return out if out else done
 
 
+# ---------------------------------------------------------------- Shared context (setup_shared_context)
+# With the setting on, a chat of one agent starts knowing what a chat of the other would know in the same folder:
+# a Codex chat gets Claude Code's instructions (CLAUDE.md files and their @imports, ~/.claude/CLAUDE.md, .claude/rules),
+# Claude's memory for the folder and the Claude skills on this computer; a Claude chat gets Codex's (AGENTS.md files,
+# ~/.codex/AGENTS.md, Codex and .agents skills). Each chat's SessionStart hook reads them from disk when it starts:
+# nothing is copied, linked or written, so turning it off leaves nothing behind. MCP servers are not shared: their
+# settings often hold keys, and those stay with the agent they were set up for.
+SHARE_KEY = 'setup_shared_context'
+SHARE_FILE_MAX = 64 * 1024        # a bigger file is named, not inlined
+SHARE_IMPORT_DEPTH = 5            # Claude Code's own limit on nested @imports
+SHARE_ROOM = {AGENT_CODEX: 30000, 'claude': 6000}   # Claude Code moves hook text over ~10k to a file
+SHARE_SKILLS_ROOM = {AGENT_CODEX: 9000, 'claude': 2500}
+SHARE_SKILL_DESC = 220
+SHARE_MEMORY_LINES = 200          # what Claude Code itself loads of MEMORY.md
+_IMPORT_RE = re.compile(r'(?<![\w`@])@((?:~/|/|\.{1,2}/)?[\w.\-]+(?:/[\w.\-]+)*)')
+
+
+def _share_read(p):
+    """A small text file's text, else None (missing, a folder, too big, not text)."""
+    try:
+        p = Path(p)
+        if not p.is_file() or p.stat().st_size > SHARE_FILE_MAX:
+            return None
+        return p.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _share_same(a, b):
+    """Two files are one (a link to the other) or say the same thing."""
+    try:
+        if Path(a).resolve() == Path(b).resolve():
+            return True
+    except OSError:
+        return False
+    ta, tb = _share_read(a), _share_read(b)
+    return ta is not None and tb is not None and ta.strip() == tb.strip()
+
+
+def _share_dirs(cwd):
+    """The folders whose instruction files apply at cwd: the repository root down to cwd (cwd alone outside a
+    repository), never above the home folder."""
+    try:
+        p = Path(cwd).resolve()
+    except (OSError, TypeError, ValueError):
+        return []
+    if not p.is_dir():
+        return []
+    home = user_home()
+    inside = p == home or home in p.parents
+    chain = [p]
+    for d in p.parents:
+        if inside and (d == home or home not in d.parents):
+            break
+        chain.append(d)
+    root = next((i for i, d in enumerate(chain) if (d / '.git').exists()), None)
+    return list(reversed(chain[:root + 1] if root is not None else chain[:1]))
+
+
+def _share_strip_code(text):
+    """The text with fenced and inline code blanked, so an @ in code is not taken for an import."""
+    text = re.sub(r'(?ms)^(```|~~~).*?^\1', '', text)
+    return re.sub(r'`[^`\n]*`', '', text)
+
+
+def _claude_imports(path, text, skip, depth=0, seen=None):
+    """The files a CLAUDE.md pulls in with @path (Claude Code's imports), nested ones too: [(path, text)]. Files in
+    `skip` (instruction files the other agent already reads) are left out."""
+    seen = set() if seen is None else seen
+    out = []
+    if depth >= SHARE_IMPORT_DEPTH:
+        return out
+    for m in _IMPORT_RE.finditer(_share_strip_code(text)):
+        ref = m.group(1)
+        p = Path(os.path.expanduser(ref)) if ref.startswith(('~/', '/')) else Path(path).parent / ref
+        try:
+            p = p.resolve()
+        except OSError:
+            continue
+        if p in seen or p in skip or not p.is_file():
+            continue
+        seen.add(p)
+        t = _share_read(p)
+        if t is None:
+            continue
+        out.append((p, t))
+        out += _claude_imports(p, t, skip, depth + 1, seen)
+    return out
+
+
+def _frontmatter(text):
+    """A SKILL.md's or rule's front matter as {key: one-line value} (the simple YAML these files use)."""
+    m = re.match(r'---\s*\n(.*?)\n---\s*(?:\n|$)', text or '', re.S)
+    out = {}
+    if not m:
+        return out
+    key = None
+    for line in m.group(1).splitlines():
+        km = re.match(r'([A-Za-z][\w-]*)\s*:\s*(.*)$', line)
+        if km:
+            key, v = km.group(1), km.group(2).strip()
+            out[key] = '' if v in ('|', '>', '|-', '>-') else v.strip('"\'')
+        elif key and line.startswith((' ', '\t')):
+            out[key] = (out[key] + ' ' + line.strip()).strip()
+    return out
+
+
+def _skills_in(folder, prefix=''):
+    """[(name, description, SKILL.md path)] for each skill folder directly in `folder`."""
+    out = []
+    try:
+        subs = sorted(Path(folder).iterdir())
+    except OSError:
+        return out
+    for d in subs:
+        if d.name.startswith('.'):
+            continue
+        f = d / 'SKILL.md'
+        t = _share_read(f)
+        if t is None:
+            continue
+        fm = _frontmatter(t)
+        out.append((prefix + (fm.get('name') or d.name), fm.get('description') or '', f))
+    return out
+
+
+def _claude_plugin_skills(cdir, dirs):
+    """The skills of the Claude Code plugins turned on for this folder (user and project settings)."""
+    on = {}
+    for s in [cdir / 'settings.json'] + [d / '.claude' / n for d in dirs for n in ('settings.json', 'settings.local.json')]:
+        ep = _jget(s)
+        ep = ep.get('enabledPlugins') if isinstance(ep, dict) else None
+        if isinstance(ep, dict):
+            on.update({k: v is True for k, v in ep.items() if isinstance(k, str)})
+    inst = _jget(cdir / 'plugins' / 'installed_plugins.json')
+    plugins = inst.get('plugins') if isinstance(inst, dict) else None
+    out = []
+    for key, entries in sorted(plugins.items()) if isinstance(plugins, dict) else ():
+        if not on.get(key):
+            continue
+        for e in entries if isinstance(entries, list) else [entries]:
+            ip = e.get('installPath') if isinstance(e, dict) else None
+            if isinstance(ip, str):
+                out += _skills_in(Path(ip) / 'skills', key.split('@')[0] + ':')
+                break
+    return out
+
+
+def _claude_memory_dir(cdir, cwd):
+    """Claude Code's memory folder for this folder: projects/<the path, each other character a dash>/memory, for the
+    main checkout of a git worktree first (Claude Code keeps one memory for a repository's worktrees)."""
+    try:
+        p = Path(cwd).resolve()
+    except (OSError, TypeError, ValueError):
+        return None
+    cands = [Path(cwd), p]  # as given and as the disk has it (Claude Code names the folder from its own cwd)
+    root = next((d for d in (p, *p.parents) if (d / '.git').exists()), None)
+    if root is not None:
+        g = root / '.git'
+        if g.is_file():  # a worktree: "gitdir: <main>/.git/worktrees/<name>"
+            m = re.match(r'gitdir:\s*(.+)', _share_read(g) or '')
+            if m and '/.git/worktrees/' in m.group(1).replace('\\', '/'):
+                cands.insert(0, Path(m.group(1).replace('\\', '/').split('/.git/worktrees/')[0]))
+        cands.append(root)
+    for c in dict.fromkeys(cands):
+        d = cdir / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(c)) / 'memory'
+        if (d / 'MEMORY.md').is_file():
+            return d
+    return None
+
+
+def _codex_user_home():
+    """The user's own Codex folder (CODEX_HOME when they set one, else ~/.codex): read here, never changed."""
+    return Path(os.environ.get('SB_USER_CODEX_HOME') or user_home() / '.codex')
+
+
+def _codex_doc(d):
+    """The AGENTS file Codex reads in a folder: AGENTS.override.md when there is one, else AGENTS.md."""
+    for n in ('AGENTS.override.md', 'AGENTS.md'):
+        if (d / n).is_file():
+            return d / n
+    return None
+
+
+def _claude_docs(d):
+    """Claude Code's instruction files in a folder, in the order it reads them."""
+    return [f for f in (d / 'CLAUDE.md', d / '.claude' / 'CLAUDE.md', d / 'CLAUDE.local.md') if f.is_file()]
+
+
+def _share_pack(parts, room, tail=''):
+    """Text pieces [(title, path, text)] inlined in order while they fit `room`; the rest named as files to read."""
+    out, left = [], []
+    used = len(tail)
+    for title, path, text in parts:
+        block = f'## {title} ({path})\n\n{text.strip()}\n'
+        if used + len(block) <= room and not left:
+            out.append(block)
+            used += len(block) + 1
+        else:
+            left.append(f'- {title}: {path}')
+    if left:
+        out.append('These did not fit here. Read each file before you start work:\n' + '\n'.join(left) + '\n')
+    return '\n'.join(out) + tail
+
+
+def _share_skills(skills, room, intro):
+    lines, used = [], len(intro)
+    seen = set()
+    for i, (name, desc, path) in enumerate(skills):
+        if name in seen:
+            continue
+        seen.add(name)
+        line = f'- {name}: {_one_line(desc, SHARE_SKILL_DESC) or "no description"} ({path})'
+        if used + len(line) + 60 > room:
+            lines.append(f'- and {len(skills) - i} more: see the folders above')
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return intro + '\n'.join(lines) if lines else ''
+
+
+def shared_for_codex(cwd, home=None):
+    """What a Codex chat starting in cwd gets of Claude Code's context. None when there is nothing."""
+    cdir = claude_dir(ACCOUNT_DEFAULT)
+    dirs = _share_dirs(cwd)
+    codex_docs = {f.resolve() for f in (_codex_doc(d) for d in dirs) if f is not None}
+    parts = []
+
+    def add(title, f, text):
+        parts.append((title, f, text))
+        for ip, it in _claude_imports(f, text, codex_docs):
+            parts.append((f'Imported by {Path(f).name}', ip, it))
+
+    uc = _codex_user_home()
+    own = Path(home) if home else None
+    if own is not None and own.resolve() != uc.resolve():  # the user's own Codex instructions, which this account lacks
+        f = _codex_doc(uc)
+        t = _share_read(f) if f else None
+        if t and t.strip():
+            parts.append(('Your Codex instructions', f, t))
+    g = cdir / 'CLAUDE.md'
+    t = _share_read(g)
+    if t and t.strip() and not any(_share_same(g, f) for f in [_codex_doc(uc)] + ([_codex_doc(own)] if own else []) if f):
+        add("The user's instructions for Claude Code, on every project", g, t)
+    for d in dirs:
+        a = _codex_doc(d)
+        for f in _claude_docs(d):
+            t = _share_read(f)
+            if not t or not t.strip() or (a is not None and _share_same(f, a)):
+                continue
+            body = _share_strip_code(t).strip()
+            if a is not None and re.fullmatch(r'@(\./)?' + re.escape(a.name), body):
+                continue  # only an import of the AGENTS file Codex reads anyway
+            add('Project instructions' if f.name != 'CLAUDE.local.md' else "The user's own notes for this project", f, t)
+        rules = d / '.claude' / 'rules'
+        for f in sorted(rules.rglob('*.md')) if rules.is_dir() else ():
+            t = _share_read(f)
+            if not t:
+                continue
+            fm = _frontmatter(t)
+            if fm.get('paths'):
+                parts.append((f'Rule for files matching {fm["paths"][:200]}: read it before you change such files', f, ''))
+            else:
+                add('Project rule', f, re.sub(r'^---\s*\n.*?\n---\s*\n', '', t, flags=re.S))
+    mem = _claude_memory_dir(cdir, cwd)
+    if mem is not None:
+        lines = (_share_read(mem / 'MEMORY.md') or '').splitlines()[:SHARE_MEMORY_LINES]
+        if any(x.strip() for x in lines):
+            parts.append(("Claude Code's memory for this folder. Each line points to a file in " + str(mem) +
+                          '; read the ones that bear on the task. When the user asks you to remember something, save '
+                          'it there the same way: one file with the same front matter, and a line in MEMORY.md',
+                          mem / 'MEMORY.md', '\n'.join(lines)))
+    skills = _skills_in(cdir / 'skills') + [s for d in dirs for s in _skills_in(d / '.claude' / 'skills')]
+    skills += _claude_plugin_skills(cdir, dirs)
+    lib = []
+    try:
+        for t, ver in sorted((lib_index().get('tools') or {}).items()):
+            d = tool_dir(t)
+            if d is not None and (d / 'skills').is_dir():
+                m = _tool_local_meta(t)
+                lib.append((f'{t} (a Switchboard library tool)', m.get('when') or '', d / 'skills'))
+    except Exception:
+        lib = []
+    tail = _share_skills(skills + lib, SHARE_SKILLS_ROOM[AGENT_CODEX],
+                         '\n## Claude Code skills on this computer\n\nEach is a SKILL.md with instructions for one kind '
+                         'of task. When a task matches one, or the user names it (in Claude Code "/name" runs a skill, '
+                         'so take "/name" the same way), read its whole SKILL.md first and follow it; paths in it are '
+                         'relative to its folder. A library tool is a folder of skills: list it and pick the one that '
+                         'fits.\n\n')
+    if not parts and not tail:
+        return None
+    head = ('# Shared with Claude Code\n\nThe user also works in this folder with Claude Code, and wants you to work '
+            'from the same context. Follow these as you would AGENTS.md; where they speak of Claude or Claude Code, '
+            'that means you. Folders below this one may have their own CLAUDE.md: read it when you work there.\n\n')
+    return head + _share_pack(parts, SHARE_ROOM[AGENT_CODEX] - len(head), tail)
+
+
+def shared_for_claude(cwd):
+    """What a Claude Code chat starting in cwd gets of Codex's context. None when there is nothing."""
+    cdir = claude_dir(ACCOUNT_DEFAULT)
+    dirs = _share_dirs(cwd)
+    parts = []
+    uc = _codex_user_home()
+    f = _codex_doc(uc)
+    t = _share_read(f) if f else None
+    if t and t.strip() and not _share_same(f, cdir / 'CLAUDE.md'):
+        parts.append(("The user's instructions for Codex, on every project", f, t))
+    for d in dirs:
+        a = _codex_doc(d)
+        t = _share_read(a) if a else None
+        if not t or not t.strip():
+            continue
+        covered = False
+        for c in _claude_docs(d):
+            ct = _share_read(c) or ''
+            if _share_same(a, c) or any(p.resolve() == a.resolve() for p, _ in _claude_imports(c, ct, set())):
+                covered = True
+        if not covered:
+            parts.append(('Project instructions from ' + a.name, a, t))
+    have = {n for n, _, _ in _skills_in(cdir / 'skills')}
+    skills = [s for s in _skills_in(user_home() / '.agents' / 'skills') + _skills_in(uc / 'skills')
+              + [s for d in dirs for s in _skills_in(d / '.agents' / 'skills')] if s[0] not in have]
+    tail = _share_skills(skills, SHARE_SKILLS_ROOM['claude'],
+                         '\n## Codex skills on this computer\n\nEach is a SKILL.md for one kind of task. When a task '
+                         'matches one, or the user names it (Codex users write "$name"), Read its whole SKILL.md first '
+                         'and follow it; paths in it are relative to its folder.\n\n')
+    if not parts and not tail:
+        return None
+    head = ('# Shared with Codex\n\nThe user also works in this folder with Codex. Follow these as you would '
+            'CLAUDE.md; where they speak of Codex, that means you.\n\n')
+    return head + _share_pack(parts, SHARE_ROOM['claude'] - len(head), tail)
+
+
+def shared_context(agent, cwd, home=None):
+    """The other agent's context for a chat starting in cwd, when the user turned sharing on. Never raises."""
+    if not option(SHARE_KEY) or not isinstance(cwd, str) or not cwd:
+        return None
+    try:
+        return shared_for_codex(cwd, home) if agent == AGENT_CODEX else shared_for_claude(cwd)
+    except Exception:
+        log(f'shared context: {traceback.format_exc(limit=3)}')
+        return None
+
 # ---- the list
+
+def codex_status_now(r, mtime=None, info=None):
+    """A run's status from its hooks, except a busy one whose transcript ended the turn after the last hook is idle:
+    Codex sends no Stop when a turn ends in an error (seen live: a 401 from the API)."""
+    status = r.get('status')
+    if status != 'busy' or not r.get('transcript'):
+        return status
+    if mtime is None:
+        try:
+            mtime = Path(r['transcript']).stat().st_mtime
+        except OSError:
+            return status
+    if mtime <= (r.get('hook_at') or 0):
+        return status
+    info = codex_tail_info(r['transcript']) if info is None else info
+    return 'idle' if info['turn_open'] is False else status
+
 
 def codex_rows(now, alive=None):
     """Rows for `list`, the same shape list_sessions gives Claude Code's, agent 'codex': the newest run of each chat
@@ -16205,13 +16683,15 @@ def codex_rows(now, alive=None):
         if not live and now - last > CODEX_KEEP_S:
             continue
         info = codex_tail_info(tp)
+        if status == 'busy':
+            status = codex_status_now(r, mtime, info)
         title = r.get('name') or codex_thread_name(a['home'], r['sid']) or info['first_prompt'] or 'Codex chat'
         model = info['model'] or r.get('model') or (r.get('opts') or {}).get('model')
         opts = r.get('opts') or {}
         flags = {k: v for k, v in (('model', model), ('effort', info['effort'] or opts.get('effort')),
                                    ('approval', opts.get('approval')), ('sandbox', opts.get('sandbox')),
                                    ('bypass', opts.get('bypass')), ('search', opts.get('search')),
-                                   ('profile', opts.get('profile'))) if v}
+                                   ('profile', opts.get('profile')), ('chrome', opts.get('chrome'))) if v}
         if opts.get('add_dirs'):
             flags['dirs'] = list(opts['add_dirs'])
         cwd = r.get('cwd')
@@ -16266,9 +16746,9 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
     alive = codex_alive(runner) if alive is None else alive
     running = not rec.get('ext') and rec.get('run') in alive
     if verb == 'busy':
-        busy = running and rec.get('status') in ('busy', 'waiting')
+        busy = running and codex_status_now(rec) in ('busy', 'waiting')
         return {'ok': True, 'live': busy, 'subagents': [], 'commands': [], 'replying': busy, 'pending': [], 'lasting': [],
-                'summary': 'Codex is still replying' if busy else ''}
+                'summary': 'Codex is still replying.' if busy else ''}
     if verb in ('stop', 'dismiss'):
         if verb == 'stop' and req.get('if_idle'):
             raise RpcError('Codex chats are only stopped when you ask.')

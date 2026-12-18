@@ -115,7 +115,7 @@ class PrefsTest(unittest.TestCase):
             bak.unlink()
         app, said = self.app()
         self.assertIn('every opt-in setting stays on', said)
-        self.assertEqual(app.options(), {k: True for k in options.KEYS})
+        self.assertEqual(app.options(), {k: k not in options.OFF_KEYS for k in options.KEYS})
 
 
 class OtherAppStoresTest(unittest.TestCase):

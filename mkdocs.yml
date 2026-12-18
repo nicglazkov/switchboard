@@ -158,6 +158,7 @@ nav:
       - Daily budget: features/daily-budget.md
       - Accounts: features/accounts.md
       - Codex: features/codex.md
+      - Shared context: features/shared-context.md
       - Silk Compute: features/silk.md
       - Notifications: features/notifications.md
       - Settings: settings.md

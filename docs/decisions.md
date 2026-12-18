@@ -347,3 +347,21 @@ usage that will expire unused protects nothing.
   family, else same maker and most shared words, else the first listed), and the change shows in the account's
   `models_note` for a week. A slot the user set is `pinned` and only moves when its model is gone. The Silk ids in
   the code are a first-run stand-in until `/models` answers.
+- 2026-12-18: Codex is looked for on PATH, in fixed folders, then under Node version managers (nvm, fnm, mise, asdf,
+  nodenv, n), newest Node first. The helper runs without the shell setup that puts those on PATH, and the system
+  Node can be too old for Codex's launcher, so the folder Codex was found in goes first on PATH. A Codex chat
+  (start, resume or fork) on an account known to be signed out is refused with a message to sign in, after asking
+  `codex login status` again so a fresh sign-in is never refused.
+- 2026-12-18: Shared context between Claude Code and Codex (`setup_shared_context`). Each chat's SessionStart hook
+  adds the other agent's instructions, memory and skill list as additionalContext, read from disk at that moment.
+  Linking or copying files into `$CODEX_HOME/skills` was tried first: Codex 0.179 skips a linked skill folder or a
+  linked `SKILL.md`, and copies go stale. Claude Code's own AGENTS.md option did not load anything in 2.1.352
+  under `claude -p`. Hooks work in both, change no file, and turn off cleanly. MCP servers are not shared because
+  their settings hold keys. The setting starts off on every server, including ones that ran before, since a Codex
+  chat sends Claude instructions and memory to OpenAI.
+- 2026-12-18: Claude in Chrome for Codex chats. Claude Code serves its browser tools over stdio
+  (`claude --claude-in-chrome-mcp`), and that server works outside Claude Code when run in the user's own session
+  (it needs Claude Code's sign-in from the keychain, so not over ssh). A Codex chat started with `chrome` gets it as
+  an MCP server through `-c mcp_servers.claude_in_chrome.*` on that run's command line, so the account's
+  config.toml stays as it was. The New sheet's existing Claude in Chrome switch drives it for both agents.
+

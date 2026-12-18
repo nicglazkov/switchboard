@@ -3,6 +3,28 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.22 (2026-12-18)
+
+### Added
+
+- Share context between Claude and Codex, in Settings. Codex chats start with your CLAUDE.md files, Claude's memory and Claude skills for the folder.
+- With it on, Claude chats start with your AGENTS.md files and Codex skills, so either agent can pick up the same request.
+- Codex chats can use Claude in Chrome. Turn it on in the New sheet and Codex gets the same browser tools a Claude chat gets.
+
+### Fixed
+
+- The iPhone's Chats list is newest first all the way down. A chat from 8 hours ago no longer shows up under one from last week.
+
+## 0.9.21 (2026-12-18)
+
+### Fixed
+
+- Codex installed with npm under a Node version manager such as nvm or fnm is found now. Before, Switchboard said Codex wasn't installed on that computer.
+- Once Codex is installed, the old "Codex is not installed" message goes away on its own, and the account shows whether it's signed in.
+- A Codex chat on an account that isn't signed in now says to sign it in from Accounts, instead of opening Codex's login screen in a terminal nobody sees.
+- A Codex chat whose turn ends in an error (a refused key, say) no longer stays busy on the board, so Stop works on it right away.
+- Switchboard runs a Codex install that works when a computer has more than one, and asks about a Codex reply in Codex's name, not Claude's.
+
 ## 0.9.20 (2026-12-17)
 
 ### Added

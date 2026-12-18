@@ -464,7 +464,7 @@ CODEX_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')  # 
 CODEX_EFFORT_RE = re.compile(r'[a-z][a-z0-9_-]{1,23}')  # an effort a machine's Codex reported (model/list)
 CODEX_APPROVALS = ('on-request', 'never', 'auto')  # auto: Codex reviews its own requests (--approve-for-me)
 CODEX_SANDBOXES = ('read-only', 'workspace-write', 'danger-full-access')
-CODEX_BOOLS = ('bypass', 'search', 'worktree')
+CODEX_BOOLS = ('bypass', 'search', 'worktree', 'chrome')  # chrome: Claude in Chrome's tools, as a Claude chat gets them
 
 
 def settings_in(flags):
@@ -475,7 +475,7 @@ def settings_in(flags):
 
 def parse_codex(o, model=None, models=(), efforts=()):
     """A Codex chat's start options from the apps: {model, effort, approval, sandbox, bypass, search, profile,
-    add_dirs, worktree}, each checked. Returns the clean dict (empty when none). Codex takes the model and effort by
+    add_dirs, worktree, chrome}, each checked. Returns the clean dict (empty when none). Codex takes the model and effort by
     name, so a model is any short id or one the machines' Codex listed (models); an effort is a known level or one
     it listed for a model (efforts). The machine's Codex says no to one it does not know."""
     if o is None:

@@ -640,6 +640,14 @@ impl NewSheet {
                         m.codex_wt = !m.codex_wt
                     })),
             )
+            .child(div().flex().items_center().gap(px(10.)).child(label("Browser")).child(
+                ui::check_chip(t, "nw-cx-chrome", self.opt.chrome, false, "globe", "Claude in Chrome").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.opt.chrome = !this.opt.chrome;
+                        cx.notify();
+                    }),
+                ),
+            ))
             .child(div().flex().items_center().gap(px(10.)).child(label("Profile")).child(self.more_field(
                 t,
                 &m.profile,
@@ -669,6 +677,7 @@ impl NewSheet {
             profile: s(&p),
             add_dirs: self.opt.dirs.clone(),
             worktree: m.codex_wt,
+            chrome: self.opt.chrome,
         }
     }
 }

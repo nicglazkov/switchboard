@@ -604,6 +604,8 @@ class App:
                                          else models_mod.account_efforts(snap, agent='codex'))
         except flags_mod.FlagError as e:
             raise HttpError(400, str(e))
+        if body.get('chrome') is True:  # the New sheet's Claude in Chrome switch, the same one a Claude chat uses
+            opts['chrome'] = True
         req = {'verb': 'start', 'agent': 'codex', 'folder': folder, 'prompt': body.get('prompt') or '', 'origin': origin}
         if opts:
             req['codex'] = opts
@@ -1106,6 +1108,8 @@ class App:
             return None
         if not (b['subagents'] or b['commands'] or b['pending'] or b.get('unknown')):
             then = BUSY_REPLY.get(then, then)
+            if b['summary'].startswith('Codex'):  # a Codex chat's reply (agent/sb.py rpc_codex busy)
+                then = then.replace('Claude', 'Codex')
         return {'ok': False, 'need': 'busy', 'busy': b, 'error': f"{b['summary']} {then}".strip()}
 
     def _wait_idle(self, jid, name, sid, lasting_ok=False):

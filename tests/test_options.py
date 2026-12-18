@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, options, server  # noqa: E402
 
 KEYS = ('ai_ask_cards', 'ai_chat_names', 'ai_auto_machine', 'ai_stop_check', 'setup_subagent_rule', 'setup_explore_agent',
-        'setup_compact_window')
+        'setup_compact_window', 'setup_shared_context')
 
 
 def app_at(state, cfg=None):
@@ -34,7 +34,7 @@ class ServerOptionsTest(unittest.TestCase):
         state = Path(mkdtemp())
         (state / 'names.json').write_text('{}')  # state from before this change
         app = app_at(state)
-        self.assertEqual(app.options(), {k: True for k in KEYS})
+        self.assertEqual(app.options(), {k: k not in options.OFF_KEYS for k in KEYS})
         app.post('/api/prefs', {'ai_chat_names': False})
         again = app_at(state)  # a restart: the migration never runs twice
         self.assertFalse(again.options()['ai_chat_names'])

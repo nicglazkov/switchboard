@@ -33,6 +33,12 @@ OPTIONS = (
      'compact at about {k} tokens. A computer where you set a compact window yourself is left alone.',
      "When off, Switchboard removes the setting only if it's still the value Switchboard set, and Claude Code "
      'compacts where it does by default.'),
+    ('setup_shared_context', 'setup', 'Share context between Claude and Codex',
+     "A Codex chat starts with what a Claude chat in the same folder would know: CLAUDE.md files, "
+     "~/.claude/CLAUDE.md, Claude's memory for the folder and your Claude skills. A Claude chat starts with Codex's: "
+     "AGENTS.md files, ~/.codex/AGENTS.md and your Codex skills. They go to that chat's model the way its own "
+     'instructions do. Nothing is copied or changed, and MCP servers are not shared.',
+     'When off, each agent reads only its own files.'),
 )
 KEYS = tuple(o[0] for o in OPTIONS)
 MIGRATION = 'opt-in-2026-10'  # recorded in prefs.json "migrations" once it has run, so it never runs again
@@ -41,6 +47,8 @@ MIGRATION = 'opt-in-2026-10'  # recorded in prefs.json "migrations" once it has 
 # server, keep them off like every other.
 LATER = (('stop-check-2026-12', ('ai_stop_check',)),)
 LATER_KEYS = tuple(k for _, keys in LATER for k in keys)
+# Options that start off on every server, new or not: an install only has one once the user turns it on.
+OFF_KEYS = ('setup_shared_context',)
 MIGRATIONS = (MIGRATION,) + tuple(name for name, _ in LATER)
 
 # Compact long chats at (setup_compact_window is its switch): the tokens a chat may reach before Claude Code
@@ -132,7 +140,7 @@ def migrate(stored, existing):
     opts, ran = clean(stored), False
     if MIGRATION not in done:
         if existing:
-            opts.update({k: True for k in KEYS if k not in LATER_KEYS})
+            opts.update({k: True for k in KEYS if k not in LATER_KEYS and k not in OFF_KEYS})
         done, ran = done + [MIGRATION], True
     for name, keys in LATER:
         if name not in done:

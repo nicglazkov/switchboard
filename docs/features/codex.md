@@ -4,7 +4,7 @@ description: Run OpenAI's Codex CLI from Switchboard on a Mac or Linux computer,
 
 # Codex
 
-<p class="sb-meta">Last validated: Dec 16, 2026</p>
+<p class="sb-meta">Last validated: Dec 18, 2026</p>
 
 Switchboard can run Codex CLI chats on a Mac or Linux computer. They show on the board with your Claude Code
 chats and open in the same terminal. Codex gets its own accounts in Switchboard. Every one has its own sign-in,
@@ -12,7 +12,9 @@ limits and budget.
 
 ## What you need
 
-- Codex CLI, installed the normal way: `npm i -g @openai/codex`.
+- Codex CLI, installed the normal way: `npm i -g @openai/codex`. Switchboard finds it on your PATH, in Homebrew's
+  folder, or under a Node version manager (nvm, fnm, mise, asdf, nodenv, n, Volta), and runs it with the Node
+  it was installed with. If you installed it under nvm, your system Node can be older and that's fine.
 - tmux (`brew install tmux` on a Mac). Codex has no background mode of its own, so Switchboard keeps each chat
   in a tmux session on its own socket. Your own tmux sessions are never touched.
 
@@ -30,6 +32,10 @@ That makes a folder for the account, `~/.codex-personal`, and Codex uses it as i
 ```
 CODEX_HOME=~/.codex-personal codex login
 ```
+
+Signing in to Codex in your own terminal doesn't sign in a Switchboard account, since each account has its own
+folder. In the apps, Sign in on the account opens Codex's login for that folder. A chat on an account that
+isn't signed in doesn't start, and the apps say to sign it in first.
 
 To use an API key instead, add the account with `--api-key` and save the key:
 
@@ -56,8 +62,19 @@ A Codex chat is never moved to another account because of its limits.
 ## Start options
 
 A new Codex chat can set the model, reasoning effort, approvals (asks first, never asks, or Codex reviews its own
-requests), the sandbox, bypass (no approvals and no sandbox), web search, a Codex profile, extra folders and a
-new Git worktree.
+requests), the sandbox, bypass (no approvals and no sandbox), web search, Claude in Chrome, a Codex profile, extra
+folders and a new Git worktree.
+
+## Claude in Chrome
+
+Turn on **Claude in Chrome** in the New sheet and the Codex chat gets the same browser tools a Claude chat gets:
+it can open tabs, read pages, click, type and fill forms in your own Chrome, with your sign-ins. Switchboard runs
+Claude Code's browser tools server for that chat (`claude --claude-in-chrome-mcp`) and hands it to Codex as an MCP
+server for that run only. Nothing is added to the account's `config.toml`.
+
+It needs what a Claude chat needs: Claude Code on that computer, and the Claude extension in Chrome, signed in to
+the same Claude account as Claude Code. The extension's own site permissions apply as they do for Claude. Codex
+asks before a browser action the way it asks before any tool, unless approvals are off for the chat.
 
 The models and reasoning efforts come from the account's own Codex (`model/list`), asked about once an hour and
 whenever you refresh the account, so a model OpenAI adds shows up without a Switchboard update. Each model offers
@@ -84,4 +101,8 @@ running.
 - macOS and Linux only for now.
 - Start fresh, handoff, compact and Continue on another computer are for Claude Code chats.
 - Switchboard's tools (run_on, continue_on and the others) aren't added to Codex.
+- Claude in Chrome uses the Chrome on the chat's own computer. Picking another computer's Chrome is for Claude
+  chats.
+- Codex reads `AGENTS.md`, not `CLAUDE.md`. To give Codex chats your Claude instructions, memory and skills, turn on
+  [Shared context](shared-context.md).
 - A chat shows on the board once Codex has started it, which is usually after the first message.

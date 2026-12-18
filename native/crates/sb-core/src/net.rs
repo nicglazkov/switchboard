@@ -420,6 +420,9 @@ pub struct CodexOptions {
     /// A new git worktree for the chat.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub worktree: bool,
+    /// Claude in Chrome's browser tools, the same ones a Claude chat gets.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chrome: bool,
 }
 
 /// The tools a new chat asks for.
