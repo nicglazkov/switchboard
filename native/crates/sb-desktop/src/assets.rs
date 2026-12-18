@@ -113,6 +113,14 @@ static ICONS: &[(&str, &[u8])] = icons![
     "ring",
     "phone",
     "key",
+    "agent-circle",
+    "agent-hex",
+    "agent-gem",
+    "agent-square",
+    "agent-circle-o",
+    "agent-hex-o",
+    "agent-gem-o",
+    "agent-square-o",
 ];
 
 /// The app's own icon (the AppIcon.icns artwork at 512 px, with the macOS rounded square and its margin), for About.

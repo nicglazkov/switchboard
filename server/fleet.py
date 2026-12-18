@@ -22,6 +22,10 @@ ACCOUNT_EVERY = 15 * 60   # Claude Code's own usage report is asked for this oft
 ACCOUNT_IDLE = 3600       # this often while nothing here moves,
 ACCOUNT_FRESH = 60        # and Refresh takes one no older than this
 ACCOUNT_FEATURE = 'account_usage'
+ENDPOINTS_FEATURE = 'endpoints'  # an agent that makes preset accounts such as Silk Compute (agent/sb.py endpoint_settings)
+ACCOUNTS_FEATURE = 'accounts'  # an agent that knows more than one Claude Code account (agent/sb.py Accounts)
+ACCOUNT_DEFAULT = 'default'   # the account Claude Code uses with nothing set: every machine has it
+ACCOUNT_ID_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
 GAP = 3 * 3600            # samples further apart than this, with usage growing between them, leave a day unknown
 SPEND_FEATURE = 'spend'   # an agent that can say what each chat used since the week began (agent/sb.py spend_report)
 SPEND_EVERY = 120         # each machine is asked this often; every poll while it is still reading its transcripts
@@ -342,6 +346,7 @@ class Fleet:
         self.state = {n: self._blank() for n in self.order}
         self.lock = threading.Lock()
         self.history = None  # a WeekHistory, attached by the server: the week's samples for the iPhone widgets
+        self._histories = {}  # another Claude Code account's WeekHistory, made beside the default one (history_for)
         self.unlinked = set()  # linked machines the hub no longer lists (nodes.sync): not asked until it does again
         self._account_busy = threading.Lock()  # one Refresh of the account's usage report at a time
         self._held = {}  # machine: the highest weekly number an agent from before merged limits has shown (limits)
@@ -391,7 +396,7 @@ class Fleet:
     @staticmethod
     def _blank():
         return {'online': None, 'error': None, 'sessions': [], 'replaced': [], 'limits': None, 'account': None, 'updated': None, 'as_of': None, 'skew': 0.0, 'root': None,
-                'launcher': None, 'mem': None, 'features': [], 'versions': None, 'models': None, 'setup': [], 'root_set': None, 'root_suggest': None, 'agents_ok': True, 'boot': None}
+                'launcher': None, 'mem': None, 'features': [], 'versions': None, 'models': None, 'setup': [], 'root_set': None, 'root_suggest': None, 'agents_ok': True, 'boot': None, 'accounts': []}
 
     def config(self):
         """The machine list as saved: in order, without what the machines report."""
@@ -544,6 +549,18 @@ class Fleet:
         age = self._account_ask(m['name'])
         if age:
             req['usage'] = {'max_age': age}  # this machine's turn to ask Claude Code for the account's usage report
+        by = self._account_ask_others(m['name'])
+        if by:
+            req['usage_by'] = by  # ... and for each other account it is this machine's turn for
+        views = getattr(self, 'budget_views', None)  # each other account's own budget, for that account's hooks
+        if views:
+            mine = [a for a in self.accounts_of(m['name']) if a != ACCOUNT_DEFAULT]
+            try:
+                b = views(mine) if mine else None
+            except Exception:
+                b = None
+            if b:
+                req['budgets'] = b
         since = self._spend_ask(m['name'])
         if since:
             req['spend'] = {'since': since}  # what each chat used since the week began, on the machine's own clock
@@ -604,7 +621,7 @@ class Fleet:
                 except OSError:
                     pass
 
-    def spend_view(self):
+    def spend_view(self, account=None):
         """What the machines said their chats used this week: {since, reports: {machine: answer}, able, machines,
         pending}. An answer for another week (the reset moved on while its machine was away) is left out. `able`
         counts machines whose agent can answer, `pending` those online that have not finished their first count."""
@@ -613,6 +630,8 @@ class Fleet:
             for n in [n for n in self.spend if n not in self.machines]:
                 del self.spend[n]  # unpaired
             reports = {n: r for n, r in self.spend.items() if week and abs(r['since'] - week) <= RESET_SLACK}
+            if account is not None:  # one account's chats and total only (a report from before accounts: all default)
+                reports = {n: spend_of(r, account) for n, r in reports.items()}
             can = [n for n in self.order if SPEND_FEATURE in (self.state[n].get('features') or [])]
             pending = [n for n in can if n not in reports and self.state[n].get('online')]
             return {'since': week, 'reports': reports, 'able': len(set(can) | set(reports)), 'machines': len(self.order),
@@ -651,6 +670,7 @@ class Fleet:
                    # False: Claude Code there could not be asked what runs, so no row's kind or status says
                    # anything (a chat with neither is not a stopped one). An agent that never says is believed.
                    'agents_ok': r.get('agents_ok') is not False,
+                   'accounts': clean_accounts(r.get('accounts')),
                    'boot': self._boot(name, got, r.get('up'))}
         except Exception as e:
             r = None
@@ -733,6 +753,11 @@ class Fleet:
         self._since = week_start(lim.get('seven_day_reset'), now)  # the next poll asks the machines from here
         if self.history is not None:
             self.history.record(lim.get('seven_day'), lim.get('seven_day_reset'), now)
+            for aid in self.account_ids()[1:]:  # each other account keeps its own week
+                other = self.limits(now, account=aid)
+                h = self.history_for(aid)
+                if h is not None and other:
+                    h.record(other.get('seven_day'), other.get('seven_day_reset'), now)
 
     def poll_one(self, name, timeout=15):
         if name in self.machines:
@@ -767,7 +792,7 @@ class Fleet:
                 rows.append(dict(lim, updated=float(round(at + skew))) if at and isinstance(skew, (int, float)) else lim)
         return merge_limits(rows, time.time() if now is None else now) or {}
 
-    def limits(self, now=None, snap=None):
+    def limits(self, now=None, snap=None, account=ACCOUNT_DEFAULT):
         """The plan numbers every part of the server shows and budgets by. An agent from before merged limits reports
         whichever chat redrew its status line last, so its numbers jump around under the true ones; inside one window
         a number only grows, so for such a machine the highest it has shown in each window stands (the week, and
@@ -775,6 +800,11 @@ class Fleet:
         the week starts from the last sample written down (WeekHistory), so it cannot dip then either."""
         now = self.clock() if now is None else now
         snap = [dict(m) for m in (self.snapshot()['machines'] if snap is None else snap)]
+        if account not in (None, ACCOUNT_DEFAULT):  # another account: only its own numbers, from the machines that have it
+            rows = self.account_rows(snap, account)
+            if any(a.get('metered') for _, a in rows):  # an API account (Silk Compute) has no plan windows at all
+                return {}
+            return self._newest_limits([dict(m, limits=a.get('limits')) for m, a in rows], now)
         with self.lock:
             for m in snap:
                 m['limits'] = self._hold(m['name'], m.get('limits'), now)
@@ -828,12 +858,15 @@ class Fleet:
             seen = max((_num((self.state[n].get('limits') or {}).get('updated')) or 0 for n in self.order), default=0)
         return ACCOUNT_EVERY if seen > at else ACCOUNT_IDLE
 
-    def account(self, snap=None):
+    def account(self, snap=None, account=ACCOUNT_DEFAULT):
         """The account's usage report for the apps: the newest any machine has, with the machine it came from, its
         times on the server's clock, and `support` (how many machines could report one, and how many are online)
         so the apps can say why there is none. One account is assumed, as for the limits."""
         snap = self.snapshot()['machines'] if snap is None else snap
         best, failed = None, None
+        other = account not in (None, ACCOUNT_DEFAULT)
+        if other:  # another account: the report of the machines that have it
+            snap = [dict(m, account=a.get('usage')) for m, a in self.account_rows(snap, account)]
         for m in snap:
             a = m.get('account')
             if not isinstance(a, dict):
@@ -846,31 +879,120 @@ class Fleet:
                 best = a
             elif not a['at'] and a.get('error') and failed is None:
                 failed = a
-        able = [m for m in snap if ACCOUNT_FEATURE in (m.get('features') or [])]
+        feat = ACCOUNTS_FEATURE if other else ACCOUNT_FEATURE
+        able = [m for m in snap if feat in (m.get('features') or [])]
         support = {'able': len(able), 'online': sum(1 for m in able if m.get('online')), 'machines': len(snap)}
         return best or failed, support
 
-    def refresh_account(self, max_age=ACCOUNT_FRESH, timeout=30):
+    def refresh_account(self, max_age=ACCOUNT_FRESH, timeout=30, account=ACCOUNT_DEFAULT):
         """Refresh in the apps: ask the asker machine for a report now and keep what it says. One at a time; a
         second Refresh while one runs waits for it and takes its answer. False when nobody could be asked."""
+        other = account not in (None, ACCOUNT_DEFAULT)
         with self._account_busy:
             with self.lock:
-                name = self._account_asker()
+                if other:
+                    name = next((n for n in self.order if self.state[n].get('online')
+                                 and any(x['id'] == account for x in self.state[n].get('accounts') or [])), None)
+                else:
+                    name = self._account_asker()
                 m = self.machines.get(name) if name else None
             if not m:
                 return False
+            req = {'verb': 'account_usage', 'max_age': max_age, 'as': name}
+            if other:
+                req['account'] = account
             try:
-                r = self.transport(m['target'], {'verb': 'account_usage', 'max_age': max_age, 'as': name}, timeout)
+                r = self.transport(m['target'], req, timeout)
             except Exception:
                 return False
             if not isinstance(r, dict) or not r.get('ok'):
                 return False
+            if other:  # kept in that machine's row for the account
+                with self.lock:
+                    rows = [dict(a) for a in self.state[name].get('accounts') or []]
+                for a in rows:
+                    if a['id'] == account:
+                        a['usage'] = clean_account(r.get('account'))
+                        if isinstance(r.get('limits'), dict):
+                            a['limits'] = r['limits']
+                self.store(name, {'accounts': rows})
+                self.record_week()
+                return True
             upd = {'account': clean_account(r.get('account'))}
             if isinstance(r.get('limits'), dict):
                 upd['limits'] = r['limits']
             self.store(name, upd)
             self.record_week()
             return True
+
+    # ---- Claude Code accounts. Each account has its own limits, week, usage report and budget; one with the same
+    # id on several machines is one account (as the default one always was). Nothing here ever moves a chat from one
+    # account to another.
+    def accounts_of(self, name):
+        """The account ids a machine reported, the default one first (every machine has it)."""
+        with self.lock:
+            rows = (self.state.get(name) or {}).get('accounts') or []
+        return [ACCOUNT_DEFAULT] + [a['id'] for a in rows if a['id'] != ACCOUNT_DEFAULT]
+
+    def account_ids(self):
+        """Every account any machine reported, the default one first."""
+        out = [ACCOUNT_DEFAULT]
+        with self.lock:
+            for n in self.order:
+                for a in (self.state[n].get('accounts') or []):
+                    if a['id'] not in out:
+                        out.append(a['id'])
+        return out
+
+    def metered(self, aid, snap=None):
+        """True for an account on an API endpoint (Silk Compute): it pays by credit and has no Claude plan limits, so
+        nothing that reads the 5 hours or the week may count it as a plan account."""
+        if aid in (None, ACCOUNT_DEFAULT):
+            return False
+        snap = self.snapshot()['machines'] if snap is None else snap
+        return any(a.get('metered') for _, a in self.account_rows(snap, aid))
+
+    def account_rows(self, snap, aid):
+        """(machine, that machine's row for the account) for each machine that has it."""
+        out = []
+        for m in snap:
+            for a in m.get('accounts') or []:
+                if a.get('id') == aid:
+                    out.append((m, a))
+        return out
+
+    def history_for(self, aid=ACCOUNT_DEFAULT):
+        """The account's WeekHistory: the server's own for the default account, one beside it for each other one."""
+        if aid in (None, ACCOUNT_DEFAULT) or self.history is None or not hasattr(self.history, 'path'):
+            return self.history
+        with self.lock:
+            h = self._histories.get(aid)
+            if h is None:
+                base = self.history.path
+                h = self._histories[aid] = WeekHistory(base.with_name(f'week_history.{aid}.json'), self.history.every,
+                                                       self.history.tz, base.with_name(f'week_archive.{aid}.json'), account=aid)
+            return h
+
+    def _account_ask_others(self, name):
+        """{account: max_age} for each other account this machine is the asker for (the first online machine that
+        has it), or None."""
+        with self.lock:
+            st = self.state.get(name) or {}
+            if ACCOUNTS_FEATURE not in (st.get('features') or []):
+                return None
+            out = {}
+            for a in st.get('accounts') or []:
+                aid = a['id']
+                if aid == ACCOUNT_DEFAULT:
+                    continue
+                first = next((n for n in self.order if self.state[n].get('online')
+                              and any(x['id'] == aid for x in self.state[n].get('accounts') or [])), None)
+                if first != name:
+                    continue
+                at = _num((a.get('usage') or {}).get('at')) or 0
+                seen = _num((a.get('limits') or {}).get('updated')) or 0
+                out[aid] = ACCOUNT_EVERY if seen > at else ACCOUNT_IDLE
+            return out or None
 
     def summary(self):
         snap = self.snapshot()['machines']
@@ -896,20 +1018,27 @@ class Fleet:
                                   'icon': m['icon'],
                                   'running': _running(live[m['name']]), 'cold': _cold(live[m['name']])} for m in snap]}
 
-    def usage(self):
-        """GET /api/usage: the plan limits the Week chip shows, this week by day, and past weeks' final percents."""
+    def usage(self, account=ACCOUNT_DEFAULT):
+        """GET /api/usage: the plan limits the Week chip shows, this week by day, and past weeks' final percents, of
+        one account (the default one unless asked)."""
         now = self.clock()
         snap = self.snapshot()['machines']
-        newest = self.limits(now, snap)
+        newest = self.limits(now, snap, account=account)
         week, reset = newest.get('seven_day'), newest.get('seven_day_reset')
-        days, weeks = self.history.usage(week, reset, now) if self.history is not None else ([], [])
-        account, support = self.account(snap)
-        return {'ok': True, 'now': now, 'tz': DAY_TZ,
+        h = self.history_for(account)
+        days, weeks = h.usage(week, reset, now) if h is not None else ([], [])
+        report, support = self.account(snap, account=account)
+        out = {'ok': True, 'now': now, 'tz': DAY_TZ,
                 'five': {'pct': newest.get('five_hour'), 'reset': newest.get('five_hour_reset')},
                 'week': {'pct': week, 'reset': reset, 'pace': _projected(week, reset, now)},
                 'updated': newest.get('updated'),  # when these two numbers were last seen (server clock)
-                'account': account, 'account_support': support,
+                'account': report, 'account_support': support,
                 'days': days, 'weeks': weeks}
+        if account not in (None, ACCOUNT_DEFAULT):
+            out['account_id'] = account  # another account's page; the default one's keeps its old shape
+            if any(a.get('metered') for _, a in self.account_rows(snap, account)):
+                out['metered'] = True  # Silk Compute: the page shows the balance in `account`, not the two rings
+        return out
 
     def call(self, name, req, timeout=40):
         m = self.machines.get(name)
@@ -936,6 +1065,15 @@ def week_start(reset, now):
     return reset + WEEK * int((now - reset) // WEEK)
 
 
+def spend_of(r, account):
+    """One machine's spend answer cut to one account: its chats and its total."""
+    chats = [c for c in r['chats'] if (c.get('account') or ACCOUNT_DEFAULT) == account]
+    by = r.get('by_account')
+    total = by.get(account, 0) if isinstance(by, dict) else (r['total'] if account == ACCOUNT_DEFAULT else 0)
+    n = r['n'] if not isinstance(by, dict) and account == ACCOUNT_DEFAULT else len(chats)  # per account: the named ones
+    return dict(r, chats=chats, total=max(total, sum(c['w'] for c in chats)), n=max(n, len(chats)))
+
+
 def clean_spend(r):
     """A machine's answer about what its chats used (agent/sb.py spend_report) with only what has the right shape:
     {total, n, chats: [{sid, w, title?}]}, or {more: True} while it is still reading. None when it is neither."""
@@ -955,9 +1093,16 @@ def clean_spend(r):
         row = {'sid': c['sid'], 'w': int(c['w'])}
         if isinstance(c.get('title'), str) and c['title'].strip():
             row['title'] = ' '.join(c['title'].split())[:120]
+        if isinstance(c.get('account'), str) and ACCOUNT_ID_RE.fullmatch(c['account']):
+            row['account'] = c['account']
         chats.append(row)
     named = sum(c['w'] for c in chats)
     out = {'total': max(int(r['total']), named), 'n': max(int(r['n']) if _isnum(r.get('n')) else 0, len(chats)), 'chats': chats}
+    by = r.get('by_account')
+    if isinstance(by, dict):  # with more than one account there: each one's own total
+        by = {k: int(v) for k, v in list(by.items())[:17] if isinstance(k, str) and ACCOUNT_ID_RE.fullmatch(k) and _isnum(v) and v >= 0}
+        if by:
+            out['by_account'] = by
     if _isnum(r.get('since')) and _isnum(r.get('at')):  # as kept in the server's own file
         out.update(since=r['since'], at=r['at'])
     return out
@@ -1022,6 +1167,87 @@ def _isnum(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float('inf')
 
 
+def clean_accounts(rows):
+    """The accounts a machine reported (agent/sb.py accounts_wire), Claude Code's and Codex's, with only what has the
+    right shape: id, name, color, agent, auth, default, signed_in, method, has_key, installed (Codex: whether it is on
+    that machine), no_five_hour (Codex: the plan has no 5-hour window), folders, limits, usage. Never a secret: the
+    agent sends none. [] from an agent with one account, or from before accounts."""
+    out, seen = [], set()
+    for a in rows[:17] if isinstance(rows, list) else []:
+        if not isinstance(a, dict) or not isinstance(a.get('id'), str) or not ACCOUNT_ID_RE.fullmatch(a['id']) or a['id'] in seen:
+            continue
+        seen.add(a['id'])
+        text = lambda v, most=40: v.strip()[:most] if isinstance(v, str) and v.strip() else None
+        row = {'id': a['id'], 'name': text(a.get('name')) or a['id'], 'agent': text(a.get('agent'), 16) or 'claude',
+               'auth': a.get('auth') if a.get('auth') in ('plan', 'api_key') else 'plan', 'default': a['id'] == ACCOUNT_DEFAULT}
+        if isinstance(a.get('color'), str) and re.fullmatch(r'#[0-9a-fA-F]{6}', a['color']):
+            row['color'] = a['color']
+        for k in ('signed_in', 'has_key', 'installed', 'no_five_hour', 'metered'):
+            if isinstance(a.get(k), bool):
+                row[k] = a[k]
+        ep = clean_endpoint(a.get('endpoint'))
+        if ep:
+            row['endpoint'] = ep
+        if isinstance(a.get('models'), list):  # the models its agent or API lists, for its picker (Codex, Silk Compute)
+            ms = []
+            for m in a['models'][:64]:
+                mid = m.get('id') if isinstance(m, dict) else None
+                if isinstance(mid, str) and ENDPOINT_MODEL_RE.fullmatch(mid) and mid not in [x['id'] for x in ms]:
+                    x = {'id': mid, 'label': text(m.get('label')) or mid}
+                    efforts = [e for e in m.get('efforts') or [] if isinstance(e, str) and EFFORT_WORD_RE.fullmatch(e)][:12] \
+                        if isinstance(m.get('efforts'), list) else []
+                    if efforts:  # the effort levels this model takes, as its agent listed them (Codex)
+                        x['efforts'] = efforts
+                    if isinstance(m.get('default_effort'), str) and EFFORT_WORD_RE.fullmatch(m['default_effort']):
+                        x['default_effort'] = m['default_effort']
+                    if text(m.get('description'), 200):
+                        x['description'] = text(m['description'], 200)
+                    if m.get('default') is True:
+                        x['default'] = True
+                    ms.append(x)
+            row['models'] = ms
+        if text(a.get('models_note'), 400):  # a model of its API went away or moved up, and what replaced it
+            row['models_note'] = text(a['models_note'], 400)
+        if text(a.get('method'), 32):
+            row['method'] = text(a['method'], 32)
+        if isinstance(a.get('folders'), list):
+            row['folders'] = [f for f in a['folders'][:64] if isinstance(f, str) and 0 < len(f) <= 400 and '\x00' not in f]
+        if isinstance(a.get('home'), str) and 0 < len(a['home']) <= 400:
+            row['home'] = a['home']
+        if isinstance(a.get('limits'), dict):
+            row['limits'] = {k: a['limits'][k] for k in ('five_hour', 'seven_day', 'five_hour_reset', 'seven_day_reset', 'updated', 'merged',
+                                                         'no_five_hour')
+                             if k in a['limits']}
+        u = clean_account(a.get('usage'))
+        if u:
+            row['usage'] = u
+        out.append(row)
+    return out
+
+
+ENDPOINT_MODEL_RE = re.compile(r'[A-Za-z0-9._:/@\[\]-]{1,120}')  # = agent/sb.py ACCOUNT_MODEL_RE
+EFFORT_WORD_RE = re.compile(r'[a-z][a-z0-9_-]{1,23}')  # an effort level an agent listed (= flags.CODEX_EFFORT_RE)
+ENDPOINT_SLOTS = ('default', 'fable', 'opus', 'sonnet', 'haiku', 'small_fast')
+ENDPOINT_PRESETS = ('silk', 'custom')
+
+
+def clean_endpoint(ep):
+    """An account's API endpoint as a machine reported it: the preset, base URL and model slots. Never a key: the
+    agent sends none. None when it is not one."""
+    if not isinstance(ep, dict):
+        return None
+    out = {}
+    if ep.get('preset') in ENDPOINT_PRESETS:
+        out['preset'] = ep['preset']
+    if isinstance(ep.get('base_url'), str) and re.fullmatch(r'https?://[A-Za-z0-9.:/_~-]{1,250}', ep['base_url']):
+        out['base_url'] = ep['base_url']
+    models = ep.get('models') if isinstance(ep.get('models'), dict) else {}
+    models = {k: v for k, v in models.items() if k in ENDPOINT_SLOTS and isinstance(v, str) and ENDPOINT_MODEL_RE.fullmatch(v)}
+    if models:
+        out['models'] = models
+    return out or None
+
+
 def clean_account(a):
     """A machine's account usage report (agent/sb.py account_report) with only what has the right shape, so one
     machine's odd answer never reaches the apps: percents 0 to 100, short strings, money as {minor, currency, exp}.
@@ -1058,6 +1284,21 @@ def clean_account(a):
         rows = [r for r in rows if r['name'] and r['pct'] is not None][:16]
         if rows:
             out['products'] = {'as_of': num(p.get('as_of')), 'start': num(p.get('start')), 'rows': rows}
+    if a.get('no_session') is True:  # Codex: the plan has a week and no 5-hour window
+        out['no_session'] = True
+    if a.get('no_balance') is True:  # a custom API account: its API has no balance to read (not an error)
+        out['no_balance'] = True
+    if a.get('metered') is True:  # an API account (Silk Compute): a balance in money, no plan windows
+        out['metered'] = True
+        out['balance'] = num(a.get('balance'))
+        out['currency'] = text(a.get('currency'), 8)
+        out['plan_active'] = a.get('plan_active') is True
+        for k in ('plan_remaining', 'plan_allowance', 'resets_at'):
+            out[k] = num(a.get(k))
+        out['plan_used_pct'] = pct(a.get('plan_used_pct'))
+    cr = a.get('credits')
+    if isinstance(cr, dict):  # Codex: the account's credits, as Codex says them (a balance is text)
+        out['credits'] = {'has': cr.get('has') is True, 'unlimited': cr.get('unlimited') is True, 'balance': text(cr.get('balance'), 32)}
     if out['at'] is None and not out['error']:
         return None
     return out
@@ -1276,17 +1517,19 @@ class WeekHistory:
     KEEP = 800
     WEEKS = 8  # past weeks kept in week_archive.json, newest first
 
-    def __init__(self, path, every=SAMPLE_EVERY, tz=DAY_TZ, archive=None):
-        self.path, self.every, self.tz = Path(path), every, tz
+    def __init__(self, path, every=SAMPLE_EVERY, tz=DAY_TZ, archive=None, account=ACCOUNT_DEFAULT):
+        self.path, self.every, self.tz, self.account = Path(path), every, tz, account
         self.archive = Path(archive) if archive else self.path.with_name('week_archive.json')
         self.lock = threading.Lock()
         self.reset, self.samples, self.weeks = None, [], []
         # A file that cannot be read goes back to its last good copy (durable.load); with none, the history starts
         # over and the damaged file is kept beside it. keep: the archive is written once a week.
-        d, was = durable.load(self.archive, None, dict, check=lambda d: isinstance(d.get('weeks'), list), keep=True)
+        # each file says whose it is; one from before accounts says nothing and is the default account's
+        mine = lambda d: (d.get('account') or ACCOUNT_DEFAULT) == self.account
+        d, was = durable.load(self.archive, None, dict, check=lambda d: isinstance(d.get('weeks'), list) and mine(d), keep=True)
         if d is not None:
             self.weeks = [w for w in d['weeks'] if isinstance(w, dict) and isinstance(w.get('reset'), (int, float))][:self.WEEKS]
-        d, now = durable.load(self.path, None, dict, check=self._week, keep=True)
+        d, now = durable.load(self.path, None, dict, check=lambda d: mine(d) and self._week(d), keep=True)
         for name, status in ((self.archive.name, was), (self.path.name, now)):
             if status in (durable.RECOVERED, durable.BROKEN):
                 log(f'{name} could not be read: ' + ('its last good copy is in use' if status == durable.RECOVERED else 'it starts over'))
@@ -1327,7 +1570,8 @@ class WeekHistory:
                 return False
             self.samples = (self.samples + [[float(now), float(pct)]])[-self.KEEP:]
             try:
-                durable.put(self.path, json.dumps({'reset': self.reset, 'samples': self.samples}), keep_bak=True, force=True)
+                durable.put(self.path, json.dumps({'account': self.account, 'reset': self.reset, 'samples': self.samples}),
+                            keep_bak=True, force=True)
             except OSError:
                 pass  # kept in memory; the next sample writes the file again
             return True
@@ -1347,7 +1591,7 @@ class WeekHistory:
         self.weeks = ([week] + [w for w in self.weeks if abs(w['reset'] - old) > RESET_SLACK])[:self.WEEKS]
         self.weeks.sort(key=lambda w: -w['reset'])
         try:
-            durable.put(self.archive, json.dumps({'weeks': self.weeks}), keep_bak=True, force=True)
+            durable.put(self.archive, json.dumps({'account': self.account, 'weeks': self.weeks}), keep_bak=True, force=True)
         except OSError:
             pass  # kept in memory until the next archive
 

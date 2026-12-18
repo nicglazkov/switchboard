@@ -943,6 +943,61 @@ pub fn choice<V: 'static>(
     div().relative().flex_none().child(trigger).children(menu).into_any_element()
 }
 
+/// A dropdown over choices known only at run time (a computer's saved agents and output styles): `items` are
+/// (value, label, a quieter line under it). `pick` gets the chosen value.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_owned<V: 'static>(
+    t: &Theme,
+    cx: &gpui::Context<V>,
+    id: &'static str,
+    open: bool,
+    shown: String,
+    items: Vec<(String, String, Option<String>)>,
+    cur: &str,
+    disabled: bool,
+    drop: fn(&mut V) -> &mut Drop,
+    pick: fn(&mut V, String, &mut gpui::Context<V>),
+) -> gpui::AnyElement {
+    let open = open && !disabled;
+    let mut trigger = dropdown(t, id, None, shown, open);
+    if disabled {
+        trigger = trigger.opacity(0.55).cursor_default();
+    } else {
+        trigger = trigger.on_click(cx.listener(move |v, _: &gpui::ClickEvent, _, cx| {
+            drop(v).toggle(id);
+            cx.notify();
+        }));
+    }
+    let menu = open.then(|| {
+        let list = items
+            .into_iter()
+            .map(|(value, label, sub)| DropItem {
+                label: label.into(),
+                on: value == cur,
+                off: false,
+                pick: Box::new(cx.listener(move |v, _: &gpui::ClickEvent, _, cx| {
+                    drop(v).close();
+                    pick(v, value.clone(), cx);
+                    cx.notify();
+                })),
+                sub: sub.filter(|s| !s.is_empty()).map(SharedString::from),
+                fold: None,
+            })
+            .collect();
+        drop_menu(
+            t,
+            id,
+            list,
+            None,
+            cx.listener(move |v, _: &gpui::MouseDownEvent, _, cx| {
+                drop(v).close_out();
+                cx.notify();
+            }),
+        )
+    });
+    div().relative().flex_none().child(trigger).children(menu).into_any_element()
+}
+
 /// The model picker: a dropdown whose trigger names the model in use ("Fable 5.2") and whose menu lists Default and
 /// the current models, each with its line from the catalog, then a folded "More models" with the older versions
 /// (open when the model in use is one of them, or `more`: the view's Drop::more). `locked` shows that one model,

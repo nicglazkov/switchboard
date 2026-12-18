@@ -168,6 +168,8 @@ fn actions_match_the_web_app() {
             ActionId::Terminal,
             ActionId::Pass,
             ActionId::Resume,
+            // (the apps fork a chat; the web app does not yet)
+            ActionId::Fork,
             ActionId::Continue,
             ActionId::Handoff,
             ActionId::Dismiss,
@@ -1306,4 +1308,23 @@ fn a_computer_shows_the_list_it_holds_and_blocks_a_device_on_it() {
     for line in [keys::HELD_TITLE, keys::HELD_NONE, keys::HELD_STALE, keys::BLOCK_EXPLAINS] {
         assert!(!line.contains('\u{2014}') && !line.contains('!'), "{line}");
     }
+}
+
+#[test]
+fn codex_chats_fork_only_on_a_helper_that_knows_codex_fork() {
+    let mut s = hand();
+    let key = "studio:11111111-1111-4111-8111-111111111111";
+    {
+        let m = s.machines.iter_mut().find(|m| m.name == "studio").unwrap();
+        m.features = vec!["fork".into()];
+        let x = m.sessions.iter_mut().find(|x| x.key == key).unwrap();
+        x.agent = Some("codex".into());
+    }
+    let has_fork = |s: &sb_core::model::Snapshot| {
+        actions::for_session(s.session(key).unwrap(), s, NOW).iter().any(|x| x.id == ActionId::Fork)
+    };
+    assert!(!has_fork(&s), "an older helper has no `codex fork`");
+    s.machines.iter_mut().find(|m| m.name == "studio").unwrap().features.push("codex_fork".into());
+    assert!(has_fork(&s));
+    assert!(s.can_fork_chat(s.session(key).unwrap()));
 }

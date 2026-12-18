@@ -1,0 +1,1628 @@
+//! Accounts: the wire rows the server sends (GET /api/accounts, `accounts` on each machine of /api/sessions, the
+//! answers of POST /api/accounts) and the view every app draws from them: the header's usage chip, its popover, the
+//! Accounts window and the New sheet's profile switcher. The apps only ever read `Account`, so when the wire changes
+//! only `build` does.
+//!
+//! The default account (id "default") is the machine's own Claude Code login: its limits are the machine-level plan
+//! numbers (`Plan`) and its plan name comes from the usage report. Other accounts carry their own `limits` and
+//! `usage`. Fields for agents after Claude Code (Codex's missing 5-hour window, Gemini's daily count, Silk's balance)
+//! are read when a helper sends them and are otherwise absent.
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::{ApiAccount, lenient_f64, lenient_opt, lenient_strings, lenient_vec};
+use crate::model::{Activity, Machine, Plan, Session, Tone};
+use crate::{fmt, usage};
+
+pub const DEFAULT_ID: &str = "default";
+
+// ---------- wire ----------
+
+/// One account on one machine, as the helper reports it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiAccountRow {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub color: Option<String>,
+    /// "claude" today; "codex", "gemini" and "silk" later.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub agent: Option<String>,
+    /// "plan" or "api_key".
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub auth: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub default: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub folders: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub home: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub has_key: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub signed_in: Option<bool>,
+    /// Claude Code's authMethod ("claude.ai", "console", "apiKey", "none").
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub method: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub limits: Option<ApiRowLimits>,
+    /// The account's own usage report (same shape as GET /api/usage `account`).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub usage: Option<ApiAccount>,
+    /// An API account (Silk Compute): a balance, no plan windows.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub metered: Option<bool>,
+    /// A Claude Code account on another API: `preset` is "silk" or "custom".
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub endpoint: Option<ApiEndpoint>,
+    /// The models that API offers, for the New chat picker.
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub models: Vec<ApiAcctModel>,
+    /// False when the agent's program is not on that machine.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub installed: Option<bool>,
+    /// Codex: the plan has no 5-hour window.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub no_five_hour: Option<bool>,
+    /// The agent refused the account's key.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub key_ok: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub error: Option<String>,
+    /// The plan's name when the agent says it itself ("Plus", "AI Pro").
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub plan: Option<String>,
+    /// Requests per day (Gemini): today's count and the plan's number. Always an estimate.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub today: Option<ApiToday>,
+    /// Credit balance and the plan's allowance (Silk).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub balance: Option<ApiBalance>,
+    /// Spend this week, in dollars, when the server knows it.
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub week_cost: Option<f64>,
+    /// A model of its API went away or moved up, and what replaced it (on the wire for a week).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub models_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiEndpoint {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiAcctModel {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub label: Option<String>,
+    /// The effort levels it takes and the one it starts at, as its agent lists them (Codex), when known.
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub efforts: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub default_effort: Option<String>,
+    /// The agent's own default model.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub default: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiRowLimits {
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub five_hour: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub five_hour_reset: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub seven_day: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub seven_day_reset: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub updated: Option<f64>,
+    /// The plan has no 5-hour window (Codex on some plans).
+    #[serde(default, alias = "no_five_hour", deserialize_with = "lenient_opt")]
+    pub no_five: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiToday {
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub used: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub cap: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiBalance {
+    /// Dollars.
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub credits: Option<f64>,
+    /// Percent of the plan's allowance used.
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub plan_used: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub plan_reset: Option<f64>,
+}
+
+/// GET /api/accounts: per machine, then one line per account across machines.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiAccounts {
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub machines: Vec<ApiAccountsMachine>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub accounts: Vec<ApiAccountSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiAccountsMachine {
+    #[serde(default)]
+    pub machine: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub label: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub online: Option<bool>,
+    /// The helper there knows accounts.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub can: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub accounts: Vec<ApiAccountRow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiAccountSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub color: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub agent: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub default: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub machines: Vec<String>,
+}
+
+/// The answer to POST /api/accounts, whatever the op.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiAccountReply {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub ok: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub account: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub accounts: Vec<ApiAccountRow>,
+    /// login / logout: the terminal to open.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub ws: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub bg: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub machine: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub label: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub action: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub removed: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub error: Option<String>,
+}
+
+impl ApiAccountReply {
+    /// The row `add` and `set` answer with (`account` is the id in other answers).
+    pub fn row(&self) -> Option<ApiAccountRow> {
+        self.account.as_ref().filter(|v| v.is_object()).and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+}
+
+// ---------- view ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Agent {
+    Claude,
+    Codex,
+    Gemini,
+    Silk,
+}
+
+/// How an agent's mark is drawn: the shape is the agent, the letter inside says it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    Circle,
+    Hexagon,
+    /// A rounded square turned 45 degrees.
+    Gem,
+    Square,
+}
+
+impl Agent {
+    pub const ALL: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Silk];
+    /// The agents the apps show: groups, the Add account choices and the switcher. Gemini CLI is left out while its
+    /// support is on hold; its accounts are not listed.
+    pub const SHOWN: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Silk];
+
+    pub fn shown(self) -> bool {
+        Agent::SHOWN.contains(&self)
+    }
+
+    pub fn parse(s: Option<&str>) -> Agent {
+        match s.map(str::trim).unwrap_or("") {
+            "codex" => Agent::Codex,
+            "gemini" => Agent::Gemini,
+            "silk" => Agent::Silk,
+            _ => Agent::Claude,
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Gemini => "gemini",
+            Agent::Silk => "silk",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex CLI",
+            Agent::Gemini => "Gemini CLI",
+            Agent::Silk => "Silk Compute",
+        }
+    }
+    pub fn letter(self) -> &'static str {
+        match self {
+            Agent::Claude => "C",
+            Agent::Codex => "X",
+            Agent::Gemini => "G",
+            Agent::Silk => "S",
+        }
+    }
+    pub fn shape(self) -> Shape {
+        match self {
+            Agent::Claude => Shape::Circle,
+            Agent::Codex => Shape::Hexagon,
+            Agent::Gemini => Shape::Gem,
+            Agent::Silk => Shape::Square,
+        }
+    }
+    /// Claude Code and Codex accounts can be added from the apps; the others come with their adapters.
+    pub fn ready(self) -> bool {
+        matches!(self, Agent::Claude | Agent::Codex | Agent::Silk)
+    }
+    /// The vendor's install page, for "isn't on this Mac".
+    pub fn install_url(self) -> &'static str {
+        match self {
+            Agent::Claude => "https://docs.anthropic.com/en/docs/claude-code/setup",
+            Agent::Codex => "https://github.com/openai/codex",
+            Agent::Gemini => "https://github.com/google-gemini/gemini-cli",
+            Agent::Silk => "https://silkcompute.com/docs/claude-code",
+        }
+    }
+}
+
+/// A profile's color: one of eight, each with a light and a dark value. A color the palette does not have is kept
+/// as sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    Named(usize),
+    Custom(u32),
+}
+
+/// name, light, dark
+pub const COLORS: [(&str, u32, u32); 8] = [
+    ("Teal", 0x0C7480, 0x3CC7C2),
+    ("Violet", 0x6B4FD8, 0xA893FF),
+    ("Indigo", 0x3F55C9, 0x8C9BFF),
+    ("Orange", 0xB4541A, 0xF59A5B),
+    ("Olive", 0x57731B, 0xA8C76A),
+    ("Slate", 0x4F6475, 0x9DB2C3),
+    ("Plum", 0x9A3B8F, 0xE58AD9),
+    ("Sand", 0x8A6A2E, 0xD9B877),
+];
+
+impl Color {
+    pub fn parse(hex: Option<&str>, default: bool) -> Color {
+        let fallback = if default { Color::Named(0) } else { Color::Named(5) };
+        let Some(h) = hex.map(|h| h.trim().trim_start_matches('#')) else { return fallback };
+        let Ok(v) = u32::from_str_radix(h, 16) else { return fallback };
+        if h.len() != 6 {
+            return fallback;
+        }
+        COLORS.iter().position(|c| c.1 == v || c.2 == v).map(Color::Named).unwrap_or(Color::Custom(v))
+    }
+    pub fn rgb(self, dark: bool) -> u32 {
+        match self {
+            Color::Named(i) => {
+                let c = COLORS[i.min(7)];
+                if dark { c.2 } else { c.1 }
+            }
+            Color::Custom(v) => v,
+        }
+    }
+    /// What Add and Set send.
+    pub fn hex(self) -> String {
+        format!("#{:06x}", self.rgb(false))
+    }
+    /// The mark's letter on this color.
+    pub fn letter_rgb(dark: bool) -> u32 {
+        if dark { 0x0B1112 } else { 0xFFFFFF }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinKind {
+    Five,
+    Week,
+    Today,
+    Plan,
+}
+
+/// One limit window of an account, ready to draw as a label, a meter and a number.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Win {
+    pub kind: WinKind,
+    /// Percent used; None while not known.
+    pub pct: Option<f64>,
+    /// The plan has no such window: a dashed track and "--".
+    pub absent: bool,
+    pub reset: Option<f64>,
+    /// Where an even pace would be by now, 0 to 1 (weekly windows only).
+    pub pace: Option<f32>,
+    /// "412 of 1,500 today, estimate"
+    pub sub: Option<String>,
+}
+
+impl Win {
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            WinKind::Five => "5h",
+            WinKind::Week => "Week",
+            WinKind::Today => "Today",
+            WinKind::Plan => "Plan",
+        }
+    }
+    /// The Accounts table's header word for the main column on this window.
+    pub fn long_label(&self) -> &'static str {
+        match self.kind {
+            WinKind::Five => "5 hours",
+            WinKind::Week => "Week",
+            WinKind::Today => "Today",
+            WinKind::Plan => "Plan",
+        }
+    }
+    pub fn frac(&self) -> f32 {
+        (self.pct.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32
+    }
+    pub fn value(&self) -> String {
+        match self.pct {
+            Some(p) if !self.absent => format!("{}%", p.round() as i64),
+            _ => "--".into(),
+        }
+    }
+    pub fn tone(&self) -> Tone {
+        tone(self.pct.filter(|_| !self.absent).unwrap_or(0.0))
+    }
+    pub fn hit(&self, now: f64) -> bool {
+        !self.absent && self.pct.is_some_and(|p| p >= 100.0) && self.reset.is_none_or(|r| r > now)
+    }
+    /// "34%, resets in 2h 10m", "58%, resets Thu 9am", "Not on this plan".
+    pub fn line(&self, now: f64) -> String {
+        // A plan paid in money (Silk Compute): what is left of it, as the report says it
+        if let (WinKind::Plan, None, Some(sub)) = (self.kind, self.pct, &self.sub) {
+            return if self.absent {
+                sub.clone()
+            } else {
+                format!("{}, {}", sub.replace(" of the plan left", " left"), self.reset_words(now))
+            };
+        }
+        if self.absent {
+            return "Not on this plan".into();
+        }
+        let Some(p) = self.pct else { return "No numbers yet".into() };
+        format!("{}%, {}", p.round() as i64, self.reset_words(now))
+    }
+    /// "resets in 2h 10m", "resets Thu 9am", "resets at midnight", "resets Jan 1".
+    pub fn reset_words(&self, now: f64) -> String {
+        match (self.kind, self.reset.filter(|r| *r > now)) {
+            (WinKind::Today, _) => "resets at midnight".into(),
+            (WinKind::Five, Some(r)) => format!("resets in {}", fmt::until(r - now)),
+            (WinKind::Plan, Some(r)) => format!("resets {}", fmt::md(r)),
+            (_, Some(r)) => format!("resets {}", fmt::when_exact(r, now)),
+            (_, None) => "reset not known yet".into(),
+        }
+    }
+    /// The Accounts table's Resets cell.
+    pub fn reset_cell(&self, now: f64) -> String {
+        match (self.kind, self.reset.filter(|r| *r > now)) {
+            (WinKind::Today, _) => "at midnight".into(),
+            (WinKind::Plan, Some(r)) => fmt::md(r),
+            (_, Some(r)) => fmt::when_exact(r, now),
+            (_, None) => "--".into(),
+        }
+    }
+}
+
+/// Fill below 80, warn from 80, bad at 100.
+pub fn tone(pct: f64) -> Tone {
+    if pct >= 100.0 {
+        Tone::Bad
+    } else if pct >= 80.0 {
+        Tone::Warn
+    } else {
+        Tone::Ok
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum State {
+    SignedIn,
+    /// Signed in or not is not known yet (an older helper, or no status read yet).
+    Unknown,
+    SignedOut,
+    /// An API-key account with no key saved.
+    NoKey,
+    KeyRejected,
+    NotInstalled,
+    Error(String),
+}
+
+impl State {
+    /// The Accounts table's pill.
+    pub fn word(&self) -> &str {
+        match self {
+            State::SignedIn | State::Unknown => "Signed in",
+            State::SignedOut => "Signed out",
+            State::NoKey => "No key",
+            State::KeyRejected => "Key rejected",
+            State::NotInstalled => "Not installed",
+            State::Error(_) => "Error",
+        }
+    }
+    pub fn ok(&self) -> bool {
+        matches!(self, State::SignedIn | State::Unknown)
+    }
+    /// Shown in the alarm style (red) rather than quietly.
+    pub fn alarm(&self) -> bool {
+        matches!(self, State::NoKey | State::KeyRejected | State::NotInstalled | State::Error(_))
+    }
+}
+
+/// Where an account is on one machine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnMachine {
+    pub machine: String,
+    pub label: String,
+    pub state: State,
+    /// The folders tied to the account on this machine (a folder is a path on one computer).
+    pub folders: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    pub agent: Agent,
+    pub color: Color,
+    pub default: bool,
+    pub api_key: bool,
+    /// Short plan ("Max", "Plus", "AI Pro"); None when not known.
+    pub plan: Option<String>,
+    pub state: State,
+    /// In the order they are shown; the main window is the last one.
+    pub windows: Vec<Win>,
+    /// "$38.20" (Silk).
+    pub balance: Option<String>,
+    pub running: u32,
+    pub waiting: u32,
+    pub folders: Vec<String>,
+    pub machines: Vec<OnMachine>,
+    pub week_cost: Option<f64>,
+    /// An API account: it pays by credit (no plan limits, no budget by them).
+    pub metered: bool,
+    /// Its API's models for the picker, (id, label). Empty for a plan account.
+    pub models: Vec<(String, String)>,
+    /// The same models as the agent listed them, with their effort levels (Codex).
+    pub model_rows: Vec<ApiAcctModel>,
+    /// What changed in its models lately ("GLM 5.3 is no longer offered, so Opus now uses GLM 5.4.").
+    pub models_note: Option<String>,
+    /// Why its limits or balance have never been read ("Silk Compute could not be reached."): None once a report came.
+    pub usage_error: Option<String>,
+}
+
+impl Account {
+    /// "Max", "API key", or "plan unknown".
+    pub fn plan_short(&self) -> String {
+        if self.metered {
+            return "Credits".into();
+        }
+        match &self.plan {
+            Some(p) => p.clone(),
+            None if self.api_key => "API key".into(),
+            None => "plan unknown".into(),
+        }
+    }
+    /// "Max plan", "API key", "Google AI Pro", "Plan not read yet".
+    pub fn plan_long(&self) -> String {
+        if self.metered {
+            return "Pays by credit".into();
+        }
+        match (&self.plan, self.agent) {
+            (Some(p), Agent::Gemini) => format!("Google {p}"),
+            (Some(p), _) => format!("{p} plan"),
+            (None, _) if self.api_key => "API key".into(),
+            (None, _) => "Plan not read yet".into(),
+        }
+    }
+    /// What stands in for the limits while none are read: why, when the only tries failed.
+    pub fn unread_line(&self) -> String {
+        self.usage_error.clone().unwrap_or_else(|| "Plan not read yet. Limits show after the first reply.".into())
+    }
+    /// Signed in, with no limits read yet: "Checking limits" stands in for the meters. Never for an account on an
+    /// API Switchboard reads nothing from (a custom endpoint): there is nothing to wait for.
+    pub fn checking(&self) -> bool {
+        !self.reports_nothing()
+            && self.state.ok()
+            && self.windows.iter().all(|w| w.pct.is_none() || w.absent)
+            && self.balance.is_none()
+    }
+    /// An account on an API that reports no usage (Claude Code on a custom endpoint): no meters, no balance, and no
+    /// "checking" either. Its usage page stays empty.
+    pub fn reports_nothing(&self) -> bool {
+        self.metered && self.agent != Agent::Silk && self.windows.is_empty() && self.balance.is_none()
+    }
+    /// The folders tied to it on one machine.
+    pub fn folders_on(&self, machine: &str) -> Vec<String> {
+        self.machines.iter().find(|m| m.machine == machine).map(|m| m.folders.clone()).unwrap_or_default()
+    }
+    /// Tie `folder` on `machine`: the `set` to send there, with that machine's own folders and the new one.
+    pub fn tie_op(&self, machine: &str, folder: &str) -> (String, Vec<String>) {
+        let mut v = self.folders_on(machine);
+        if !v.iter().any(|x| x == folder) {
+            v.push(folder.to_string());
+        }
+        (machine.to_string(), v)
+    }
+    /// Untie `folder`: a `set` for each machine that has it, each with its own folders less that one. Another
+    /// machine's folders never travel with it.
+    pub fn untie_ops(&self, folder: &str) -> Vec<(String, Vec<String>)> {
+        self.machines
+            .iter()
+            .filter(|m| m.folders.iter().any(|x| x == folder))
+            .map(|m| (m.machine.clone(), m.folders.iter().filter(|x| *x != folder).cloned().collect()))
+            .collect()
+    }
+    /// The window that sums the account up: the week, today, or the plan.
+    pub fn main(&self) -> Option<&Win> {
+        self.windows.iter().rev().find(|w| !w.absent && w.kind != WinKind::Five).or(self.windows.last())
+    }
+    pub fn five(&self) -> Option<&Win> {
+        self.windows.iter().find(|w| w.kind == WinKind::Five)
+    }
+    /// The window at its limit with the latest reset, when one is.
+    pub fn limit(&self, now: f64) -> Option<&Win> {
+        self.windows
+            .iter()
+            .filter(|w| w.hit(now))
+            .max_by(|a, b| a.reset.unwrap_or(0.0).total_cmp(&b.reset.unwrap_or(0.0)))
+    }
+    /// "Limit, back Fri 2pm"
+    pub fn limit_words(&self, now: f64) -> Option<String> {
+        let w = self.limit(now)?;
+        Some(match w.reset.filter(|r| *r > now) {
+            Some(r) => format!("Limit, back {}", fmt::when_exact(r, now)),
+            None => "Limit reached".into(),
+        })
+    }
+    /// The name to show beside a "Default" tag: the tag is left out when the name says it already.
+    pub fn default_tag(&self) -> bool {
+        self.default && !self.name.eq_ignore_ascii_case("default")
+    }
+    /// "2 running", "2 waiting", or nothing.
+    pub fn activity(&self) -> Option<(String, bool)> {
+        if self.running > 0 {
+            Some((format!("{} running", self.running), true))
+        } else if self.waiting > 0 {
+            Some((format!("{} waiting", self.waiting), false))
+        } else {
+            None
+        }
+    }
+    /// The state line in place of the limits, for an account that can't show them.
+    pub fn state_line(&self) -> Option<String> {
+        Some(match &self.state {
+            State::SignedIn | State::Unknown => return None,
+            State::SignedOut => "Sign in to see limits".into(),
+            State::NoKey => "Add a key to use it".into(),
+            State::KeyRejected => format!("{} refused the key", self.agent.name()),
+            State::NotInstalled => format!("{} isn't on this computer", self.agent.name()),
+            State::Error(e) => e.clone(),
+        })
+    }
+    /// The folder this account is tied to that holds `folder` (the folder itself or one above it): its length, so
+    /// the closest tie wins.
+    pub fn tie_len(&self, folder: &str) -> Option<usize> {
+        let f = norm_folder(folder);
+        if f.is_empty() {
+            return None;
+        }
+        self.folders
+            .iter()
+            .map(|x| norm_folder(x))
+            .filter(|x| !x.is_empty() && (f == *x || f.starts_with(&format!("{x}/"))))
+            .map(|x| x.len())
+            .max()
+    }
+    pub fn tied_to(&self, folder: &str) -> bool {
+        self.tie_len(folder).is_some()
+    }
+}
+
+/// A folder as tied folders are compared: forward slashes, no trailing slash, and the home folder as "~" (the
+/// sheet may know a machine's Claude folder as "~/Claude" while the account has it in full).
+fn norm_folder(f: &str) -> String {
+    let f = f.trim().replace('\\', "/");
+    let f = f.trim_end_matches('/');
+    let lower = f.to_ascii_lowercase();
+    for home in ["/users/", "/home/", "c:/users/"] {
+        if lower.starts_with(home) {
+            let rest = &f[home.len()..];
+            return match rest.split_once('/') {
+                Some((_, tail)) => format!("~/{tail}"),
+                None => "~".into(),
+            };
+        }
+    }
+    f.to_string()
+}
+
+/// "Max" from "max", "Pro" from "pro", "Team" from "team".
+pub fn plan_short(raw: &str) -> Option<String> {
+    let p = raw.trim();
+    let mut c = p.chars();
+    let first = c.next()?;
+    Some(format!("{}{}", first.to_uppercase(), c.as_str().replace('_', " ")))
+}
+
+/// What a chat runs on: its `account`, or the default for a chat from before accounts.
+pub fn account_of(s: &Session) -> &str {
+    s.account.as_deref().filter(|a| !a.is_empty()).unwrap_or(DEFAULT_ID)
+}
+
+fn week_pace(reset: Option<f64>, now: f64) -> Option<f32> {
+    reset.filter(|r| *r > now).map(|r| (1.0 - (r - now) / (7.0 * 86400.0)).clamp(0.0, 1.0) as f32)
+}
+
+fn state_of(r: &ApiAccountRow) -> State {
+    if r.installed == Some(false) {
+        return State::NotInstalled;
+    }
+    if let Some(e) = r.error.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        return State::Error(e.to_string());
+    }
+    if r.key_ok == Some(false) {
+        return State::KeyRejected;
+    }
+    if r.auth.as_deref() == Some("api_key") && r.has_key == Some(false) {
+        return State::NoKey;
+    }
+    match (r.signed_in, r.method.as_deref()) {
+        (Some(false), _) | (_, Some("none")) => State::SignedOut,
+        (Some(true), _) => State::SignedIn,
+        _ => State::Unknown,
+    }
+}
+
+/// Merges two reports of one account (two machines): known beats unknown, newer limits beat older ones.
+fn merge(into: &mut ApiAccountRow, r: &ApiAccountRow) {
+    if into.name.is_empty() {
+        into.name = r.name.clone();
+    }
+    into.color = into.color.clone().or(r.color.clone());
+    into.agent = into.agent.clone().or(r.agent.clone());
+    into.auth = into.auth.clone().or(r.auth.clone());
+    into.has_key = into.has_key.or(r.has_key);
+    into.no_five_hour = into.no_five_hour.or(r.no_five_hour);
+    into.metered = into.metered.or(r.metered);
+    into.endpoint = into.endpoint.clone().or(r.endpoint.clone());
+    into.models_note = into.models_note.clone().or(r.models_note.clone());
+    for m in &r.models {
+        if !into.models.iter().any(|x| x.id == m.id) {
+            into.models.push(m.clone());
+        }
+    }
+    // Signed in anywhere counts as signed in.
+    into.signed_in = match (into.signed_in, r.signed_in) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (a, b) => a.or(b),
+    };
+    if into.signed_in == Some(true) && into.method.as_deref() == Some("none") {
+        into.method = r.method.clone();
+    }
+    into.method = into.method.clone().or(r.method.clone());
+    for f in &r.folders {
+        if !into.folders.contains(f) {
+            into.folders.push(f.clone());
+        }
+    }
+    let upd = |l: &Option<ApiRowLimits>| l.as_ref().and_then(|l| l.updated).unwrap_or(0.0);
+    if r.limits.is_some() && upd(&r.limits) >= upd(&into.limits) {
+        into.limits = r.limits.clone();
+    }
+    let at = |u: &Option<ApiAccount>| u.as_ref().and_then(|u| u.at).unwrap_or(0.0);
+    if r.usage.is_some() && at(&r.usage) >= at(&into.usage) {
+        into.usage = r.usage.clone();
+    }
+    into.plan = into.plan.clone().or(r.plan.clone());
+    into.today = into.today.clone().or(r.today.clone());
+    into.balance = into.balance.clone().or(r.balance.clone());
+    into.week_cost = into.week_cost.or(r.week_cost);
+    if r.installed == Some(true) {
+        into.installed = Some(true);
+    }
+}
+
+/// What every account view is built from.
+pub struct Sources<'a> {
+    /// The machines of the last /api/sessions, with their `accounts` and chats.
+    pub machines: &'a [Machine],
+    /// The last GET /api/accounts (or the status op's rows), which has the signed-in state.
+    pub listed: Option<&'a ApiAccounts>,
+    /// The machine-level plan numbers: the default account's limits.
+    pub plan: &'a Plan,
+    /// GET /api/usage `account`: the default account's plan name.
+    pub default_usage: Option<&'a ApiAccount>,
+}
+
+/// Every account, grouped by agent (Claude Code first), the default first in its group, then by name.
+pub fn build(src: &Sources, now: f64) -> Vec<Account> {
+    // id -> (merged row, [(machine, label, state)])
+    let mut rows: Vec<(ApiAccountRow, Vec<OnMachine>)> = Vec::new();
+    let mut add = |machine: &str, label: &str, r: &ApiAccountRow| {
+        let id = if r.id.trim().is_empty() { DEFAULT_ID.to_string() } else { r.id.trim().to_string() };
+        let on = OnMachine {
+            machine: machine.to_string(),
+            label: label.to_string(),
+            state: state_of(r),
+            folders: r.folders.clone(),
+        };
+        match rows.iter_mut().find(|(x, _)| x.id == id) {
+            Some((x, ms)) => {
+                merge(x, r);
+                match ms.iter_mut().find(|m| m.machine == machine) {
+                    Some(m) => {
+                        if m.state == State::Unknown {
+                            m.state = on.state;
+                        }
+                        for f in on.folders {
+                            if !m.folders.contains(&f) {
+                                m.folders.push(f);
+                            }
+                        }
+                    }
+                    None => ms.push(on),
+                }
+            }
+            None => {
+                let mut x = r.clone();
+                x.id = id;
+                rows.push((x, vec![on]));
+            }
+        }
+    };
+    // The listing first: it carries sign-in states.
+    if let Some(l) = src.listed {
+        for m in &l.machines {
+            let label = m.label.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| m.machine.clone());
+            for r in &m.accounts {
+                add(&m.machine, &label, r);
+            }
+        }
+    }
+    for m in src.machines {
+        for r in &m.accounts {
+            add(&m.name, &m.label, r);
+        }
+    }
+    if !rows.iter().any(|(r, _)| r.id == DEFAULT_ID) {
+        let ms = src
+            .machines
+            .iter()
+            .map(|m| OnMachine {
+                machine: m.name.clone(),
+                label: m.label.clone(),
+                state: State::Unknown,
+                folders: Vec::new(),
+            })
+            .collect();
+        rows.insert(
+            0,
+            (
+                ApiAccountRow {
+                    id: DEFAULT_ID.into(),
+                    name: "Default".into(),
+                    default: Some(true),
+                    agent: Some("claude".into()),
+                    ..Default::default()
+                },
+                ms,
+            ),
+        );
+    }
+    let sessions: Vec<&Session> = src.machines.iter().flat_map(|m| m.sessions.iter()).collect();
+    let mut out: Vec<Account> = rows
+        .into_iter()
+        .map(|(r, ms)| {
+            let default = r.id == DEFAULT_ID || r.default == Some(true);
+            // Silk Compute is a Claude Code account on Silk's API: its row says so by its endpoint.
+            let silk = r.endpoint.as_ref().and_then(|e| e.preset.as_deref()) == Some("silk");
+            let agent = if silk { Agent::Silk } else { Agent::parse(r.agent.as_deref()) };
+            let api_key = r.auth.as_deref() == Some("api_key");
+            let usage = if default { src.default_usage.or(r.usage.as_ref()) } else { r.usage.as_ref() };
+            let plan = r
+                .plan
+                .as_deref()
+                .and_then(plan_short)
+                .or_else(|| usage.and_then(|u| u.plan.as_deref()).and_then(plan_short))
+                .filter(|_| !api_key || agent == Agent::Silk);
+            // Signed in anywhere: the account's state is the best one across machines.
+            let state = if ms.iter().any(|m| m.state == State::SignedIn) {
+                State::SignedIn
+            } else if ms.iter().any(|m| m.state == State::Unknown) || ms.is_empty() {
+                state_of(&r)
+            } else {
+                ms[0].state.clone()
+            };
+            let metered = r.metered == Some(true) || usage.is_some_and(|u| u.metered == Some(true));
+            // Claude Code on another API that is not Silk's (a custom endpoint): Switchboard reads no usage from it,
+            // so it has no windows to wait for, and its report's "no balance" is no failure.
+            let quiet = metered && agent != Agent::Silk;
+            let windows = if quiet { Vec::new() } else { windows_of(&r, usage, agent, default, src.plan, now) };
+            let balance = r
+                .balance
+                .as_ref()
+                .and_then(|b| b.credits)
+                .map(|c| format!("${c:.2}"))
+                .or_else(|| usage.and_then(|u| u.balance.map(|b| crate::api::money(b, u.currency.as_deref()))))
+                .or_else(|| usage.and_then(|u| u.credits.as_ref()).and_then(|c| c.text()));
+            let models = r
+                .models
+                .iter()
+                .filter(|m| !m.id.trim().is_empty())
+                .map(|m| {
+                    let label = m.label.as_deref().map(str::trim).filter(|l| !l.is_empty()).unwrap_or(&m.id);
+                    (m.id.clone(), label.to_string())
+                })
+                .collect();
+            let mine = sessions.iter().filter(|s| account_of(s) == r.id);
+            let running = mine.clone().filter(|s| s.alive && matches!(s.activity, Activity::Working)).count() as u32;
+            let held = mine.filter(|s| s.alive && matches!(s.activity, Activity::Held)).count() as u32;
+            let any_hit = windows.iter().any(|w| w.hit(now));
+            let name = if r.name.trim().is_empty() {
+                if default { "Default".into() } else { r.id.clone() }
+            } else {
+                r.name.trim().to_string()
+            };
+            Account {
+                color: Color::parse(r.color.as_deref(), default),
+                id: r.id.clone(),
+                name,
+                agent,
+                default,
+                api_key,
+                plan,
+                state,
+                windows,
+                balance,
+                running,
+                waiting: if any_hit { held } else { 0 },
+                folders: r.folders.clone(),
+                machines: ms,
+                week_cost: r.week_cost,
+                metered,
+                models,
+                model_rows: r.models.iter().filter(|m| !m.id.trim().is_empty()).cloned().collect(),
+                models_note: r.models_note.clone().filter(|n| !n.trim().is_empty()),
+                usage_error: usage
+                    .filter(|u| u.at.is_none() && !quiet)
+                    .and_then(|u| u.error.as_deref())
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string),
+            }
+        })
+        .filter(|a| a.agent.shown())
+        .collect();
+    out.sort_by(|a, b| {
+        a.agent.cmp(&b.agent).then(b.default.cmp(&a.default)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+fn windows_of(
+    r: &ApiAccountRow,
+    usage: Option<&ApiAccount>,
+    agent: Agent,
+    default: bool,
+    plan: &Plan,
+    now: f64,
+) -> Vec<Win> {
+    let live = |p: Option<f64>, reset: Option<f64>| p.filter(|_| reset.is_none_or(|x| x > now));
+    match agent {
+        Agent::Gemini => {
+            let t = r.today.clone().unwrap_or_default();
+            let pct = t.used.zip(t.cap).filter(|(_, c)| *c > 0.0).map(|(u, c)| (u / c * 100.0).clamp(0.0, 100.0));
+            let sub = t.used.zip(t.cap).map(|(u, c)| {
+                format!("{} of {} today, estimate", thousands(u.round() as i64), thousands(c.round() as i64))
+            });
+            vec![Win { kind: WinKind::Today, pct, absent: false, reset: None, pace: None, sub }]
+        }
+        Agent::Silk => {
+            // The report (/v1/balance): a plan, when one is active, with what is left of it and when it renews.
+            if let Some(u) = usage.filter(|u| u.metered == Some(true)) {
+                let on = u.plan_active == Some(true);
+                let pct = live(u.plan_used_pct.filter(|_| on), u.resets_at);
+                let sub = if !on {
+                    Some("No plan active".to_string())
+                } else {
+                    u.plan_remaining
+                        .map(|v| format!("{} of the plan left", crate::api::money(v, u.currency.as_deref())))
+                        .or_else(|| pct.map(|p| format!("{}% of the plan left", (100.0 - p).round().max(0.0) as i64)))
+                };
+                return vec![Win {
+                    kind: WinKind::Plan,
+                    pct,
+                    absent: !on,
+                    reset: u.resets_at.filter(|_| on),
+                    pace: None,
+                    sub,
+                }];
+            }
+            let b = r.balance.clone().unwrap_or_default();
+            let pct = live(b.plan_used, b.plan_reset);
+            vec![Win {
+                kind: WinKind::Plan,
+                pct,
+                absent: false,
+                reset: b.plan_reset,
+                pace: None,
+                sub: pct.map(|p| format!("{}% of the plan left", (100.0 - p).round().max(0.0) as i64)),
+            }]
+        }
+        _ => {
+            let (five, five_r, week, week_r, no_five) = if default && r.limits.is_none() {
+                (plan.five_hour, plan.five_hour_reset, plan.week, plan.week_reset, plan.five_unreported(now))
+            } else {
+                let mut l = r.limits.clone().unwrap_or_default();
+                // No limits on the row: the account's own report has them (session = 5 hours, weekly_all = week).
+                if let Some(u) = usage.filter(|_| l.five_hour.is_none() && l.seven_day.is_none()) {
+                    let find = |k: &str| u.limits.iter().find(|x| x.kind == k);
+                    if let Some(x) = find("session") {
+                        (l.five_hour, l.five_hour_reset) = (x.pct, x.reset);
+                    }
+                    if let Some(x) = find("weekly_all") {
+                        (l.seven_day, l.seven_day_reset) = (x.pct, x.reset);
+                    }
+                }
+                let no_five = l.no_five == Some(true)
+                    || r.no_five_hour == Some(true)
+                    || usage.is_some_and(|u| u.no_session == Some(true))
+                    || (agent == Agent::Codex && l.five_hour.is_none());
+                (l.five_hour, l.five_hour_reset, l.seven_day, l.seven_day_reset, no_five)
+            };
+            vec![
+                Win {
+                    kind: WinKind::Five,
+                    pct: live(five, five_r),
+                    absent: no_five && five.is_none(),
+                    reset: five_r,
+                    pace: None,
+                    sub: None,
+                },
+                Win {
+                    kind: WinKind::Week,
+                    pct: live(week, week_r),
+                    absent: false,
+                    reset: week_r,
+                    pace: week_pace(week_r, now),
+                    sub: None,
+                },
+            ]
+        }
+    }
+}
+
+fn thousands(n: i64) -> String {
+    let d = n.abs().to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
+/// The account a chat runs on; the default one when no chat is in focus. A chat whose account is not in the list
+/// (removed, hidden, or not read yet) has none: it is never shown as the default's.
+pub fn focused<'a>(accts: &'a [Account], focus: Option<&str>) -> Option<&'a Account> {
+    match focus.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) => accts.iter().find(|a| a.id == f),
+        None => accts.iter().find(|a| a.default).or(accts.first()),
+    }
+}
+
+/// The account a New chat starts on: the one picked in the sheet while it is still listed, else the folder's tie,
+/// else the default.
+pub fn start_account<'a>(accts: &'a [Account], picked: Option<&str>, folder: Option<&str>) -> Option<&'a Account> {
+    picked
+        .and_then(|id| accts.iter().find(|a| a.id == id))
+        .or_else(|| folder.and_then(|f| tied(accts, f)))
+        .or_else(|| focused(accts, None))
+}
+
+/// Whether `model` can go with a chat on `a`. An account on its own API takes only the models it lists; a Claude
+/// plan account takes none of those (a model of another account's API means nothing to Anthropic's).
+pub fn model_fits(accts: &[Account], a: &Account, model: &str) -> bool {
+    if model.is_empty() || a.agent == Agent::Codex {
+        return true;
+    }
+    if a.metered {
+        return a.models.iter().any(|m| m.0 == model);
+    }
+    !accts.iter().filter(|x| x.metered).any(|x| x.models.iter().any(|m| m.0 == model))
+}
+
+/// Whether `name` is taken on `machine`: the helper checks names per computer, and the same account on a second
+/// computer is added there with the same name.
+pub fn name_taken(accts: &[Account], name: &str, machine: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && accts.iter().any(|a| a.name.eq_ignore_ascii_case(name) && a.machines.iter().any(|m| m.machine == machine))
+}
+
+/// A stand-in for a chat's account that is not in the list: its id, its state not known, nothing read.
+pub fn unlisted(id: &str) -> Account {
+    Account {
+        id: id.to_string(),
+        name: id.to_string(),
+        agent: Agent::Claude,
+        color: Color::Named(5),
+        default: false,
+        api_key: false,
+        plan: None,
+        state: State::Unknown,
+        windows: Vec::new(),
+        balance: None,
+        running: 0,
+        waiting: 0,
+        folders: Vec::new(),
+        machines: Vec::new(),
+        week_cost: None,
+        metered: false,
+        models: Vec::new(),
+        model_rows: Vec::new(),
+        models_note: None,
+        usage_error: None,
+    }
+}
+
+/// What the header chip says after the account's name.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChipBody {
+    /// Its windows as meters (Claude: 5h and Week; Codex: Week; Gemini: Today; Silk: balance then Plan).
+    Windows,
+    /// "Limit, back Fri 2pm", in the alarm style.
+    Limit(String),
+    SignedOut,
+    /// Not installed, no key, key refused, an error: the state word in the alarm style.
+    Alarm(String),
+    /// Signed in with no numbers yet.
+    Checking,
+    /// The chat's account is not in the list (removed, or not read yet): its id, and nothing else is known.
+    Unlisted,
+}
+
+/// Another account beside the main one in the chip: busy, or at its limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Other {
+    pub id: String,
+    pub agent: Agent,
+    pub color: Color,
+    pub value: String,
+    pub limit: bool,
+    pub tone: Tone,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chip {
+    pub who: Account,
+    pub body: ChipBody,
+    pub others: Vec<Other>,
+}
+
+impl Chip {
+    pub fn alarm(&self) -> bool {
+        matches!(self.body, ChipBody::Limit(_) | ChipBody::Alarm(_))
+    }
+    /// What a screen reader says for it.
+    pub fn label(&self) -> String {
+        if self.body == ChipBody::Unlisted {
+            return format!("This chat runs on {}, an account not in the list. Open usage", self.who.name);
+        }
+        format!("This chat runs on {}, {}. Open usage", self.who.name, self.who.plan_short())
+    }
+}
+
+pub fn chip(accts: &[Account], focus: Option<&str>, now: f64) -> Option<Chip> {
+    let (who, listed) = match focused(accts, focus) {
+        Some(a) => (a.clone(), true),
+        None => (unlisted(focus.map(str::trim).filter(|f| !f.is_empty())?), false),
+    };
+    let body = match &who.state {
+        _ if !listed => ChipBody::Unlisted,
+        State::SignedOut => ChipBody::SignedOut,
+        s if s.alarm() => ChipBody::Alarm(s.word().to_string()),
+        _ => match who.limit_words(now) {
+            Some(l) => ChipBody::Limit(l),
+            None if who.checking() => ChipBody::Checking,
+            None => ChipBody::Windows,
+        },
+    };
+    let others = accts
+        .iter()
+        .filter(|a| a.id != who.id && a.state.ok())
+        .filter_map(|a| {
+            let limit = a.limit(now).is_some();
+            if !limit && a.running == 0 {
+                return None;
+            }
+            let main = a.main();
+            let value = if limit {
+                "Limit".into()
+            } else if a.agent == Agent::Silk && a.balance.is_some() {
+                a.balance.clone().unwrap_or_default()
+            } else {
+                main.map(|w| w.value()).unwrap_or_else(|| "--".into())
+            };
+            Some(Other {
+                id: a.id.clone(),
+                agent: a.agent,
+                color: a.color,
+                value,
+                limit,
+                tone: if limit { Tone::Bad } else { main.map(|w| w.tone()).unwrap_or(Tone::Ok) },
+            })
+        })
+        .collect();
+    Some(Chip { who, body, others })
+}
+
+/// The popover's rows: the focused account first, then the rest in their order. A chat on an account not in the
+/// list puts the default first, untagged (see `focus_listed`).
+pub fn popover_order<'a>(accts: &'a [Account], focus: Option<&str>) -> Vec<&'a Account> {
+    let first = focused(accts, focus).or_else(|| focused(accts, None)).map(|a| a.id.clone());
+    let mut v: Vec<&Account> = accts.iter().collect();
+    v.sort_by_key(|a| Some(&a.id) != first.as_ref());
+    v
+}
+
+/// A chat is in focus and its account is in the list: the popover's first row is tagged "This chat".
+pub fn focus_listed(accts: &[Account], focus: Option<&str>) -> bool {
+    focus.is_some_and(|f| accts.iter().any(|a| a.id == f))
+}
+
+/// "1 on this Mac", "5 accounts".
+pub fn count_words(n: usize) -> String {
+    if n == 1 { "1 account".into() } else { format!("{n} accounts") }
+}
+
+/// The profile a New chat in `folder` opens on: the account tied to it, if any.
+pub fn tied<'a>(accts: &'a [Account], folder: &str) -> Option<&'a Account> {
+    accts.iter().filter_map(|a| a.tie_len(folder).map(|n| (n, a))).max_by_key(|(n, _)| *n).map(|(_, a)| a)
+}
+
+/// A usage report's plan, for the default account when there is no report yet.
+pub fn default_plan_name(u: Option<&ApiAccount>) -> Option<String> {
+    usage::plan_name(u)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: f64 = 1_800_000_000.0;
+
+    fn machine(name: &str, accounts: serde_json::Value) -> Machine {
+        Machine {
+            name: name.into(),
+            label: name.to_uppercase(),
+            os: None,
+            online: Some(true),
+            error: None,
+            updated: None,
+            root: String::new(),
+            root_label: String::new(),
+            sessions: vec![],
+            replaced: vec![],
+            mem: None,
+            can: None,
+            has_caps: false,
+            features: vec![],
+            chrome: None,
+            computer_use: None,
+            chrome_pref: false,
+            setup: vec![],
+            accounts: serde_json::from_value(accounts).unwrap(),
+        }
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            week: Some(58.0),
+            week_reset: Some(NOW + 3.0 * 86400.0),
+            five_hour: Some(34.0),
+            five_hour_reset: Some(NOW + 7800.0),
+            ..Default::default()
+        }
+    }
+
+    fn build_from(ms: &[Machine], usage: Option<&ApiAccount>) -> Vec<Account> {
+        let p = plan();
+        build(&Sources { machines: ms, listed: None, plan: &p, default_usage: usage }, NOW)
+    }
+
+    #[test]
+    fn with_no_registry_there_is_one_default_account_on_the_machine_plan() {
+        let ms = [machine("desk", json!([]))];
+        let u = ApiAccount { plan: Some("max".into()), ..Default::default() };
+        let a = build_from(&ms, Some(&u));
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].id, "default");
+        assert_eq!(a[0].plan_short(), "Max");
+        assert_eq!(a[0].windows[0].value(), "34%");
+        assert_eq!(a[0].windows[1].value(), "58%");
+        assert!(a[0].windows[1].pace.is_some());
+        let c = chip(&a, None, NOW).unwrap();
+        assert_eq!(c.body, ChipBody::Windows);
+        assert!(c.others.is_empty(), "one account: nothing beside it");
+        assert!(!a[0].default_tag(), "a default named Default needs no tag");
+    }
+
+    #[test]
+    fn rows_from_two_machines_are_one_account_with_the_newest_limits() {
+        let ms = [
+            machine(
+                "desk",
+                json!([{"id":"default","name":"Personal","default":true},
+                       {"id":"work","name":"Work","color":"#6b4fd8","limits":{"seven_day":40,"seven_day_reset":NOW+86400.0,"updated":NOW-600.0}}]),
+            ),
+            machine(
+                "tower",
+                json!([{"id":"work","name":"Work","signed_in":true,"limits":{"seven_day":44,"seven_day_reset":NOW+86400.0,"updated":NOW-60.0}}]),
+            ),
+        ];
+        let a = build_from(&ms, None);
+        assert_eq!(a.len(), 2);
+        let w = a.iter().find(|a| a.id == "work").unwrap();
+        assert_eq!(w.main().unwrap().value(), "44%");
+        assert_eq!(w.state, State::SignedIn);
+        assert_eq!(w.machines.len(), 2);
+        assert_eq!(w.color, Color::Named(1));
+        assert_eq!(a[0].name, "Personal", "the default comes first");
+        assert!(a[0].default_tag());
+    }
+
+    #[test]
+    fn states_come_from_the_row() {
+        let ms = [machine(
+            "desk",
+            json!([{"id":"default","name":"Default"},
+                   {"id":"a","name":"A","signed_in":false},
+                   {"id":"b","name":"B","method":"none"},
+                   {"id":"c","name":"C","auth":"api_key","has_key":false},
+                   {"id":"d","name":"D","agent":"codex","installed":false}]),
+        )];
+        let a = build_from(&ms, None);
+        let st = |id: &str| a.iter().find(|x| x.id == id).unwrap().state.clone();
+        assert_eq!(st("a"), State::SignedOut);
+        assert_eq!(st("b"), State::SignedOut);
+        assert_eq!(st("c"), State::NoKey);
+        assert_eq!(st("d"), State::NotInstalled);
+        assert_eq!(chip(&a, Some("a"), NOW).unwrap().body, ChipBody::SignedOut);
+        assert_eq!(chip(&a, Some("c"), NOW).unwrap().body, ChipBody::Alarm("No key".into()));
+    }
+
+    #[test]
+    fn a_window_at_100_is_the_limit_until_it_resets() {
+        let ms = [machine(
+            "desk",
+            json!([{"id":"default","name":"Personal"},
+                   {"id":"work","name":"Work","signed_in":true,
+                    "limits":{"five_hour":100,"five_hour_reset":NOW+3900.0,"seven_day":100,"seven_day_reset":NOW+2.0*86400.0}}]),
+        )];
+        let a = build_from(&ms, None);
+        let c = chip(&a, Some("work"), NOW).unwrap();
+        assert!(matches!(c.body, ChipBody::Limit(ref s) if s.starts_with("Limit, back ")));
+        assert!(c.alarm());
+        // Seen from the default account, Work shows beside it as "Limit".
+        let c = chip(&a, None, NOW).unwrap();
+        assert_eq!(c.who.id, "default");
+        assert_eq!(c.others.len(), 1);
+        assert_eq!(c.others[0].value, "Limit");
+        assert_eq!(c.others[0].tone, Tone::Bad);
+        // Past the reset it is not a limit any more.
+        let later =
+            build(&Sources { machines: &ms, listed: None, plan: &plan(), default_usage: None }, NOW + 3.0 * 86400.0);
+        assert!(later.iter().all(|x| x.limit(NOW + 3.0 * 86400.0).is_none()));
+    }
+
+    #[test]
+    fn codex_has_no_five_hour_window_and_gemini_is_hidden() {
+        let ms = [machine(
+            "desk",
+            json!([{"id":"default","name":"Personal"},
+                   {"id":"cx","name":"Codex","agent":"codex","plan":"plus","signed_in":true,
+                    "limits":{"seven_day":22,"seven_day_reset":NOW+86400.0}},
+                   {"id":"gm","name":"Gemini","agent":"gemini","plan":"AI Pro","signed_in":true,"today":{"used":412,"cap":1500}},
+                   {"id":"sk","name":"Silk","agent":"silk","auth":"api_key","has_key":true,"signed_in":true,
+                    "balance":{"credits":38.2,"plan_used":39,"plan_reset":NOW+10.0*86400.0}}]),
+        )];
+        let a = build_from(&ms, None);
+        let cx = a.iter().find(|x| x.id == "cx").unwrap();
+        assert!(cx.five().unwrap().absent);
+        assert_eq!(cx.five().unwrap().line(NOW), "Not on this plan");
+        assert_eq!(cx.five().unwrap().value(), "--");
+        assert_eq!(cx.plan_short(), "Plus");
+        assert!(a.iter().all(|x| x.id != "gm"));
+        // A Codex row whose limits are only in its own report, with credits and no session window.
+        let ms2 = [machine(
+            "desk",
+            json!([{"id":"default","name":"Personal"},
+                   {"id":"c2","name":"Codex","agent":"codex","no_five_hour":true,"signed_in":true,
+                    "usage":{"at":NOW,"plan":"plus","no_session":true,
+                             "limits":[{"kind":"weekly_all","pct":40,"reset":NOW+86400.0}],
+                             "credits":{"has":true,"unlimited":false,"balance":"120"}}}]),
+        )];
+        let a2 = build_from(&ms2, None);
+        let c2 = a2.iter().find(|x| x.id == "c2").unwrap();
+        assert!(c2.five().unwrap().absent);
+        assert_eq!(c2.main().unwrap().value(), "40%");
+        assert_eq!(c2.balance.as_deref(), Some("120 credits"));
+        let sk = a.iter().find(|x| x.id == "sk").unwrap();
+        assert_eq!(sk.balance.as_deref(), Some("$38.20"));
+        assert_eq!(sk.main().unwrap().sub.as_deref(), Some("61% of the plan left"));
+        // Silk Compute as #96 sends it: a Claude Code account on Silk's endpoint, metered, with its API's models.
+        let ms3 = [machine(
+            "desk",
+            json!([{"id":"default","name":"Personal"},
+                   {"id":"silk","name":"Silk","agent":"claude","auth":"api_key","has_key":true,"signed_in":true,
+                    "metered":true,"no_five_hour":true,"endpoint":{"preset":"silk"},
+                    "models":[{"id":"kimi-k3","label":"Kimi K3"},{"id":"odd-1"}],
+                    "usage":{"at":NOW,"plan":"Silk Compute","metered":true,"no_session":true,"limits":[],
+                             "balance":42.5,"currency":"USD","plan_active":true,"plan_remaining":3.75,
+                             "resets_at":NOW+3.0*86400.0}}]),
+        )];
+        let a3 = build_from(&ms3, None);
+        let s3 = a3.iter().find(|x| x.id == "silk").unwrap();
+        assert_eq!((s3.agent, s3.metered), (Agent::Silk, true));
+        assert_eq!((s3.plan_short(), s3.plan_long()), ("Credits".to_string(), "Pays by credit".to_string()));
+        assert_eq!(s3.balance.as_deref(), Some("$42.50"));
+        assert_eq!(s3.main().unwrap().sub.as_deref(), Some("$3.75 of the plan left"));
+        assert_eq!(s3.main().unwrap().reset, Some(NOW + 3.0 * 86400.0));
+        assert!(s3.main().unwrap().line(NOW).starts_with("$3.75 left, resets "));
+        assert_eq!(s3.models, vec![("kimi-k3".into(), "Kimi K3".into()), ("odd-1".into(), "odd-1".into())]);
+        assert_eq!(s3.usage_error, None);
+        // Its balance never read: the reason stands in for "Plan not read yet", until a report comes.
+        let ms4 = [machine(
+            "desk",
+            json!([{"id":"default","name":"Personal"},
+                   {"id":"silk","name":"Silk","agent":"claude","auth":"api_key","has_key":true,"signed_in":true,
+                    "metered":true,"endpoint":{"preset":"silk"},
+                    "usage":{"at":null,"tried":NOW,"error":"Silk Compute could not be reached.","limits":[]}}]),
+        )];
+        let s4 = build_from(&ms4, None).into_iter().find(|x| x.id == "silk").unwrap();
+        assert!(s4.checking());
+        assert_eq!(s4.unread_line(), "Silk Compute could not be reached.");
+        let ms5 = [machine(
+            "desk",
+            json!([{"id":"default","name":"Personal"},
+                   {"id":"silk","name":"Silk","agent":"claude","auth":"api_key","has_key":true,"signed_in":true,
+                    "metered":true,"endpoint":{"preset":"silk"},
+                    "usage":{"at":NOW,"tried":NOW,"error":"Silk Compute could not be reached.","balance":5.0}}]),
+        )];
+        let s5 = build_from(&ms5, None).into_iter().find(|x| x.id == "silk").unwrap();
+        assert_eq!(
+            (s5.usage_error, s5.balance.as_deref()),
+            (None, Some("$5.00")),
+            "a later failure keeps the last balance"
+        );
+        // Grouped by agent in a fixed order.
+        let order: Vec<Agent> = a.iter().map(|x| x.agent).collect();
+        assert_eq!(order, vec![Agent::Claude, Agent::Codex, Agent::Silk], "Gemini CLI accounts are not shown");
+    }
+
+    #[test]
+    fn meters_turn_amber_at_80_and_red_at_100() {
+        assert_eq!(tone(79.0), Tone::Ok);
+        assert_eq!(tone(80.0), Tone::Warn);
+        assert_eq!(tone(99.4), Tone::Warn);
+        assert_eq!(tone(100.0), Tone::Bad);
+    }
+
+    #[test]
+    fn signed_in_with_no_numbers_says_checking() {
+        let ms =
+            [machine("desk", json!([{"id":"default","name":"Default"},{"id":"w","name":"Work","signed_in":true}]))];
+        let a = build_from(&ms, None);
+        let c = chip(&a, Some("w"), NOW).unwrap();
+        assert_eq!(c.body, ChipBody::Checking);
+        assert_eq!(c.who.plan_short(), "plan unknown");
+    }
+
+    #[test]
+    fn colors_map_to_the_palette_in_either_mode() {
+        assert_eq!(Color::parse(Some("#0C7480"), false), Color::Named(0));
+        assert_eq!(Color::parse(Some("#a893ff"), false), Color::Named(1));
+        assert_eq!(Color::parse(Some("#3a7bd5"), false), Color::Custom(0x3a7bd5));
+        assert_eq!(Color::parse(None, true), Color::Named(0));
+        assert_eq!(Color::parse(Some("junk"), false), Color::Named(5));
+        assert_eq!(Color::Named(1).hex(), "#6b4fd8");
+        assert_eq!(Color::Named(1).rgb(true), 0xA893FF);
+    }
+
+    #[test]
+    fn folders_tie_an_account_whatever_the_trailing_slash() {
+        let ms = [machine(
+            "desk",
+            json!([{"id":"default","name":"Default"},{"id":"w","name":"Work","folders":["/Users/you/work/"]}]),
+        )];
+        let a = build_from(&ms, None);
+        assert_eq!(tied(&a, "/Users/you/work").map(|a| a.id.as_str()), Some("w"));
+        assert!(tied(&a, "/Users/you/play").is_none());
+        assert_eq!(tied(&a, "~/work/app").map(|a| a.id.as_str()), Some("w"));
+    }
+
+    #[test]
+    fn the_wire_reply_parses_leniently() {
+        let v: ApiAccounts = serde_json::from_value(json!({
+            "ok": true,
+            "machines": [{"machine":"desk","label":"Desk","online":true,"can":true,
+                          "accounts":[{"id":"work","name":"Work","color":null,"limits":"bad","folders":[1,"/x"]}]}],
+            "accounts": [{"id":"work","name":"Work","machines":["desk"]}]
+        }))
+        .unwrap();
+        assert_eq!(v.machines[0].accounts[0].folders, vec!["/x".to_string()]);
+        assert!(v.machines[0].accounts[0].limits.is_none());
+        let r: ApiAccountReply = serde_json::from_value(json!({"ok":true,"account":{"id":"w","name":"W"}})).unwrap();
+        assert_eq!(r.row().unwrap().id, "w");
+        let r: ApiAccountReply = serde_json::from_value(json!({"ok":true,"account":"w","ws":"ws://h/term"})).unwrap();
+        assert!(r.row().is_none());
+        assert_eq!(r.ws.as_deref(), Some("ws://h/term"));
+    }
+
+    #[test]
+    fn popover_puts_the_chat_account_first() {
+        let ms = [machine("desk", json!([{"id":"default","name":"Personal"},{"id":"w","name":"Work"}]))];
+        let a = build_from(&ms, None);
+        let o = popover_order(&a, Some("w"));
+        assert_eq!(o[0].id, "w");
+        let o = popover_order(&a, None);
+        assert_eq!(o[0].id, "default");
+    }
+
+    #[test]
+    fn a_chat_on_an_account_not_listed_is_never_tagged_as_the_default() {
+        let ms = [machine("desk", json!([{"id":"default","name":"Personal"},{"id":"w","name":"Work"}]))];
+        let a = build_from(&ms, None);
+        assert!(focused(&a, Some("gone")).is_none());
+        assert_eq!(focused(&a, None).map(|x| x.id.as_str()), Some("default"));
+        let c = chip(&a, Some("gone"), NOW).unwrap();
+        assert_eq!((c.who.id.as_str(), c.who.default), ("gone", false));
+        assert_eq!(c.body, ChipBody::Unlisted);
+        assert!(!c.alarm());
+        assert!(c.others.is_empty());
+        // The panel still lists the default first, but not as "This chat".
+        assert_eq!(popover_order(&a, Some("gone"))[0].id, "default");
+        assert!(!focus_listed(&a, Some("gone")));
+        assert!(focus_listed(&a, Some("w")));
+        assert!(!focus_listed(&a, None));
+    }
+
+    #[test]
+    fn a_stale_pick_gives_way_to_the_folders_tie() {
+        let ms = [machine(
+            "desk",
+            json!([{"id":"default","name":"Personal"},{"id":"w","name":"Work","folders":["/Users/you/work"]}]),
+        )];
+        let a = build_from(&ms, None);
+        let pick = |p: Option<&str>, f: Option<&str>| start_account(&a, p, f).map(|x| x.id.clone());
+        assert_eq!(pick(Some("removed"), Some("/Users/you/work/app")).as_deref(), Some("w"));
+        assert_eq!(pick(Some("default"), Some("/Users/you/work")).as_deref(), Some("default"), "a pick wins");
+        assert_eq!(pick(Some("removed"), Some("/Users/you/play")).as_deref(), Some("default"));
+        assert_eq!(pick(None, None).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn folders_are_kept_and_changed_per_computer() {
+        let ms = [
+            machine("desk", json!([{"id":"w","name":"Work","folders":["/Users/you/work","/Users/you/site"]}])),
+            machine("tower", json!([{"id":"w","name":"Work","folders":["/home/you/work"]}])),
+        ];
+        let a = build_from(&ms, None);
+        let w = a.iter().find(|x| x.id == "w").unwrap();
+        assert_eq!(w.folders.len(), 3, "the account shows every computer's ties");
+        assert_eq!(w.folders_on("tower"), vec!["/home/you/work".to_string()]);
+        // Untie one: only the computer that has it hears about it, with its own list.
+        assert_eq!(w.untie_ops("/Users/you/site"), vec![("desk".to_string(), vec!["/Users/you/work".to_string()])]);
+        assert_eq!(w.untie_ops("/home/you/work"), vec![("tower".to_string(), vec![])]);
+        // Tie one on a computer: its own list and the new folder, nothing from the other.
+        assert_eq!(
+            w.tie_op("tower", "/home/you/x"),
+            ("tower".to_string(), vec!["/home/you/work".into(), "/home/you/x".into()])
+        );
+    }
+
+    #[test]
+    fn a_name_is_taken_only_on_the_computer_it_is_on() {
+        let ms = [
+            machine("desk", json!([{"id":"default","name":"Personal"},{"id":"work","name":"Work"}])),
+            machine("tower", json!([{"id":"default","name":"Personal"}])),
+        ];
+        let a = build_from(&ms, None);
+        assert!(name_taken(&a, "work", "desk"));
+        assert!(!name_taken(&a, "Work", "tower"), "the same account goes on a second computer by the same name");
+        assert!(!name_taken(&a, "", "desk"));
+    }
+
+    #[test]
+    fn an_account_on_a_custom_api_is_settled_with_nothing_to_show() {
+        // As the helper sends it today (usage.error set) and as it may later (no error): either way no "checking"
+        // and no failure line.
+        for usage in [
+            json!({"at":null,"tried":NOW,"error":"This API does not report a balance.","metered":true,"limits":[]}),
+            json!({"at":null,"metered":true,"limits":[]}),
+            serde_json::Value::Null,
+        ] {
+            let ms = [machine(
+                "desk",
+                json!([{"id":"default","name":"Personal"},
+                       {"id":"own","name":"Work","agent":"claude","auth":"api_key","has_key":true,"signed_in":true,
+                        "metered":true,"endpoint":{"preset":"custom"},"usage":usage}]),
+            )];
+            let a = build_from(&ms, None);
+            let o = a.iter().find(|x| x.id == "own").unwrap();
+            assert_eq!(o.agent, Agent::Claude);
+            assert!(o.reports_nothing());
+            assert!(!o.checking());
+            assert!(o.windows.is_empty());
+            assert_eq!(o.usage_error, None);
+            assert_eq!(chip(&a, Some("own"), NOW).unwrap().body, ChipBody::Windows);
+        }
+    }
+
+    #[test]
+    fn a_model_goes_only_with_an_account_that_takes_it() {
+        let ms = [machine(
+            "desk",
+            json!([{"id":"default","name":"Personal"},
+                   {"id":"silk","name":"Silk","metered":true,"endpoint":{"preset":"silk"},
+                    "models":[{"id":"kimi-k3","label":"Kimi K3"}]},
+                   {"id":"own","name":"Own","metered":true,"endpoint":{"preset":"custom"}}]),
+        )];
+        let a = build_from(&ms, None);
+        let get = |id: &str| a.iter().find(|x| x.id == id).unwrap();
+        assert!(!model_fits(&a, get("silk"), "opus"));
+        assert!(model_fits(&a, get("silk"), "kimi-k3"));
+        assert!(model_fits(&a, get("silk"), ""));
+        assert!(!model_fits(&a, get("own"), "opus"));
+        assert!(!model_fits(&a, get("default"), "kimi-k3"));
+        assert!(model_fits(&a, get("default"), "opus"));
+    }
+}

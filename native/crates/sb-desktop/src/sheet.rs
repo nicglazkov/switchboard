@@ -15,6 +15,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, prelude::*, px, relative,
 };
 use gpui_base::input::{InputEvent, InputState, TextareaState};
+use sb_core::actions::ULTRA_MODEL;
 use sb_core::actions::{MODES, ULTRA_NOTE, ultra_warn, valid_folder_name};
 use sb_core::api::{ApiFolder, ApiFolderCheck, ApiPrefs, ApiSetup};
 use sb_core::flags::{self, DIRS_MAX, EFFORTS, Opts, PERMS};
@@ -25,6 +26,12 @@ use crate::nav::{Closed, Nav};
 use crate::state::AppState;
 use crate::theme::{NUM, Theme};
 use crate::ui;
+
+#[path = "sheetmore.rs"]
+mod sheetmore;
+#[path = "switcher.rs"]
+mod switcher;
+use sheetmore::{INDENT, LABEL_W, More};
 
 /// The first message box: its line height (13.5 px text at 1.5), padding, the rows it starts with, and the length at
 /// which it shows how much is in it.
@@ -137,6 +144,13 @@ pub struct NewSheet {
     machine: String,
     mode: &'static str,
     model: String,
+    /// The account picked in the switcher; None follows the folder's tie, else the default account.
+    account: Option<String>,
+    /// A Codex chat's model and effort ("" is Codex's own default), kept apart from Claude's.
+    codex_model: String,
+    codex_effort: String,
+    /// A Codex account's models as the server has them (GET /api/models?account=), for that account.
+    codex_list: Option<(String, sb_core::api::ApiModels)>,
     /// The folder picked ("" is the machine's Claude folder).
     folder: String,
     msg: Entity<TextareaState>,
@@ -210,6 +224,8 @@ pub struct NewSheet {
     /// Choose... over the sheet: a Finder-like folder chooser on this machine, and whether it adds an extra folder
     /// (--add-dir) instead of picking the one to work in.
     chooser: Option<(Entity<FilesView>, bool, Subscription)>,
+    /// More options (name, computer use, worktree, agent, fast mode, style, instructions, tools) and Codex's own.
+    more: More,
     _subs: Vec<Subscription>,
 }
 
@@ -228,7 +244,7 @@ impl NewSheet {
                 .auto_grow(MSG_MIN_ROWS, 8)
         });
         let newf = cx.new(|cx| InputState::new(window, cx).placeholder("New folder"));
-        let other = cx.new(|cx| InputState::new(window, cx).placeholder("--agent reviewer  --worktree feature"));
+        let other = cx.new(|cx| InputState::new(window, cx).placeholder("--fallback-model sonnet"));
         let preset = cx.new(|cx| InputState::new(window, cx).placeholder("Name this setup"));
         let subs = vec![
             cx.subscribe(&other, |this, input, ev: &InputEvent, cx| {
@@ -256,6 +272,7 @@ impl NewSheet {
                 }
             }),
         ];
+        let (more, more_subs) = More::new(window, cx);
         let snap = &app.read(cx).snap;
         let online = |n: &str| snap.machine(n).is_some_and(|m| !m.is_offline());
         let draft_path = app.read(cx).draft_path();
@@ -280,6 +297,10 @@ impl NewSheet {
             machine: String::new(),
             mode: "normal",
             model: String::new(),
+            account: None,
+            codex_model: String::new(),
+            codex_effort: String::new(),
+            codex_list: None,
             folder: String::new(),
             msg,
             msg_len: 0,
@@ -326,7 +347,8 @@ impl NewSheet {
             check_seq: 0,
             trust_ask: None,
             chooser: None,
-            _subs: subs,
+            more,
+            _subs: subs.into_iter().chain(more_subs).collect(),
         };
         s.set_machine(machine, cx);
         let cached = s.app.read(cx).prefs.clone();
@@ -371,6 +393,7 @@ impl NewSheet {
         if let (false, Some(last)) = (self.touched, &p.last) {
             self.opt = Opts::from_last(last);
             self.pending_other = Some(self.opt.other.clone());
+            self.more.fill = true;
         }
         self.prefs = Some(p);
         self.preview(cx);
@@ -387,6 +410,7 @@ impl NewSheet {
         self.model = model.to_string();
         self.opt = Opts::from_setup(s);
         self.pending_other = Some(self.opt.other.clone());
+        self.more.fill = true;
         self.touched = true;
         self.preview(cx);
         cx.notify();
@@ -464,6 +488,13 @@ impl NewSheet {
         self.drop.toggle("nw-model");
         self.drop.more = more;
         cx.notify();
+    }
+
+    /// The effort menu for the picked model: what the server says it takes, Default first, Max and UltraCode apart
+    /// (they are modes here). The stand-in list before the server has said.
+    pub(super) fn effort_menu(&self, cx: &App) -> Vec<(String, String)> {
+        let model = if self.locked() { ULTRA_MODEL } else { self.model.as_str() };
+        sb_core::actions::effort_choices(self.app.read(cx).models.as_ref(), model, &EFFORTS, true)
     }
 
     fn locked(&self) -> bool {
@@ -870,13 +901,14 @@ impl NewSheet {
         cx.notify();
     }
 
-    fn set_machine(&mut self, machine: String, cx: &mut Context<Self>) {
+    pub(super) fn set_machine(&mut self, machine: String, cx: &mut Context<Self>) {
         if machine == self.machine {
             return;
         }
         self.machine = machine.clone();
         self.folder.clear();
         self.opt.machine_changed();
+        self.load_named(cx);
         self.check = None;
         self.check_seq += 1;
         self.browsing = false;
@@ -1075,7 +1107,11 @@ impl NewSheet {
     }
 
     fn can_start(&self, cx: &App) -> bool {
-        !self.sending && !self.offline(cx) && self.target(cx).is_some() && self.other_error().is_none()
+        !self.sending
+            && !self.offline(cx)
+            && self.target(cx).is_some()
+            && self.other_error().is_none()
+            && self.more_error(cx).is_none()
     }
 
     pub fn start(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1110,24 +1146,51 @@ impl NewSheet {
         }
         let Some((folder, create)) = self.target(cx) else { return };
         let asked_folder = folder.clone();
+        self.fit_model(cx);
         let prompt = self.msg.read(cx).value().trim().to_string();
-        let model =
-            if self.locked() { Some("opus".to_string()) } else { (!self.model.is_empty()).then(|| self.model.clone()) };
-        let effort = (!flags::effort_locked(self.mode) && !self.opt.effort.is_empty()).then(|| self.opt.effort.clone());
-        let req = NewRequest {
-            machine: self.machine.clone(),
-            folder,
-            create,
-            prompt,
-            model,
-            mode: self.mode.to_string(),
-            effort,
-            flags: self.opt.flags(),
-            other: self.opt.other.trim().to_string(),
-            chrome_machine: if self.opt.chrome { self.chrome_machine.clone() } else { None },
-            tools: self.tools_to_send(cx),
-            trust,
+        let model = if self.locked() {
+            Some(ULTRA_MODEL.to_string())
+        } else {
+            (!self.model.is_empty()).then(|| self.model.clone())
         };
+        let effort = (!flags::effort_locked(self.mode) && !self.opt.effort.is_empty()).then(|| self.opt.effort.clone());
+        let codex = self.codex_account(cx);
+        let req = match &codex {
+            // A Codex chat: its account always, its own options, and none of Claude's flags, mode or tools.
+            Some(a) => NewRequest {
+                machine: self.machine.clone(),
+                folder,
+                create,
+                prompt,
+                mode: "normal".into(),
+                trust,
+                account: Some(a.id.clone()),
+                agent: Some("codex".into()),
+                codex: Some(self.codex_opts(cx)),
+                name: self.chat_name(cx).and_then(Result::ok),
+                ..Default::default()
+            },
+            None => NewRequest {
+                machine: self.machine.clone(),
+                folder,
+                create,
+                prompt,
+                model,
+                mode: self.mode.to_string(),
+                effort,
+                flags: self.more_flags(cx),
+                other: self.opt.other.trim().to_string(),
+                chrome_machine: if self.opt.chrome { self.chrome_machine.clone() } else { None },
+                tools: self.tools_to_send(cx),
+                trust,
+                account: self.account_to_send(cx),
+                agent: None,
+                codex: None,
+                name: self.chat_name(cx).and_then(Result::ok),
+                computer: self.computer_to_send(cx),
+            },
+        };
+        let quiet_codex = codex.is_some() && req.prompt.is_empty();
         let label = self.label(cx);
         let name = self.name(cx);
         // What was typed is on disk before it is sent (the last keys may still be waiting to be written): if the
@@ -1155,6 +1218,17 @@ impl NewSheet {
                         match &res {
                             Ok(job) => {
                                 s.drop_draft();
+                                // Codex starts its chat at the first message: until then there is no row.
+                                if quiet_codex {
+                                    s.app.update(cx, |st, cx| {
+                                        st.toast(
+                                            "Codex starts when you send the first message. The chat shows on the board then.",
+                                            None,
+                                            false,
+                                            cx,
+                                        )
+                                    });
+                                }
                                 // The server remembers this setup as the last one used.
                                 s.app.update(cx, |st, cx| st.load_prefs(|_, _| {}, cx));
                                 if let (true, Some(job)) = (open_term, job) {
@@ -1707,23 +1781,31 @@ impl NewSheet {
 
     /// The options band under the message and the folder: effort, Chrome, permissions, extra folders, Other
     /// flags, and the command the machine runs.
-    fn options(&self, t: &Theme, other_focused: bool, cx: &Context<Self>) -> impl IntoElement {
-        let label =
-            |text: &str| div().flex_none().w(px(84.)).text_size(px(12.)).text_color(t.label).child(text.to_string());
+    fn options(&self, t: &Theme, other_focused: bool, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let label = |text: &str| {
+            div().flex_none().w(px(LABEL_W)).text_size(px(12.)).text_color(t.label).child(text.to_string())
+        };
         let locked = flags::effort_locked(self.mode);
         // Five choices each: dropdowns (two to four short choices are segmented buttons).
-        let efforts = ui::choice(
+        // The levels the picked model takes, as the machines' Claude Code reports them (a stand-in before that).
+        let choices = self.effort_menu(cx);
+        let shown = choices
+            .iter()
+            .find(|c| c.0 == self.opt.effort)
+            .map(|c| c.1.clone())
+            .unwrap_or_else(|| sb_core::actions::effort_word(&self.opt.effort));
+        let efforts = ui::pick_owned(
             t,
             cx,
             "nw-effort",
             self.drop.is_open("nw-effort"),
-            &EFFORTS,
+            shown,
+            choices.into_iter().map(|(v, l)| (v, l, None)).collect(),
             &self.opt.effort,
             locked,
-            None,
             |v| &mut v.drop,
             |v, e, _| {
-                v.opt.effort = e.to_string();
+                v.opt.effort = e;
                 v.touched = true;
             },
         );
@@ -1750,6 +1832,88 @@ impl NewSheet {
                 cx.notify();
             }),
         );
+        let dirs = self.dirs_row(t, cx);
+        let err = self.other_error();
+        let well = if t.dark { t.bg2 } else { t.bg };
+        let other = div()
+            .flex_1()
+            .min_w_0()
+            .h(px(30.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(ui::R_CTRL))
+            .border_1()
+            .border_color(if err.is_some() {
+                t.bad
+            } else if other_focused {
+                t.accent
+            } else {
+                t.line
+            })
+            .bg(well)
+            .font_family(NUM)
+            .text_size(px(12.))
+            .text_color(t.ink)
+            .child(gpui_base::Input::new(&self.other));
+        let cmd = flags::cmd_text(&self.opt, if self.locked() { ULTRA_MODEL } else { &self.model }, self.mode);
+        div()
+            .flex_none()
+            .px(px(22.))
+            .pt(px(12.))
+            .pb(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .border_t_1()
+            .border_color(t.rule)
+            .child(div().flex().items_center().gap(px(10.)).child(label("Browser")).child(chrome))
+            .children(self.chrome_line(t, cx).map(|l| div().pl(px(INDENT)).child(l)))
+            .children(
+                self.tools_mode_line(t, cx)
+                    .map(|l| div().flex().items_center().gap(px(10.)).child(label("Tools")).child(l)),
+            )
+            .children(
+                self.tools_line(t, cx)
+                    .filter(|_| self.tools_pick || !self.app.read(cx).lib().is_some_and(|l| l.has_auto()))
+                    .map(|l| {
+                        let auto = self.app.read(cx).lib().is_some_and(|l| l.has_auto());
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.))
+                            .child(if auto { label("").pt(px(7.)) } else { label("Tools").pt(px(7.)) })
+                            .child(l)
+                    }),
+            )
+            .child(div().flex().items_center().gap(px(10.)).child(label("Permissions")).child(perms))
+            .child(div().flex().items_center().gap(px(10.)).child(label("Effort")).child(efforts).when(locked, |d| {
+                d.child(div().text_size(px(12.)).text_color(t.faint).child(if self.mode == "max" {
+                    "Max sets it."
+                } else {
+                    "UltraCode sets it."
+                }))
+            }))
+            .child(div().flex().items_center().gap(px(10.)).child(label("Folders")).child(dirs))
+            .child(self.more_section(t, window, cx))
+            .child(div().flex().items_center().gap(px(10.)).child(label("Other flags")).child(other))
+            .when_some(err, |d, e| d.child(div().pl(px(INDENT)).text_size(px(12.)).text_color(t.bad).child(e)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(INDENT))
+                    .font_family(NUM)
+                    .text_size(px(11.5))
+                    .text_color(t.faint)
+                    .child(ui::icon("term", 12., t.faint))
+                    .child(ui::wrap(cmd).flex_1()),
+            )
+    }
+
+    /// The extra folders (--add-dir, or a Codex chat's add_dirs) and the button that adds one.
+    fn dirs_row(&self, t: &Theme, cx: &Context<Self>) -> gpui::Div {
         let mut dirs = div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(6.));
         for d in &self.opt.dirs {
             let d2 = d.clone();
@@ -1795,82 +1959,7 @@ impl NewSheet {
         } else if self.opt.dirs.is_empty() {
             dirs = dirs.child(div().text_size(px(12.)).text_color(t.faint).child("Pick a computer to add folders."));
         }
-        let err = self.other_error();
-        let well = if t.dark { t.bg2 } else { t.bg };
-        let other = div()
-            .flex_1()
-            .min_w_0()
-            .h(px(30.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .rounded(px(ui::R_CTRL))
-            .border_1()
-            .border_color(if err.is_some() {
-                t.bad
-            } else if other_focused {
-                t.accent
-            } else {
-                t.line
-            })
-            .bg(well)
-            .font_family(NUM)
-            .text_size(px(12.))
-            .text_color(t.ink)
-            .child(gpui_base::Input::new(&self.other));
-        let cmd = flags::cmd_text(&self.opt, if self.locked() { "opus" } else { &self.model }, self.mode);
-        div()
-            .flex_none()
-            .px(px(22.))
-            .pt(px(12.))
-            .pb(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(9.))
-            .border_t_1()
-            .border_color(t.rule)
-            .child(div().flex().items_center().gap(px(10.)).child(label("Browser")).child(chrome))
-            .children(self.chrome_line(t, cx).map(|l| div().pl(px(94.)).child(l)))
-            .children(
-                self.tools_mode_line(t, cx)
-                    .map(|l| div().flex().items_center().gap(px(10.)).child(label("Tools")).child(l)),
-            )
-            .children(
-                self.tools_line(t, cx)
-                    .filter(|_| self.tools_pick || !self.app.read(cx).lib().is_some_and(|l| l.has_auto()))
-                    .map(|l| {
-                        let auto = self.app.read(cx).lib().is_some_and(|l| l.has_auto());
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(10.))
-                            .child(if auto { label("").pt(px(7.)) } else { label("Tools").pt(px(7.)) })
-                            .child(l)
-                    }),
-            )
-            .child(div().flex().items_center().gap(px(10.)).child(label("Permissions")).child(perms))
-            .child(div().flex().items_center().gap(px(10.)).child(label("Effort")).child(efforts).when(locked, |d| {
-                d.child(div().text_size(px(12.)).text_color(t.faint).child(if self.mode == "max" {
-                    "Max sets it."
-                } else {
-                    "UltraCode sets it."
-                }))
-            }))
-            .child(div().flex().items_center().gap(px(10.)).child(label("Folders")).child(dirs))
-            .child(div().flex().items_center().gap(px(10.)).child(label("Other flags")).child(other))
-            .when_some(err, |d, e| d.child(div().pl(px(94.)).text_size(px(12.)).text_color(t.bad).child(e)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .pl(px(94.))
-                    .font_family(NUM)
-                    .text_size(px(11.5))
-                    .text_color(t.faint)
-                    .child(ui::icon("term", 12., t.faint))
-                    .child(ui::wrap(cmd).flex_1()),
-            )
+        dirs
     }
 
     fn field(t: &Theme, label: &str, body: impl IntoElement) -> gpui::Div {
@@ -2429,6 +2518,16 @@ impl Render for NewSheet {
         if let Some(v) = self.pending_other.take() {
             self.other.update(cx, |n, cx| n.set_value(v, window, cx));
         }
+        self.fill_more(window, cx);
+        // A model the account shown can't take (a folder tied to a Silk account, a setup, a pick undone) is dropped
+        self.fit_model(cx);
+        // Silk Compute has no UltraCode: a folder tied to a Silk account drops it
+        let metered = self.metered_account(cx).is_some();
+        // UltraCode runs on one model: gone from what the machines offer (or on Silk Compute), it is not offered
+        let no_ultra = metered || sb_core::actions::ultra_model(self.app.read(cx).models.as_ref()).is_none();
+        if no_ultra && self.mode == "ultracode" {
+            self.mode = "normal";
+        }
         let other_focused = self.other.focus_handle(cx).is_focused(window);
         let preset_focused = self.preset.focus_handle(cx).is_focused(window);
         let snap = &self.app.read(cx).snap;
@@ -2439,7 +2538,9 @@ impl Render for NewSheet {
         // Many machines or long names wrap onto more rows instead of running under the folder column.
         let mut machines = ui::seg_box(&t).flex_shrink(1.).max_w_full().flex_wrap();
         let auto_ready = snap.auto_ready();
-        if auto_ready || self.is_auto() {
+        // A Codex chat runs on a computer picked here (no Auto), one whose helper runs Codex and has the account.
+        let codex_on = self.codex_account(cx).map(|a| self.codex_machines(&a, cx));
+        if (auto_ready || self.is_auto()) && codex_on.is_none() {
             let on = self.is_auto();
             let b = ui::seg_btn(&t, "nm-auto", on, !auto_ready)
                 .child(ui::icon("auto", 13., if on { t.accent } else { t.dim }))
@@ -2451,7 +2552,7 @@ impl Render for NewSheet {
             });
         }
         for m in &snap.machines {
-            let off = m.is_offline();
+            let off = m.is_offline() || codex_on.as_ref().is_some_and(|ok| !ok.contains(&m.name));
             let name = m.name.clone();
             let b = ui::seg_btn(&t, SharedString::from(format!("nm-{}", m.name)), m.name == self.machine, off)
                 .min_w_0()
@@ -2469,7 +2570,7 @@ impl Render for NewSheet {
         }
         // Mode
         let mut modes = ui::seg_box(&t);
-        for (v, label, _) in MODES {
+        for (v, label, _) in MODES.into_iter().filter(|m| !(no_ultra && m.0 == "ultracode")) {
             let on = self.mode == v;
             modes = modes.child(
                 ui::seg_btn(&t, SharedString::from(format!("mode-{v}")), on, false)
@@ -2490,7 +2591,7 @@ impl Render for NewSheet {
             &self.drop.scroll,
             &menu,
             &self.model,
-            locked.then_some("opus"),
+            locked.then_some(ULTRA_MODEL),
             |v| &mut v.drop,
             |v, k, _| v.model = k,
         );
@@ -2563,11 +2664,16 @@ impl Render for NewSheet {
             .flex_col()
             .gap(px(14.))
             .child(Self::field(&t, "Computer", machines).when(auto, |d| d.child(self.preview_line(&t, cx))))
-            .child(Self::field(&t, "Mode", modes).when(!locked, |d| {
-                d.child(div().text_size(px(12.)).line_height(relative(1.35)).text_color(t.faint).child(mode_hint))
-            }))
-            .children(ultra)
-            .child(Self::field(&t, "Model", models))
+            .when(codex_on.is_none(), |d| {
+                d.child(Self::field(&t, "Mode", modes).when(!locked, |d| {
+                    d.child(div().text_size(px(12.)).line_height(relative(1.35)).text_color(t.faint).child(mode_hint))
+                }))
+                .children(ultra)
+            })
+            .child(match self.switcher(&t, &menu, cx) {
+                Some(sw) => Self::field(&t, "Account and model", sw),
+                None => Self::field(&t, "Model", models),
+            })
             .child(self.message_box(&t, msg_focused, cx));
 
         // The folder column is as tall as the left one (it is drawn over its own empty box, so its list never sets
@@ -2772,7 +2878,11 @@ impl Render for NewSheet {
                             .child(
                                 div().flex().gap(px(22.)).pt(px(10.)).px(px(22.)).pb(px(14.)).child(left).child(right),
                             )
-                            .child(self.options(&t, other_focused, cx)),
+                            .child(if codex_on.is_none() {
+                                self.options(&t, other_focused, window, cx).into_any_element()
+                            } else {
+                                self.codex_options(&t, window, cx)
+                            }),
                     )
                     .child(div().absolute().inset_0().child(gpui_base::Scrollbar::vertical(&self.body_scroll))),
             )

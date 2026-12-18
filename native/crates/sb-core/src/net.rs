@@ -374,6 +374,52 @@ pub struct NewRequest {
     /// The user said yes to Claude working in this folder (after a need "trust"). Sent only when true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub trust: bool,
+    /// The account to run it on (None: the folder's tied account, else the default). Sent only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// "codex" for a Codex chat (None: Claude Code). Sent only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// A Codex chat's own options, in place of the Claude flags, mode and tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexOptions>,
+    /// The chat's name, given at the start (None: named from its first message). Sent only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Computer use for this chat's folder: Some(true) turns it on (the machine must have it). Sent only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computer: Option<bool>,
+}
+
+/// A Codex chat's start options (server/flags.py parse_codex). Only what is set is sent.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct CodexOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// low | medium | high | xhigh
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// on-request | never | auto (Codex reviews its own requests)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
+    /// read-only | workspace-write | danger-full-access
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+    /// No approvals and no sandbox at all.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bypass: bool,
+    /// Live web search.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub search: bool,
+    /// A config.toml profile by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// More folders Codex may write in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub add_dirs: Vec<String>,
+    /// A new git worktree for the chat.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub worktree: bool,
 }
 
 /// The tools a new chat asks for.
@@ -441,6 +487,9 @@ struct ActionBody<'a> {
     /// "idle" or "now", once the user has answered a need "busy".
     #[serde(skip_serializing_if = "Option::is_none")]
     when: Option<&'a str>,
+    /// resume: a copy of the chat instead (Fork).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fork: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -737,7 +786,25 @@ impl Client {
         close: Option<bool>,
         when: Option<&str>,
     ) -> Result<ApiPostReply, CoreError> {
-        let body = ActionBody { machine, verb, sid, close, on: None, to: None, older: None, name: None, when };
+        let body =
+            ActionBody { machine, verb, sid, close, on: None, to: None, older: None, name: None, when, fork: None };
+        self.with_base(|base| parse_reply(&self.post_json(base, "/api/action", &body)?))
+    }
+
+    /// Fork: a copy of the chat with the same history (POST /api/action verb resume, fork true).
+    pub fn fork(&self, machine: &str, sid: &str, when: Option<&str>) -> Result<ApiPostReply, CoreError> {
+        let body = ActionBody {
+            machine,
+            verb: "resume",
+            sid,
+            close: None,
+            on: None,
+            to: None,
+            older: None,
+            name: None,
+            when,
+            fork: Some(true),
+        };
         self.with_base(|base| parse_reply(&self.post_json(base, "/api/action", &body)?))
     }
 
@@ -753,6 +820,7 @@ impl Client {
             older: None,
             name: None,
             when: None,
+            fork: None,
         };
         self.with_base(|base| {
             let raw = self.post_json(base, "/api/action", &body)?;
@@ -773,14 +841,25 @@ impl Client {
             older: None,
             name: None,
             when: None,
+            fork: None,
         };
         self.with_base(|base| self.post_json(base, "/api/action", &body).map(|_| ()))
     }
 
     /// Star on or off (`on` None toggles). Returns what the server stored.
     pub fn star(&self, machine: &str, sid: &str, on: Option<bool>) -> Result<bool, CoreError> {
-        let body =
-            ActionBody { machine, verb: "star", sid, close: None, on, to: None, older: None, name: None, when: None };
+        let body = ActionBody {
+            machine,
+            verb: "star",
+            sid,
+            close: None,
+            on,
+            to: None,
+            older: None,
+            name: None,
+            when: None,
+            fork: None,
+        };
         self.with_base(|base| {
             let raw = self.post_json(base, "/api/action", &body)?;
             let r: ApiKeep = serde_json::from_slice(&raw).unwrap_or_default();
@@ -800,6 +879,7 @@ impl Client {
             older: None,
             name: None,
             when: None,
+            fork: None,
         };
         self.with_base(|base| {
             Ok(serde_json::from_slice(&self.post_json(base, "/api/action", &body)?).unwrap_or_default())
@@ -818,6 +898,7 @@ impl Client {
             older: older.then_some(true),
             name: None,
             when: None,
+            fork: None,
         };
         self.with_base(|base| {
             Ok(serde_json::from_slice(&self.post_json(base, "/api/action", &body)?).unwrap_or_default())
@@ -1018,6 +1099,11 @@ impl Client {
         self.get_json::<crate::api::ApiModels>("/api/models")
     }
 
+    /// GET /api/models?account=<id>: an account's own list (a Codex account's, as its Codex lists them).
+    pub fn models_of(&self, account: &str) -> Result<crate::api::ApiModels, CoreError> {
+        self.get_json::<crate::api::ApiModels>(&format!("/api/models?account={}", enc(account)))
+    }
+
     /// v2: POST /api/prefs with only the fields that change (chrome_machine, presets, last).
     /// POST /api/chrome: one chat's own Chrome machine, or None to clear it.
     pub fn set_chrome(&self, machine: &str, sid: &str, chrome_machine: Option<&str>) -> Result<(), CoreError> {
@@ -1154,6 +1240,48 @@ impl Client {
         Ok(h.text)
     }
 
+    /// GET /api/accounts: every account on every machine, from the server's last poll.
+    pub fn accounts(&self) -> Result<crate::accounts::ApiAccounts, CoreError> {
+        self.get_json("/api/accounts")
+    }
+
+    /// POST /api/accounts {op, machine, ...}: add, set, remove, key, login, logout, status.
+    pub fn account_op(&self, body: &serde_json::Value) -> Result<crate::accounts::ApiAccountReply, CoreError> {
+        self.with_base(|base| {
+            serde_json::from_slice(&self.post_json(base, "/api/accounts", body)?)
+                .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    /// POST /api/accounts op login or logout: the terminal ticket the agent's own sign-in runs in.
+    pub fn account_login(&self, body: &serde_json::Value) -> Result<crate::term::TermTicket, CoreError> {
+        self.with_base(|base| {
+            let r: crate::accounts::ApiAccountReply =
+                serde_json::from_slice(&self.post_json(base, "/api/accounts", body)?)
+                    .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
+            let ws =
+                r.ws.filter(|w| !w.is_empty())
+                    .ok_or_else(|| CoreError::Bad("The server sent no terminal address.".into()))?;
+            Ok(crate::term::TermTicket {
+                ws: crate::term::absolute_ws(&ws, base),
+                bg: r.bg.filter(|b| !b.is_empty()),
+                title: None,
+                machine: r.machine.unwrap_or_default(),
+                label: r.label.filter(|l| !l.is_empty()),
+            })
+        })
+    }
+
+    /// GET /api/budget?account=: one account's daily budget and hard limit.
+    pub fn account_budget(&self, account: &str) -> Result<crate::api::ApiBudget, CoreError> {
+        self.get_json(&format!("/api/budget?account={}", enc(account)))
+    }
+
+    /// GET /api/usage?account=: one account's usage (the default's is `usage`).
+    pub fn account_usage(&self, account: &str) -> Result<crate::api::ApiUsage, CoreError> {
+        self.get_json(&format!("/api/usage?account={}", enc(account)))
+    }
+
     /// GET /api/usage: this week by day, the 5-hour window and week, and past weeks.
     pub fn usage(&self) -> Result<crate::api::ApiUsage, CoreError> {
         self.get_json("/api/usage")
@@ -1184,6 +1312,7 @@ impl Client {
             older: None,
             name: Some(name),
             when: None,
+            fork: None,
         };
         self.with_base(|base| self.post_json(base, "/api/action", &body).map(|_| ()))
     }
@@ -1881,6 +2010,19 @@ mod tests {
         // Pick with nothing picked still says so to a server that knows Auto.
         r.tools = Tools::Pick(vec![]);
         assert_eq!(serde_json::to_value(&r).unwrap()["tools"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_codex_start_sends_its_agent_and_options_only() {
+        let mut r =
+            NewRequest { machine: "studio".into(), folder: "x".into(), mode: "normal".into(), ..Default::default() };
+        let plain = serde_json::to_value(&r).unwrap();
+        assert!(plain.get("agent").is_none() && plain.get("codex").is_none());
+        r.agent = Some("codex".into());
+        r.codex = Some(CodexOptions { model: None, effort: Some("high".into()), ..Default::default() });
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["agent"], "codex");
+        assert_eq!(v["codex"], serde_json::json!({"effort": "high"}));
     }
 
     #[test]

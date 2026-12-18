@@ -14,6 +14,7 @@
 //! - `Core`: a small facade over all of it with owned inputs and outputs, no generics and no callbacks, so
 //!   UniFFI can wrap it for SwiftUI and Compose later (see native/STACK.md).
 
+pub mod accounts;
 pub mod actions;
 pub mod api;
 pub mod ask;
@@ -290,6 +291,11 @@ impl Core {
         Ok(self.client.action(machine, verb, sid, close, when)?.job)
     }
 
+    /// Fork: a copy of the chat with the same history; returns the job.
+    pub fn fork(&self, machine: &str, sid: &str, when: Option<&str>) -> Result<Option<String>, CoreError> {
+        Ok(self.client.fork(machine, sid, when)?.job)
+    }
+
     /// v2: Keep running on or off; returns what the server stored.
     pub fn keep(&self, machine: &str, sid: &str, on: bool) -> Result<bool, CoreError> {
         self.client.keep(machine, sid, on)
@@ -507,6 +513,31 @@ impl Core {
         self.client.usage()
     }
 
+    /// Every account on every machine (GET /api/accounts).
+    pub fn accounts(&self) -> Result<accounts::ApiAccounts, CoreError> {
+        self.client.accounts()
+    }
+
+    /// An account change: {op: add|set|remove|key|login|logout|status, machine, ...} (POST /api/accounts).
+    pub fn account_op(&self, body: &serde_json::Value) -> Result<accounts::ApiAccountReply, CoreError> {
+        self.client.account_op(body)
+    }
+
+    /// An account's sign-in or sign-out terminal (POST /api/accounts op login or logout).
+    pub fn account_login(&self, body: &serde_json::Value) -> Result<term::TermTicket, CoreError> {
+        self.client.account_login(body)
+    }
+
+    /// One account's budget (GET /api/budget?account=).
+    pub fn account_budget(&self, account: &str) -> Result<api::ApiBudget, CoreError> {
+        self.client.account_budget(account)
+    }
+
+    /// One account's usage (GET /api/usage?account=).
+    pub fn account_usage(&self, account: &str) -> Result<api::ApiUsage, CoreError> {
+        self.client.account_usage(account)
+    }
+
     /// Refresh on the usage panel: the account's usage asked for now (POST /api/usage/refresh).
     pub fn usage_refresh(&self) -> Result<api::ApiUsage, CoreError> {
         self.client.usage_refresh()
@@ -589,6 +620,11 @@ impl Core {
     /// The model picker's list from the server; None when it has none (an older server, or offline).
     pub fn models(&self) -> Option<api::ApiModels> {
         self.client.models().ok().filter(|m| !m.models.is_empty())
+    }
+
+    /// An account's own models (GET /api/models?account=), or None when the server has none for it.
+    pub fn models_of(&self, account: &str) -> Option<api::ApiModels> {
+        self.client.models_of(account).ok().filter(|m| !m.models.is_empty())
     }
 
     pub fn set_prefs(&self, body: &serde_json::Value) -> Result<(), CoreError> {

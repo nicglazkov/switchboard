@@ -20,6 +20,7 @@ use crate::theme::{NUM, Theme};
 use crate::ui;
 use crate::view::{BoardView, Ctx};
 
+/// Only a stand-in until the server says what the chat's model takes (actions::effort_choices).
 pub const EFFORTS: [(&str, &str); 6] = [
     ("low", "Low"),
     ("medium", "Medium"),
@@ -71,7 +72,7 @@ pub fn group_notes(kind: Option<&str>, status: Option<&str>) -> (&'static str, &
         );
     }
     (
-        "Typed straight into the chat (/model, /effort, /add-dir, /plan). No restart.",
+        "Typed straight into the chat (/model, /effort, /fast, /output-style, /add-dir, /plan). No restart.",
         "Claude Code reads these when it starts, so the chat relaunches with --resume and carries on with its history.",
     )
 }
@@ -87,6 +88,10 @@ pub struct Want {
     /// Computer use for the chat's folder (Claude Code's built-in computer-use server; Macs only).
     pub computer: bool,
     pub dirs: Vec<String>,
+    /// Fast mode and the output style (live: /fast, /output-style), and the agent (a relaunch).
+    pub fast: bool,
+    pub style: String,
+    pub agent: String,
     pub extra: Vec<Vec<String>>,
     pub other: String,
 }
@@ -108,6 +113,9 @@ impl Want {
                 "--chrome" => w.chrome = true,
                 "--computer-use" => w.computer = true,
                 "--add-dir" => w.dirs.extend(x.value.clone()),
+                "--fast-mode" => w.fast = true,
+                "--output-style" => w.style = x.value.clone().unwrap_or_default(),
+                "--agent" => w.agent = x.value.clone().unwrap_or_default(),
                 "--remote-control" => {}
                 _ if x.how == "locked" => {} // shown, never the user's to change (and never sent back)
                 n => w.extra.push(std::iter::once(n.to_string()).chain(x.value.clone()).collect()),
@@ -118,6 +126,15 @@ impl Want {
 
     pub fn body(&self) -> serde_json::Value {
         let mut flags: Vec<serde_json::Value> = self.dirs.iter().map(|d| serde_json::json!(["--add-dir", d])).collect();
+        if self.fast {
+            flags.push(serde_json::json!(["--fast-mode"]));
+        }
+        if !self.style.is_empty() {
+            flags.push(serde_json::json!(["--output-style", self.style]));
+        }
+        if !self.agent.is_empty() {
+            flags.push(serde_json::json!(["--agent", self.agent]));
+        }
         flags.extend(self.extra.iter().map(|f| serde_json::json!(f)));
         serde_json::json!({"model": self.model, "effort": self.effort, "perm": self.perm, "chrome": self.chrome, "computer": self.computer, "other": self.other.trim(), "flags": flags})
     }
@@ -127,6 +144,9 @@ impl Want {
         match name {
             "--chrome" => self.chrome,
             "--computer-use" => self.computer,
+            "--fast-mode" => self.fast,
+            "--output-style" => value.is_some_and(|v| v == self.style),
+            "--agent" => value.is_some_and(|v| v == self.agent),
             "--add-dir" => value.is_some_and(|v| self.dirs.iter().any(|d| d == v)),
             n if FIXED.contains(&n) => true,
             n => self.extra.iter().any(|f| f[0] == n && f.get(1).map(String::as_str) == value),
@@ -170,6 +190,8 @@ pub struct Drawer {
     /// Other flags, and a folder being added. Made on the first frame (they need the window).
     pub other: Option<Entity<InputState>>,
     pub dir: Option<Entity<InputState>>,
+    /// The computer's saved agents and output styles, for the pickers (None until read, or from an older helper).
+    pub named: Option<sb_core::api::ApiMcp>,
 }
 
 /// The drawer holds changes that were not applied (`was`: what the chat runs with, as the drawer opened with it):
@@ -210,8 +232,25 @@ impl BoardView {
             adding: false,
             other: None,
             dir: None,
+            named: None,
         });
         self.flags_load(false, cx);
+        let has_mcp =
+            self.app.read(cx).snap.machine(&s_machine(&key)).is_some_and(|m| m.features.iter().any(|f| f == "mcp"));
+        if has_mcp {
+            let core = self.app.read(cx).core.clone();
+            let (m, k2) = (s_machine(&key), key.clone());
+            cx.spawn(async move |this, cx| {
+                let res = cx.background_executor().spawn(async move { core.machine_mcp(&m) }).await;
+                let _ = this.update(cx, |v, cx| {
+                    if let (Ok(r), Some(d)) = (res, v.flags.as_mut().filter(|d| d.key == k2)) {
+                        d.named = Some(r);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -731,17 +770,35 @@ impl BoardView {
             }));
         let in_plan = Want::of(v).perm == "plan";
         let perms = perm_choices(if in_plan { "plan" } else { "" });
-        let efforts = ui::choice(
+        // The levels this chat's model takes, as the machines' Claude Code reports them (a stand-in before that),
+        // and UltraCode while its model is offered.
+        let model = w.model.clone().unwrap_or_default();
+        let mut levels: Vec<(String, String)> =
+            sb_core::actions::effort_choices(c.app.models.as_ref(), &model, &EFFORTS, false)
+                .into_iter()
+                .filter(|e| !e.0.is_empty())
+                .collect();
+        if sb_core::actions::ultra_model(c.app.models.as_ref()).is_some() && !levels.iter().any(|e| e.0 == "ultracode")
+        {
+            levels.push(("ultracode".into(), "UltraCode".into()));
+        }
+        let cur_effort = w.effort.clone().unwrap_or_default();
+        let effort_shown = levels
+            .iter()
+            .find(|e| e.0 == cur_effort)
+            .map(|e| e.1.clone())
+            .unwrap_or_else(|| sb_core::actions::effort_word(&cur_effort));
+        let efforts = ui::pick_owned(
             &t,
             cx,
             "fl-effort",
             self.drop.is_open("fl-effort"),
-            &EFFORTS,
-            w.effort.as_deref().unwrap_or(""),
+            effort_shown,
+            levels.into_iter().map(|(v, l)| (v, l, None)).collect(),
+            &cur_effort,
             false,
-            None,
             |v| &mut v.drop,
-            |v, k, cx| v.flags_pick(move |w| w.effort = Some(k.into()), cx),
+            |v, k, cx| v.flags_pick(move |w| w.effort = Some(k), cx),
         );
         let perm_drop = ui::choice(
             &t,
@@ -755,17 +812,92 @@ impl BoardView {
             |v| &mut v.drop,
             |v, k, cx| v.flags_pick(move |w| w.perm = k.into(), cx),
         );
+        // Output style and agent: Claude Code's own, then the ones saved on that computer.
+        let named = d.named.clone().unwrap_or_default();
+        let mut styles: Vec<(String, String, Option<String>)> =
+            sb_core::flags::STYLES.iter().map(|(v, l)| (v.to_string(), l.to_string(), None)).collect();
+        for x in named.styles.iter().chain(
+            (!w.style.is_empty())
+                .then(|| sb_core::api::ApiNamed { name: w.style.clone(), ..Default::default() })
+                .iter(),
+        ) {
+            if !styles.iter().any(|s| s.0 == x.name) {
+                styles.push((x.name.clone(), x.name.clone(), Some(x.description.clone())));
+            }
+        }
+        let style_shown = styles.iter().find(|s| s.0 == w.style).map(|s| s.1.clone()).unwrap_or_default();
+        let style_pick = ui::pick_owned(
+            &t,
+            cx,
+            "fl-style",
+            self.drop.is_open("fl-style"),
+            style_shown,
+            styles,
+            &w.style,
+            false,
+            |v| &mut v.drop,
+            |v, k, cx| v.flags_pick(move |w| w.style = k, cx),
+        );
+        let mut agents: Vec<(String, String, Option<String>)> = vec![(String::new(), "None".into(), None)];
+        for x in named.agents.iter().chain(
+            (!w.agent.is_empty())
+                .then(|| sb_core::api::ApiNamed { name: w.agent.clone(), ..Default::default() })
+                .iter(),
+        ) {
+            if !agents.iter().any(|a| a.0 == x.name) {
+                agents.push((x.name.clone(), x.name.clone(), Some(x.description.clone())));
+            }
+        }
+        let agent_pick = ui::pick_owned(
+            &t,
+            cx,
+            "fl-agent",
+            self.drop.is_open("fl-agent"),
+            if w.agent.is_empty() { "None".into() } else { w.agent.clone() },
+            agents,
+            &w.agent,
+            false,
+            |v| &mut v.drop,
+            |v, k, cx| v.flags_pick(move |w| w.agent = k, cx),
+        );
+        // Silk Compute runs on its own API: no fast mode there.
+        let silk = c
+            .app
+            .snap
+            .session(&d.key)
+            .and_then(|s| s.account.clone())
+            .is_some_and(|id| c.app.accounts().iter().any(|a| a.id == id && a.metered));
         let live_rows = div()
             .flex()
             .flex_col()
             .child(orow("Model", div().flex().child(models).into_any_element()))
             .child(orow("Effort", div().flex().child(efforts).into_any_element()))
             .children((!in_plan).then(|| orow("Plan", div().flex().child(plan_chip).into_any_element())))
+            .children((!silk).then(|| {
+                orow(
+                    "Fast mode",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().flex().child(chip(&t, "fl-fast", w.fast, "Fast mode").on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.flags_pick(|w| w.fast = !w.fast, cx)),
+                        )))
+                        .child(
+                            ui::wrap("Faster replies, billed from usage credits.")
+                                .text_size(px(11.5))
+                                .text_color(t.dim),
+                        )
+                        .into_any_element(),
+                )
+            }))
+            .child(orow("Output style", div().flex().child(style_pick).into_any_element()))
             .child(orow("Also open", dirs.into_any_element()));
         let relaunch_rows = div()
             .flex()
             .flex_col()
             .child(orow("Permissions", div().flex().child(perm_drop).into_any_element()))
+            .child(orow("Agent", div().flex().child(agent_pick).into_any_element()))
             .child(orow(
                 "Browser",
                 div()
@@ -1139,6 +1271,11 @@ fn field(t: &Theme, inp: &Entity<InputState>, w: f32) -> gpui::Div {
         .child(gpui_base::Input::new(inp))
 }
 
+/// The machine part of a chat's key ("studio:abc" is on studio).
+fn s_machine(key: &str) -> String {
+    key.split_once(':').map(|(m, _)| m.to_string()).unwrap_or_default()
+}
+
 /// Why a chat on this machine can't have computer use, or None when it can.
 pub fn computer_use_blocker(m: Option<&sb_core::model::Machine>) -> Option<String> {
     let m = m?;
@@ -1203,7 +1340,25 @@ mod tests {
             adding: false,
             other: None,
             dir: None,
+            named: None,
         }
+    }
+
+    #[test]
+    fn fast_mode_style_and_agent_have_their_own_controls() {
+        let v = ApiFlagsView {
+            active: vec![
+                item("--fast-mode", None),
+                item("--output-style", Some("Concise")),
+                item("--agent", Some("reviewer")),
+            ],
+            ..Default::default()
+        };
+        let w = Want::of(&v);
+        assert!(w.fast && w.style == "Concise" && w.agent == "reviewer" && w.extra.is_empty());
+        assert!(w.keeps("--output-style", Some("Concise")) && !w.keeps("--output-style", Some("Learning")));
+        let flags = w.body()["flags"].clone();
+        assert_eq!(flags, serde_json::json!([["--fast-mode"], ["--output-style", "Concise"], ["--agent", "reviewer"]]));
     }
 
     #[test]

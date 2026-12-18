@@ -21,6 +21,8 @@ pub enum JobKind {
     Compact,
     /// A stop queued until the chat's own work ends (Stop on a working chat, or a closed tab).
     Stop,
+    /// A copy of a chat with the same history (POST /api/action resume with fork); the chat itself stays as it is.
+    Fork,
 }
 
 impl JobKind {
@@ -35,6 +37,7 @@ impl JobKind {
             JobKind::Relaunch => "Relaunch",
             JobKind::Compact => "Compact the thread",
             JobKind::Stop => "Stop",
+            JobKind::Fork => "Fork",
         }
     }
     /// The headline while it waits for the chat's own work to end.
@@ -70,6 +73,7 @@ impl JobKind {
             JobKind::Relaunch => "Relaunching",
             JobKind::Compact => "Compacting the thread",
             JobKind::Stop => "Stopping",
+            JobKind::Fork => "Forking",
         }
     }
     pub fn ready(self) -> &'static str {
@@ -83,6 +87,7 @@ impl JobKind {
             JobKind::Relaunch => "Relaunched with the new flags. The chat picked up where it left off.",
             JobKind::Compact => "The new chat is ready.",
             JobKind::Stop => "Stopped.",
+            JobKind::Fork => "The copy is ready. The chat it came from is as it was.",
         }
     }
     /// The steps shown while it runs. `label` is the machine doing the work.
@@ -96,6 +101,7 @@ impl JobKind {
             ],
             JobKind::Start => vec![format!("Sent to {label}"), "Naming and starting it".into(), "Ready".into()],
             JobKind::Resume => vec![format!("Sent to {label}"), "Opening the chat".into(), "Ready".into()],
+            JobKind::Fork => vec![format!("Sent to {label}"), "Opening a copy of the chat".into(), "Ready".into()],
             JobKind::Continue => {
                 vec!["Writing the handoff (about a minute)".into(), format!("Starting on {label}"), "Ready".into()]
             }

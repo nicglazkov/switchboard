@@ -50,6 +50,8 @@ pub enum PalRun {
     /// v2: Files and Add a machine windows.
     Files,
     Pair,
+    /// The Accounts window.
+    Accounts,
 }
 
 #[derive(Clone)]
@@ -112,6 +114,13 @@ impl BoardView {
             PalIcon::Icon("folder".into()),
             None,
             PalRun::Files,
+        ));
+        out.push(row(
+            "Accounts",
+            Some("Limits, sign-in and folders for each account".into()),
+            PalIcon::Icon("user".into()),
+            None,
+            PalRun::Accounts,
         ));
         out.push(row(
             "Add a computer",
@@ -440,6 +449,7 @@ impl BoardView {
             PalRun::Local(id) => self.open_local(Some(&id), cx),
             PalRun::Browse => crate::browser::open(cx),
             PalRun::Files => crate::files::open_files(cx),
+            PalRun::Accounts => crate::accounts::open(None, cx),
             PalRun::Pair => crate::files::open_pair(cx),
             PalRun::Notify(on) => self.app.update(cx, |s, cx| {
                 s.settings.notify = Some(on);

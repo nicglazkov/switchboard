@@ -46,6 +46,115 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.20",
+        &[
+            Added(&[
+                "A computer whose Claude Code sign-in has run out now says so, with how to sign in again. Before, new chats there just stopped at \"Login expired\".",
+            ]),
+            Fixed(&[
+                "The \"Background chats start without Claude in Chrome\" warning only counts chats signed in with a Claude plan, since Claude Code doesn't offer Chrome to Silk Compute or API key chats.",
+                "That warning also names the Claude Code version that missed Chrome, and goes away once a newer Claude Code is installed. Before, an old chat kept it up after every update.",
+            ]),
+        ],
+    ),
+    (
+        "0.9.19",
+        &[Fixed(&[
+            "A long account name no longer makes an account that disappears right after it's added.",
+            "A Default chat stays on Default when it continues or runs a task on another computer, even in a folder tied to another account.",
+            "An account added again where a Silk Compute account was no longer talks to Silk.",
+            "A custom API account works without picking a model, and its empty usage is no longer shown as an error.",
+            "Signing in or saving a key reads the account's usage again at the next check. Before, an old error could stay for up to an hour.",
+            "Chats on the default account never pick up Silk Compute's address or models from a Silk chat that started the launcher.",
+            "A chat whose account was removed before it started now says so, instead of starting on the default account.",
+            "Another account can't be renamed Default.",
+            "Add account accepts a name already used on another computer, so the same account can go on a second computer by the same name.",
+            "Tying or untying a folder on an account that's on several computers changes only the computer the folder is on. Before, one computer got every computer's folders.",
+            "Clicking Sign in or Try again twice no longer opens two sign-in tabs, and an older sign-in tab closing no longer fails a newer try.",
+            "Clicking Remove twice no longer shows an error after the account was removed. With the account on several computers, the window waits for each one.",
+            "A chat on an account that isn't in the list shows that account's name in the usage chip. Before, it showed the default account's limits as \"This chat\".",
+            "New chat in a folder tied to an account starts on that account when the account picked earlier was removed.",
+            "An account on a custom API no longer says \"Checking limits\" forever. It shows no meters, since its API reports none.",
+            "New chat drops a Claude model when the account is on Silk Compute or another API, and the other way round, so Start never sends a model the account can't use.",
+            "Add account starts with an empty name each time, and opening it no longer stops another account's sign-in that's still waiting.",
+            "A new account shows in Accounts right away. Before, it could take up to a minute.",
+            "Replace key on an account that's on several computers saves the key on each of them and names them.",
+            "iPhone: New chat drops an account that was removed since you picked it, even from a saved draft, and never sends it.",
+            "iPhone: an account that's on only some computers moves New chat to one that has it, and computers without it can't be picked.",
+            "iPhone: switching between two Silk Compute or two Codex accounts puts the model back to Default when the new account doesn't offer it.",
+            "iPhone: Back in Profile puts UltraCode and fast mode back after trying an account that pays by credit.",
+            "iPhone: an account's Sign in, Sign out, Replace key and Remove go to an online computer that has it, and say so when none can. Replace key and Remove reach every computer it's on.",
+            "iPhone: an account that one computer can't run but another can no longer reads \"Not installed\".",
+            "iPhone: an API key account that fails offers Replace key, not Sign in.",
+            "iPhone: an account on another API with no balance to read shows no error and no \"Plan not read yet\".",
+            "iPhone: when the app can't read the server's reply to Add, it finds the new account instead of offering to add it again.",
+            "iPhone: a key typed for a Codex account no longer shows up in the Silk Compute key step.",
+            "iPhone: a sign-in is watched for five minutes, as promised, and stops when you close the Add sheet.",
+        ])],
+    ),
+    (
+        "0.9.18",
+        &[Fixed(&[
+            "An account whose limits or balance have never loaded now says why, such as \"Silk Compute could not be reached.\", in place of \"Plan not read yet\".",
+            "After the helper on a computer is updated, an account that failed to load tries again right away. Before, it waited half an hour.",
+        ])],
+    ),
+    (
+        "0.9.17",
+        &[Fixed(&[
+            "Adding an account no longer closes Switchboard. It crashed right after the new account was saved.",
+            "A pasted API key stays in its field until it's saved, so a failed save can be tried again without pasting it again.",
+            "Replace key works for the next chat right away. Before, a chat could still start with the old key for up to five minutes.",
+            "macOS: a keychain that's locked or waiting for a password now says so, in place of \"Something went wrong\".",
+            "Linux: an API key is only kept in the Secret Service. A computer without one says so and no longer keeps the key in a file.",
+            "Windows: a key too long for Credential Manager gets a clear message.",
+            "Server: a computer with an older helper is asked to update before it gets a Silk Compute account, which it would have set up wrong.",
+            "macOS: Silk Compute's balance and model list load when the Mac's Python came from python.org without its certificates. Before, they said Silk Compute couldn't be reached.",
+            "iPhone: Sign in and Sign out in Accounts work again. The app couldn't read the server's answer.",
+            "iPhone: when a Codex account's key doesn't save, Add moves on to the key step and doesn't make the account twice.",
+        ])],
+    ),
+    (
+        "0.9.16",
+        &[
+            Added(&[
+                "New chat has More options: a name, computer use on a Mac, a git worktree, a saved agent, fast mode, output style, extra instructions, and allowed and blocked tools.",
+                "Codex chats can set approvals, the sandbox, web search, a worktree, a Codex profile and extra folders from New chat.",
+                "Fork a Claude Code or Codex chat from its menu or details. The copy starts with the same history, and the chat it came from stays as it is.",
+                "The flags panel of a running chat can turn fast mode on or off, change the output style and pick an agent.",
+                "iPhone: the same More options and Codex options in New chat, Fork in a chat's menu and details, and the two missing permission modes.",
+            ]),
+            Changed(&[
+                "Model and effort lists come from what each computer's Claude Code or Codex reports, so a new model or effort level shows up without an app update.",
+                "Silk Compute accounts no longer offer UltraCode or fast mode, which only run on Claude's own models. A note on the account says when one of its models was replaced.",
+                "Accounts opens on your default account's details. A quiet account says Idle, and agents with no account yet have an Add row in the account picker.",
+                "The usage panel has a Refresh button, a link to manage usage on claude.ai and each account's extra usage.",
+            ]),
+        ],
+    ),
+    (
+        "0.9.15",
+        &[
+            Added(&[
+                "Accounts: run Claude Code on more than one account on a computer, such as Personal and Work. Each one has its own sign-in, chats, limits and budget.",
+                "The Accounts window lists every account with its state, limits, reset times and running chats. Add account picks a name and a color, then runs Claude Code's own sign-in in a tab.",
+                "New chat has an account picker beside the model. A folder tied to an account starts its chats on that account, and the picker shows a lock.",
+                "Codex CLI: start Codex chats from New chat on a computer that runs Codex, and add Codex accounts that sign in with ChatGPT, a device code or an API key.",
+                "Silk Compute accounts: add one with its API key. Its balance and plan show in place of the limit meters, and New chat lists its models.",
+                "iPhone: each chat and the inbox show which account they run on, with its plan and week use. Tap it for every account's limits.",
+                "iPhone: Settings > Accounts lists your accounts by agent, with details, sign-in, sign-out and remove.",
+                "iPhone: New chat has a Profile picker, so a chat can run on another account and model.",
+                "iPhone: start Codex chats by picking a Codex account under Profile, with its own model and effort. Codex accounts can be added with ChatGPT, a device code or an API key.",
+                "iPhone: Silk Compute accounts. Add one with its API key, see its credit balance and plan in Accounts, Usage and the chip, and start chats on its models.",
+            ]),
+            Changed(&[
+                "The usage chip in the header names the account the chat runs on, with its 5-hour and week meters. Other accounts that are busy or at their limit show beside it.",
+                "The usage panel lists every account with its limits, reset times and chats. Budget, extra usage and use by day for each account are in the Accounts window.",
+                "Server: budgets, usage and the hard limit are kept per account. A chat moved to another computer, or a task sent there, stays on its account.",
+            ]),
+        ],
+    ),
+    (
         "0.9.14",
         &[Fixed(&[
             "Server: Behind a proxy, cloudflared or Tailscale Funnel on the same machine, every caller looked local and got in. A forwarded request is now refused unless the real caller is one the server lets in.",

@@ -354,6 +354,9 @@ pub enum Start {
     Job { id: String, machine: String, label: String, title: String },
     /// A shell on this computer (local.rs): no chat, no server, never on the board.
     Local(Profile),
+    /// An account's own sign-in or sign-out (Accounts window): the agent's login runs on its machine in this tab,
+    /// from a one-use ticket. It never reconnects; when it ends, the account is read again.
+    Login { ticket: TermTicket, title: String, account: String, attempt: u64 },
 }
 
 /// What a local terminal's tab shows where a chat's shows its machine.
@@ -467,6 +470,8 @@ pub struct TermTab {
     url: Option<String>,
     /// After a job, ask by background id (spec: when the job reports bg_id, ask with {machine, bg}).
     prefer_bg: bool,
+    /// A sign-in tab (Start::Login): the account it signs in, and the sign-in try that opened it.
+    login: Option<(String, u64)>,
     pub phase: Phase,
     pub focus: FocusHandle,
     pub(crate) term: Term<Listener>,
@@ -618,6 +623,7 @@ impl TermTab {
             title: String::new(),
             url: None,
             prefer_bg: false,
+            login: None,
             phase: Phase::Ticket,
             focus: cx.focus_handle(),
             term,
@@ -721,6 +727,13 @@ impl TermTab {
                 tab.label = label;
                 tab.title = if title.is_empty() { "New chat".into() } else { title };
                 tab.phase = Phase::Job(id);
+            }
+            Start::Login { ticket, title, account, attempt } => {
+                tab.machine = ticket.machine.clone();
+                tab.label = ticket.label.clone().unwrap_or_default();
+                tab.title = title;
+                tab.login = Some((account, attempt));
+                tab.dial(&ticket, cx);
             }
             Start::Local(p) => {
                 tab.title = p.name.clone();
@@ -1487,6 +1500,18 @@ impl TermTab {
                         let note = note
                             .unwrap_or_else(|| format!("The shell exited with code {code}. The last output is above."));
                         self.phase = Phase::Ended { note, retry: true, code: Some(code) };
+                        continue;
+                    }
+                    if let Some((account, attempt)) = self.login.clone() {
+                        // A sign-in is done when its program is: no reconnect, the account is read again.
+                        self.exit_note = None;
+                        self.phase = Phase::Ended {
+                            note: "Done. You can close this tab.".into(),
+                            retry: false,
+                            code: exit.flatten().filter(|c| *c != 0),
+                        };
+                        let machine = self.machine.clone();
+                        self.app.update(cx, |s, cx| s.login_closed(&machine, &account, attempt, cx));
                         continue;
                     }
                     let asked = end_asked(std::mem::take(&mut self.leaving), self.quit_key.take(), Instant::now());

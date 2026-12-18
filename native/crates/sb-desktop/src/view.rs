@@ -266,15 +266,6 @@ impl Overlay {
     }
 }
 
-/// A bar in the usage panel the pointer is on: a day of this week, or one of the last four weeks.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum UsageBar {
-    Day(usize),
-    Week(usize),
-    /// The "?" beside "This week by day": its line says what a bar is.
-    Help,
-}
-
 /// What the first tab shows: the board, or History (everything older).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Main {
@@ -336,7 +327,8 @@ pub struct BoardView {
     pub overlay: Overlay,
     /// The Week chip's usage panel is open; the bar under the pointer there (a day of this week, or a past week).
     pub plan_open: bool,
-    pub usage_hover: Option<UsageBar>,
+    /// Bumped each time the usage panel opens, so its meters fill in again.
+    pub plan_epoch: u64,
     /// A terminal tab dragged along the tab row: (the tab, the gap it would drop into).
     pub tab_drop: Option<(usize, usize)>,
     /// The terminal tab under the pointer: the dividers on both sides of it hide, as in Chrome.
@@ -570,7 +562,21 @@ impl BoardView {
                     this.open_new_in(machine.clone(), folder.clone(), window, cx);
                     window.activate_window();
                 }
-                AppEvent::OpenTerm { .. } | AppEvent::OpenJobTerm { .. } | AppEvent::NewIn { .. } => {}
+                AppEvent::OpenLogin { ticket, title, account, attempt } if this.solo.is_none() => {
+                    let start = Start::Login {
+                        ticket: ticket.clone(),
+                        title: title.clone(),
+                        account: account.clone(),
+                        attempt: *attempt,
+                    };
+                    let tab = cx.new(|cx| TermTab::new(start, cx));
+                    this.add_tab(tab, cx);
+                    window.activate_window();
+                }
+                AppEvent::OpenTerm { .. }
+                | AppEvent::OpenJobTerm { .. }
+                | AppEvent::NewIn { .. }
+                | AppEvent::OpenLogin { .. } => {}
                 AppEvent::Appearance => this.apply_theme(window, cx),
                 AppEvent::Flags(k) if this.solo.is_none() => {
                     this.open_flags(k.clone(), cx);
@@ -775,7 +781,7 @@ impl BoardView {
             open: HashSet::new(),
             overlay: Overlay::None,
             plan_open: false,
-            usage_hover: None,
+            plan_epoch: 0,
             tab_drop: None,
             tab_hover: None,
             tabs_crowded: std::cell::Cell::new(false),
@@ -1555,9 +1561,12 @@ impl BoardView {
         }
         self.plan_open = true;
         self.add_open = false;
-        self.usage_hover = None;
+        self.plan_epoch += 1;
         self.usage_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        self.app.update(cx, |s, cx| s.load_usage(cx));
+        self.app.update(cx, |s, cx| {
+            s.load_usage(cx);
+            s.load_accounts(cx);
+        });
         cx.notify();
     }
 
@@ -2030,6 +2039,19 @@ impl BoardView {
                         s.update(cx, |s, cx| s.set_mode("ultracode", cx));
                     }
                 }
+                "switcher" => {
+                    // The New sheet's account switcher open, "switcher=<folder>" on that folder.
+                    if let Overlay::New(s) = &self.overlay {
+                        s.update(cx, |s, cx| s.shot_switcher(arg, cx));
+                    }
+                }
+                // more: the New sheet's More options open with some set; more=codex/<account>, a Codex chat's options.
+                "more" => {
+                    if let Overlay::New(s) = &self.overlay {
+                        let acct = arg.strip_prefix("codex/").map(str::to_string);
+                        s.update(cx, |s, cx| s.shot_more(acct, window, cx));
+                    }
+                }
                 "model" => {
                     // The New sheet's model menu open, "model=more" with its older versions shown.
                     if let Overlay::New(s) = &self.overlay {
@@ -2232,6 +2254,31 @@ impl BoardView {
                 }
                 // about: the About window.
                 "about" => cx.defer(crate::about::open),
+                // accounts: the Accounts window; accounts=<id> with its details, accounts=add/<step> (addcodex/<step>,
+                // addsilk/<step>), accounts=key/<id> (Replace key), accounts=remove/<id>.
+                "accounts" => {
+                    let (focus, show) = match arg.split_once('/') {
+                        Some(("add", n)) => (
+                            None,
+                            Some(crate::accounts::Show::Add(n.parse().unwrap_or(1), sb_core::accounts::Agent::Claude)),
+                        ),
+                        Some(("addcodex", n)) => (
+                            None,
+                            Some(crate::accounts::Show::Add(n.parse().unwrap_or(1), sb_core::accounts::Agent::Codex)),
+                        ),
+                        Some(("addsilk", n)) => (
+                            None,
+                            Some(crate::accounts::Show::Add(n.parse().unwrap_or(1), sb_core::accounts::Agent::Silk)),
+                        ),
+                        Some(("key", id)) => (Some(id.to_string()), Some(crate::accounts::Show::Key(id.to_string()))),
+                        Some(("remove", id)) => {
+                            (Some(id.to_string()), Some(crate::accounts::Show::Remove(id.to_string())))
+                        }
+                        _ if arg.is_empty() => (None, None),
+                        _ => (Some(arg.to_string()), None),
+                    };
+                    cx.defer(move |cx| crate::accounts::open_with(focus, show, cx));
+                }
                 // choose: the New sheet's folder chooser; choose=add, adding an extra folder.
                 "choose" => {
                     if let Overlay::New(s) = &self.overlay {
@@ -2313,6 +2360,7 @@ fn x_screen_shot(path: &std::path::Path) -> bool {
 fn shot_window(which: &str, app: &Entity<AppState>, cx: &App) -> Option<gpui::AnyWindowHandle> {
     match which {
         "about" => app.read(cx).about_win,
+        "accounts" => app.read(cx).accounts_win,
         "files" => app.read(cx).files_win,
         "pair" => app.read(cx).pair_win,
         "history" => app.read(cx).browser_win,

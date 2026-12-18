@@ -3,7 +3,7 @@
 //!
 //! The rest of this crate is called through UniFFI, which passes values and has no way to pass the Java VM. So
 //! this one call is a plain JNI method instead. The Kotlin side is
-//! `com.glazkov.switchboard.android.data.NativeContext`:  (leakscan: allow, the app's package)
+//! `dev.switchboard.android.data.NativeContext`:
 //!
 //! ```kotlin
 //! object NativeContext {
@@ -31,7 +31,7 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// reference to an `android.content.Context`.
 #[unsafe(no_mangle)]
 // leakscan: allow next line (the name the Android app's package gives it)
-pub unsafe extern "system" fn Java_com_glazkov_switchboard_android_data_NativeContext_install(
+pub unsafe extern "system" fn Java_dev_switchboard_android_data_NativeContext_install(
     env: *mut JNIEnv,
     _class: jclass,
     context: jobject,

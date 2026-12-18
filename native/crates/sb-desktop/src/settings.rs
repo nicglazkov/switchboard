@@ -2197,7 +2197,18 @@ impl SettingsView {
         let model = app.prefs.as_ref().and_then(|p| p.summary_model.clone()).unwrap_or_else(|| "opus".into());
         let presets = app.prefs.as_ref().map(|p| p.presets.clone()).unwrap_or_default();
         let mut seg = ui::seg_box(t);
-        for (i, (v, l)) in [("opus", "Opus"), ("sonnet", "Sonnet")].into_iter().enumerate() {
+        // The server takes these two (server.py SUMMARY_MODELS); each shows while the machines' Claude Code offers it,
+        // by the name of the version it points at today ("Opus 5.5").
+        let menu = app.model_menu();
+        let offered: Vec<(&'static str, String)> = ["opus", "sonnet"]
+            .into_iter()
+            .filter(|v| {
+                app.models.as_ref().is_none_or(|l| l.models.is_empty() || l.models.iter().any(|m| m.id == *v))
+                    || model == *v
+            })
+            .map(|v| (v, sb_core::actions::model_menu_name(&menu, v)))
+            .collect();
+        for (i, (v, l)) in offered.into_iter().enumerate() {
             seg = seg.child(ui::seg_btn(t, ("st-sum", i), model == v, false).child(l).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.app.update(cx, |s, cx| {

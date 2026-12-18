@@ -5,6 +5,7 @@ import shlex
 
 FLAG_TEXT_RE = r"[A-Za-z0-9 .,:;'?()\[\]/_+=*#@$-]{1,2000}"
 FLAG_TOOLS_RE = r"[A-Za-z0-9_*:().,/ @-]{1,400}"
+STYLE_RE = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,39}'  # an output style's name (Concise, or a style file's name without spaces)
 FLAG_MODEL_RE = r'(?:fable|opus|sonnet|haiku)(?:\[1m\])?|claude-[a-z0-9]+(?:-[a-z0-9]+){1,6}(?:\[1m\])?'  # an alias or a full id
 START_FLAGS = {
     '--chrome': None, '--no-chrome': None,
@@ -20,17 +21,26 @@ START_FLAGS = {
     '--setting-sources': r'(?:user|project|local)(?:,(?:user|project|local)){0,2}',
     '--brief': None, '--verbose': None, '--safe-mode': None, '--restricted': None, '--disable-slash-commands': None,
     '--strict-mcp-config': None, '--exclude-dynamic-system-prompt-sections': None,
+    # Switchboard's own: Claude Code has no flag for these, so the machine passes them as --settings (SETTINGS)
+    '--fast-mode': None, '--output-style': STYLE_RE,
 }
 FLAG_REPEAT = {'--add-dir': 8}
 FLAG_OPTIONAL = ('--worktree',)  # the value may be left out: Claude Code then names the worktree itself
 FLAGS_MAX = 24
+# Settings Claude Code takes only in a settings file or --settings, never as a flag of their own. The apps send them
+# as these names; the machine's agent turns them into one --settings value (agent: SB_SETTINGS) and reads them back
+# off a chat's command line the same way. Both change live too: /fast and /output-style (LIVE).
+SETTINGS = {'--fast-mode': 'fastMode', '--output-style': 'outputStyle'}
 ASK_MODES = ('manual', 'default')
 # What a Switchboard from before 0.8.20 takes for a flag whose values have grown since (its own check refuses the
 # rest and fails the launch). Such a machine is told apart by not saying its permission modes (ask_mode is None).
 OLD_VALUES = {'--fallback-model': r'(?:opus|sonnet|haiku|fable)(?:,(?:opus|sonnet|haiku|fable)){0,3}'}
 # Typed in "Other flags" but shown as chips: they go to the session's own fields.
-MODEL_ALIASES = ('fable', 'opus', 'sonnet', 'haiku')  # the aliases every Claude Code this app knows takes
+# A stand-in only: the aliases Claude Code took when this was written. What a machine's Claude Code reports (its help,
+# its model catalog, availableModels) is taken as well, so a new family or id format needs no change here (models.py).
+MODEL_ALIASES = ('fable', 'opus', 'sonnet', 'haiku')
 MODEL_PATTERN = FLAG_MODEL_RE
+FALLBACK_MAX = 4  # --fallback-model takes up to this many, comma-separated
 CHIP_FLAGS = {'--model': MODEL_PATTERN, '--effort': r'low|medium|high|xhigh|max'}
 ALIASES = {'-w': '--worktree', '--allowedTools': '--allowed-tools', '--disallowedTools': '--disallowed-tools'}
 NAME_PART_RE = re.compile(r'[A-Za-z0-9._ -]{1,64}')
@@ -47,6 +57,8 @@ LIVE = {
     '--model': {'how': 'live', 'cmd': '/model {v}', 'note': 'Claude Code also keeps it as your default model.'},
     '--effort': {'how': 'live', 'cmd': '/effort {v}', 'values': {'ultracode': '/effort ultracode on'}},
     '--add-dir': {'how': 'live', 'cmd': '/add-dir {v}', 'remove': 'relaunch'},
+    '--fast-mode': {'how': 'live', 'cmd': '/fast on', 'remove': '/fast off'},
+    '--output-style': {'how': 'live', 'cmd': '/output-style {v}', 'remove': '/output-style default'},
     '--permission-mode': {'how': 'key', 'values': {'plan': '/plan'}, 'cycle': ['default', 'acceptEdits', 'plan', 'auto'],
                           'relaunch': ['bypassPermissions', 'dontAsk'],
                           'note': 'Shift+Tab cycles Asks first, Accept edits, Plan and Auto. Bypass and Never asks need a relaunch.'},
@@ -61,7 +73,7 @@ LABELS = {
     '--restricted': 'Restricted', '--disable-slash-commands': 'No skills', '--strict-mcp-config': 'Only listed MCP',
     '--exclude-dynamic-system-prompt-sections': 'Static prompt', '--model': 'Model', '--effort': 'Effort',
     '--remote-control': 'Remote Control', '--dangerously-skip-permissions': 'Skips permissions',
-    '--computer-use': 'Computer use',
+    '--computer-use': 'Computer use', '--fast-mode': 'Fast mode', '--output-style': 'Output style',
 }
 # Not a claude flag: the name the drawer shows computer use under (Claude Code turns it on per folder, not by a flag)
 COMPUTER = '--computer-use'
@@ -125,9 +137,11 @@ def tokens(text):
     return out
 
 
-def parse(flags, other=None):
+def parse(flags, other=None, models=(), efforts=()):
     """The New sheet's chips (flags: [[name], [name, value]]) and its Other flags text, checked. Returns
-    {'flags': [...], 'chrome': bool, 'model': str|None, 'effort': str|None}; FlagError says what is wrong."""
+    {'flags': [...], 'chrome': bool, 'model': str|None, 'effort': str|None}; FlagError says what is wrong.
+    models and efforts: what the machines' Claude Code reports beyond the built-in patterns (models.reported_names,
+    models.reported_efforts), so --model, --fallback-model and --effort take a model or level that shipped later."""
     if flags is None:
         flags = []
     if not isinstance(flags, list) or (other is not None and not isinstance(other, str)):
@@ -141,7 +155,9 @@ def parse(flags, other=None):
             raise FlagError('each flag is [name] or [name, value]')
         name = ALIASES.get(f[0], f[0])
         if name in CHIP_FLAGS:
-            if len(f) != 2 or not re.fullmatch(CHIP_FLAGS[name], f[1]):
+            ok = (model_ok(f[1], models) if name == '--model' else re.fullmatch(CHIP_FLAGS[name], f[1]) or f[1] in efforts) \
+                if len(f) == 2 else False
+            if not ok:
                 raise FlagError(f'{name}: that value isn\'t allowed')
             picked[name[2:]] = f[1]
             continue
@@ -162,7 +178,11 @@ def parse(flags, other=None):
         if len(f) != 2 or not f[1]:
             raise FlagError(f'{name} needs a value')
         v = check_folder(f[1]) if spec == 'folder' else f[1]
-        if spec != 'folder' and not re.fullmatch(spec, v):
+        if name == '--fallback-model':  # each one an alias or id, the machines' own included
+            parts = v.split(',')
+            if len(parts) > FALLBACK_MAX or not all(model_ok(x, models) for x in parts):
+                raise FlagError(f'{name}: that value isn\'t allowed')
+        elif spec != 'folder' and not re.fullmatch(spec, v):
             raise FlagError(f'{name}: that value isn\'t allowed')
         out.append([name, v])
     if '--chrome' in seen and '--no-chrome' in seen:
@@ -233,13 +253,32 @@ def fit_perm(flags, ask):
 
 # ---- a running session's flags: what it has now, and what a change needs (the flags drawer in every client)
 MODEL_WORD = {'opus': 'Opus', 'sonnet': 'Sonnet', 'haiku': 'Haiku', 'fable': 'Fable'}
-MODEL_ID_RE = re.compile(r'claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:-[a-z]+)?(\[1m\])?')
+# claude-<family>-<major>[-<minor>][-<date>][-<tag>...][1m]. A family is any word, so a new one reads the same way.
+MODEL_ID_RE = re.compile(r'claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:-[a-z][a-z0-9]*)*(\[1m\])?')
+REPORTED_MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}')  # a name a machine reported, safe on a command line
 
 
 def model_ok(m, more=()):
-    """An alias (opus, fable), a full model id (claude-opus-5-5), or one of `more`: aliases a machine's own Claude Code
-    names in its help (a newer family), for --model."""
-    return isinstance(m, str) and (re.fullmatch(MODEL_PATTERN, m) is not None or m in more)
+    """An alias (opus, fable), a full model id (claude-opus-5-5), or one of `more`: what a machine's own Claude Code
+    reports (aliases in its help, its model catalog's aliases and ids, availableModels), with or without [1m]."""
+    if not isinstance(m, str):
+        return False
+    if re.fullmatch(MODEL_PATTERN, m) is not None:
+        return True
+    bare = m[:-4] if m.endswith('[1m]') else m
+    return bool(REPORTED_MODEL_RE.fullmatch(bare)) and (m in more or bare in more)
+
+
+def model_family(m):
+    """The family of an alias or a Claude model id ("opus" for opus[1m] or claude-opus-4-8), whatever the family is
+    called; None for anything else."""
+    if not isinstance(m, str) or not m:
+        return None
+    m = m[:-4] if m.endswith('[1m]') else m
+    x = re.match(r'claude-([a-z]+)-\d', m)
+    if x:
+        return x.group(1)
+    return m if re.fullmatch(r'[a-z][a-z0-9]{1,23}', m) else None
 
 
 def model_word(m):
@@ -272,7 +311,7 @@ def _item(name, value, text, how, **kw):
 
 
 def _family(m):
-    return next((a for a in MODEL_ALIASES if a in m), None) if isinstance(m, str) else None
+    return model_family(m)
 
 
 def launch_model(s):
@@ -301,6 +340,8 @@ def view(s):
         out.append(_item('--chrome', None, 'On', 'relaunch', brief='Chrome'))
     if now.get('computer'):  # Switchboard's, not a claude flag: computer use is on for the chat's folder
         out.append(_item(COMPUTER, None, 'On', 'relaunch', brief='Computer use'))
+    if now.get('fast'):  # its replies came back fast: on, whether it started so or /fast turned it on since
+        out.append(_item('--fast-mode', None, 'On', 'live'))
     own = False
     for f in launch.get('flags') or []:
         if not isinstance(f, list) or not f or not all(isinstance(x, str) for x in f):
@@ -319,7 +360,9 @@ def view(s):
         if name in START_ONLY:
             out.append(_item(name, v, v if v is not None else 'On', 'locked', note=START_ONLY[name]))
             continue
-        out.append(_item(name, v, v if v is not None else 'On', 'live' if name == '--add-dir' else 'relaunch'))
+        if any(x['name'] == name for x in out) and name == '--fast-mode':
+            continue
+        out.append(_item(name, v, v if v is not None else 'On', 'live' if name in ('--add-dir',) + tuple(SETTINGS) else 'relaunch'))
     if own:
         out.append(_item('--remote-control', None, 'On', 'locked', note='Switchboard keeps it on, so the chat stays reachable.'))
     summary = ' · '.join(x.get('brief') or x['text'] for x in out if x['name'] in HEAD)
@@ -331,7 +374,7 @@ def view(s):
             'summary': summary, 'short': short or summary, 'source': launch.get('from'), 'complete': bool(launch)}
 
 
-def plan(s, want, root=None, ask=None):
+def plan(s, want, root=None, ask=None, models=(), efforts=()):
     """A wanted set of flags against what the session has now: each change and how it gets there.
     want: {model, effort, perm, chrome, flags: [[name], [name, value]], other: "--more flags"} (flags and other:
     everything but the chips; the permissions and Chrome go in perm and chrome).
@@ -350,13 +393,13 @@ def plan(s, want, root=None, ask=None):
     skip = lambda n: n in CHIPS or n in VIEW_ONLY or n in START_ONLY or n in SWITCHBOARD_OWN
     sent = [f for f in want.get('flags') or []
             if not (isinstance(f, list) and f and isinstance(f[0], str) and skip(ALIASES.get(f[0], f[0])))]
-    checked = parse(sent, other)
+    checked = parse(sent, other, models, efforts)
     if checked.get('model') or checked.get('effort') or checked.get('chrome') or any(f[0] in CHIPS for f in checked['flags']):
         raise FlagError('Pick the model, effort and Chrome above instead.')
     if any(f[0] in START_ONLY for f in checked['flags']):
         raise FlagError('A worktree is picked when the chat starts. Start a new chat for another one.')
-    model = want.get('model') if model_ok(want.get('model')) else hv('--model')
-    effort = want.get('effort') if want.get('effort') in EFFORT_WORD else hv('--effort')
+    model = want.get('model') if model_ok(want.get('model'), models) else hv('--model')
+    effort = want.get('effort') if want.get('effort') in EFFORT_WORD or want.get('effort') in efforts else hv('--effort')
     perm = want.get('perm') if want.get('perm') in PERM_WORD else hv('--permission-mode') or 'default'
     chrome = bool(want.get('chrome')) if 'chrome' in want else '--chrome' in have
     computer = bool(want.get('computer')) if isinstance(want.get('computer'), bool) else COMPUTER in have
@@ -394,10 +437,17 @@ def plan(s, want, root=None, ask=None):
             if f[0] == '--add-dir' and not f[1].startswith(('~', '@')):
                 path = full_path(root, f[1])
                 change(f[0], None, f[1], 'live', f'/add-dir {shlex.quote(path) if any(c.isspace() for c in path) else path}')
+            elif f[0] in SETTINGS:  # typed in: /fast on, /output-style Concise
+                was = next((o[1] for o in old if o[0] == f[0] and len(o) > 1), None)
+                change(f[0], was, f[1] if len(f) > 1 else 'On', 'live', LIVE[f[0]]['cmd'].format(v=f[1] if len(f) > 1 else ''))
             else:  # a folder in home or in a place: only the machine knows its path, so it goes in at a relaunch
                 change(f[0], None, f[1] if len(f) > 1 else 'On', 'relaunch')
     for f in old:
         if f not in new:
+            if f[0] in SETTINGS:
+                if not any(n[0] == f[0] for n in new):  # another style in its place was typed in above
+                    change(f[0], f[1] if len(f) > 1 else 'On', 'Off' if len(f) == 1 else 'Default', 'live', LIVE[f[0]]['remove'])
+                continue
             change(f[0], f[1] if len(f) > 1 else 'On', None, 'relaunch')
     relaunch = any(c['how'] == 'relaunch' for c in changes)
     flags = list(new) + fit_perm([['--permission-mode', perm]], ask) + ([['--chrome']] if chrome else [])
@@ -405,3 +455,68 @@ def plan(s, want, root=None, ask=None):
             'busy': s.get('status') == 'busy', 'dropped': cur['other'],
             'body': dict({'model': model, 'effort': effort, 'flags': flags},
                          **({'computer': computer} if computer != (COMPUTER in have) else {}))}
+
+
+# ---- Codex (agent/sb.py codex_opts checks the same on the machine)
+CODEX_MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
+CODEX_PROFILE_RE = re.compile(r'[A-Za-z0-9_-]{1,32}')
+CODEX_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')  # a stand-in: each model's own come from Codex
+CODEX_EFFORT_RE = re.compile(r'[a-z][a-z0-9_-]{1,23}')  # an effort a machine's Codex reported (model/list)
+CODEX_APPROVALS = ('on-request', 'never', 'auto')  # auto: Codex reviews its own requests (--approve-for-me)
+CODEX_SANDBOXES = ('read-only', 'workspace-write', 'danger-full-access')
+CODEX_BOOLS = ('bypass', 'search', 'worktree')
+
+
+def settings_in(flags):
+    """True when the checked flags hold one of Switchboard's own settings (SETTINGS): the machine needs an agent that
+    knows them (its feature "settings_flags")."""
+    return any(isinstance(f, list) and f and f[0] in SETTINGS for f in flags or [])
+
+
+def parse_codex(o, model=None, models=(), efforts=()):
+    """A Codex chat's start options from the apps: {model, effort, approval, sandbox, bypass, search, profile,
+    add_dirs, worktree}, each checked. Returns the clean dict (empty when none). Codex takes the model and effort by
+    name, so a model is any short id or one the machines' Codex listed (models); an effort is a known level or one
+    it listed for a model (efforts). The machine's Codex says no to one it does not know."""
+    if o is None:
+        o = {}
+    if not isinstance(o, dict):
+        raise FlagError('codex must be an object')
+    out = {}
+    if model is not None:
+        o = dict(o, model=o.get('model') or model)
+        if o['model'] != model:
+            raise FlagError(f'The model is set twice ({model} and {o["model"]}).')
+    for k, v in o.items():
+        if v in (None, False, '', []):
+            continue
+        if k == 'model':
+            if not (isinstance(v, str) and (CODEX_MODEL_RE.fullmatch(v) or (v in models and REPORTED_MODEL_RE.fullmatch(v)))):
+                raise FlagError('unknown model')
+        elif k == 'effort':
+            if v not in CODEX_EFFORTS and not (isinstance(v, str) and v in efforts and CODEX_EFFORT_RE.fullmatch(v)):
+                raise FlagError('unknown effort')
+        elif k == 'approval':
+            if v not in CODEX_APPROVALS:
+                raise FlagError('approval is on-request, never or auto')
+        elif k == 'sandbox':
+            if v not in CODEX_SANDBOXES:
+                raise FlagError('sandbox is read-only, workspace-write or danger-full-access')
+        elif k in CODEX_BOOLS:
+            if v is not True:
+                raise FlagError(f'{k} is true or false')
+        elif k == 'profile':
+            if not (isinstance(v, str) and CODEX_PROFILE_RE.fullmatch(v)):
+                raise FlagError('profile is a short name (letters, digits, - and _)')
+        elif k == 'add_dirs':
+            if not isinstance(v, list) or len(v) > FLAG_REPEAT['--add-dir'] or not all(isinstance(x, str) for x in v):
+                raise FlagError('add_dirs is a list of folders')
+            v = [check_folder(x) for x in v]
+        else:
+            raise FlagError(f'unknown Codex option: {k}')
+        out[k] = v
+    if out.get('bypass') and (out.get('approval') or out.get('sandbox')):
+        raise FlagError('Bypass already turns approvals and the sandbox off.')
+    if out.get('approval') == 'auto' and out.get('sandbox') not in (None, 'workspace-write'):
+        raise FlagError('Codex reviews its own requests only in the workspace-write sandbox.')
+    return out

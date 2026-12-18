@@ -104,7 +104,9 @@ background chats that are working. See [Daily budget](features/daily-budget.md#t
 
 - Numbers arrive with replies. With no chat replying, the 5-hour session and the week can be minutes or
   hours old. The top of the panel says how old.
-- Switchboard treats all your computers as signed in to the same Claude account.
+- Each Claude Code account has its own numbers, week and budget. Usage shows the default account; another
+  account's numbers are at `/api/usage?account=<id>` until the apps show them. See
+  [Accounts](features/accounts.md).
 - Switchboard doesn't show when extra usage starts over, because Claude Code doesn't report a date.
 - A day runs from midnight to midnight in the time zone of your home computer, the one of your computers that
   runs Switchboard itself.

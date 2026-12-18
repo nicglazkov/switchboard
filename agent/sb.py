@@ -20,6 +20,10 @@ TAIL_BYTES = 4 * 1024 * 1024
 
 IS_WIN = os.name == 'nt'
 SB_HOME = Path(os.environ.get('SB_HOME') or Path.home() / '.claude' / 'switchboard')
+ACCOUNT_DEFAULT = 'default'  # the account Claude Code uses with no CLAUDE_CONFIG_DIR set (see Accounts)
+AGENT_CLAUDE = 'claude'
+AGENT_CODEX = 'codex'  # OpenAI's Codex CLI (see Codex): its accounts are folders named by CODEX_HOME
+AGENTS = (AGENT_CLAUDE, AGENT_CODEX)
 
 
 def paths():
@@ -98,7 +102,7 @@ def transcript_stats(path, nbytes=TAIL_BYTES):
     out = {'last_prompt': None, 'ctx_tokens': 0, 'last_assistant_ts': None, 'model': None, 'title': None, 'cwd': None, 'bridge': None,
            'custom_title': None, 'entrypoint': None, 'effort': None, 'speed': None, 'perm': None, 'chrome_used': False,
            'chrome_loaded': None, 'mcp_ts': None, 'ultra': None, 'compacted_ts': None, 'last_ts': None, 'archived_ts': None,
-           'cache_ts': None, 'cache_ttl': None}
+           'cache_ts': None, 'cache_ttl': None, 'chrome_ver': None, 'signin': None}
     try:
         lines = _read_tail_lines(path, nbytes)
     except OSError:
@@ -131,7 +135,12 @@ def transcript_stats(path, nbytes=TAIL_BYTES):
                 out['chrome_loaded'] = True
             elif 'claude-in-chrome' in (att.get('removedNames') or []) or out['chrome_loaded'] is None:
                 out['chrome_loaded'] = False
+            if isinstance(d.get('version'), str) and len(d['version']) <= 32:
+                out['chrome_ver'] = d['version']  # the Claude Code that decided, for the Chrome warning
             out['mcp_ts'] = _ts(d.get('timestamp')) or out['mcp_ts']  # when the running copy last said what it has
+        if d.get('type') == 'api-request-route' and isinstance(d.get('credential'), str):
+            # how the chat reaches the API: only a plan sign-in ("login") gets Claude in Chrome
+            out['signin'] = d['credential'][:16]
         if d.get('permissionMode') and d.get('type') in ('permission-mode', 'user'):
             out['perm'] = d['permissionMode']
         if d.get('type') == 'ai-title':
@@ -383,12 +392,15 @@ def cmd_safe(argv):
     return argv
 
 
-def claude_env(internal=True, **extra):
+def claude_env(internal=True, account=None, **extra):
     # Spawned claude runs must bill the plan login: a PC may set ANTHROPIC_API_KEY as a user env var.
     # internal=False is for sessions the user will drive: their hooks must run (handoff inject, guard).
+    # account: whose claude this is (the current one when not given: as_account, or the process's own). A
+    # non-default account gets its folder (CLAUDE_CONFIG_DIR), and its own API key when it runs on one.
     env = {k: v for k, v in os.environ.items() if k not in ('ANTHROPIC_API_KEY', 'SB_INTERNAL', 'SB_HANDOFF', 'SB_HELD')}
     if internal:
         env['SB_INTERNAL'] = '1'
+    env = account_env(account or current_account(), env)
     env.update(extra)
     return env
 
@@ -448,7 +460,8 @@ def run_claude_opus(stdin_text, system_prompt, cwd=None, model='opus', timeout=6
     how, tmp = prompt_args(exe, system_prompt)
     try:
         r = run_tree(cmd_safe([exe, '-p', '--model', model, '--no-session-persistence', '--tools', '',
-                               '--setting-sources', '', '--strict-mcp-config', *how, '--output-format', 'json']),
+                               '--setting-sources', '', '--strict-mcp-config', *endpoint_flag_args(current_account()),
+                               *how, '--output-format', 'json']),
                      stdin_text, timeout, env=env, cwd=cwd or str(Path.home()))
     finally:
         if tmp is not None:
@@ -820,13 +833,13 @@ def handoff_in_child(transcript_path, session_id):
     """Write the note in a process of its own and wait for it. Reading a long chat takes memory that a process
     never gives back, and the launcher stays for good: this way it stays small however many chats it carries over."""
     argv = [sys.executable, str(Path(__file__).resolve()), 'handoff', transcript_path, session_id]
-    r = run_tree(argv, None, HANDOFF_CHILD_S, env=claude_env(), cwd=str(Path.home()))
+    r = run_tree(argv, None, HANDOFF_CHILD_S, env=claude_env(account=account_of_path(transcript_path)), cwd=str(Path.home()))
     if r.returncode != 0:
         raise RuntimeError(f'the summary run ended with {r.returncode}: {(r.stderr or "")[-300:]!r}')
 
 
 def spawn_handoff(transcript_path, session_id):
-    env = claude_env()
+    env = claude_env(account=account_of_path(transcript_path))  # the summary runs on the chat's own account
     args = [sys.executable, str(Path(__file__).resolve()), 'handoff', transcript_path, session_id]
     kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'env': env}
     if not IS_WIN:
@@ -1371,7 +1384,7 @@ def _strip(data, now, compact_window):
     seen = False                            # limits another session last saw, until this one's first reply
     if five is None and week is None:
         try:
-            k = latest_limits(now) or {}
+            k = latest_limits(now, chat_account(d.get('transcript_path'))) or {}
         except (OSError, ValueError, TypeError, AttributeError):
             k = {}
         five, five_at = _sl_num(k.get('five_hour')), _sl_num(k.get('five_hour_reset'))
@@ -1523,7 +1536,8 @@ def write_state(data, now):
           'model': model.get('display_name') if isinstance(model, dict) else model if isinstance(model, str) else None,
           'transcript_path': data.get('transcript_path'),
           'ctx_limit': ctx_limit(_compact_window(), _sl_get(data, 'context_window', 'context_window_size')),
-          'cols': os.environ.get('COLUMNS')}  # the width Claude Code gives the status line
+          'cols': os.environ.get('COLUMNS'),  # the width Claude Code gives the status line
+          'account': chat_account(data.get('transcript_path'))}  # whose plan these numbers are (Accounts)
     st.update(limits_seen(read_state(sid), st, now))
     _jput(paths()['state'] / f'{sid}.json', st)  # its own temp file: two renders of one chat never share one
 
@@ -1709,7 +1723,7 @@ def _task_roots():
         for c in _subdirs(base, 'claude'):
             for t in _subdirs(c):
                 temps.append((t, [d.name for d in _subdirs(t)]))
-    roots = (_subdirs(claude_dir() / 'projects'), temps)
+    roots = ([d for p in projects_dirs() for d in _subdirs(p)], temps)
     _task_roots_at = (now, roots)
     return roots
 
@@ -2294,8 +2308,11 @@ def remember_identity(req):
                                   {k: want['options'][k] for k in setup_keys}
                                   or compact_ok(cur.get('compact_at')) != want['compact_at']):
             try:
-                if (claude_dir() / 'switchboard').resolve() == SB_HOME.resolve():  # only the Claude setup sb.py is installed in
-                    apply_setup(claude_dir(), want['options'])
+                if (claude_dir(ACCOUNT_DEFAULT) / 'switchboard').resolve() == SB_HOME.resolve():  # only the Claude setup sb.py is installed in
+                    apply_setup(claude_dir(ACCOUNT_DEFAULT), want['options'])
+                    for aid, cdir, _ in account_folders()[1:]:  # and every other account's folder, set up the same
+                        if cdir.is_dir():
+                            apply_setup(cdir, want['options'])
             except Exception:
                 log(f'setup options: {traceback.format_exc(limit=2)}')
 
@@ -2500,7 +2517,8 @@ def hook_ping(inp, out, now, ping=None):
         return False
     if why == 'prompt' and isinstance(out, dict) and out.get('decision') == 'block':
         return False
-    ev = {'event': 'ping', 'why': why, 'machine': machine_name(), 'session_id': sid, 'ts': now}
+    ev = {'event': 'ping', 'why': why, 'machine': machine_name(), 'session_id': sid, 'ts': now,
+          'account': chat_account(inp.get('transcript_path')), 'agent': AGENT_CLAUDE}
     if why == 'wait' and isinstance(inp.get('notification_type'), str):
         ev['kind'] = inp['notification_type'][:40]
     ping_server(ev, wait=net_left(PING_WAIT)) if ping is None else ping(ev)
@@ -2525,7 +2543,8 @@ def status_ping(data, prev, now, ping=None):
         return False
     if not ping_due(sid, now):
         return False
-    ev = {'event': 'ping', 'why': 'status', 'machine': machine_name(), 'session_id': sid, 'ctx': ctx, 'ts': now}
+    ev = {'event': 'ping', 'why': 'status', 'machine': machine_name(), 'session_id': sid, 'ctx': ctx, 'ts': now,
+          'account': chat_account(data.get('transcript_path')), 'agent': AGENT_CLAUDE}
     if exp is not None:
         ev['cache_expires_at'] = exp  # the new cache end, on this machine's clock (`ts` lets the server convert it)
     ping_server(ev) if ping is None else ping(ev)
@@ -2556,9 +2575,9 @@ def budget_clean(d):
     return out
 
 
-def budget_put(status, now):
-    """Keep the budget status (None: the server could not be asked) with when it came."""
-    p = paths()['state'] / 'budget.json'
+def budget_put(status, now, account=ACCOUNT_DEFAULT):
+    """Keep the budget status of one account (None: the server could not be asked) with when it came."""
+    p = paths()['state'] / f'budget{_acct_suffix(account)}.json'
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         _jput(p, {'at': now, 'status': budget_clean(status)})
@@ -2566,10 +2585,13 @@ def budget_put(status, now):
         pass
 
 
-def budget_fetch(wait=BUDGET_WAIT, servers=None, get=None):
-    """GET /api/budget from every server address at once; the first answer wins, nobody waits past `wait`."""
+def budget_fetch(wait=BUDGET_WAIT, servers=None, get=None, account=ACCOUNT_DEFAULT):
+    """GET /api/budget (of one account) from every server address at once; the first answer wins, nobody waits
+    past `wait`."""
+    q = '' if account in (None, ACCOUNT_DEFAULT) else f'?account={account}'
+
     def fetch(base):
-        with _urlopen(base + '/api/budget', timeout=wait) as r:
+        with _urlopen(base + '/api/budget' + q, timeout=wait) as r:
             return json.loads(r.read().decode('utf-8'))
     get, got, done = get or fetch, [], threading.Event()
 
@@ -2589,15 +2611,16 @@ def budget_fetch(wait=BUDGET_WAIT, servers=None, get=None):
     return got[0] if got else None
 
 
-def budget_status(now, fetch=None):
-    """The budget status for a hook: what the last poll brought if it is under a minute old, else one quick ask of the
-    server (written down either way, so a server that is away costs one wait a minute, not one a prompt). None when
-    it cannot be told: then the hooks add nothing."""
-    d = _jget(paths()['state'] / 'budget.json')
+def budget_status(now, fetch=None, account=ACCOUNT_DEFAULT):
+    """The budget status of one account for a hook: what the last poll brought if it is under a minute old, else one
+    quick ask of the server (written down either way, so a server that is away costs one wait a minute, not one a
+    prompt). None when it cannot be told: then the hooks add nothing. Each account has its own budget: one account
+    over its limit never holds up another's chats."""
+    d = _jget(paths()['state'] / f'budget{_acct_suffix(account)}.json')
     if isinstance(d, dict) and isinstance(d.get('at'), (int, float)) and 0 <= now - d['at'] <= BUDGET_FRESH:
         return budget_clean(d.get('status'))
-    st = budget_clean((fetch or budget_fetch)())
-    budget_put(st, now)
+    st = budget_clean((fetch or (lambda: budget_fetch(account=account)))())
+    budget_put(st, now, account)
     return st
 
 
@@ -2634,7 +2657,8 @@ def budget_gate(inp, now, budget=None):
     if SEED_RE.match(prompt) or is_injected(prompt):
         return None, None
     try:
-        b = budget_status(now) if budget is None else budget_clean(budget)
+        aid = chat_account(inp.get('transcript_path'))
+        b = budget_status(now, account=aid) if budget is None else budget_clean(budget)
     except Exception:
         log(f'budget: {traceback.format_exc(limit=2)}')
         return None, None
@@ -3130,12 +3154,924 @@ def root_is_set():
     return bool(os.environ.get('SB_ROOT') or agent_conf().get('root'))
 
 
-def claude_dir():
-    return Path(os.environ.get('SB_CLAUDE_DIR') or Path.home() / '.claude')
+def claude_dir(account=None):
+    """The Claude folder of an account (the chat's own, or the current one: as_account, else the folder Claude Code
+    started this process with). The default account's is ~/.claude, as it always was."""
+    home = account_home(account)
+    return home if home is not None else Path(os.environ.get('SB_CLAUDE_DIR') or Path.home() / '.claude')
 
 
-def claude_json_path():
-    return Path(os.environ.get('SB_CLAUDE_JSON') or Path.home() / '.claude.json')
+def claude_json_path(account=None):
+    """Claude Code's own settings file of an account: ~/.claude.json for the default one, and inside the folder for
+    any other (Claude Code keeps it there when CLAUDE_CONFIG_DIR is set)."""
+    home = account_home(account)
+    return home / '.claude.json' if home is not None else Path(os.environ.get('SB_CLAUDE_JSON') or Path.home() / '.claude.json')
+
+
+# ---------------------------------------------------------------- Accounts
+# Each Claude Code account lives in a folder of its own, and Claude Code is pointed at it with its own setting,
+# CLAUDE_CONFIG_DIR. Switchboard never reads, copies or keeps a sign-in: it only says which folder. The default
+# account is the one Claude Code uses with nothing set (~/.claude), and works exactly as before accounts. The others
+# are written down in SB_HOME/accounts.json:
+#   {"v": 1, "accounts": [{"id", "name", "color", "agent": "claude", "home": "<folder>", "auth": "plan"|"api_key",
+#                          "endpoint": {"preset", "base_url", "models": {...}, "picker": [...]}, "folders": [...]}]}
+# An endpoint with a preset ("silk" or "custom") is set up the way Silk Compute's Claude Code page does it: see
+# Custom endpoints below.
+# The default account may have an entry too (id "default", no home) for its name, color and folders.
+# Accounts are picked by folder (a folder tied to an account) or by name in the request, never by what is left on
+# a plan: nothing here ever looks at usage to choose an account.
+ACCOUNT_ID_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?')
+ACCOUNT_NAME_RE = re.compile(r"[A-Za-z0-9 .,'()&+_-]{1,40}")
+ACCOUNT_COLOR_RE = re.compile(r'#[0-9a-fA-F]{6}')
+ACCOUNT_AUTHS = ('plan', 'api_key')
+ACCOUNT_MODEL_RE = re.compile(r'[A-Za-z0-9._:/@\[\]-]{1,120}')
+ACCOUNT_MODEL_SLOTS = {'default': 'ANTHROPIC_MODEL', 'fable': 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+                       'opus': 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'sonnet': 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+                       'haiku': 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'small_fast': 'ANTHROPIC_SMALL_FAST_MODEL'}
+ACCOUNT_URL_RE = re.compile(r'https://[A-Za-z0-9.-]{1,253}(?::\d{1,5})?(?:/[A-Za-z0-9._~/-]{0,200})?'
+                            r'|http://(?:127\.0\.0\.1|localhost)(?::\d{1,5})?(?:/[A-Za-z0-9._~/-]{0,200})?')
+ACCOUNT_KEY_NAME = 'ANTHROPIC_API_KEY'
+ACCOUNTS_MAX = 16
+ACCOUNT_FOLDERS_MAX = 64
+DEFAULT_ACCOUNT_NAME = 'Default'
+ACCOUNT_GONE = "That account isn't on this computer any more."
+_acct_local = threading.local()
+_acct_cache = {}
+
+
+def accounts_file():
+    return SB_HOME / 'accounts.json'
+
+
+def _norm_home(p):
+    try:
+        return os.path.normcase(str(Path(p).expanduser().resolve()))
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _clean_account(a, default=False):
+    """One entry of accounts.json as Switchboard uses it, or None when it is not one. Unknown keys are dropped."""
+    if not isinstance(a, dict):
+        return None
+    aid = a.get('id')
+    if default:
+        aid = ACCOUNT_DEFAULT
+    elif not (isinstance(aid, str) and ACCOUNT_ID_RE.fullmatch(aid)) or aid == ACCOUNT_DEFAULT:
+        return None
+    home = a.get('home')
+    if not default and not (isinstance(home, str) and os.path.isabs(home)):
+        return None
+    name = a.get('name') if isinstance(a.get('name'), str) and ACCOUNT_NAME_RE.fullmatch(a['name'].strip() or '-') else None
+    out = {'id': aid, 'name': (name or '').strip() or (DEFAULT_ACCOUNT_NAME if default else aid),
+           'color': a['color'] if isinstance(a.get('color'), str) and ACCOUNT_COLOR_RE.fullmatch(a['color']) else None,
+           'agent': a['agent'] if not default and a.get('agent') in AGENTS else AGENT_CLAUDE,
+           'auth': a['auth'] if a.get('auth') in ACCOUNT_AUTHS else 'plan',
+           'folders': [f for f in (a.get('folders') or [])[:ACCOUNT_FOLDERS_MAX] if isinstance(f, str) and os.path.isabs(f)]
+           if isinstance(a.get('folders'), list) else []}
+    if not default:
+        out['home'] = home
+        if isinstance(a.get('added'), (int, float)):
+            out['added'] = a['added']
+    ep = _clean_endpoint(a.get('endpoint'))
+    if ep and not default and out['agent'] == AGENT_CLAUDE:
+        out['endpoint'] = ep
+    return out
+
+
+def _clean_endpoint(ep):
+    """A custom endpoint for an account (an Anthropic-compatible API): its base URL and model names. None when empty."""
+    if not isinstance(ep, dict):
+        return None
+    out = {}
+    if isinstance(ep.get('base_url'), str) and ACCOUNT_URL_RE.fullmatch(ep['base_url'].rstrip('/')):
+        out['base_url'] = ep['base_url'].rstrip('/')
+    models = ep.get('models') if isinstance(ep.get('models'), dict) else {}
+    models = {k: v for k, v in models.items() if k in ACCOUNT_MODEL_SLOTS and isinstance(v, str) and ACCOUNT_MODEL_RE.fullmatch(v)}
+    if models:
+        out['models'] = models
+    if ep.get('preset') in ENDPOINT_PRESETS:
+        out['preset'] = ep['preset']
+    picker = []
+    for r in ep.get('picker') if isinstance(ep.get('picker'), list) else []:
+        m = r.get('model') if isinstance(r, dict) else r
+        if isinstance(m, str) and ACCOUNT_MODEL_RE.fullmatch(m) and m not in [x['model'] for x in picker]:
+            label = r.get('label') if isinstance(r, dict) else None
+            label = label.strip() if isinstance(label, str) and ENDPOINT_LABEL_RE.fullmatch(label.strip() or '-') else None
+            picker.append({'model': m, 'label': label or model_label(m)})
+    if picker:
+        out['picker'] = picker[:ENDPOINT_PICKER_MAX]
+    pinned = [k for k in ep.get('pinned') or [] if k in ACCOUNT_MODEL_SLOTS or k == 'picker'] if isinstance(ep.get('pinned'), list) else []
+    if pinned and out:  # the slots (and a custom picker) the user set: /models never moves them (endpoint_reconcile)
+        out['pinned'] = sorted(set(pinned))
+    return out or None
+
+
+def accounts_load():
+    """accounts.json as {'accounts': [...]}, cleaned. Read again only when the file changed."""
+    p = accounts_file()
+    try:
+        st = p.stat()
+        sig = (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {'accounts': []}
+    if _acct_cache.get('sig') == sig:
+        return _acct_cache['data']
+    data = {'accounts': _clean_rows(_jdict(p))}
+    _acct_cache.update(sig=sig, data=data)
+    return data
+
+
+def _clean_rows(d):
+    rows, seen, homes = [], set(), set()
+    for a in d.get('accounts') if isinstance(d.get('accounts'), list) else []:
+        c = _clean_account(a, default=isinstance(a, dict) and a.get('id') == ACCOUNT_DEFAULT)
+        if c is None or c['id'] in seen:
+            continue
+        h = _norm_home(c['home']) if c.get('home') else None
+        if h is not None and h in homes:
+            continue
+        seen.add(c['id'])
+        if h:
+            homes.add(h)
+        rows.append(c)
+    return rows[:ACCOUNTS_MAX + 1]
+
+
+def accounts_update(change):
+    """Change the registry under its lock: change(rows) returns the new rows (or raises)."""
+    out = {}
+
+    def run(d):
+        rows = _clean_rows(d if isinstance(d, dict) else {})
+        out['rows'] = change(rows)
+        return {'v': 1, 'accounts': out['rows']}
+    accounts_file().parent.mkdir(parents=True, exist_ok=True)
+    locked_update(accounts_file(), run)
+    _acct_cache.clear()
+    return out['rows']
+
+
+def _claude_rows():
+    """The registry's Claude Code accounts (every place that runs or reads Claude Code loops over these only)."""
+    return [a for a in accounts_load()['accounts'] if a.get('agent', AGENT_CLAUDE) == AGENT_CLAUDE]
+
+
+def accounts():
+    """Every Claude Code account on this computer, the default one first. With no registry, only the default one.
+    Accounts of other agents (Codex) are in all_accounts."""
+    rows = _claude_rows()
+    d = next((a for a in rows if a['id'] == ACCOUNT_DEFAULT), None)
+    base = dict(d or _clean_account({}, default=True), default=True)
+    return [base] + [dict(a, default=False) for a in rows if a['id'] != ACCOUNT_DEFAULT]
+
+
+def codex_accounts():
+    """The Codex accounts on this computer, in the order they were added. Codex has no default account: each one is
+    a folder Switchboard made (CODEX_HOME), and the user's own ~/.codex is never touched."""
+    return [dict(a, default=False) for a in accounts_load()['accounts'] if a.get('agent') == AGENT_CODEX]
+
+
+def all_accounts():
+    """Every account of every agent: Claude Code's (the default one first), then Codex's."""
+    return accounts() + codex_accounts()
+
+
+def account_ids():
+    return [a['id'] for a in accounts()]
+
+
+def account_get(aid):
+    """A Claude Code account by id; None for another agent's account or one this computer does not have."""
+    aid = aid or ACCOUNT_DEFAULT
+    return next((a for a in accounts() if a['id'] == aid), None)
+
+
+def any_account(aid):
+    """An account of any agent by id."""
+    aid = aid or ACCOUNT_DEFAULT
+    return next((a for a in all_accounts() if a['id'] == aid), None)
+
+
+def account_agent(aid):
+    a = any_account(aid)
+    return a['agent'] if a else None
+
+
+def account_home(account=None):
+    """The Claude folder of a non-default account; None for the default one (and for an id this computer does not
+    have, or one of another agent)."""
+    aid = account or current_account()
+    if aid == ACCOUNT_DEFAULT:
+        return None
+    a = next((x for x in _claude_rows() if x['id'] == aid), None)
+    return Path(a['home']) if a and a.get('home') else None
+
+
+def _env_account(env=None):
+    """The account whose folder Claude Code started this process with (CLAUDE_CONFIG_DIR), when it is one of ours."""
+    cfg = (os.environ if env is None else env).get('CLAUDE_CONFIG_DIR')
+    if not cfg:
+        return ACCOUNT_DEFAULT
+    want = _norm_home(cfg)
+    for a in _claude_rows():
+        if a.get('home') and _norm_home(a['home']) == want:
+            return a['id']
+    return ACCOUNT_DEFAULT
+
+
+def current_account():
+    """The account this step works for: the one as_account set on this thread, else the one Claude Code started this
+    process under (a hook, the status line, the MCP server of a chat), else the default one."""
+    aid = getattr(_acct_local, 'id', None)
+    return aid if aid else _env_account()
+
+
+class as_account:
+    """`with as_account(id):` everything on this thread (Claude folder, its settings file, every claude it starts)
+    is that account's. None: leave things as they are."""
+
+    def __init__(self, aid):
+        self.aid = aid
+
+    def __enter__(self):
+        self.prev = getattr(_acct_local, 'id', None)
+        if self.aid:
+            _acct_local.id = self.aid
+        return self
+
+    def __exit__(self, *a):
+        _acct_local.id = self.prev
+        return False
+
+
+def chat_account(transcript_path=None):
+    """The account of the chat this process serves: the one Claude Code started it under, else its transcript's."""
+    aid = current_account()
+    if aid == ACCOUNT_DEFAULT and isinstance(transcript_path, str) and transcript_path:
+        aid = account_of_path(transcript_path)
+    return aid
+
+
+def account_of_path(p):
+    """The account a file belongs to (a transcript, say), by the folder it is in. The default one for anything else."""
+    want = _norm_home(p)
+    if want is None:
+        return ACCOUNT_DEFAULT
+    for a in accounts_load()['accounts']:
+        h = _norm_home(a['home']) if a.get('home') else None
+        if h and (want == h or want.startswith(h.rstrip(os.sep) + os.sep)):
+            return a['id']
+    return ACCOUNT_DEFAULT
+
+
+def account_for_folder(cwd, agent=AGENT_CLAUDE):
+    """The account of one agent a folder is tied to (the nearest tied folder above it, or itself), or None."""
+    want = _norm_home(cwd)
+    if not want:
+        return None
+    best, size = None, -1
+    for a in (accounts() if agent == AGENT_CLAUDE else codex_accounts()):
+        for f in a.get('folders') or ():
+            h = _norm_home(f)
+            if h and (want == h or want.startswith(h.rstrip(os.sep) + os.sep)) and len(h) > size:
+                best, size = a['id'], len(h)
+    return best
+
+
+def resolve_account(asked, cwd=None, agent=None):
+    """The account a new chat runs on: the one the request names, else the one its folder is tied to, else the
+    default. Never anything about usage or limits. agent: the program the request asks for (None: Claude Code, as
+    every request from before Codex). A named account must be that agent's. Codex has no default account: with
+    none named and none tied, the only Codex account is used, and with several the start says to pick one."""
+    agent = agent or AGENT_CLAUDE
+    if agent not in AGENTS:
+        raise ValueError('unknown agent')
+    if asked not in (None, ''):
+        a = any_account(asked) if isinstance(asked, str) else None
+        if not a:
+            raise ValueError('That account is not on this computer.')
+        if a['agent'] != agent:
+            raise ValueError('That account is for another agent.')
+        return asked
+    if agent == AGENT_CLAUDE:
+        return (account_for_folder(cwd) if cwd else None) or ACCOUNT_DEFAULT
+    tied = account_for_folder(cwd, AGENT_CODEX) if cwd else None
+    if tied:
+        return tied
+    rows = codex_accounts()
+    if len(rows) == 1:
+        return rows[0]['id']
+    raise ValueError('Add a Codex account on this computer first.' if not rows else 'Pick which Codex account to use.')
+
+
+def account_folders():
+    """(account id, Claude folder, its settings file) for every account, the default one first."""
+    return [(a['id'], claude_dir(a['id']), claude_json_path(a['id'])) for a in accounts()]
+
+
+_KEY_CACHE = {}
+KEY_CACHE_S = 300
+
+
+def _keys_stamp():
+    """When any account's key was last saved or removed on this computer, by any process (account_key_put touches
+    it), so a long-lived process (the launcher, the MCP server) drops what it cached before a Replace key."""
+    try:
+        return (SB_HOME / 'keys.stamp').stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _keys_touch():
+    try:
+        SB_HOME.mkdir(parents=True, exist_ok=True)
+        (SB_HOME / 'keys.stamp').write_text(str(time.time()), encoding='utf-8')
+    except OSError as e:
+        log(f'keys stamp: {type(e).__name__}')
+
+
+def account_key_get(aid, errors=False):
+    """The API key the user gave an account, from the OS keychain (never a file). None when there is none. A miss is
+    never cached, so a key saved just now is found on the next try. errors: raise the keychain's error instead of
+    answering None (key-helper tells "no key" from "the keychain would not answer")."""
+    hit = _KEY_CACHE.get(aid)
+    if hit and time.time() - hit[1] < KEY_CACHE_S and hit[2] == _keys_stamp():
+        return hit[0]
+    stamp = _keys_stamp()
+    try:
+        v = keychain().get(f'account-{aid}', account_key_name(aid))
+    except Exception as e:
+        log(f'account {aid}: keychain error ({type(e).__name__})')
+        if errors:
+            raise
+        v = None
+    if v:
+        _KEY_CACHE[aid] = (v, time.time(), stamp)
+    else:
+        _KEY_CACHE.pop(aid, None)
+    return v
+
+
+def account_key_name(aid):
+    """The variable an account's API key goes to its agent in: ANTHROPIC_API_KEY for Claude Code, OPENAI_API_KEY for
+    Codex (read by the provider Switchboard sets in that account's config.toml, see codex_config_block)."""
+    return CODEX_KEY_NAME if account_agent(aid) == AGENT_CODEX else ACCOUNT_KEY_NAME
+
+
+def account_env(aid, env):
+    """Point a claude at an account: CLAUDE_CONFIG_DIR for any but the default one (whose folder Claude Code finds
+    with nothing set), and for an account on an API key or its own endpoint, what Claude Code reads for those."""
+    rows = _claude_rows()
+    homes = {_norm_home(a['home']) for a in rows if a.get('home')}
+    a = next((x for x in rows if x['id'] == aid), None) if aid not in (None, ACCOUNT_DEFAULT) else None
+    if not (a and (a.get('endpoint') or {}).get('preset')):
+        # a process started under an endpoint account (the launcher, from a Silk chat's hook) must not pass its API
+        # and models on to a plain one: what any endpoint account sets is taken out (a value of the user's own stays)
+        theirs = {}
+        for x in rows:
+            if (x.get('endpoint') or {}).get('preset'):
+                for k, v in endpoint_env(x['endpoint']).items():
+                    theirs.setdefault(k, set()).add(v)
+        if env.get('ANTHROPIC_BASE_URL') in theirs.get('ANTHROPIC_BASE_URL', ()):  # its models too, even moved since
+            theirs.update({k: {env[k]} for k in endpoint_env_keys() if k in env})
+        for k, vs in theirs.items():
+            if env.get(k) in vs:
+                env.pop(k)
+    if aid in (None, ACCOUNT_DEFAULT):
+        # a process started under another account (the launcher, from that account's hook) must not pass it on
+        if env.get('CLAUDE_CONFIG_DIR') and _norm_home(env['CLAUDE_CONFIG_DIR']) in homes:
+            env.pop('CLAUDE_CONFIG_DIR')
+        return env
+    if not a or not a.get('home'):
+        return env
+    env['CLAUDE_CONFIG_DIR'] = str(Path(a['home']).resolve())
+    ep = a.get('endpoint') or {}
+    if ep.get('preset'):  # Silk Compute or another API set up its way: the key comes from apiKeyHelper, never the env
+        for k in ENDPOINT_UNSET:
+            env.pop(k, None)
+        env.update(endpoint_env(ep))  # also in its settings.json; here too for runs that read no settings
+        return env
+    if ep.get('base_url'):
+        env['ANTHROPIC_BASE_URL'] = ep['base_url']
+    for slot, var in ACCOUNT_MODEL_SLOTS.items():
+        if (ep.get('models') or {}).get(slot):
+            env[var] = ep['models'][slot]
+    if a.get('auth') == 'api_key':
+        key = account_key_get(aid)
+        if key:
+            env[ACCOUNT_KEY_NAME] = key
+    return env
+
+
+# ---------------------------------------------------------------- Custom endpoints (Silk Compute)
+# A Claude Code account can talk to any Anthropic-compatible API instead of Anthropic's. It is still the real,
+# unmodified Claude Code in its own folder; what changes is that folder's settings.json, written the way Silk
+# Compute's own Claude Code page sets it up (https://silkcompute.com/docs/claude-code): the API's base URL and model
+# names in `env`, the models in `modelPicker`, and an `apiKeyHelper` command. Switchboard's helper is that command:
+# `sb.py key-helper <id>` prints the account's key from the OS keychain each time Claude Code asks, so the key is
+# never in a file, an argument, a log or the environment. Silk Compute is the one preset that ships ("silk"); any
+# other such API is "custom", with its own base URL and models. Usage for these accounts is money, not a plan:
+# Silk's GET /v1/balance (credits, and a plan's allowance left and its reset), never a 5-hour window or a week.
+ENDPOINT_PRESETS = ('silk', 'custom')
+ENDPOINT_LABEL_RE = re.compile(r"[A-Za-z0-9 .,'()&+_/:-]{1,40}")
+ENDPOINT_PICKER_MAX = 32
+ENDPOINT_TIMEOUT = 15
+ENDPOINT_UNSET = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_UNIX_SOCKET', 'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR')
+SILK_NAME = 'Silk Compute'
+SILK_BASE_URL = 'https://api.silkcompute.com'
+# A first-run stand-in only, from Silk's Claude Code page: the default model and the Fable, Opus, Sonnet, Haiku and
+# small fast slots until the account's GET /models first answers. From then on the slots follow what /models lists
+# (endpoint_reconcile): a slot the user did not set moves up to the newest model of its family, and one whose model
+# is gone gets the closest one left, said in the account's status. Nothing here needs to change when Silk changes.
+SILK_MODELS = {'default': 'deepseek-v4.1-flash-1214-uncensored', 'fable': 'kimi-k3.1-pro-uncensored',
+               'opus': 'kimi-k3.1-pro-uncensored', 'sonnet': 'deepseek-v4.1-flash-1214-uncensored',
+               'haiku': 'qwen4-35b-a3b-uncensored', 'small_fast': 'qwen4-35b-a3b-uncensored'}
+SILK_ENV = {'CLAUDE_CODE_MAX_CONTEXT_TOKENS': '1048576', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '32000'}
+SILK_BEHAVES_AS = 'claude-opus-4-8'  # what Silk's page has Claude Code treat each of its models as
+SILK_STANDIN = ('deepseek-v4.1-flash-1214-uncensored', 'kimi-k3.1-pro-uncensored', 'glm-5.3-uncensored',
+                'glm-5.3-flash-uncensored', 'qwen4-35b-a3b-uncensored', 'hy4-uncensored')  # the picker, likewise
+# Words a provider tags a model id with that the apps never show (the id itself is kept as it is: it is what the API
+# takes). Matched as whole words anywhere in an id or name, so a new model tagged the same way needs nothing here.
+MODEL_HIDDEN_WORDS = ('uncensored', 'unfiltered', 'unrestricted', 'decensored', 'uncensor')
+_HIDDEN_RE = re.compile(r'[\s_(\[-]*\b(?:' + '|'.join(MODEL_HIDDEN_WORDS) + r')\b[\s)\]]*', re.I)
+ENDPOINT_SLOT_WORD = {'default': 'Default', 'small_fast': 'Small fast'}
+# The slots an endpoint account always has once its API lists models: with no default model Claude Code sends the API
+# its own Claude model ids (and the haiku, sonnet, opus and fable aliases, which Claude Code's own background calls and
+# `claude -p --model haiku` use), which another API does not know. Unset ones get the first model listed, then follow it.
+ENDPOINT_FILLED = ('default', 'fable', 'opus', 'sonnet', 'haiku', 'small_fast')
+
+
+def _model_word(t):
+    """One word of a model id as shown: a known pattern of letters and digits, never a table of names."""
+    low = t.lower()
+    if re.fullmatch(r'[a-z]+', low):  # glm -> GLM (no vowel: an acronym), kimi -> Kimi
+        return low.upper() if not re.search(r'[aeiouy]', low) else low.capitalize()
+    if re.fullmatch(r'\d+(?:\.\d+)*[a-z]?', low) or re.fullmatch(r'[a-z]\d+(?:\.\d+)*[a-z]?', low):  # 35b, v4.1, a3b
+        return low.upper()
+    return low[:1].upper() + low[1:]  # qwen4 -> Qwen4, hy4 -> Hy4
+
+
+def model_label(mid, name=None):
+    """How a model of an endpoint is shown, from its id alone (or the name its API gives, when it gives one), so a
+    model the provider adds later is named the same way: kimi-k3.1-pro-uncensored -> Kimi K3.1 Pro. Words such as
+    "uncensored" are left out of every label."""
+    if isinstance(name, str) and name.strip() and name.strip() != mid:
+        n = ' '.join(_HIDDEN_RE.sub(' ', name).split()).strip(' -')
+        if n and ENDPOINT_LABEL_RE.fullmatch(n[:40]):
+            return n[:40]
+    if not isinstance(mid, str) or not mid:
+        return ''
+    base = mid.rsplit('/', 1)[-1]
+    words = [w for w in re.split(r'[-_\s]+', base) if w and w.lower() not in MODEL_HIDDEN_WORDS]
+    out = ' '.join(_model_word(w) for w in words)[:40].strip()
+    return out or mid[:40]
+
+
+def endpoint_family(mid):
+    """(family key, version) of an endpoint model id, read generically: numbers are the version, words and sizes
+    (35b, a3b) are the family. deepseek-v4.1-flash-1214 -> ('deepseek-v#-flash-#', (4, 1, 1214))."""
+    base = (mid or '').lower().rsplit('/', 1)[-1]
+    key, ver = [], []
+    for t in re.split(r'[-_]+', base):
+        if not t or t in MODEL_HIDDEN_WORDS:
+            continue
+        if re.fullmatch(r'a?\d+(?:\.\d+)?[bm]', t):  # a size (35b, a3b): part of what the model is, not a version
+            key.append(t)
+            continue
+        key.append(re.sub(r'\d+(?:\.\d+)*', '#', t))
+        ver += [int(n) for n in re.findall(r'\d+', t)]
+    return '-'.join(key), tuple(ver)
+
+
+def _family_words(mid):
+    return [w for w in endpoint_family(mid)[0].split('-') if re.search(r'[a-z]', w)]
+
+
+def endpoint_newer(mid, live):
+    """The newest model of mid's own family that /models lists, when it is newer than mid; else None."""
+    key, ver = endpoint_family(mid)
+    best = max((m for m in live if m != mid and endpoint_family(m)[0] == key and endpoint_family(m)[1] > ver),
+               key=lambda m: endpoint_family(m)[1], default=None)
+    return best
+
+
+def endpoint_closest(mid, live):
+    """The model /models lists that is closest to one that is gone: its own family's newest, else the one sharing
+    the most of its words (the maker first: deepseek, then flash, pro ...), newest first; else the first listed."""
+    if not live:
+        return None
+    key, _ = endpoint_family(mid)
+    same = [m for m in live if endpoint_family(m)[0] == key]
+    if same:
+        return max(same, key=lambda m: endpoint_family(m)[1])
+    words = _family_words(mid)
+
+    def score(m):
+        w = _family_words(m)
+        return (bool(words and w and words[0].rstrip('#') == w[0].rstrip('#')), len(set(words) & set(w)), endpoint_family(m)[1])
+    best = max(live, key=score)
+    return best if score(best)[0] or score(best)[1] else live[0]
+
+
+def endpoint_reconcile(ep, live):
+    """An endpoint (its slots and picker) brought up to what its API's GET /models lists now (live: ids, in its
+    order). The picker is the live list (unless the user gave a custom one). A slot keeps a model that is still
+    listed; one the user did not set moves up to a newer model of its family; one whose model is gone gets the
+    closest one listed. Returns (new endpoint, notes: what changed, in words)."""
+    if not live or not ep:
+        return ep, []
+    ep = dict(ep)
+    pinned = set(ep.get('pinned') or [])
+    models, notes, moved = dict(ep.get('models') or {}), [], {}
+    for slot, mid in list(models.items()):
+        word = ENDPOINT_SLOT_WORD.get(slot, slot.capitalize())
+        if mid in live:
+            new = None if slot in pinned else endpoint_newer(mid, live)
+            if new:
+                models[slot] = new
+                moved.setdefault((mid, new, 'up'), []).append(word)
+            continue
+        new = endpoint_closest(mid, live)
+        if new:
+            models[slot] = new
+            moved.setdefault((mid, new, 'gone'), []).append(word)
+    for (old, new, how), slots in moved.items():
+        who = ', '.join(slots)
+        if how == 'gone':
+            notes.append(f'{model_label(old)} is no longer offered, so {who} now uses {model_label(new)}.')
+        else:
+            notes.append(f'{who} moved up to {model_label(new)}, the newest {model_label(old)} model.')
+    for slot in ENDPOINT_FILLED:  # unset (a custom API added with no models): Claude Code would send it a Claude id
+        if not models.get(slot):
+            models[slot] = live[0]
+    ep['models'] = models
+    if 'picker' not in pinned:
+        ep['picker'] = [{'model': m, 'label': model_label(m)} for m in live][:ENDPOINT_PICKER_MAX]
+    return ep, notes
+
+
+def endpoint_preset(name, base_url=None, models=None, picker=None, current=None):
+    """The endpoint an account gets from a preset: Silk Compute's as its page sets it up (until its /models answers,
+    see endpoint_reconcile), or a custom one from the base URL and models given. A slot given that differs from what
+    it would get anyway (current: the account's endpoint now) is the user's own pick: it is kept as it is, `pinned`.
+    ValueError when a custom one has no base URL."""
+    given = {k: v for k, v in (models or {}).items() if k in ACCOUNT_MODEL_SLOTS and isinstance(v, str)} \
+        if isinstance(models, dict) else {}
+    cur = current if isinstance(current, dict) and current.get('preset') == name else {}
+    if name == 'silk':
+        before = dict(SILK_MODELS, **(cur.get('models') or {}))
+        ep = {'preset': 'silk', 'base_url': base_url or SILK_BASE_URL, 'models': dict(before, **given),
+              'picker': cur.get('picker') or [{'model': m} for m in SILK_STANDIN]}
+        was = set(cur.get('pinned') or [])
+        pinned = [k for k in ACCOUNT_MODEL_SLOTS if (k in given and (k in was or before.get(k) != given[k])) or (k not in given and k in was)]
+    elif name == 'custom':
+        ep = {'preset': 'custom', 'base_url': base_url, 'models': given, 'picker': picker or cur.get('picker') or []}
+        pinned = list(given) + (['picker'] if picker else [p for p in cur.get('pinned') or [] if p == 'picker'])
+    else:
+        raise ValueError('preset must be silk or custom')
+    ep['pinned'] = pinned
+    out = _clean_endpoint(ep)
+    if not out or not out.get('base_url'):
+        raise ValueError('The endpoint needs a base URL that starts with https://.')
+    return out
+
+
+def endpoint_env_keys():
+    """Every env key an endpoint account's settings.json may set (endpoint_env): its base URL, model slots and Silk's
+    sizes. write_endpoint_settings replaces them as a set; a plain account's folder has none of them."""
+    return set(ACCOUNT_MODEL_SLOTS.values()) | {'ANTHROPIC_BASE_URL', 'ANTHROPIC_DEFAULT_MODEL', *SILK_ENV}
+
+
+def endpoint_env(ep):
+    """What Claude Code reads for an endpoint: its base URL and model slots (and Silk's context and output sizes).
+    Silk's page names the default model ANTHROPIC_DEFAULT_MODEL; a custom endpoint keeps ANTHROPIC_MODEL."""
+    ep = ep or {}
+    out = {}
+    if ep.get('base_url'):
+        out['ANTHROPIC_BASE_URL'] = ep['base_url']
+    slots = dict(ACCOUNT_MODEL_SLOTS, default='ANTHROPIC_DEFAULT_MODEL') if ep.get('preset') == 'silk' else ACCOUNT_MODEL_SLOTS
+    for slot, var in slots.items():
+        if (ep.get('models') or {}).get(slot):
+            out[var] = ep['models'][slot]
+    if ep.get('preset') == 'silk':
+        out.update(SILK_ENV)
+    return out
+
+
+def key_helper_cmd(aid, sb_path=None, python=None):
+    """The apiKeyHelper command of an account: Switchboard's helper printing that account's key from the keychain."""
+    if not (isinstance(aid, str) and ACCOUNT_ID_RE.fullmatch(aid)):
+        raise ValueError('That account id is not allowed.')
+    return _cmd(python or hook_python(Path.home()), sb_path or installed_sb_path(), f'key-helper {aid}')
+
+
+def _is_key_helper(cmd):
+    return isinstance(cmd, str) and bool(re.search(r'sb\.py"? key-helper ', cmd))
+
+
+def endpoint_settings(a, sb_path=None, python=None):
+    """The settings.json keys an endpoint account gets, as Silk's Claude Code page writes them: apiKeyHelper, env and,
+    when the endpoint lists its models, modelPicker (those models replace Claude Code's own list)."""
+    ep = a.get('endpoint') or {}
+    out = {'apiKeyHelper': key_helper_cmd(a['id'], sb_path, python), 'env': endpoint_env(ep)}
+    if ep.get('picker'):
+        rows = []
+        for r in ep['picker']:
+            row = {'model': r['model'], 'label': r.get('label') or model_label(r['model'])}
+            if ep.get('preset') == 'silk':
+                row['behavesAs'] = SILK_BEHAVES_AS
+            rows.append(row)
+        out['modelPicker'] = {'replaceBuiltInOptions': True, 'options': rows}
+    return out
+
+
+@cfg_step
+def write_endpoint_settings(cdir, a, sb_path=None, python=None):
+    """Put an endpoint account's keys into its folder's settings.json, keeping everything else there (hooks, the
+    status line, what the user wrote). The env keys Claude Code reads for an endpoint are replaced as a set."""
+    Path(cdir).mkdir(parents=True, exist_ok=True)
+    sp = Path(cdir) / 'settings.json'
+    s = cfg_read(sp)
+    want = endpoint_settings(a, sb_path, python)
+    env = {k: v for k, v in (s.get('env') if isinstance(s.get('env'), dict) else {}).items()
+           if k not in endpoint_env_keys() | set(ENDPOINT_UNSET)}
+    s['env'] = dict(env, **want['env'])
+    s['apiKeyHelper'] = want['apiKeyHelper']
+    if 'modelPicker' in want:
+        s['modelPicker'] = want['modelPicker']
+    _backup(sp)
+    cfg_write(sp, s)
+    return True
+
+
+def endpoint_flag_args(aid):
+    """For a run that reads no settings (`--setting-sources ''`, Switchboard's own `claude -p`): the apiKeyHelper
+    of an endpoint account passed with --settings, so the run still gets its key from the keychain. [] otherwise."""
+    a = account_get(aid) if aid not in (None, ACCOUNT_DEFAULT) else None
+    if not a or not (a.get('endpoint') or {}).get('preset'):
+        return []
+    return ['--settings', json.dumps({'apiKeyHelper': key_helper_cmd(aid)})]
+
+
+def key_helper(aid, out=None, err=None):
+    """`sb.py key-helper <id>`: what apiKeyHelper runs. Prints the account's key from the keychain and nothing else;
+    exit 1 with a short note on stderr when there is none. The key is never logged."""
+    out, err = out or sys.stdout, err or sys.stderr
+    a = account_get(aid) if isinstance(aid, str) and ACCOUNT_ID_RE.fullmatch(aid) else None
+    if not a or not (a.get('endpoint') or {}).get('preset'):
+        err.write('That account is not on this computer.\n')
+        return 1
+    try:
+        key = account_key_get(aid, errors=True)
+    except Exception as e:
+        err.write(f'The keychain did not give the key: {str(e)[:200] or type(e).__name__}\n')
+        return 1
+    if not key:
+        err.write(f'No API key is saved for this account. Save it with: sb.py account key {aid}\n')
+        return 1
+    out.write(key + '\n')
+    out.flush()
+    return 0
+
+
+_TLS = []
+ROOTS_MAX_AGE = 7 * 86400
+
+
+def tls_context():
+    """The context HTTPS calls to an endpoint use. Python from python.org on a Mac ships without root certificates
+    until its Install Certificates step is run, so every HTTPS call fails there ("unable to get local issuer
+    certificate"). Then the roots come from macOS's own root store (public certificates, read with `security`: no
+    prompt), kept in roots.pem and refreshed weekly."""
+    if _TLS:
+        return _TLS[0]
+    import ssl
+    ctx = ssl.create_default_context()
+    if not ctx.cert_store_stats().get('x509_ca') and sys.platform == 'darwin':
+        pem = SB_HOME / 'roots.pem'
+        try:
+            fresh = pem.exists() and time.time() - pem.stat().st_mtime < ROOTS_MAX_AGE
+            if not fresh:
+                r = subprocess.run(['security', 'find-certificate', '-a', '-p',
+                                    '/System/Library/Keychains/SystemRootCertificates.keychain'],
+                                   capture_output=True, text=True, timeout=30)
+                if r.returncode == 0 and 'BEGIN CERTIFICATE' in r.stdout:
+                    SB_HOME.mkdir(parents=True, exist_ok=True)
+                    tmp = pem.with_name(f'.roots.{os.getpid()}.tmp')
+                    tmp.write_text(r.stdout, encoding='utf-8')
+                    os.replace(tmp, pem)
+            if pem.exists():
+                ctx.load_verify_locations(str(pem))
+        except (OSError, subprocess.SubprocessError, ssl.SSLError) as e:
+            log(f'tls roots: {type(e).__name__}')
+    if not ctx.cert_store_stats().get('x509_ca'):
+        log('tls roots: none found, so HTTPS calls from this helper will fail (run Install Certificates for this Python)')
+    _TLS.append(ctx)
+    return ctx
+
+
+def _endpoint_open(req, timeout=None):
+    return urllib.request.urlopen(req, timeout=timeout, context=tls_context())
+
+
+def endpoint_get(base, path, key, timeout=ENDPOINT_TIMEOUT, opener=None):
+    """GET <base><path> with the key as a bearer token: (status, JSON or None). The key goes in the header only, and
+    nothing of the answer but its status and JSON comes back. (0, None) when it could not be reached."""
+    req = urllib.request.Request(base.rstrip('/') + path, headers={'Authorization': f'Bearer {key}', 'Accept': 'application/json',
+                                                                   'User-Agent': 'Switchboard'})
+    try:
+        with (opener or _endpoint_open)(req, timeout=timeout) as r:
+            code, raw = r.status, r.read(1 << 20)
+    except urllib.error.HTTPError as e:
+        code, raw = e.code, b''
+        e.close()
+    except (OSError, ValueError):
+        return 0, None
+    try:
+        return code, json.loads(raw.decode('utf-8')) if raw else None
+    except ValueError:
+        return code, None
+
+
+def endpoint_models(resp):
+    """GET /models (OpenAI format: {"data": [{"id": ...}]}) as [{'model', 'label'}]. [] when it is not that."""
+    rows = resp.get('data') if isinstance(resp, dict) else None
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        mid = r.get('id') if isinstance(r, dict) else None
+        if isinstance(mid, str) and ACCOUNT_MODEL_RE.fullmatch(mid) and mid not in [x['model'] for x in out]:
+            out.append({'model': mid, 'label': model_label(mid, r.get('display_name') or r.get('name'))})
+    return out[:ENDPOINT_PICKER_MAX]
+
+
+def _models_file(aid):
+    return paths()['state'] / f'endpoint_models{_acct_suffix(aid)}.json'
+
+
+def endpoint_model_list(aid):
+    """The models an endpoint account offers: what its API last listed, else its preset's own list."""
+    d = _jget(_models_file(aid))
+    if isinstance(d, dict) and isinstance(d.get('models'), list) and d['models']:
+        return [m for m in d['models'] if isinstance(m, dict) and isinstance(m.get('model'), str)]
+    a = account_get(aid) or {}
+    return list((a.get('endpoint') or {}).get('picker') or [])
+
+
+def endpoint_status_ask(aid, get=None):
+    """Signed in or not for an endpoint account: a key is kept and the API's GET /models takes it (200). The list
+    it answers is kept for the model picker. None when the API could not be reached."""
+    a = account_get(aid) or {}
+    ep = a.get('endpoint') or {}
+    key = account_key_get(aid)
+    if not key:
+        return {'signed_in': False, 'method': 'api_key'}
+    code, body = (get or endpoint_get)(ep.get('base_url') or SILK_BASE_URL, '/models', key)
+    if code == 404 and ep.get('preset') == 'custom':  # an API that lists its models under /v1 only
+        code, body = (get or endpoint_get)(ep['base_url'], '/v1/models', key)
+    if code == 0:
+        log(f'account {aid}: its API could not be reached')
+        return None
+    if code == 200:
+        models = endpoint_models(body)
+        if models:
+            try:
+                endpoint_models_apply(aid, models)
+            except Exception:
+                log(f'account {aid}: keeping its models failed: {traceback.format_exc(limit=2)}')
+        return {'signed_in': True, 'method': 'api_key'}
+    log(f'account {aid}: its API answered {code} to the key')
+    return {'signed_in': False, 'method': 'api_key'}
+
+
+ENDPOINT_MODELS_TTL = 3600  # an endpoint's or a Codex account's model list is asked for again when older than this
+ENDPOINT_MODELS_RETRY = 600  # after a try that got no list
+ENDPOINT_NOTE_KEEP = 7 * 86400  # how long the status says a slot model moved
+
+
+def endpoint_models_apply(aid, models, now=None):
+    """What an endpoint account's GET /models answered (endpoint_models rows), kept for the picker and the model
+    checks, and its slots and picker brought up to it (endpoint_reconcile): accounts.json and the account's
+    settings.json are rewritten when anything moved, and what moved is kept for its status (models_note)."""
+    now = time.time() if now is None else now
+    live = [m['model'] for m in models]
+    a = account_get(aid) or {}
+    new, notes = endpoint_reconcile(a.get('endpoint'), live)
+    old = _jget(_models_file(aid))
+    old = old if isinstance(old, dict) else {}
+    keep = {'models': models, 'at': now}
+    if notes:
+        keep.update(notes=notes, noted=now)
+        log(f'account {aid}: ' + ' '.join(notes))
+    elif isinstance(old.get('notes'), list) and isinstance(old.get('noted'), (int, float)):
+        keep.update(notes=old['notes'], noted=old['noted'])
+    _jput(_models_file(aid), keep)
+    if new and _clean_endpoint(new) != a.get('endpoint'):
+        clean = _clean_endpoint(new)
+
+        def change(rows):
+            for r in rows:
+                if r['id'] == aid:
+                    r['endpoint'] = clean
+            return rows
+        accounts_update(change)
+        a = account_get(aid) or {}
+        if a.get('home'):
+            write_endpoint_settings(Path(a['home']), a)
+    return notes
+
+
+def endpoint_models_refresh(aid, get=None, now=None):
+    """Ask the account's API for its models now (GET /models) and apply them. The notes; None when not answered."""
+    a = account_get(aid) or {}
+    ep = a.get('endpoint') or {}
+    key = account_key_get(aid) if ep.get('preset') else None
+    if not key:
+        return None
+    code, body = (get or endpoint_get)(ep.get('base_url') or SILK_BASE_URL, '/models', key)
+    if code == 404 and ep.get('preset') == 'custom':
+        code, body = (get or endpoint_get)(ep['base_url'], '/v1/models', key)
+    models = endpoint_models(body) if code == 200 else []
+    if not models:
+        return None
+    return endpoint_models_apply(aid, models, now)
+
+
+def models_note(aid, now=None):
+    """What the account's status says about its models: a slot model that went away or moved up, for a week."""
+    now = time.time() if now is None else now
+    d = _jget(_models_file(aid))
+    if isinstance(d, dict) and isinstance(d.get('notes'), list) and isinstance(d.get('noted'), (int, float)) \
+            and 0 <= now - d['noted'] <= ENDPOINT_NOTE_KEEP:
+        return ' '.join(n for n in d['notes'] if isinstance(n, str))[:400] or None
+    return None
+
+
+def models_due(aid, now):
+    """Is the model list of a Codex or endpoint account older than ENDPOINT_MODELS_TTL (or never asked)?"""
+    p = _codex_models_file(aid) if account_agent(aid) == AGENT_CODEX else _models_file(aid)
+    d = _jget(p)
+    at = d.get('at') if isinstance(d, dict) else None
+    if isinstance(at, (int, float)) and 0 <= now - at < ENDPOINT_MODELS_TTL:
+        return False
+    tried = _acct_num(account_cached(aid).get('tried'))  # asked lately and it did not answer: not every poll
+    return not (tried and 0 <= now - tried < ENDPOINT_MODELS_RETRY)
+
+
+def balance_report(resp, now):
+    """Silk's GET /v1/balance as the account's usage report. Its docs show
+    {"object": "balance", "currency": "usd", "balance": 42.5, "plan": {"remaining": 3.75, "resets_at": "<ISO>"}}
+    with plan null when no plan is active. There is no 5-hour window or week: `metered` says so. A plan's percent used
+    needs its whole allowance, which the docs do not show: it is read from plan.allowance (or limit, total) when
+    one is there, else plan_used_pct stays None. None when the answer is not a balance."""
+    if not isinstance(resp, dict) or _acct_num(resp.get('balance')) is None:
+        return None
+    plan = resp.get('plan') if isinstance(resp.get('plan'), dict) else None
+    out = {'v': ACCOUNT_V, 'at': now, 'plan': SILK_NAME, 'available': True, 'limits': [], 'extra': None, 'products': None,
+           'metered': True, 'no_session': True, 'balance': resp['balance'],
+           'currency': (_acct_str(resp.get('currency'), 8) or 'usd').upper(), 'plan_active': plan is not None,
+           'plan_remaining': None, 'plan_allowance': None, 'plan_used_pct': None, 'resets_at': None}
+    if plan:
+        left = _acct_num(plan.get('remaining'))
+        whole = next((_acct_num(plan.get(k)) for k in ('allowance', 'limit', 'total') if _acct_num(plan.get(k)) is not None), None)
+        out.update(plan_remaining=left, plan_allowance=whole, resets_at=_acct_time(plan.get('resets_at')))
+        if left is not None and whole:
+            out['plan_used_pct'] = _acct_pct(round(100.0 * (whole - left) / whole, 1))
+    return out
+
+
+def no_balance_report(now):
+    """The usage report of an API that has no balance to read (a custom one): read fine, nothing to show. Not an
+    error: `available` false (no plan limits to report, as for a key with no plan) and `no_balance` say so."""
+    return {'v': ACCOUNT_V, 'at': now, 'plan': None, 'available': False, 'limits': [], 'extra': None, 'products': None,
+            'metered': True, 'no_session': True, 'no_balance': True, 'balance': None, 'currency': None,
+            'plan_active': False, 'plan_remaining': None, 'plan_allowance': None, 'plan_used_pct': None, 'resets_at': None}
+
+
+def endpoint_usage_ask(aid, get=None):
+    """The account's balance from its API (Silk's GET /v1/balance). Raises with a short reason when it cannot be read;
+    None for an API that has no balance to read (a custom one)."""
+    a = account_get(aid) or {}
+    ep = a.get('endpoint') or {}
+    if ep.get('preset') != 'silk':
+        return None  # nothing to read: no_balance_report, not an error
+    key = account_key_get(aid)
+    if not key:
+        raise RuntimeError('No API key is saved for this account.')
+    code, body = (get or endpoint_get)(ep.get('base_url') or SILK_BASE_URL, '/v1/balance', key)
+    if code == 0:
+        raise RuntimeError(f'{SILK_NAME} could not be reached.')
+    if code == 401:
+        raise RuntimeError(f'{SILK_NAME} did not take the key.')
+    if code != 200:
+        raise RuntimeError(f'{SILK_NAME} answered {code}.')
+    return body
+
+
+def is_endpoint(aid):
+    """An account on a preset endpoint (Silk Compute or a custom one): it has no Claude plan limits."""
+    a = account_get(aid) if aid not in (None, ACCOUNT_DEFAULT) else None
+    return bool(a and (a.get('endpoint') or {}).get('preset'))
 
 
 def valid_name(s):
@@ -3233,18 +4169,20 @@ def session_meta(path):
     return st
 
 
-def run_claude_cmd(args, timeout=30, rc=None):
-    """What `claude <args>` printed. rc, a list, gets its exit code."""
-    code, out = _run_to_file([_claude_exe()] + args, timeout, merge=False, env=claude_env(internal=False))
+def run_claude_cmd(args, timeout=30, rc=None, account=None):
+    """What `claude <args>` printed. rc, a list, gets its exit code. account: whose Claude Code (the current one)."""
+    code, out = _run_to_file([_claude_exe()] + args, timeout, merge=False, env=claude_env(internal=False, account=account))
     if rc is not None:
         rc.append(code)
     return out
 
 
-def stop_bg(bg_id):
+def stop_bg(bg_id, account=None):
     """`claude stop <id>`, and an error unless Claude Code says "stopped <id>" (it prints that only once the process
-    is gone). A Stop that answered ok while the chat kept running is how stopped chats came back."""
-    said = ' '.join(ANSI_RE.sub('', run_claude_cmd(['stop', bg_id]) or '').split())
+    is gone). A Stop that answered ok while the chat kept running is how stopped chats came back. account: the
+    chat's own (each account's Claude Code knows only its own background chats); the current one when not given."""
+    with as_account(account):
+        said = ' '.join(ANSI_RE.sub('', run_claude_cmd(['stop', bg_id]) or '').split())
     if not re.search(r'(^| )stopped ' + re.escape(bg_id[:8]), said):
         log(f'stop {bg_id}: claude stop did not confirm: {said[-300:]!r}')
         raise RpcError('Claude Code could not confirm it stopped. Try again in a moment.')
@@ -4126,7 +5064,7 @@ def job_needs(short):
     {needs, suggested_reply}, each only when it says one."""
     if not isinstance(short, str) or not JOB_ID_RE.fullmatch(short):
         return {}
-    st = _jget(claude_dir() / 'jobs' / short / 'state.json')
+    st = next((d for d in (_jget(c / 'jobs' / short / 'state.json') for _, c, _ in account_folders()) if isinstance(d, dict)), None)
     if not isinstance(st, dict):
         return {}
     out = {}
@@ -4492,7 +5430,7 @@ def prune_state(now, force=False):
         pass
     live, any_seen = {}, False  # chat id -> when its transcript was last written
     try:
-        for t in (claude_dir() / 'projects').glob('*/*.jsonl'):
+        for t in (t for d in projects_dirs() for t in d.glob('*/*.jsonl')):
             any_seen = True
             try:
                 live[t.stem] = max(live.get(t.stem, 0), t.stat().st_mtime)
@@ -4539,7 +5477,8 @@ def ask_release():
 def spawn_ask(transcript_path, sid, short):
     """Run build_ask in a detached process, so `list` never waits on Haiku (the rpc process exits right away)."""
     args = [sys.executable, str(Path(__file__).resolve()), 'need-ask', str(transcript_path), sid, short or '']
-    kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'env': claude_env()}
+    kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL,
+          'env': claude_env(account=account_of_path(transcript_path))}  # the card is written on the chat's own account
     if not IS_WIN:
         subprocess.Popen(args, start_new_session=True, **kw)
         return
@@ -4600,7 +5539,9 @@ def norm_agents(agents):
 
 
 class _NoAgents(list):
-    """What claude_agents() gives when Claude Code could not be asked: empty, and not the same as "nothing runs"."""
+    """What claude_agents() gives when Claude Code could not be asked: empty, and not the same as "nothing runs".
+    With several accounts it holds what the accounts that did answer said, so the list still shows them; nothing
+    is stopped or cleaned up on it, since the account that did not answer may have chats running."""
 
 
 AGENTS_UNKNOWN = "Couldn't ask Claude Code on that computer what is running, so nothing was changed. Try again in a moment."
@@ -4617,24 +5558,73 @@ def sure_agents(agents):
     return agents
 
 
-def claude_agents():
+def _account_agents(aid):
+    """`claude agents` of one account, each row tagged with it. _NoAgents when it could not be asked."""
     try:
         rc = []
-        out = run_claude_cmd(['agents', '--json', '--all'], timeout=20, rc=rc)
+        out = run_claude_cmd(['agents', '--json', '--all'], timeout=20, rc=rc,
+                             **({} if aid == ACCOUNT_DEFAULT else {'account': aid}))
         if rc and rc[0] != 0:
             raise ValueError(f'claude agents exited {rc[0]}')
         d = json.loads(out)  # a machine with nothing running prints []: no output at all is no answer
         if not isinstance(d, list) or not all(isinstance(a, dict) for a in d):
             raise ValueError('not a list of sessions')
+        for a in d:
+            a['account'] = aid
         return norm_agents(d)
     except Exception as e:
-        log_once('agents', f'claude agents failed: {e!r}'[:300], 600)
+        log_once('agents' if aid == ACCOUNT_DEFAULT else f'agents:{aid}', f'claude agents failed ({aid}): {e!r}'[:300], 600)
         return _NoAgents()
+
+
+def claude_agents():
+    """What runs, from every account's Claude Code (each knows only its own chats), each row tagged with its
+    account. When any account could not be asked, the answer is _NoAgents holding what the others said."""
+    ids = account_ids()
+    if len(ids) == 1:
+        return _account_agents(ids[0])
+    rows, known = [], True
+    for aid in ids:
+        got = _account_agents(aid)
+        known = known and agents_known(got)
+        rows.extend(got)
+    bg_accounts_put(rows)
+    return rows if known else _NoAgents(rows)
+
+
+def bg_accounts_put(rows):
+    """Remember which account each other-account background chat is in, so a terminal can attach to it without
+    asking every account's Claude Code first."""
+    m = {a['id']: a['account'] for a in rows if a.get('id') and a.get('account') not in (None, ACCOUNT_DEFAULT)}
+    p = paths()['state'] / 'bg_accounts.json'
+    try:
+        if m != _jget(p):
+            _jput(p, m)
+    except OSError:
+        pass
+
+
+def bg_account(bg_id):
+    """The account a background chat is in: the remembered one, else asked of each account (default when none knows)."""
+    if len(account_ids()) == 1:
+        return ACCOUNT_DEFAULT
+    aid = (_jget(paths()['state'] / 'bg_accounts.json') or {}).get(bg_id)
+    if isinstance(aid, str) and account_get(aid):
+        return aid
+    for aid in account_ids()[1:]:
+        if any(a.get('id') == bg_id for a in _account_agents(aid)):
+            return aid
+    return ACCOUNT_DEFAULT
+
+
+def projects_dirs():
+    """Every account's projects folder (its transcripts), the default account's first."""
+    return [d / 'projects' for _, d, _ in account_folders()]
 
 
 def _transcripts(now):
     out = []
-    for f in (claude_dir() / 'projects').glob('*/*.jsonl'):
+    for f in (f for d in projects_dirs() for f in d.glob('*/*.jsonl')):
         try:
             st = f.stat()
         except OSError:
@@ -4645,7 +5635,7 @@ def _transcripts(now):
     return out
 
 
-META_V = 7  # bump when session_meta gains fields, so cached index entries are read again
+META_V = 8  # bump when session_meta gains fields, so cached index entries are read again
 HANDOFF_REF_LINES = 12  # with no typed first message, only this many lines of the head
 HANDOFF_REF_RE = re.compile(rb'handoffs[/\\]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.md')
 REPLACED_SHOW = 20
@@ -4870,6 +5860,18 @@ def flag_list(args, root=None):
         if takes and val is None and i < len(args) and not args[i].startswith('--'):
             val = args[i]
             i += 1
+        if a == '--settings' and val and val.startswith('{'):  # Switchboard's own settings come back as their names
+            try:
+                got = json.loads(val)
+            except ValueError:
+                got = None
+            for name, key in SB_SETTINGS.items():
+                v = got.get(key) if isinstance(got, dict) else None
+                if v is True and START_FLAGS[name] is None:
+                    out.append([name])
+                elif isinstance(v, str) and START_FLAGS[name] and re.fullmatch(START_FLAGS[name], v):
+                    out.append([name, v])
+            continue
         if a in FLAG_SKIP:
             continue
         if a not in spec_of:
@@ -4990,7 +5992,8 @@ def _cmdlines(pids, loose=None):
 def _roster_args():
     """{session id: launch args} for background sessions, from the background service's own roster."""
     out = {}
-    for w in (_jdict(claude_dir() / 'daemon' / 'roster.json').get('workers') or {}).values():
+    workers = [w for _, c, _ in account_folders() for w in ((_jdict(c / 'daemon' / 'roster.json').get('workers') or {}).values())]
+    for w in workers:
         if not isinstance(w, dict):
             continue
         d = w.get('dispatch') or {}
@@ -5110,18 +6113,40 @@ def machine_defaults():
     perm = (s.get('permissions') or {}).get('defaultMode') if isinstance(s.get('permissions'), dict) else None
     return {'effort': s.get('effortLevel') if isinstance(s.get('effortLevel'), str) else 'high',
             'per_model': s.get('modelSettings') if isinstance(s.get('modelSettings'), dict) else {},
-            'model': next((m for m in MODELS if m in model), 'opus'), 'perm': perm if isinstance(perm, str) else 'default'}
+            'model': model_family(model) or 'opus', 'perm': perm if isinstance(perm, str) else 'default'}
 
 
+# A stand-in for a machine whose Claude Code has no model catalog yet: the models that start at medium.
 NEW_EFFORT_RE = re.compile(r'(opus|sonnet|haiku)-5-5')
 
 
+def catalog_default_effort(model_id, catalog=None):
+    """The effort Claude Code's own model catalog says a model starts at (runtime.default_effort): the model with
+    that id, else what the alias points at (opus -> claude-opus-5-5). None when the catalog does not say."""
+    c = catalog if catalog is not None else (model_catalog() or {})
+    if not model_id or not isinstance(c, dict):
+        return None
+    mid = model_id[:-4] if model_id.endswith('[1m]') else model_id
+    mid = (c.get('targets') or {}).get(mid, mid)
+    rows = [m for m in c.get('models') or [] if isinstance(m, dict) and m.get('default_effort')]
+    hit = next((m for m in rows if m.get('id') == mid), None) or \
+        next((m for m in rows if mid.startswith(m.get('id', '') + '-')), None)  # a dated id: claude-x-1-2-20270101
+    return hit['default_effort'] if hit else None
+
+
 def default_effort(model_id, base):
-    """The effort a model runs at when nobody picked one. Opus, Sonnet and Haiku 5.5 start at medium and ignore the
-    old top-level effortLevel in user settings; they only take a level saved for them (modelSettings)."""
+    """The effort a model runs at when nobody picked one: a level saved for it (modelSettings), else what Claude
+    Code's model catalog says it starts at, else the stand-in (Opus, Sonnet and Haiku 5.5 start at medium and ignore
+    the old top-level effortLevel), else the machine's effortLevel."""
     for k, v in base.get('per_model', {}).items():
         if isinstance(v, dict) and isinstance(v.get('effortLevel'), str) and k and k in (model_id or ''):
             return v['effortLevel']
+    try:
+        got = catalog_default_effort(model_id)
+    except Exception:
+        got = None
+    if got:
+        return got
     return 'medium' if NEW_EFFORT_RE.search(model_id or '') else base['effort']
 
 
@@ -5129,7 +6154,7 @@ def session_now(c, launch, base):
     """What a session runs with right now, whether or not it differs from the machine's defaults: the flags drawer's
     "Active now". The transcript wins over the launch (a /model or Shift+Tab after the start)."""
     model_id = c.get('model') or launch.get('model') or ''
-    fam = next((m for m in MODELS if m in model_id), None) or base.get('model')
+    fam = model_family(model_id) or base.get('model')
     ultra = c.get('ultra') if c.get('ultra') is not None else launch.get('effort') == 'ultracode'
     effort = 'ultracode' if ultra else (c.get('effort') or launch.get('effort') or default_effort(model_id, base))
     return {'model': fam, 'effort': effort, 'perm': c.get('perm') or launch.get('perm') or base.get('perm') or 'default',
@@ -5157,9 +6182,9 @@ def session_flags(c, launch, base):
     effort = c.get('effort') or launch.get('effort')
     if ultra:
         f['effort'] = 'ultracode'
-    elif effort in EFFORTS and effort != default_effort(c.get('model') or launch.get('model'), base):
+    elif effort_ok(effort) and effort != default_effort(c.get('model') or launch.get('model'), base):
         f['effort'] = effort
-    fam = next((m for m in MODELS if m in (c.get('model') or launch.get('model') or '')), None)
+    fam = model_family(c.get('model') or launch.get('model') or '')
     if fam and fam != base['model']:
         f['model'] = fam
     perm = c.get('perm') or launch.get('perm')
@@ -5231,9 +6256,13 @@ def _spend_files(now):
                         under(e.path, sid, depth + 1)
         except OSError:
             pass
-    try:
-        projects = [e.path for e in os.scandir(claude_dir() / 'projects') if e.is_dir(follow_symlinks=False)]
-    except OSError:
+    projects = []
+    for d in projects_dirs():
+        try:
+            projects += [e.path for e in os.scandir(d) if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+    if not projects:
         return out
     for p in projects:
         try:
@@ -5432,8 +6461,27 @@ def spend_report(ask, now, known=(), budget=SPEND_POLL_S):
     rows = sorted((r for r in rows if r[0] > 0), key=lambda r: (-r[0], r[1]))
     top = rows[:SPEND_TOP]
     titles = _spend_titles([sid for _, sid in top], known)
+    acct = spend_accounts()
     out.update(total=sum(w for w, _ in rows), n=len(rows),
-               chats=[dict({'sid': sid, 'w': w}, **({'title': titles[sid]} if sid in titles else {})) for w, sid in top])
+               chats=[dict({'sid': sid, 'w': w}, **({'title': titles[sid]} if sid in titles else {}),
+                           **({'account': acct[sid]} if sid in acct else {})) for w, sid in top])
+    if acct:  # with more than one account, each one's own total (the default one's is what is left)
+        by = {}
+        for w, sid in rows:
+            by[acct.get(sid, ACCOUNT_DEFAULT)] = by.get(acct.get(sid, ACCOUNT_DEFAULT), 0) + w
+        out['by_account'] = by
+    return out
+
+
+def spend_accounts():
+    """{chat id: account} for the chats of every account but the default one (by the folder its transcript is in)."""
+    out = {}
+    for aid, cdir, _ in account_folders()[1:]:
+        try:
+            for f in (cdir / 'projects').glob('*/*.jsonl'):
+                out[f.stem] = aid
+        except OSError:
+            pass
     return out
 
 
@@ -5538,7 +6586,18 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
     ttls = _jdict(state_dir / TTL_FILE)
     here = (compact_or_none() or {}).get('value')  # this computer's compact window, for a chat with no reading yet
     ttls_before = dict(ttls)
-    cu_cj = _jdict(claude_json_path()) if sys.platform == 'darwin' or IS_WIN else None  # computer use, per folder
+    cu_cj = _jdict(claude_json_path(ACCOUNT_DEFAULT)) if sys.platform == 'darwin' or IS_WIN else None  # computer use, per folder
+    per_acct = {}  # an account other than the default one: its own settings and its own per-folder computer use
+
+    def acct_of(aid):
+        if aid not in per_acct:
+            with as_account(aid):
+                try:
+                    b = machine_defaults()
+                except Exception:
+                    b = base
+                per_acct[aid] = (b, _jdict(claude_json_path(aid)) if cu_cj is not None else None)
+        return per_acct[aid]
     sched = _jdict(state_dir / SCHED_FILE)  # scheduled tasks counted per transcript, read on from where it ended
     sched_before, sched_spent = dict(sched), 0.0
     for r in show[:LIST_MAX]:
@@ -5558,6 +6617,8 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             ttls[sid] = ttl
         exp = cache_expiry(cur, c, ttls.get(sid))
         c = chrome_since_start(c, a)
+        acct = a.get('account') or account_of_path(f)
+        r_base, r_cj = (base, cu_cj) if acct == ACCOUNT_DEFAULT else acct_of(acct)
         s = {
             'sid': sid, 'title': r['title'], 'cwd': c.get('cwd'), 'folder': folder(c), 'mtime': r['mtime'], 'active': active,
             'ctx': max(c.get('ctx_tokens') or 0, cur.get('ctx_tokens') or 0),
@@ -5568,10 +6629,11 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             'kind': a.get('kind'), 'status': a.get('status'), 'state': a.get('state'), 'bg_id': a.get('id'),
             'url': session_url(c.get('bridge')), 'handoff': handoff_path(sid).exists(),
             'handoff_fresh': handoff_is_fresh(sid, str(f), c.get('last_assistant_ts')),
-            'flags': session_flags(c, launched.get(sid) or {}, base), 'started': c.get('first_ts'),
-            'now': session_now(c, launched.get(sid) or {}, base), 'launch': full.get(sid),
+            'flags': session_flags(c, launched.get(sid) or {}, r_base), 'started': c.get('first_ts'),
+            'now': session_now(c, launched.get(sid) or {}, r_base), 'launch': full.get(sid),
             'handoff_of': c.get('handoff_of'),
             'last_ts': c.get('last_ts'), 'archived': c.get('archived_ts'),
+            'account': acct, 'agent': AGENT_CLAUDE,  # whose chat it is (Accounts), and the program that runs it
         }
         how = spawned_how(c, r['title'])
         if how:
@@ -5579,10 +6641,11 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
         dirs = [x[1] for x in (full.get(sid) or {}).get('flags') or [] if x[0] == '--add-dir' and len(x) > 1]
         if dirs:
             s['flags']['dirs'] = dirs  # the extra folders it was launched with, as the picker names them
-        if cu_cj is not None and c.get('cwd') and computer_use_on(c['cwd'], cu_cj):
+        if r_cj is not None and c.get('cwd') and computer_use_on(c['cwd'], r_cj):
             s['flags']['computer'] = s['now']['computer'] = True  # its folder has computer use: the chat gets it at start
         if (launched.get(sid) or {}).get('chrome') and c.get('chrome_loaded') is False and not c.get('chrome_used'):
             s['chrome_missing'] = True  # asked for Claude in Chrome, but Claude Code started the chat without it
+            s['chrome_ver'], s['signin'] = c.get('chrome_ver'), c.get('signin')
         elif (launched.get(sid) or {}).get('chrome') and c.get('chrome_loaded'):
             s['chrome_ok'] = True
         if s['ctx']:
@@ -5651,6 +6714,7 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
                                  'url': session_url(r['c'].get('bridge')), 'bg_id': r['a'].get('id'),
                                  'state': r['a'].get('state'), 'mtime': r['mtime'], 'ctx': r['c'].get('ctx_tokens') or 0,
                                  'started': r['c'].get('first_ts'), 'cwd': r['c'].get('cwd'), 'handoff_of': r['c'].get('handoff_of'),
+                                 'account': r['a'].get('account') or account_of_path(r['f']), 'agent': AGENT_CLAUDE,
                                  **({'spawn': spawned_how(r['c'], r['title'])} if spawned_how(r['c'], r['title']) else {})})
     return out
 
@@ -5710,21 +6774,32 @@ def merge_limits(rows, now):
             'seven_day_reset': week.get('seven_day_reset'), 'updated': (week or five).get('updated')}
 
 
-def latest_limits(now=None):
-    """The plan numbers this machine's chats last saw, merged (merge_limits). `merged` tells the server so."""
+def latest_limits(now=None, account=ACCOUNT_DEFAULT):
+    """The plan numbers this machine's chats of one account last saw, merged (merge_limits). `merged` tells the
+    server so. A chat's numbers count only for its own account (one written before accounts: the default one).
+    An account on an API endpoint (Silk Compute) has no plan windows at all: None, whatever a status line said."""
+    if is_endpoint(account):
+        return None
     rows = []
     for p in paths()['state'].glob('*-*-*-*-*.json'):
         d = _jget(p)
-        if isinstance(d, dict):
+        if isinstance(d, dict) and (d.get('account') or ACCOUNT_DEFAULT) == account:
             at = d.get('limits_at')  # a file from before limits_at: when its status line was last drawn
             rows.append(dict({k: d.get(k) for k in LIMIT_KEYS}, updated=at if isinstance(at, (int, float)) else d.get('updated')))
     try:
-        acct = account_limits(account_cached().get('report'))  # what Claude Code itself last said: one more sighting
+        acct = account_limits(account_cached(account).get('report'))  # what Claude Code itself last said: one more sighting
     except Exception:
         acct = None
     if acct:
         rows.append(acct)
+    codex = account != ACCOUNT_DEFAULT and account_agent(account) == AGENT_CODEX
+    if codex:  # what the account's Codex chats last saw (their replies' token_count)
+        seen = codex_sighting(account)
+        if seen:
+            rows.append({k: seen.get(k) for k in LIMIT_KEYS + ('updated',)})
     best = merge_limits(rows, time.time() if now is None else now)
+    if best and codex and best.get('five_hour') is None and best.get('seven_day') is not None:
+        best['no_five_hour'] = True  # a plan with a week and no 5-hour window: the apps say "Not on this plan"
     return dict(best, merged=True) if best else None
 
 
@@ -5864,19 +6939,24 @@ def account_limits(rep):
     return dict(out, updated=rep.get('at'))
 
 
-def _account_file():
-    return paths()['state'] / 'account_usage.json'
+def _acct_suffix(account):
+    return '' if account in (None, ACCOUNT_DEFAULT) else f'.{account}'
 
 
-def _account_lock():
-    return paths()['state'] / 'account_usage.lock'
+def _account_file(account=ACCOUNT_DEFAULT):
+    return paths()['state'] / f'account_usage{_acct_suffix(account)}.json'
 
 
-def ask_account_usage(timeout=ACCOUNT_TIMEOUT):
-    """Claude Code's answer to get_usage (the part inside the control response). Raises when there is none."""
+def _account_lock(account=ACCOUNT_DEFAULT):
+    return paths()['state'] / f'account_usage{_acct_suffix(account)}.lock'
+
+
+def ask_account_usage(timeout=ACCOUNT_TIMEOUT, account=None):
+    """Claude Code's answer to get_usage (the part inside the control response), from the account's own Claude
+    Code (the current one when not given). Raises when there is none."""
     req = json.dumps({'type': 'control_request', 'request_id': 'sb-usage',
                       'request': {'subtype': 'get_usage', 'skip_behaviors': True}}) + '\n'
-    r = run_tree(cmd_safe([_claude_exe(), *ACCOUNT_ARGS]), req, timeout, env=claude_env(), cwd=str(Path.home()))
+    r = run_tree(cmd_safe([_claude_exe(), *ACCOUNT_ARGS]), req, timeout, env=claude_env(account=account), cwd=str(Path.home()))
     for line in (r.stdout or '').splitlines():
         try:
             d = json.loads(line)
@@ -5891,57 +6971,103 @@ def ask_account_usage(timeout=ACCOUNT_TIMEOUT):
     raise RuntimeError(f'Claude Code did not answer (exit {r.returncode})')
 
 
-def account_cached():
-    d = _jget(_account_file())
+def account_cached(account=ACCOUNT_DEFAULT):
+    d = _jget(_account_file(account))
     return d if isinstance(d, dict) and d.get('v') == ACCOUNT_V else {}
 
 
-def account_view():
+def account_view(account=ACCOUNT_DEFAULT):
     """What `list` sends: the last good report, with `error` and `tried` when the newest try failed. None before any."""
-    c = account_cached()
+    c = account_cached(account)
     rep = c.get('report') if isinstance(c.get('report'), dict) else None
     if rep is None and not c.get('error'):
         return None
     return dict(rep or {'v': ACCOUNT_V, 'at': None}, error=c.get('error'), tried=c.get('tried'))
 
 
-def refresh_account(now=None, asker=None):
+def refresh_account(now=None, asker=None, account=ACCOUNT_DEFAULT):
     """Ask Claude Code now and keep the answer. A failure keeps the last good report beside what went wrong."""
     now = time.time() if now is None else now
-    old = account_cached()
+    old = account_cached(account)
+    codex = account not in (None, ACCOUNT_DEFAULT) and account_agent(account) == AGENT_CODEX
+    endpoint = not codex and is_endpoint(account)
     try:
-        rep = account_report((asker or ask_account_usage)(), now)
+        if codex:  # Codex's own answer, through its app-server (its models too: model/list)
+            resp = (asker or (lambda: codex_usage_ask(account)))()
+            if isinstance(resp, dict) and isinstance(resp.get('models'), list):
+                try:
+                    codex_models_put(account, resp['models'], now)
+                except OSError:
+                    pass
+            rep = codex_report(resp, now)
+        elif endpoint:  # an API endpoint's balance (Silk's GET /v1/balance): money, no plan windows
+            if asker is None:  # and its models (GET /models), its slots following them
+                try:
+                    endpoint_models_refresh(account, now=now)
+                except Exception:
+                    log(f'account {account}: models failed: {traceback.format_exc(limit=2)}')
+            got = (asker or (lambda: endpoint_usage_ask(account)))()
+            silk = ((account_get(account) or {}).get('endpoint') or {}).get('preset') == 'silk'
+            rep = no_balance_report(now) if got is None and not silk else balance_report(got, now)
+        else:
+            rep = account_report((asker or (lambda: ask_account_usage(account=account)))(), now)
         if rep is None:
             raise RuntimeError('the answer could not be read')
         new = {'v': ACCOUNT_V, 'report': rep, 'tried': now, 'error': None}
     except Exception as e:
-        msg = 'Claude Code took too long to answer' if isinstance(e, subprocess.TimeoutExpired) else (str(e).strip() or type(e).__name__)[:160]
+        msg = ('Codex' if codex else 'Claude Code') + ' took too long to answer' if isinstance(e, subprocess.TimeoutExpired) \
+            else (str(e).strip() or type(e).__name__)[:160]
         log(f'account usage failed: {msg}')
         new = {'v': ACCOUNT_V, 'report': old.get('report'), 'tried': now, 'error': msg}
     try:
-        _jput(_account_file(), new)
+        _jput(_account_file(account), new)
     except OSError:
         pass
     return new
 
 
-def account_due(now, max_age):
-    """Is a new report wanted? Never within ACCOUNT_MIN_AGE of the last try; after a failure the poll waits longer."""
-    c = account_cached()
+def _helper_newer(t):
+    """Was this helper file written after time t?"""
+    try:
+        return Path(__file__).stat().st_mtime > t
+    except OSError:
+        return False
+
+
+def account_usage_soon(account):
+    """Have the next poll ask for an account's usage, whatever went wrong before: called when its key is saved and
+    when it first shows signed in after a sign-in, so a failure from before (no key, signed out) does not stand for
+    the retry wait. The last report and error stay until that answer comes."""
+    c = account_cached(account)
+    if not c.get('tried'):
+        return False
+    try:
+        _jput(_account_file(account), dict(c, tried=0))
+    except OSError:
+        return False
+    return True
+
+
+def account_due(now, max_age, account=ACCOUNT_DEFAULT):
+    """Is a new report wanted? Never within ACCOUNT_MIN_AGE of the last try; after a failure the poll waits longer,
+    unless this helper was installed since that failure (an update may be the fix)."""
+    c = account_cached(account)
     tried = _acct_num(c.get('tried')) or 0
     asked = _acct_num(max_age) or 0
     max_age = max(asked, ACCOUNT_MIN_AGE)
-    if c.get('error') and asked > 2 * ACCOUNT_MIN_AGE:
+    if c.get('error') and asked > 2 * ACCOUNT_MIN_AGE and not _helper_newer(tried):
         max_age = max(max_age, ACCOUNT_RETRY)
     return not 0 <= now - tried < max_age
 
 
-def spawn_account_refresh(now):
-    """A report in a detached process, so `list` never waits on Claude Code. One at a time per machine."""
-    if not lock_take(_account_lock(), now, ACCOUNT_LOCK_TTL, mine=False):
+def spawn_account_refresh(now, account=ACCOUNT_DEFAULT):
+    """A report in a detached process, so `list` never waits on Claude Code. One at a time per machine and account,
+    each asked of that account's own Claude Code."""
+    if not lock_take(_account_lock(account), now, ACCOUNT_LOCK_TTL, mine=False):
         return False
-    args = [sys.executable, str(Path(__file__).resolve()), 'account-usage']
-    kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'env': claude_env()}
+    args = [sys.executable, str(Path(__file__).resolve()), 'account-usage'] + ([] if account == ACCOUNT_DEFAULT else [account])
+    kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL,
+          'env': codex_env_home(None) if account_agent(account) == AGENT_CODEX else claude_env(account=account)}
     try:
         if not IS_WIN:
             subprocess.Popen(args, start_new_session=True, **kw)
@@ -5953,33 +7079,36 @@ def spawn_account_refresh(now):
             subprocess.Popen(args, creationflags=base, **kw)
         return True
     except OSError:
-        lock_drop(_account_lock())
+        lock_drop(_account_lock(account))
         return False
 
 
-def run_account_refresh():
+def run_account_refresh(account=ACCOUNT_DEFAULT):
     """The detached process: one report, then the slot is free."""
-    lock_own(_account_lock(), time.time())
+    lock_own(_account_lock(account), time.time())
     try:
-        refresh_account()
+        refresh_account(account=account)
     finally:
-        lock_drop(_account_lock())
+        lock_drop(_account_lock(account))
 
 
-def account_now(now, max_age, asker=None, wait=12.0):
+def account_now(now, max_age, asker=None, wait=12.0, account=ACCOUNT_DEFAULT):
     """The `account_usage` verb (Refresh in the apps): a report no older than max_age, asked for here and now. When
     another process is already asking, its answer is waited for instead of asking twice."""
-    if account_due(now, max_age):
-        if lock_take(_account_lock(), now, ACCOUNT_LOCK_TTL):
+    if account_due(now, max_age, account):
+        if lock_take(_account_lock(account), now, ACCOUNT_LOCK_TTL):
             try:
-                refresh_account(now, asker)
+                refresh_account(now, asker, account)
             finally:
-                lock_drop(_account_lock())
+                lock_drop(_account_lock(account))
         else:
-            end, before = time.time() + wait, account_cached().get('tried')
-            while time.time() < end and account_cached().get('tried') == before:
+            end, before = time.time() + wait, account_cached(account).get('tried')
+            while time.time() < end and account_cached(account).get('tried') == before:
                 time.sleep(0.25)
-    return {'ok': True, 'account': account_view(), 'limits': latest_limits(now), 'now': now, 'clock': time.time()}
+    out = {'ok': True, 'account': account_view(account), 'limits': latest_limits(now, account), 'now': now, 'clock': time.time()}
+    if account != ACCOUNT_DEFAULT:
+        out['account_id'] = account
+    return out
 
 
 @cfg_step
@@ -6609,19 +7738,22 @@ def _need_sid(req):
     return sid
 
 
-def budget_stop(agents, run=None):
-    """Stop every background chat that is working now, the way the apps' Stop does (claude stop <id>): the chat is
-    kept and can be resumed. Chats open in a terminal are left alone; the hard limit blocks their next prompt."""
-    run = run or run_claude_cmd
+def budget_stop(agents, run=None, account=ACCOUNT_DEFAULT):
+    """Stop every background chat of one account that is working now, the way the apps' Stop does (claude stop
+    <id>): the chat is kept and can be resumed. Chats open in a terminal are left alone; the hard limit blocks their
+    next prompt. Another account's chats are never touched: each has its own limit."""
     stopped, failed = [], []
     for a in agents:
         if a.get('kind') != 'background' or a.get('status') != 'busy' or not a.get('id'):
             continue
-        if not JOB_ID_RE.fullmatch(str(a['id'])):
+        if not JOB_ID_RE.fullmatch(str(a['id'])) or (a.get('account') or ACCOUNT_DEFAULT) != account:
             continue
         sid = a.get('sessionId') if isinstance(a.get('sessionId'), str) and SID_RE.fullmatch(a['sessionId']) else None
         try:
-            run(['stop', a['id']])
+            if run:
+                run(['stop', a['id']])
+            else:
+                run_claude_cmd(['stop', a['id']], account=account)
             stopped.append({'sid': sid, 'bg_id': a['id']})
             log_event('stop', time.time(), sid=sid, by='budget')
         except Exception as e:
@@ -6779,12 +7911,29 @@ def rpc(req, now, agents=None):
             remember_identity(req)
             if isinstance(req.get('budget'), dict):  # the usage budget, kept for the prompt hook (budget_status)
                 budget_put(req['budget'], now)
+            for aid, b in (req.get('budgets') or {}).items() if isinstance(req.get('budgets'), dict) else ():
+                if aid != ACCOUNT_DEFAULT and isinstance(b, dict) and any_account(aid):  # each other account's own
+                    budget_put(b, now, aid)
             if isinstance(req.get('usage'), dict):  # the server wants Claude Code's own usage report no older than this
                 try:
                     if account_due(now, req['usage'].get('max_age')):
                         spawn_account_refresh(now)
                 except Exception:
                     log(f'account usage failed to start: {traceback.format_exc(limit=2)}')
+            asked = set()
+            for aid, age in (req.get('usage_by') or {}).items() if isinstance(req.get('usage_by'), dict) else ():
+                try:  # ... and of each other account it is this machine's turn to ask for
+                    if aid != ACCOUNT_DEFAULT and any_account(aid) and account_due(now, age, aid):
+                        spawn_account_refresh(now, aid)
+                        asked.add(aid)
+                except Exception:
+                    log(f'account usage ({aid}) failed to start: {traceback.format_exc(limit=2)}')
+            try:  # a Codex or API account's model list, asked again within the hour (the usage refresh asks it too)
+                for a in codex_accounts() + [x for x in accounts() if (x.get('endpoint') or {}).get('preset')]:
+                    if a['id'] not in asked and models_due(a['id'], now):
+                        spawn_account_refresh(now, a['id'])
+            except Exception:
+                log(f'models refresh failed to start: {traceback.format_exc(limit=2)}')
             try:  # macOS: a launcher that cannot see into folders is replaced before anyone starts a chat
                 tend_launcher()
             except Exception:
@@ -6801,6 +7950,12 @@ def rpc(req, now, agents=None):
                 device = {'os': os_name(), 'form': None}
             known = agents_known(ags)
             sessions = list_sessions(now, ags, replaced, procs)
+            try:  # Codex chats: their own rows (agent 'codex'), from Switchboard's runs and the hooks
+                if codex_accounts():
+                    sessions += codex_rows(now)
+                    codex_prune(now)
+            except Exception:
+                log(f'codex rows failed: {traceback.format_exc(limit=2)}')
             try:
                 prune_state(now)
             except Exception:
@@ -6822,9 +7977,10 @@ def rpc(req, now, agents=None):
                     'agents_ok': known,  # False: Claude Code could not be asked, so no row says what runs
                     'clock': now + (time.time() - t0),  # as it answers: the server converts this machine's times with it
                     'launcher': {'alive': None} if IS_WIN else launcher_status(now), 'mem': mem_or_none(ags, procs) if known else None,
-                    'features': list(AGENT_FEATURES), 'versions': {'agent': agent_version(), 'claude': claude_version()},
+                    'features': list(AGENT_FEATURES), 'versions': {'agent': agent_version(), 'claude': claude_version(),
+                                                                   'codex': codex_version() if not IS_WIN else None},
                     'models': models_or_none(), 'root_suggest': None if root_is_set() else root_suggest(),
-                    'compact': compact_or_none(), 'spend': spend, 'up': uptime_s()}
+                    'compact': compact_or_none(), 'spend': spend, 'up': uptime_s(), 'accounts': accounts_wire(now)}
         if verb == 'folders':
             list_sessions(now, _NoAgents())  # for the index only: nobody was asked, so nothing counts as stopped
             if 'parent' in req:  # the tree: one level at a time
@@ -6838,8 +7994,9 @@ def rpc(req, now, agents=None):
             if not isinstance(rel, str) or len(rel) > 512:
                 raise ValueError('bad folder')
             return root_dirs(rel)
-        if verb == 'mcp':  # Settings: the MCP servers Claude Code has configured here, nothing secret
-            return {'ok': True, 'servers': mcp_servers(), 'root': root_text()}
+        if verb == 'mcp':  # Settings: the MCP servers Claude Code has configured here, nothing secret. Also the
+            # saved agents and output styles, for the New sheet's pickers (names and one-line descriptions only)
+            return {'ok': True, 'servers': mcp_servers(), 'root': root_text(), **agents_and_styles()}
         if verb == 'places':  # the browser's and New's sidebar: the Claude folder, home and its folders, iCloud, drives
             return list_places()
         if verb == 'folder_check':  # before New: may Claude work there, or does the user have to say yes first
@@ -6872,6 +8029,12 @@ def rpc(req, now, agents=None):
             by = {k: by[k] for k in ('machine', 'sid') if isinstance(by.get(k), str) and BY_RE.fullmatch(by[k])}
             mark_replaced(_need_sid(req), 'continued', now, by or None)
             return {'ok': True}
+        if verb in CODEX_VERBS and isinstance(req.get('sid'), str):
+            crec = codex_find(req['sid'])
+            if crec:  # a Codex chat: its own handling (rpc_codex)
+                return rpc_codex(verb, req, now, crec)
+        if verb == 'start' and (req.get('agent') == AGENT_CODEX or account_agent(req.get('account')) == AGENT_CODEX):
+            return codex_start(req, now)
         if verb == 'busy':  # what a relaunch, stop, move or fresh start would cut off (see busy_report)
             sid = _need_sid(req)
             try:
@@ -6912,7 +8075,8 @@ def rpc(req, now, agents=None):
             if a and a.get('kind') == 'background' and a.get('id'):
                 if a.get('status') == 'stopped':
                     return {'ok': True, 'note': 'not running'}
-                stop_bg(a['id'])
+                with as_account(a.get('account')):  # the chat's own account's Claude Code knows it
+                    stop_bg(a['id'])
                 log_event('stop', now, sid=sid, by='idle' if req.get('if_idle') else 'user')
                 return dict({'ok': True}, **({'note': stop_note_reply(note)} if note else {}))
             if verb == 'stop':
@@ -6921,9 +8085,19 @@ def rpc(req, now, agents=None):
                 return {'ok': True, 'note': 'not running'}
             return {'ok': True}
         if verb == 'account_usage':  # Refresh on the apps' usage page: ask Claude Code now, and wait for it
-            return account_now(now, req.get('max_age'))
+            aid = req_account(req, any_agent=True)
+            if account_agent(aid) == AGENT_CODEX:
+                return account_now(now, req.get('max_age'), account=aid)
+            with as_account(aid):
+                return account_now(now, req.get('max_age'), account=aid)
         if verb == 'budget_stop':  # the hard limit: stop the busy background chats here (claude stop; resumable)
-            return budget_stop(sure_agents(get_agents()))
+            # of one account only: an account over its limit never stops another's chats
+            aid = req_account(req, any_agent=True)
+            if account_agent(aid) == AGENT_CODEX:
+                return codex_budget_stop(aid)
+            return budget_stop(sure_agents(get_agents()), account=aid)
+        if verb in ACCOUNT_VERBS:
+            return rpc_accounts(verb, req, now, get_agents)
         if verb in FEAT_VERBS:
             return rpc_feat(verb, req, now, get_agents)
         if verb in LIBRARY_VERBS:
@@ -6957,8 +8131,8 @@ def attach_argv(bg_id, exe=None):
     return [exe or _claude_exe(), 'attach', bg_id]
 
 
-def attach_env():
-    env = claude_env(internal=False)  # a session you drive: its hooks run, and the plan login bills it
+def attach_env(account=None):
+    env = claude_env(internal=False, account=account)  # a session you drive: its hooks run, and the plan login bills it
     env.setdefault('COLORTERM', 'truecolor')  # ssh passes TERM but not this; the hub's terminal draws 24-bit color
     if not IS_WIN and not env.get('LANG', '').lower().endswith(('utf-8', 'utf8')):
         env['LANG'] = 'en_US.UTF-8'
@@ -7055,8 +8229,23 @@ def run_term(cmd, isatty=None, run=None, execve=None, watch=None):
     if not (isatty or sys.stdin.isatty)():
         out.write('Switchboard: a terminal needs ssh -t.\r\n')
         return 2
-    argv, env = attach_argv(arg), attach_env()
-    log(f'term attach {arg}')
+    login = login_take(arg)
+    codex_run = None if login else codex_run_get(arg)
+    if login and account_agent(login['account']) == AGENT_CODEX:  # Codex's own login, in its account's CODEX_HOME
+        argv, env = login_argv(login), codex_env(login['account'], term=True)
+        log(f'term {login["action"]} for codex account {login["account"]}')
+    elif login:  # Sign in / Sign out from the apps: Claude Code's own login, in this terminal, for that account
+        argv, env = login_argv(login), attach_env(login['account'])
+        log(f'term {login["action"]} for account {login["account"]}')
+    elif codex_run:  # a Codex chat: the terminal Switchboard holds it in (tmux), attached here
+        if IS_WIN:
+            out.write('Switchboard: Codex chats run on macOS and Linux for now.\r\n')
+            return 2
+        log(f'term attach codex {arg}')
+        return codex_attach(codex_run, execve=execve)
+    else:
+        argv, env = attach_argv(arg), attach_env(bg_account(arg))
+        log(f'term attach {arg}')
     try:
         if IS_WIN:
             return (run or subprocess.run)(argv, env=env, cwd=str(Path.home())).returncode
@@ -7074,18 +8263,70 @@ def run_term(cmd, isatty=None, run=None, execve=None, watch=None):
         return 127
 
 
-MODELS = ('opus', 'sonnet', 'haiku', 'fable')
+MODELS = ('opus', 'sonnet', 'haiku', 'fable')  # a stand-in: the families Claude Code had when this was written
 MODEL_PICK_RE = re.compile(r'(?:opus|sonnet|haiku|fable)(?:\[1m\])?|claude-[a-z0-9]+(?:-[a-z0-9]+){1,6}(?:\[1m\])?')  # = server flags.MODEL_PATTERN
+REPORTED_MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}')  # = server flags.REPORTED_MODEL_RE
 
 
-def model_ok(model):
-    """A model a start or relaunch may pass to --model: a known alias, a full model id (claude-opus-5-5), or an alias
-    this machine's Claude Code names in its help (a newer family). Claude Code itself says no to an id it does not know."""
+def model_family(m):
+    """The family of an alias or a Claude model id ("opus" for opus[1m] or claude-opus-4-8), whatever the family is
+    called, so a family that ships later reads the same way; None for anything else. = server flags.model_family."""
+    if not isinstance(m, str) or not m:
+        return None
+    m = m[:-4] if m.endswith('[1m]') else m
+    x = re.match(r'claude-([a-z]+)-\d', m)
+    if x:
+        return x.group(1)
+    return m if re.fullmatch(r'[a-z][a-z0-9]{1,23}', m) else None
+
+
+def machine_model_names():
+    """Every model name this machine's Claude Code reports: the aliases in its help, its model catalog's aliases and
+    ids, and the settings' availableModels and model."""
+    out = set((_claude_help() or {}).get('models') or [])
+    c = model_catalog() or {}
+    out |= set(c.get('targets') or {}) | {m['id'] for m in c.get('models') or [] if isinstance(m, dict)}
+    s = _jget(claude_dir() / 'settings.json')
+    s = s if isinstance(s, dict) else {}
+    for a in (s.get('availableModels') if isinstance(s.get('availableModels'), list) else []) + [s.get('model')]:
+        if isinstance(a, str):
+            out.add(a)
+    return out
+
+
+def model_ok(model, account=None):
+    """A model a start or relaunch may pass to --model: a known alias, a full model id (claude-opus-5-5), or any model
+    this machine's Claude Code reports (machine_model_names: a newer family or id format). On an endpoint account
+    (Silk Compute), also a model its API lists. Claude Code itself says no to an id it does not know."""
     if model is None:
         return True
     if not isinstance(model, str):
         return False
-    return bool(MODEL_PICK_RE.fullmatch(model)) or model in ((_claude_help() or {}).get('models') or [])
+    if account not in (None, ACCOUNT_DEFAULT) and is_endpoint(account) and \
+            model in [m['model'] for m in endpoint_model_list(account)] + list(((account_get(account) or {}).get('endpoint') or {}).get('models', {}).values()):
+        return True
+    if MODEL_PICK_RE.fullmatch(model):
+        return True
+    bare = model[:-4] if model.endswith('[1m]') else model
+    if not REPORTED_MODEL_RE.fullmatch(bare):
+        return False
+    try:
+        names = machine_model_names()
+    except Exception:
+        names = set((_claude_help() or {}).get('models') or [])
+    return model in names or bare in names
+
+
+def effort_ok(effort):
+    """A known effort level, or one this machine's Claude Code catalog names for a model."""
+    if effort in EFFORTS:
+        return True
+    if not (isinstance(effort, str) and re.fullmatch(r'[a-z][a-z0-9_-]{1,23}', effort)):
+        return False
+    try:
+        return any(effort in (m.get('efforts') or []) for m in (model_catalog() or {}).get('models') or [])
+    except Exception:
+        return False
 
 
 JOB_QUEUED_TTL, JOB_RUNNING_TTL, QUEUE_LOCK_TTL = 600, 900, 900
@@ -7112,7 +8353,7 @@ def find_session(sid):
     for key, c in _jdict(paths()['state'] / 'index.json').items():
         if Path(key).stem == sid and isinstance(c, dict) and not c.get('bad'):
             return key, c
-    for f in (claude_dir() / 'projects').glob(f'*/{sid}.jsonl'):
+    for f in (f for d in projects_dirs() for f in d.glob(f'*/{sid}.jsonl')):
         return str(f), session_meta(f)
     raise ValueError('session not found on this machine')
 
@@ -7161,7 +8402,7 @@ def chat_home(transcript, cwd, heal=False):
                 and not any(_own_checkout(q) for q in [last] + list(last.parents)[:list(last.parents).index(Path(first))]):
             last = Path(first)
         if heal:
-            projects = (_jdict(claude_json_path()).get('projects') or {})
+            projects = (_jdict(claude_json_path(account_of_path(transcript))).get('projects') or {})
             for _ in range(8):
                 up = last.parent
                 if not last.name.startswith('.') or _own_checkout(last) or up == last or _is_home(up) \
@@ -7266,17 +8507,20 @@ def rpc_jobs(verb, req, now, get_agents):
     root = machine_root()
     if verb == 'start':
         cwd = _job_dir(root, req.get('folder'))
-        check_trust(cwd, req.get('trust') is True)  # outside the Claude folder Claude goes only where it was let in
+        # the account: the one asked for, else the one the folder is tied to, else the default (never by usage)
+        acct = resolve_account(req.get('account'), str(cwd))
+        with as_account(acct):
+            check_trust(cwd, req.get('trust') is True)  # outside the Claude folder Claude goes only where it was let in
         name = req.get('name') or None  # unnamed: named at launch from the topic and where it came from
         model = req.get('model') or None
         prompt, htext = req.get('prompt') or '', req.get('handoff_text')
         mode, origin, via, topic = req.get('mode') or 'normal', req.get('origin'), req.get('from'), req.get('topic')
         chrome, effort = req.get('chrome') is True, req.get('effort')
-        if effort is not None and effort not in EFFORTS + ('ultracode',):
+        if effort is not None and effort != 'ultracode' and not effort_ok(effort):
             raise ValueError('unknown effort')
         if name is not None and not (isinstance(name, str) and SESSION_NAME_RE.fullmatch(name) and name == name.strip()):
             raise ValueError("name may use letters, digits, spaces and . , : ' + # ( ) - _ (max 64)")
-        if not model_ok(model):
+        if not model_ok(model, acct):
             raise ValueError('unknown model')
         if mode not in RUN_MODES or (origin is not None and origin not in ORIGINS) or \
                 (via is not None and not (isinstance(via, str) and VIA_RE.fullmatch(via))) or \
@@ -7290,7 +8534,7 @@ def rpc_jobs(verb, req, now, get_agents):
                             claude_perms() if req.get('flags') else None)
         if '--chrome' in flags:
             chrome, flags = True, [f for f in flags if f != '--chrome']
-        return _queue({'verb': 'start', 'cwd': str(cwd), 'name': name, 'model': model, 'prompt': prompt, 'handoff_text': htext,
+        return _queue({'verb': 'start', 'account': acct, 'cwd': str(cwd), 'name': name, 'model': model, 'prompt': prompt, 'handoff_text': htext,
                        'mode': mode, 'tag': start_tag(mode, origin, via), 'topic': topic, 'chrome': chrome, 'effort': effort,
                        'computer': req['computer'] if isinstance(req.get('computer'), bool) else None,
                        'flags': flags, 'tools': check_tools(req['tools']) if req.get('tools') is not None else None, **tools_extra(req)}, now)
@@ -7304,12 +8548,12 @@ def rpc_jobs(verb, req, now, get_agents):
             raise ValueError('This chat ran outside the folders this computer shares, so it cannot be resumed. '
                              'Start fresh continues it inside the Claude folder.')
         topic, fresh = session_topic(meta, sid)
-        job = {'verb': verb, 'sid': sid, 'transcript': tp, 'cwd': home, 'model_was': meta.get('model'), 'name': compose_name(topic, 'copy', name_stamp(now)),
+        job = {'verb': verb, 'sid': sid, 'account': account_of_path(tp), 'transcript': tp, 'cwd': home, 'model_was': meta.get('model'), 'name': compose_name(topic, 'copy', name_stamp(now)),
                'close': bool(req.get('close')), 'held': req.get('held') if isinstance(req.get('held'), str) else None,
                'tools': check_tools(req['tools']) if req.get('tools') is not None else None, **tools_extra(req)}  # None: the chat's own list
         if verb == 'resume' and req.get('relaunch'):
             model, effort = req.get('model') or None, req.get('effort') or None
-            if not model_ok(model) or effort not in (None, 'ultracode') + EFFORTS:
+            if not model_ok(model, account_of_path(tp)) or (effort not in (None, 'ultracode') and not effort_ok(effort)):
                 raise ValueError('unknown model or effort')
             a = _agent_for(sid, sure_agents(get_agents())) or {}
             if a.get('kind') == 'interactive' and a.get('status') not in (None, 'stopped'):
@@ -7328,6 +8572,8 @@ def rpc_jobs(verb, req, now, get_agents):
                        computer=req['computer'] if isinstance(req.get('computer'), bool) else None,
                        flags=[f for f in flags if f != '--chrome'], stop=a.get('id') if a.get('kind') == 'background' else None,
                        name=given_name(sid) or a.get('name') or job['name'])  # the same chat again: its own name
+        elif verb == 'resume' and req.get('fork') is True:  # a copy of the chat to try another way; it stays as it was
+            job.update(fork=True, in_place=False, name=compose_name(topic, 'fork', name_stamp(now)))
         elif verb == 'resume':
             a = _agent_for(sid, sure_agents(get_agents())) or {}
             job['in_place'] = a.get('kind') == 'background' and a.get('status') == 'stopped'
@@ -7407,7 +8653,7 @@ def rpc_jobs(verb, req, now, get_agents):
         clean = [{'title': str(p.get('title') or '')[:200], 'kind': 'handoff' if p.get('kind') == 'handoff' else 'condensed',
                   'text': p['text'], 'started': p.get('started') if isinstance(p.get('started'), (int, float)) else None,
                   'directives': [str(d)[:600] for d in (p.get('directives') or [])[:200] if isinstance(d, str)]} for p in pieces]
-        return _queue({'verb': 'compact', 'sid': sid, 'transcript': tp, 'cwd': chat_home(tp, meta['cwd'], heal=True), 'model_was': meta.get('model'),
+        return _queue({'verb': 'compact', 'sid': sid, 'account': account_of_path(tp), 'transcript': tp, 'cwd': chat_home(tp, meta['cwd'], heal=True), 'model_was': meta.get('model'),
                        'pieces': clean, 'name': compose_name(topic, 'compacted', name_stamp(now)),
                        'tools': check_tools(req['tools']) if req.get('tools') is not None else None, **tools_extra(req)}, now)
     if verb == 'handoff_text':
@@ -7429,6 +8675,7 @@ def rpc_jobs(verb, req, now, get_agents):
 # (server/flags.py; a test keeps the two the same). No character a Windows .cmd shim would act on can get through.
 FLAG_TEXT_RE = r"[A-Za-z0-9 .,:;'?()\[\]/_+=*#@$-]{1,2000}"
 FLAG_TOOLS_RE = r"[A-Za-z0-9_*:().,/ @-]{1,400}"
+STYLE_RE = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,39}'  # an output style's name (server/flags.py has the same)
 FLAG_MODEL_RE = r'(?:fable|opus|sonnet|haiku)(?:\[1m\])?|claude-[a-z0-9]+(?:-[a-z0-9]+){1,6}(?:\[1m\])?'  # an alias or a full id
 START_FLAGS = {
     '--chrome': None, '--no-chrome': None,
@@ -7444,7 +8691,13 @@ START_FLAGS = {
     '--setting-sources': r'(?:user|project|local)(?:,(?:user|project|local)){0,2}',
     '--brief': None, '--verbose': None, '--safe-mode': None, '--restricted': None, '--disable-slash-commands': None,
     '--strict-mcp-config': None, '--exclude-dynamic-system-prompt-sections': None,
+    # Switchboard's own: Claude Code has no flag for these, so they go in as one --settings value (SB_SETTINGS)
+    '--fast-mode': None, '--output-style': STYLE_RE,
 }
+# Fast mode and the output style are settings in Claude Code, not flags: the apps send them under these names and
+# launch_argv passes them as --settings {"fastMode": true, "outputStyle": "Concise"}, for that chat only. flag_list
+# reads them back off the chat's command line, so a relaunch keeps them.
+SB_SETTINGS = {'--fast-mode': 'fastMode', '--output-style': 'outputStyle'}
 FLAG_REPEAT = {'--add-dir': 8}  # the rest come once
 FLAG_OPTIONAL = ('--worktree',)  # the value may be left out: Claude Code then names the worktree itself
 FLAGS_MAX = 24
@@ -7475,7 +8728,7 @@ def check_flags(flags, root=None, known=None, perms=None):
         seen[name] = seen.get(name, 0) + 1
         if seen[name] > FLAG_REPEAT.get(name, 1):
             raise ValueError(f'{name} is given too many times')
-        if known is not None and name not in known:
+        if known is not None and name not in known and not (name in SB_SETTINGS and '--settings' in known):
             raise ValueError(f'Claude Code on this computer has no {name}. Update it there, or leave the flag out.')
         spec = START_FLAGS[name]
         if spec is None:
@@ -7494,6 +8747,10 @@ def check_flags(flags, root=None, known=None, perms=None):
             if not d.is_dir():
                 raise ValueError(f'{name}: there is no folder {v[:80]}')
             v = str(d)
+        elif name == '--fallback-model':  # each an alias or id, this machine's Claude Code's own included
+            parts = v.split(',')
+            if len(parts) > 4 or not all(model_ok(x) for x in parts):
+                raise ValueError(f'{name}: that value is not allowed')
         elif not re.fullmatch(spec, v):
             raise ValueError(f'{name}: that value is not allowed')
         if name == '--permission-mode' and perms and v not in perms:
@@ -7598,7 +8855,8 @@ def claude_models():
             'default': s['model'][:80] if isinstance(s.get('model'), str) else None, 'catalog': model_catalog()}
 
 
-MODEL_ID_OK = re.compile(r'claude-[a-z0-9]+(?:-[a-z0-9]+){1,6}')
+MODEL_ID_OK = REPORTED_MODEL_RE  # any id the catalog names that is safe on a command line, whatever its format
+EFFORT_WORD_RE = re.compile(r'[a-z][a-z0-9_-]{1,23}')
 _catalog_memo = {}
 
 
@@ -7630,10 +8888,18 @@ def model_catalog(cache_dir=None):
             if isinstance(m, dict) and isinstance(m.get('id'), str) and MODEL_ID_OK.fullmatch(m['id']):
                 fam = (m.get('runtime') or {}).get('family') if isinstance(m.get('runtime'), dict) else None
                 desc = m.get('description')
-                out.append({'id': m['id'], 'name': m['name'][:40] if isinstance(m.get('name'), str) else '',
-                            'desc': desc[:120] if isinstance(desc, str) else '',
-                            'family': fam if isinstance(fam, str) and MODEL_ALIAS_RE.fullmatch(f"'{fam}'") else '',
-                            'main': m.get('section') == 'main'})
+                row = {'id': m['id'], 'name': m['name'][:40] if isinstance(m.get('name'), str) else '',
+                       'desc': desc[:120] if isinstance(desc, str) else '',
+                       'family': fam if isinstance(fam, str) and MODEL_ALIAS_RE.fullmatch(f"'{fam}'") else '',
+                       'main': m.get('section') == 'main'}
+                rt = m.get('runtime') if isinstance(m.get('runtime'), dict) else {}
+                levels = [e for e in rt.get('effort_levels') or [] if isinstance(e, str) and EFFORT_WORD_RE.fullmatch(e)][:12] \
+                    if isinstance(rt.get('effort_levels'), list) else []
+                if levels:  # the effort levels it takes and the one it starts at, as Claude Code itself says
+                    row['efforts'] = levels
+                if isinstance(rt.get('default_effort'), str) and EFFORT_WORD_RE.fullmatch(rt['default_effort']):
+                    row['default_effort'] = rt['default_effort']
+                out.append(row)
         targets = {}
         for a, t in (cfg.get('provider_alias_targets') or {}).items() if isinstance(cfg.get('provider_alias_targets'), dict) else []:
             tid = t.get('default') if isinstance(t, dict) else None
@@ -7888,8 +9154,8 @@ def model_arg(model_id, launched=None, default='opus'):
     version such as claude-opus-4-8, or opus[1m]) while it still ran on that family, else the family's alias.
     None for this machine's default family when no --model was given: naming it would drop what settings.json
     adds to it (the 1M context of opus[1m])."""
-    fam = next((m for m in MODELS if m in (model_id or '')), None)
-    if isinstance(launched, str) and MODEL_PICK_RE.fullmatch(launched) and (not fam or fam in launched):
+    fam = model_family(model_id)
+    if isinstance(launched, str) and model_ok(launched) and (not fam or model_family(launched) == fam):
         return launched
     return fam if fam != default else None
 
@@ -7925,7 +9191,7 @@ def carry_over(path, model=None, sid=None):
     except (OSError, TypeError):
         st = {}
     effort = 'ultracode' if ultra else st.get('effort') or first.get('effort')
-    if effort in EFFORTS + ('ultracode',):
+    if effort == 'ultracode' or effort_ok(effort):
         out['effort'] = effort
     base = machine_defaults()
     m = model_arg(model, next((f[1] for f in reversed(launched) if f[0] == '--model' and len(f) > 1), None), base['model'])
@@ -7999,11 +9265,20 @@ def launch_argv(job, exe=None):
         argv += ['--effort', effort]
     if job.get('chrome'):
         argv.append('--chrome')
-    argv += [f for f in flags if f not in bare]
+    own = {}
+    for f in flags:
+        k, _, v = f.partition('=')
+        if k in SB_SETTINGS:
+            own[SB_SETTINGS[k]] = v if v else True
+    if own:
+        argv += ['--settings', json.dumps(own, separators=(',', ':'))]
+    argv += [f for f in flags if f not in bare and f.partition('=')[0] not in SB_SETTINGS]
     for d in library_dirs(job.get('tools'))[0] if job.get('tools') else ():  # the chat's library tools; missing ones skipped
         argv += ['--plugin-dir', d]
     if job.get('resume'):
         argv += ['--resume', job['resume']]
+        if job.get('fork'):  # a copy under a new id: the original chat stays as it is
+            argv.append('--fork-session')
     prompt = job.get('prompt') or ''
     if prompt:
         argv.append(' ' + prompt if prompt.startswith('-') else prompt)
@@ -8053,7 +9328,7 @@ def find_url(bg_id, wait=45):
                 return m.group(0)
             a = next((a for a in claude_agents() if a.get('id') == bg_id), None)
             if a and a.get('sessionId'):
-                for f in (claude_dir() / 'projects').glob(f'*/{a["sessionId"]}.jsonl'):
+                for f in (f for d in projects_dirs() for f in d.glob(f'*/{a["sessionId"]}.jsonl')):
                     u = session_url(transcript_stats(f).get('bridge'))
                     if u:
                         return u
@@ -8153,7 +9428,11 @@ def _run_job(job, runner, find_url, make_handoff, now, live=None, progress=None,
         turn.give()  # the chat is up: the next one may launch while this one's link is looked up
         return find_url(bg)
     try:
-        return _do_job(job, runner, url, make_handoff, now, live, progress, turn, slots or _NoLimit())
+        # everything the job does (its summary, trust, the launch, stop and look-ups) is its account's
+        if not account_get(job.get('account')):  # removed since it was queued: never run on another one instead
+            return {'state': 'error', 'error': ACCOUNT_GONE}
+        with as_account(job.get('account') or ACCOUNT_DEFAULT):
+            return _do_job(job, runner, url, make_handoff, now, live, progress, turn, slots or _NoLimit())
     finally:
         turn.give()
 
@@ -8162,8 +9441,9 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
     live = live or wait_live
     verb = job['verb']
     carried = []  # flags nobody asked for just now: the old chat's own, brought along (dropped if they stop the launch)
-    if verb == 'resume' and not job.get('relaunch'):
+    if verb == 'resume' and not job.get('relaunch') and not job.get('fork'):
         # Already running in the background (a second click, or another device got there first): open that one.
+        # (A fork is a new chat from the same history, running or not.)
         # `claude --bg --resume` on a running chat starts a copy every time.
         ags = claude_agents()
         if not agents_known(ags):  # it may be running: a second copy is worse than trying again
@@ -8332,7 +9612,7 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         fresh_event(job['compacted'], job['transcript'], new_sid, max(now, time.time()), 'compact', f'thread-{job["compacted"]}')
     if verb == 'fresh':
         stop_note_drop(job['sid'])  # the new chat was told
-    elif verb == 'resume' and new_sid and new_sid != job['sid']:
+    elif verb == 'resume' and new_sid and new_sid != job['sid'] and not job.get('fork'):
         note = stop_note_get(job['sid'])
         if note and not note.get('told'):  # it came back under a new id: its note goes with it, for its next message
             stop_note_put(new_sid, dict(note, moved=True))
@@ -8350,7 +9630,7 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
     # Either way the old one leaves the list (under Replaced) until Claude replies there again.
     if job.get('compacted'):  # the thread's newest chat steps aside for the compacted one, as Start fresh does
         mark_replaced(job['compacted'], 'fresh', max(now, time.time()), {'machine': machine_name(), 'sid': new_sid} if new_sid else None)
-    if ((verb == 'resume' and not job.get('in_place')) or verb == 'fresh') and new_sid != job['sid']:  # never itself
+    if ((verb == 'resume' and not job.get('in_place') and not job.get('fork')) or verb == 'fresh') and new_sid != job['sid']:  # never itself
         mark_replaced(job['sid'], 'fresh' if verb == 'fresh' else 'resumed', max(now, time.time()),
                       {'machine': machine_name(), 'sid': new_sid} if new_sid else None)
     if pending is not None:  # the new chat's SessionStart hook took it, or it never will
@@ -8595,11 +9875,21 @@ def heal_launcher(now):
         pass
 
 
-@cfg_step
 def heal_statusline(home=None):
-    """A helper installed before SL_REFRESH: give Switchboard's own status line its refresh, once. Only our entry, and
-    only when it has none, so a user's own value or status line is never touched. True when it wrote."""
-    sp = (home or Path.home()) / '.claude' / 'settings.json'
+    """A helper installed before SL_REFRESH: give Switchboard's own status line its refresh, once, in every account's
+    Claude folder. Only our entry, and only when it has none, so a user's own value or status line is never touched.
+    True when it wrote."""
+    wrote = _heal_statusline_at((home or Path.home()) / '.claude' / 'settings.json')
+    for a in accounts()[1:]:
+        try:
+            wrote = _heal_statusline_at(Path(a['home']) / 'settings.json') or wrote
+        except Exception:
+            pass
+    return wrote
+
+
+@cfg_step
+def _heal_statusline_at(sp):
     if not sp.exists():
         return False
     cur = cfg_read(sp)
@@ -8662,6 +9952,8 @@ def launcher_daemon(me=None, sleep=time.sleep):
     beat = paths_q()['queue'] / '.launcher'
     if launcher_status(time.time())['alive']:
         return 0
+    if _env_account() != ACCOUNT_DEFAULT:  # started from another account's hook: it serves every account, the
+        os.environ.pop('CLAUDE_CONFIG_DIR', None)  # default one unless a job says otherwise
     try:
         born = me.stat().st_mtime
     except OSError:
@@ -8906,7 +10198,7 @@ def tend_launcher(spawn=None):
 
 
 def _spawn_launcher():
-    env = {k: v for k, v in claude_env(internal=False).items()
+    env = {k: v for k, v in claude_env(internal=False, account=ACCOUNT_DEFAULT).items()
            if k != 'CLAUDECODE' and not k.startswith('CLAUDE_CODE_') and k != 'CLAUDE_PROJECT_DIR'}
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'launcher'], cwd=str(Path.home()), env=env,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -9028,7 +10320,30 @@ def claude_procs():
 
 
 def _roster():
-    return _jget(claude_dir() / 'daemon' / 'roster.json')
+    """The background services' rosters, one per account (each account's Claude Code runs its own service), as one:
+    every account's workers, and every service's pid in `supervisorPids`. None when one that is there cannot be read
+    (an account whose folder has no service yet adds nothing), so nothing is judged on half the picture."""
+    folders = account_folders()
+    if len(folders) == 1:
+        return _jget(folders[0][1] / 'daemon' / 'roster.json')
+    merged, sups, any_read = {'workers': {}}, [], False
+    for aid, c, _ in folders:
+        p = c / 'daemon' / 'roster.json'
+        r = _jget(p)
+        if not isinstance(r, dict):
+            if p.exists() or aid == ACCOUNT_DEFAULT and (c / 'daemon').is_dir():
+                return None
+            continue
+        any_read = True
+        if aid == ACCOUNT_DEFAULT or 'supervisorPid' not in merged:
+            merged['supervisorPid'] = r.get('supervisorPid')
+        sups.append(r.get('supervisorPid'))
+        for k, w in (r.get('workers') or {}).items() if isinstance(r.get('workers'), dict) else ():
+            merged['workers'][f'{aid}:{k}'] = w
+    if not any_read:
+        return None
+    merged['supervisorPids'] = sups
+    return merged
 
 
 def protected_pids(agents, procs, roster=None):
@@ -9037,6 +10352,11 @@ def protected_pids(agents, procs, roster=None):
     roster = roster if roster is not None else (_roster() or {})
     roots = {a.get('pid') for a in agents or () if isinstance(a, dict)}
     roots.add(roster.get('supervisorPid'))
+    roots.update(p for p in roster.get('supervisorPids') or () if p)  # every account's service (_roster)
+    try:  # the Codex chats Switchboard runs (in its tmux): kept, with everything under and above them
+        roots.update(codex_pids())
+    except Exception:
+        pass
     for w in (roster.get('workers') or {}).values():
         if isinstance(w, dict):
             roots.update((w.get('pid'), w.get('replPid')))
@@ -9395,7 +10715,7 @@ def rpc_browse(req, now, budget=BROWSE_BUDGET):
     names = _jdict(paths()['state'] / 'names.json')
     t0, rows, seen, partial, dirty = time.time(), [], {}, False, False
     found = []
-    for f in (claude_dir() / 'projects').glob('*/*.jsonl'):
+    for f in (f for d in projects_dirs() for f in d.glob('*/*.jsonl')):
         try:
             stt = f.stat()
         except OSError:
@@ -9471,7 +10791,7 @@ def rpc_summary(req):
 
 
 def find_any_session(sid):
-    for f in (claude_dir() / 'projects').glob(f'*/{sid}.jsonl'):
+    for f in (f for d in projects_dirs() for f in d.glob(f'*/{sid}.jsonl')):
         return str(f), {}
     raise ValueError('session not found on this machine')
 
@@ -10178,19 +11498,34 @@ def _mcp_unreachable(bg_path):
     return out
 
 
-def _chrome_bg_issue(sessions):
-    """The newest background chat launched with Claude in Chrome decides: did Claude Code connect it?"""
-    tried = [s for s in sessions if s.get('kind') == 'background' and (s.get('chrome_missing') or s.get('chrome_ok'))]
+def _chrome_bg_issue(sessions, current=None):
+    """The newest background chat launched with Claude in Chrome decides: did Claude Code connect it? Only a chat
+    signed in with a plan counts (Claude Code offers Chrome to no other), and only one this Claude Code ran: a
+    miss under an older version says nothing about the one installed now."""
+    tried = [s for s in sessions if s.get('kind') == 'background' and (s.get('chrome_missing') or s.get('chrome_ok'))
+             and (s.get('chrome_ok') or s.get('signin') in (None, 'login'))]
     if not tried:
         return None
     last = max(tried, key=lambda s: s.get('started') or s.get('active') or 0)
     if not last.get('chrome_missing'):
         return None
-    ver = claude_version() or 'this version'
+    ver = current or claude_version()
+    if last.get('chrome_ver') and ver and last['chrome_ver'] != ver:
+        return None
+    ver = last.get('chrome_ver') or ver or 'this version'
     return {'id': f'chrome-bg-{ver}', 'tone': 'warn', 'title': 'Background chats start without Claude in Chrome',
             'text': f'Claude Code {ver} started "{(last.get("title") or "a chat")[:60]}" without Chrome, even though '
                     'it asked for it. Background chats here can\'t use your browser until Claude Code fixes this. For '
                     'now, resume the chat in a terminal with claude --chrome.', 'fix': None}
+
+
+def _signin_issue(status):
+    """Claude Code's own sign-in here has lapsed: chats on Default fail with "Login expired" until it is renewed."""
+    if not isinstance(status, dict) or status.get('signed_in') is not False:
+        return None
+    return {'id': 'signed-out', 'tone': 'warn', 'title': "Claude Code isn't signed in on this computer",
+            'text': 'New chats here on the Default account stop at "Login expired". To fix it, open a terminal on '
+                    'this computer, run claude, and type /login.', 'fix': None}
 
 
 def setup_issues(sessions, now, force=False):
@@ -10218,6 +11553,12 @@ def setup_issues(sessions, now, force=False):
                                'fix': 'mcp-path'})
         except Exception:
             log(f'setup mcp check failed: {traceback.format_exc(limit=2)}')
+        try:
+            c = _signin_issue(account_status(ACCOUNT_DEFAULT, now))
+            if c:
+                cached.append(c)
+        except Exception:
+            log(f'setup sign-in check failed: {traceback.format_exc(limit=2)}')
         _jput(p, {'at': now, 'issues': cached})
     out = list(cached)
     try:
@@ -10424,10 +11765,49 @@ def mcp_servers():
     return out[:MCP_MAX]
 
 
+def _md_names(folder, limit=60):
+    """[{name, description}] from the .md files in a folder of agents or output styles: the front matter's name (else
+    the file's) and its description, cut short. Nothing else of the file is read out."""
+    out = []
+    try:
+        files = sorted(p for p in Path(folder).glob('*.md') if p.is_file())[:limit]
+    except OSError:
+        return out
+    for p in files:
+        name, desc = p.stem, ''
+        try:
+            head = p.read_text(encoding='utf-8', errors='replace')[:4000]
+        except OSError:
+            continue
+        if head.startswith('---'):
+            for line in head.split('\n')[1:40]:
+                if line.strip() == '---':
+                    break
+                k, _, v = line.partition(':')
+                v = v.strip().strip('"\'')
+                if k.strip() == 'name' and v:
+                    name = v
+                elif k.strip() == 'description' and v:
+                    desc = v
+        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}', name):
+            out.append({'name': name, 'description': ' '.join(desc.split())[:160]})
+    return out
+
+
+def agents_and_styles():
+    """The saved agents (--agent) and output styles this computer's Claude Code has in its own folder, for the
+    pickers: {'agents': [...], 'styles': [...]}. A project's own ones are typed by name."""
+    base = claude_dir()
+    # only names a chat can be started with (--agent and --output-style take no spaces)
+    agents = [x for x in _md_names(base / 'agents') if re.fullmatch(START_FLAGS['--agent'], x['name'])]
+    styles = [x for x in _md_names(base / 'output-styles') if re.fullmatch(STYLE_RE, x['name'])]
+    return {'agents': agents, 'styles': styles}
+
+
 AGENT_FEATURES = ('places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'compact_at', 'spend', 'transcript',
-                  'stop_notes', 'proc_by', 'sched_check')  # the server checks before it uses one
+                  'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'endpoints')  # the server checks before it uses one
 
 
 def rpc_feat(verb, req, now, get_agents):
@@ -10457,14 +11837,15 @@ def rpc_feat(verb, req, now, get_agents):
         sid, on = _need_sid(req), req.get('on')
         if not isinstance(on, bool):
             raise ValueError('on must be true or false')
-        if on and not (_computer_use() or {}).get('supported'):
-            raise ValueError((_computer_use() or {}).get('why') or 'computer use is not available here')
         tp, meta = find_session(sid)
-        cwd = chat_home(tp, meta['cwd']) if meta.get('cwd') else None  # where it starts again: what Claude Code reads
-        if not cwd or not Path(cwd).is_dir():
-            raise ValueError('session folder unknown')
-        changed = set_computer_use(cwd, on)
-        return {'ok': True, 'changed': changed, 'on': computer_use_on(cwd), 'folder': cwd}
+        with as_account(account_of_path(tp)):  # per folder, in the chat's own account's settings
+            if on and not (_computer_use() or {}).get('supported'):
+                raise ValueError((_computer_use() or {}).get('why') or 'computer use is not available here')
+            cwd = chat_home(tp, meta['cwd']) if meta.get('cwd') else None  # where it starts again: what Claude Code reads
+            if not cwd or not Path(cwd).is_dir():
+                raise ValueError('session folder unknown')
+            changed = set_computer_use(cwd, on)
+            return {'ok': True, 'changed': changed, 'on': computer_use_on(cwd), 'folder': cwd}
     raise ValueError(f'unknown verb {verb!r}')
 
 # ---------------------------------------------------------------- v2: what this machine can do (caps), and asking Claude
@@ -10854,15 +12235,17 @@ def rpc_ask(req, now, ask=None, sleep=time.sleep, mac=None):
     if not isinstance(system, str) or len(system) > 8000:
         raise ValueError('system must be text up to 8000 characters')
     t0 = time.time()
+    acct = req_account(req)  # asked on behalf of a chat or a launch: that account's Claude Code answers
     if not (sys.platform == 'darwin' if mac is None else mac):
         try:
-            return {'ok': True, 'text': (ask or ask_claude)(prompt, system), 'ms': round((time.time() - t0) * 1000)}
+            with as_account(acct):
+                return {'ok': True, 'text': (ask or ask_claude)(prompt, system), 'ms': round((time.time() - t0) * 1000)}
         except Exception as e:
             raise RpcError(f"Claude didn't answer: {str(e)[:200]}")
     if not launcher_status(now)['alive']:
         raise RpcError('The launcher is not running on this Mac, so Claude cannot be asked here.')
     d, qid = _asks_dir(), os.urandom(6).hex()
-    _jput(d / f'{qid}.json', {'prompt': prompt, 'system': system, 'created': now})
+    _jput(d / f'{qid}.json', {'prompt': prompt, 'system': system, 'created': now, 'account': acct})
     res = d / f'{qid}.result.json'
     try:
         while time.time() - t0 < ASK_WAIT:
@@ -10889,7 +12272,12 @@ def ask_worker(stop, ask=None, wait=None):
     def answer(f, q):
         try:
             try:
-                out = {'ok': True, 'text': ask(q['prompt'], q['system'])}
+                if not account_get(q.get('account')):  # removed since it was asked: never answered by another one
+                    raise RpcError(ACCOUNT_GONE)
+                with as_account(q.get('account') or ACCOUNT_DEFAULT):
+                    out = {'ok': True, 'text': ask(q['prompt'], q['system'])}
+            except RpcError as e:
+                out = {'ok': False, 'error': str(e)}
             except Exception as e:
                 out = {'ok': False, 'error': f"Claude didn't answer: {str(e)[:200]}"}
             _jput(d / f'{f.stem}.result.json', out)
@@ -11007,7 +12395,8 @@ def hub(method, path, body=None, timeout=20, servers=None):
 MCP_TOOLS = [
     {'name': 'machines', 'title': 'Computers',
      'description': 'List the computers Switchboard can run Claude Code on: whether each is online, what it can do '
-                    '(iOS, Android, CUDA and so on) and how many chats are working there now.',
+                    '(iOS, Android, CUDA and so on), how many chats are working there now, and its Claude Code '
+                    'accounts (this chat runs on this_account).',
      'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
      'annotations': {'readOnlyHint': True}},
     {'name': 'run_on', 'title': 'Run on another computer',
@@ -11018,7 +12407,8 @@ MCP_TOOLS = [
      'inputSchema': {'type': 'object', 'required': ['machine', 'task'], 'additionalProperties': False, 'properties': {
          'machine': {'type': 'string', 'description': 'Computer name from machines(), or "auto".'},
          'task': {'type': 'string', 'description': 'What to do there, complete and self-contained.'},
-         'folder': {'type': 'string', 'description': "Folder under that computer's Claude folder, such as a repo name. Optional."}}},
+         'folder': {'type': 'string', 'description': "Folder under that computer's Claude folder, such as a repo name. Optional."},
+         'account': {'type': 'string', 'description': "Claude Code account id from machines() to run it on. Optional: this chat's own account."}}},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': True}},  # starts work elsewhere: Claude Code asks
     {'name': 'check', 'title': 'Check a sent task',
      'description': 'How a task sent with run_on is going. Waits up to wait_s seconds (at most 240) for it to finish, '
@@ -11031,7 +12421,8 @@ MCP_TOOLS = [
      'description': 'Move this chat to another computer: Switchboard writes a handoff of it here and starts a new chat '
                     'with that handoff there. Use it only when the user asks to move or continue elsewhere.',
      'inputSchema': {'type': 'object', 'required': ['machine'], 'additionalProperties': False, 'properties': {
-         'machine': {'type': 'string', 'description': 'Computer name from machines().'}}},
+         'machine': {'type': 'string', 'description': 'Computer name from machines().'},
+         'account': {'type': 'string', 'description': "Claude Code account id from machines(). Optional: this chat's own account."}}},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': True}},
     {'name': 'computer_use', 'title': 'Turn on computer use',
      'description': "Turn on computer use for this chat, so Claude can see and use this computer's screen (Windows-MCP "
@@ -11063,12 +12454,22 @@ MCP_TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
      'annotations': {'readOnlyHint': True}},
     {'name': 'usage', 'title': 'Plan usage',
-     'description': "Where the user's Claude plan usage stands: today's share of the weekly limit against their daily "
-                    'budget, the week so far and its pace, the 5-hour window, and whether the hard limit is on.',
+     'description': "Where the plan usage of this chat's Claude account stands: today's share of the weekly limit "
+                    'against the daily budget, the week so far and its pace, the 5-hour window, and whether the hard '
+                    'limit is on.',
      'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
      'annotations': {'readOnlyHint': True}},
 ]
 USAGE_UNKNOWN = 'Switchboard cannot tell the plan usage right now: its server is not reachable from this computer.'
+
+
+def mcp_account(args):
+    """The account a run_on or continue_on names (any id: the other computer checks it has it), else the calling
+    chat's own (the CLAUDE_CONFIG_DIR it was started with). None when what it names is not an account id."""
+    a = args.get('account')
+    if a in (None, ''):
+        return current_account()
+    return a if isinstance(a, str) and (a == ACCOUNT_DEFAULT or ACCOUNT_ID_RE.fullmatch(a)) else None
 
 
 def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, sid=None, cwd=None):
@@ -11080,9 +12481,12 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
         out = []
         for m in snap.get('machines') or []:
             busy = sum(1 for x in m.get('sessions') or [] if x.get('status') == 'busy' and not x.get('stalled'))
-            out.append({'name': m.get('name'), 'label': m.get('label'), 'online': bool(m.get('online')), 'can': m.get('can') or '',
-                        'running_chats': busy, 'this_machine': m.get('name') == me})
-        return {'machines': out}, False
+            row = {'name': m.get('name'), 'label': m.get('label'), 'online': bool(m.get('online')), 'can': m.get('can') or '',
+                   'running_chats': busy, 'this_machine': m.get('name') == me}
+            if isinstance(m.get('accounts'), list) and m['accounts']:
+                row['accounts'] = [{'id': a.get('id'), 'name': a.get('name')} for a in m['accounts'] if isinstance(a, dict)]
+            out.append(row)
+        return {'machines': out, 'this_account': current_account()}, False
     if name == 'run_on':
         task, machine = args.get('task'), args.get('machine')
         if not isinstance(task, str) or not task.strip():
@@ -11091,6 +12495,10 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
             return {'error': 'Say which computer, or "auto".'}, True
         body = {'from': {'machine': me, 'sid': sid if sid is not None else my_session()}, 'machine': machine, 'task': task,
                 'folder': args.get('folder') or '', 'mode': 'normal'}
+        acct = mcp_account(args)  # the caller's own account unless it names one; never picked by usage
+        if acct is None:
+            return {'error': 'account is an id from machines().'}, True
+        body['account'] = acct  # the default one too: there, a folder tied to another account must not win
         r = call('POST', '/api/dispatch', body)
         out = {'id': r.get('id'), 'machine': r.get('machine'), 'state': 'starting',
                'next': f'Call check("{r.get("id")}", wait_s=240) to wait for its report.'}
@@ -11118,8 +12526,6 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
         mine = sid if sid is not None else my_session()
         if not mine:
             return {'error': 'Could not tell which chat this is. Use Continue in the Switchboard app instead.'}, True
-        if dst == me:
-            return {'error': 'This chat is already on that computer.'}, True
         folder = ''
         try:  # the same repo there, when that machine has it checked out
             here = Path(cwd or os.getcwd()).name.lower()
@@ -11129,7 +12535,13 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
                     break
         except RpcError:
             pass
-        r = call('POST', '/api/continue', {'machine': me, 'sid': mine, 'to': dst, 'folder': folder})
+        acct = mcp_account(args)
+        if acct is None:
+            return {'error': 'account is an id from machines().'}, True
+        if dst == me and acct == current_account():
+            return {'error': 'This chat is already on that computer.'}, True
+        body = {'machine': me, 'sid': mine, 'to': dst, 'folder': folder, 'account': acct}  # the default one too
+        r = call('POST', '/api/continue', body)
         return {'job': r.get('job'), 'folder': folder or "that computer's Claude folder",
                 'note': 'A handoff of this chat is being written here, then a new chat with it starts there (a minute or '
                         'two). Switchboard sends a notification when it is ready. Stop here: the work continues there.'}, False
@@ -11162,7 +12574,8 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
         return publish_tool(args, call, me, cwd)
     if name == 'usage':  # plain text: one short paragraph
         try:
-            st = (call('GET', '/api/budget') or {}).get('status')
+            acct = current_account()  # this chat's account: each has its own limits
+            st = (call('GET', '/api/budget' + ('' if acct == ACCOUNT_DEFAULT else f'?account={acct}')) or {}).get('status')
         except RpcError:
             return USAGE_UNKNOWN, False
         text = st.get('summary') if isinstance(st, dict) else None
@@ -11324,12 +12737,19 @@ def mcp_entry(python, sb_path):
     return {'type': 'stdio', 'command': python, 'args': [sb_path.replace('\\', '/'), 'mcp'], 'env': {}}
 
 
-@cfg_step
 def install_mcp(home, sb_path, python):
     """Registers the MCP server for every project (user scope): mcpServers.switchboard in ~/.claude.json."""
-    cj = home / '.claude.json'
+    return install_mcp_at(home / '.claude.json', sb_path, python)
+
+
+@cfg_step
+def install_mcp_at(cj, sb_path, python, env=None):
+    """mcpServers.switchboard in one account's .claude.json. env: what the server is started with (another account's
+    folder, so the tools answer for that account even if Claude Code did not pass it on)."""
     cur = cfg_read(cj)
     want = mcp_entry(python, sb_path)
+    if env:
+        want['env'] = dict(env)
     if (cur.get('mcpServers') or {}).get('switchboard') == want:
         return False
     _backup(cj)
@@ -11338,9 +12758,12 @@ def install_mcp(home, sb_path, python):
     return True
 
 
-@cfg_step
 def uninstall_mcp(home):
-    cj = home / '.claude.json'
+    return uninstall_mcp_at(home / '.claude.json')
+
+
+@cfg_step
+def uninstall_mcp_at(cj):
     if not cj.exists():
         return False
     cur = cfg_read(cj)
@@ -12280,7 +13703,11 @@ class MacKeychain:
     kind, warning = 'macOS Keychain', None
 
     def _run(self, args, stdin=None):
-        return subprocess.run(['security'] + args, input=stdin, capture_output=True, text=True, timeout=30)
+        try:
+            return subprocess.run(['security'] + args, input=stdin, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            raise ValueError('The keychain did not answer in 30 seconds. It may be locked or asking for a password on '
+                             'this Mac: unlock it there and try again.') from None
 
     def get(self, tool, name):
         r = self._run(['find-generic-password', '-s', KEY_SERVICE, '-a', key_account(tool, name), '-w'])
@@ -12370,7 +13797,11 @@ class LinuxSecrets(FileSecrets):
         self.warning = None if self.bus else FileSecrets.warning
 
     def _st(self, args, stdin=None):
-        return subprocess.run([self.tool] + args, input=stdin, capture_output=True, text=True, timeout=30)
+        try:
+            return subprocess.run([self.tool] + args, input=stdin, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            raise ValueError('The Secret Service did not answer in 30 seconds. It may be locked: unlock it and try '
+                             'again.') from None
 
     def _attrs(self, tool, name):
         return ['service', KEY_SERVICE, 'account', key_account(tool, name)]
@@ -12382,18 +13813,33 @@ class LinuxSecrets(FileSecrets):
                 return r.stdout.rstrip('\n')
         return super().get(tool, name)
 
-    def set(self, tool, name, value):
+    def set(self, tool, name, value, file_ok=True):
+        """Into the Secret Service when it takes it, else the file (file_ok). Whichever one it went into, the other
+        loses its copy, so a replaced value is never read back from the store it did not go to."""
         if self.bus:
             r = self._st(['store', '--label', f'Switchboard {key_account(tool, name)}'] + self._attrs(tool, name), check_secret_value(value))
             if r.returncode == 0:
+                try:
+                    super().rm(tool, name)
+                except OSError as e:
+                    log(f'secrets file: {type(e).__name__}')
                 return
+            if not file_ok:
+                raise ValueError(f'The Secret Service would not save it: {r.stderr.strip()[:160] or "no reason given"}')
+        if not file_ok:
+            raise ValueError(NO_KEYCHAIN)
         super().set(tool, name, value)
+        if self.bus:
+            self._st(['clear'] + self._attrs(tool, name))
 
     def rm(self, tool, name):
         gone = False
         if self.bus:
             gone = self._st(['clear'] + self._attrs(tool, name)).returncode == 0
         return super().rm(tool, name) or gone
+
+
+WIN_SECRET_MAX = 2560  # CRED_MAX_CREDENTIAL_BLOB_SIZE: Credential Manager refuses a longer blob (error 87)
 
 
 class WinCredentials:
@@ -12443,6 +13889,8 @@ class WinCredentials:
     def set(self, tool, name, value):
         ctypes, CRED, adv = self._api()
         blob = check_secret_value(value).encode('utf-8')
+        if len(blob) > WIN_SECRET_MAX:
+            raise ValueError(f'Credential Manager keeps at most {WIN_SECRET_MAX} characters.')
         buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
         c = CRED()
         c.Type, c.Persist = 1, 2  # CRED_TYPE_GENERIC, CRED_PERSIST_LOCAL_MACHINE
@@ -12556,6 +14004,582 @@ def secret_cli(args, keys=None, ask=None, out=None, stdin=None):
         if kc.warning:
             out.write(kc.warning + '\n')
         return 0
+    out.write(usage)
+    return 2
+
+
+NO_KEYCHAIN = ('This computer has no keychain Switchboard can keep an API key in. On Linux, install the Secret Service '
+               '(gnome-keyring and secret-tool) and run Switchboard in a signed-in desktop session, then try again.')
+
+
+def account_key_put(aid, value):
+    """Keep (value) or forget (None) an account's API key, in the OS keychain only. Never logged, never a file: a
+    computer with no keychain is told so instead."""
+    kc, name = keychain(), account_key_name(aid)
+    if value is None:
+        kc.rm(f'account-{aid}', name)
+    else:
+        if getattr(kc, 'kind', None) == 'file':
+            raise ValueError(NO_KEYCHAIN)
+        v = check_secret_value(str(value).strip())
+        if IS_WIN and len(v) > WIN_SECRET_MAX:
+            raise ValueError(f'An API key is at most {WIN_SECRET_MAX} characters on Windows.')
+        if isinstance(kc, LinuxSecrets):
+            kc.set(f'account-{aid}', name, v, file_ok=False)
+        else:
+            kc.set(f'account-{aid}', name, v)
+    _KEY_CACHE.pop(aid, None)
+    _keys_touch()
+
+
+def account_has_key(aid):
+    try:
+        return bool(keychain().has(f'account-{aid}', account_key_name(aid)))
+    except Exception:
+        return False
+
+
+ACCOUNT_STATUS_TTL = 600  # signed in or not, from `claude auth status`: asked again when older than this
+LOGIN_TTL = 300  # a Sign in or Sign out opened from the apps: its terminal must start within this
+
+
+def account_status_ask(aid):
+    """Signed in or not, from `claude auth status --json` run as that account. Only whether, and how (a plan or a
+    key): never the email, the organization or anything else it prints."""
+    rc = []
+    try:
+        out = run_claude_cmd(['auth', 'status', '--json'], timeout=20, rc=rc, account=aid)
+        d = json.loads(out or 'null')
+    except Exception as e:
+        log(f'account {aid}: auth status failed ({type(e).__name__})')
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get('loggedIn'), bool):
+        return None
+    method = d.get('authMethod') if isinstance(d.get('authMethod'), str) and len(d['authMethod']) <= 32 else None
+    return {'signed_in': d['loggedIn'], 'method': method}
+
+
+def account_status(aid, now, fresh=False, ask=None):
+    """The kept sign-in state of an account, asked again when stale (or fresh=True). None when unknown."""
+    p = paths()['state'] / f'auth_status{_acct_suffix(aid)}.json'
+    d = _jget(p)
+    if not fresh and isinstance(d, dict) and isinstance(d.get('at'), (int, float)) and 0 <= now - d['at'] <= ACCOUNT_STATUS_TTL:
+        return d.get('status')
+    st = (ask or (codex_status_ask if account_agent(aid) == AGENT_CODEX else
+                  endpoint_status_ask if is_endpoint(aid) else account_status_ask))(aid)
+    if st is not None:
+        was = d.get('status') if isinstance(d, dict) and isinstance(d.get('status'), dict) else {}
+        if st.get('signed_in') and not was.get('signed_in'):  # just signed in: its usage is asked for at once
+            account_usage_soon(aid)
+        _jput(p, {'at': now, 'status': st})
+    return st if st is not None else (d.get('status') if isinstance(d, dict) else None)
+
+
+def account_wire(a, now, status=None):
+    """One account as the apps see it. No secret ever: has_key says only whether a key is kept."""
+    out = {k: a[k] for k in ('id', 'name', 'color', 'agent', 'auth', 'default', 'folders') if k in a}
+    if a.get('home'):
+        out['home'] = a['home']
+    if a.get('endpoint'):
+        out['endpoint'] = a['endpoint']
+    if a.get('auth') == 'api_key':
+        out['has_key'] = account_has_key(a['id'])
+    st = status if status is not None else _jget(paths()['state'] / f'auth_status{_acct_suffix(a["id"])}.json')
+    st = st.get('status') if status is None and isinstance(st, dict) else st
+    if isinstance(st, dict):
+        out['signed_in'], out['method'] = st.get('signed_in'), st.get('method')
+    if not a.get('default'):  # the default account's usage is the list's own limits and account
+        lim = latest_limits(now, a['id'])
+        if lim:
+            out['limits'] = lim
+        view = account_view(a['id'])
+        if view:
+            out['usage'] = view
+    if a.get('agent') == AGENT_CODEX:
+        out.update(codex_wire_extra(a, out))
+    elif (a.get('endpoint') or {}).get('preset'):
+        out.update(endpoint_wire_extra(a, out, now))
+    return out
+
+
+def endpoint_wire_extra(a, wire, now=None):
+    """What an endpoint account (Silk Compute) adds to account_wire: `metered` (it pays by credit and has no plan
+    windows, so the apps show its balance, not rings), `no_five_hour`, the models its API offers for the picker, and
+    signed in only when its key is kept (whether the API takes the key is account_status's)."""
+    extra = {'metered': True, 'no_five_hour': True, 'method': 'api_key',
+             'models': [{'id': m['model'], 'label': model_label(m['model'], m.get('label'))} for m in endpoint_model_list(a['id'])]}
+    if not wire.get('has_key'):
+        extra['signed_in'] = False
+    note = models_note(a['id'], now)
+    if note:  # a slot model the API no longer lists, and what took its place
+        extra['models_note'] = note
+    return extra
+
+
+def accounts_wire(now):
+    """Every account, for the list. A computer with only the default account answers [] (as before accounts)."""
+    rows = all_accounts()
+    if len(rows) == 1 and not accounts_load()['accounts']:
+        return []
+    return [account_wire(a, now) for a in rows]
+
+
+def req_account(req, any_agent=False):
+    """The account a request names: checked, the default one when it names none. Only a Claude Code account unless
+    any_agent (the Accounts window's verbs, which work on every agent's accounts)."""
+    aid = req.get('account')
+    if aid in (None, ''):
+        return ACCOUNT_DEFAULT
+    if not (isinstance(aid, str) and (any_account(aid) if any_agent else account_get(aid))):
+        raise ValueError('That account is not on this computer.')
+    return aid
+
+
+def account_new_id(name, taken):
+    """An id for a new account from its name, one ACCOUNT_ID_RE takes: cut to length first, then no dash left at
+    either end (a name cut at a space would end in one)."""
+    base = re.sub(r'[^a-z0-9]+', '-', name.lower())[:24].strip('-') or 'account'
+    if base == ACCOUNT_DEFAULT:
+        base = 'account'
+    aid, n = base, 2
+    while aid in taken:
+        aid, n = f'{base[:20].strip("-") or "account"}-{n}', n + 1
+    return aid
+
+
+def account_default_home(aid, agent=AGENT_CLAUDE):
+    """Where a new account's folder goes: beside ~/.claude (or ~/.codex for Codex), one per account."""
+    return str(user_home() / (f'.codex-{aid}' if agent == AGENT_CODEX else f'.claude-{aid}'))
+
+
+def _home_ok(home):
+    """A folder an account may use: inside the home folder, never ~/.claude itself or Switchboard's own folder."""
+    if not isinstance(home, str) or not os.path.isabs(os.path.expanduser(home)) or not home_root(home):
+        raise ValueError('The account folder has to be inside your home folder.')
+    p = _norm_home(os.path.expanduser(home))
+    if p in (_norm_home(claude_dir(ACCOUNT_DEFAULT)), _norm_home(user_home()), _norm_home(SB_HOME), _norm_home(codex_own_home())) or \
+            _norm_home(claude_dir(ACCOUNT_DEFAULT)) in (_norm_home(Path(p).parent),):
+        raise ValueError('That folder is already in use. Pick another one.')
+    return str(Path(os.path.expanduser(home)).resolve())
+
+
+def _folders_ok(folders):
+    if not isinstance(folders, list) or len(folders) > ACCOUNT_FOLDERS_MAX:
+        raise ValueError('folders must be a list of folders')
+    out = []
+    for f in folders:
+        if not isinstance(f, str) or not home_root(f):
+            raise ValueError('A tied folder has to be inside your home folder.')
+        r = str(Path(os.path.expanduser(f)).resolve())
+        if r not in out:
+            out.append(r)
+    return out
+
+
+def account_add(req, now, install=None):
+    """Make a new account: its Claude folder (private), registered, with Switchboard's hooks, status line and tools.
+    Signing in is a separate step (account_login), in Claude Code's own login. With a preset ("silk" for Silk
+    Compute, "custom" for another Anthropic-compatible API with endpoint.base_url) it is a Claude Code account on
+    that API instead: an API key account whose settings.json is written the way Silk's page sets it up, and whose
+    key is saved with account_key. Nothing signs in through a browser."""
+    preset = req.get('preset')
+    if preset is not None:
+        if preset not in ENDPOINT_PRESETS:
+            raise ValueError('preset must be silk or custom')
+        if (req.get('agent') or AGENT_CLAUDE) != AGENT_CLAUDE:
+            raise ValueError('A custom endpoint is for Claude Code accounts.')
+        given = req.get('endpoint') if isinstance(req.get('endpoint'), dict) else {}
+        req = dict(req, auth='api_key', agent=AGENT_CLAUDE,
+                   endpoint=endpoint_preset(preset, given.get('base_url'), given.get('models'), given.get('picker')))
+    name = req.get('name')
+    if not (isinstance(name, str) and name.strip() and ACCOUNT_NAME_RE.fullmatch(name.strip())):
+        raise ValueError('Give the account a short name.')
+    name = name.strip()
+    color = req.get('color')
+    if color is not None and not (isinstance(color, str) and ACCOUNT_COLOR_RE.fullmatch(color)):
+        raise ValueError('color must look like #3a7bd5')
+    auth = req.get('auth', 'plan')
+    if auth not in ACCOUNT_AUTHS:
+        raise ValueError('auth must be plan or api_key')
+    agent = req.get('agent') or AGENT_CLAUDE
+    if agent not in AGENTS:
+        raise ValueError('agent must be claude or codex')
+    if agent == AGENT_CODEX and req.get('endpoint'):
+        raise ValueError('A custom endpoint is for Claude Code accounts.')
+    asked_id = req.get('id')
+    if asked_id is not None and not (isinstance(asked_id, str) and ACCOUNT_ID_RE.fullmatch(asked_id)) or asked_id == ACCOUNT_DEFAULT:
+        raise ValueError('That account id is not allowed.')
+    folders = _folders_ok(req.get('folders') or [])
+    made = {}
+
+    def change(rows):
+        if len([r for r in rows if r['id'] != ACCOUNT_DEFAULT]) >= ACCOUNTS_MAX:
+            raise ValueError(f'A computer can have up to {ACCOUNTS_MAX} accounts.')
+        taken = {r['id'] for r in rows} | {ACCOUNT_DEFAULT}
+        if asked_id and asked_id in taken:
+            raise ValueError('There is already an account with that id.')
+        if any(r.get('name', '').lower() == name.lower() for r in rows) or name.lower() == DEFAULT_ACCOUNT_NAME.lower():
+            raise ValueError('There is already an account with that name.')
+        aid = asked_id or account_new_id(name, taken)
+        if not ACCOUNT_ID_RE.fullmatch(aid) or aid == ACCOUNT_DEFAULT:  # never saved as a row the registry then drops
+            raise ValueError('That account id is not allowed.')
+        home = _home_ok(req['home']) if req.get('home') else account_default_home(aid, agent)
+        if any(r.get('home') and _norm_home(r['home']) == _norm_home(home) for r in rows):
+            raise ValueError('Another account already uses that folder.')
+        for r in rows:  # a folder is tied to one account at most
+            r['folders'] = [f for f in r.get('folders') or [] if f not in folders]
+        row = {'id': aid, 'name': name, 'color': color, 'agent': agent, 'auth': auth, 'home': home,
+               'folders': folders, 'added': now}
+        ep = _clean_endpoint(req.get('endpoint')) if agent == AGENT_CLAUDE else None
+        if ep:
+            row['endpoint'] = ep
+        made['row'] = row
+        return rows + [row]
+    accounts_update(change)
+    row = made['row']
+    if agent == AGENT_CODEX:  # its own CODEX_HOME: file sign-in, Switchboard's hooks (trusted), the key's provider
+        try:
+            (install or codex_install_home)(Path(row['home']), auth=auth)
+        except Exception:
+            log(f'account add {row["id"]}: setting up its Codex folder failed: {traceback.format_exc(limit=2)}')
+        log(f'account added: {row["id"]} (codex)')
+        return {'ok': True, 'account': account_wire(dict(any_account(row['id']) or row, default=False), now)}
+    try:
+        (install or install_account_folder)(Path(row['home']))
+    except Exception:
+        log(f'account add {row["id"]}: setting up its folder failed: {traceback.format_exc(limit=2)}')
+    if (row.get('endpoint') or {}).get('preset'):  # its API, models and key helper, in its own settings.json
+        try:
+            write_endpoint_settings(Path(row['home']), account_get(row['id']) or row)
+        except Exception:
+            log(f'account add {row["id"]}: writing its endpoint settings failed: {traceback.format_exc(limit=2)}')
+    else:  # a folder an endpoint account left behind (removed without --delete) must not send this one there
+        try:
+            drop_endpoint_settings(Path(row['home']))
+        except Exception:
+            log(f'account add {row["id"]}: clearing old endpoint settings failed: {traceback.format_exc(limit=2)}')
+    with as_account(row['id']):
+        for f in folders:  # a tied folder starts trusted in this account too, so a background launch can open it
+            try:
+                if Path(f).is_dir():
+                    pretrust(Path(f))
+            except (OSError, ValueError):
+                pass
+    log(f'account added: {row["id"]}')
+    return {'ok': True, 'account': account_wire(dict(account_get(row['id']) or row, default=False), now)}
+
+
+def account_set(req, now):
+    """Change an account's name, color, tied folders, sign-in kind or endpoint. The default account keeps its folder
+    and sign-in kind; only its name, color and tied folders change."""
+    aid = req_account(req, any_agent=True)
+    agent = account_agent(aid)
+    patch = {}
+    if 'name' in req:
+        if not (isinstance(req['name'], str) and req['name'].strip() and ACCOUNT_NAME_RE.fullmatch(req['name'].strip())):
+            raise ValueError('Give the account a short name.')
+        patch['name'] = req['name'].strip()
+    if 'color' in req:
+        if req['color'] is not None and not (isinstance(req['color'], str) and ACCOUNT_COLOR_RE.fullmatch(req['color'])):
+            raise ValueError('color must look like #3a7bd5')
+        patch['color'] = req['color']
+    if 'folders' in req:
+        patch['folders'] = _folders_ok(req['folders'])
+    if aid != ACCOUNT_DEFAULT:
+        if 'auth' in req:
+            if req['auth'] not in ACCOUNT_AUTHS:
+                raise ValueError('auth must be plan or api_key')
+            patch['auth'] = req['auth']
+        if 'endpoint' in req:
+            if agent == AGENT_CODEX and req['endpoint'] is not None:
+                raise ValueError('A custom endpoint is for Claude Code accounts.')
+            ep = req['endpoint']
+            if isinstance(ep, dict) and ep.get('preset') is not None:
+                ep = endpoint_preset(ep['preset'], ep.get('base_url'), ep.get('models'), ep.get('picker'),
+                                     current=((account_get(aid) or {}).get('endpoint')))
+            patch['endpoint'] = _clean_endpoint(ep)
+    elif {'auth', 'endpoint'} & set(req):
+        raise ValueError('The default account uses Claude Code as it is set up on this computer.')
+
+    def change(rows):
+        if aid == ACCOUNT_DEFAULT and not any(r['id'] == ACCOUNT_DEFAULT for r in rows):
+            rows = [{'id': ACCOUNT_DEFAULT, 'name': DEFAULT_ACCOUNT_NAME, 'folders': []}] + rows
+        if 'name' in patch and (any(r['id'] != aid and r.get('name', '').lower() == patch['name'].lower() for r in rows)
+                                or (aid != ACCOUNT_DEFAULT and patch['name'].lower() == DEFAULT_ACCOUNT_NAME.lower())):
+            raise ValueError('There is already an account with that name.')
+        for r in rows:
+            if r['id'] == aid:
+                r.update(patch)
+                if r.get('endpoint') is None:
+                    r.pop('endpoint', None)
+            elif 'folders' in patch:
+                r['folders'] = [f for f in r.get('folders') or [] if f not in patch['folders']]
+        return rows
+    accounts_update(change)
+    if agent == AGENT_CODEX:
+        if 'auth' in patch:  # the key's provider goes in or comes out of its config.toml
+            try:
+                codex_write_config(Path(any_account(aid)['home']), patch['auth'])
+            except Exception:
+                log(f'account set {aid}: its Codex config failed: {traceback.format_exc(limit=2)}')
+        return {'ok': True, 'account': account_wire(any_account(aid), now)}
+    a = account_get(aid) or {}
+    if 'endpoint' in patch and a.get('home'):  # its settings.json follows the change
+        try:
+            if (a.get('endpoint') or {}).get('preset'):
+                write_endpoint_settings(Path(a['home']), a)
+            else:
+                drop_endpoint_settings(Path(a['home']))
+        except Exception:
+            log(f'account set {aid}: writing its endpoint settings failed: {traceback.format_exc(limit=2)}')
+    if patch.get('folders') and aid != ACCOUNT_DEFAULT:
+        with as_account(aid):
+            for f in patch['folders']:
+                try:
+                    if Path(f).is_dir():
+                        pretrust(Path(f))
+                except (OSError, ValueError):
+                    pass
+    return {'ok': True, 'account': account_wire(account_get(aid), now)}
+
+
+def account_remove(req, now, get_agents=None):
+    """Take an account off this computer's list. Its Claude folder stays (Switchboard's hooks come out of it) unless
+    delete is true; its running background chats must be stopped first. The default account cannot be removed."""
+    aid = req_account(req, any_agent=True)
+    if aid == ACCOUNT_DEFAULT:
+        raise ValueError('The default account cannot be removed.')
+    a = any_account(aid)
+    if a['agent'] == AGENT_CODEX:
+        return codex_account_remove(a, req, now)
+    ags = (get_agents or claude_agents)()
+    if not agents_known(ags) and not any(r.get('account') == aid for r in ags):
+        raise ValueError(AGENTS_UNKNOWN)
+    busy = [r for r in ags if r.get('account') == aid and r.get('kind') == 'background' and r.get('status') not in (None, 'stopped')]
+    if busy:
+        raise ValueError(f'Stop the {len(busy)} running chat{"s" if len(busy) != 1 else ""} on this account first.')
+    home = Path(a['home'])
+    try:
+        uninstall_account_folder(home)
+    except Exception:
+        log(f'account remove {aid}: taking Switchboard out of its folder failed: {traceback.format_exc(limit=2)}')
+    accounts_update(lambda rows: [r for r in rows if r['id'] != aid])
+    try:
+        account_key_put(aid, None)
+    except Exception:
+        pass
+    for f in paths()['state'].glob(f'*{_acct_suffix(aid)}.json'):
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    deleted = False
+    if req.get('delete') is True:  # only when asked in so many words: the folder holds that account's chats
+        try:
+            _home_ok(str(home))
+            if home.is_dir() and not home.is_symlink():
+                shutil.rmtree(home)
+                deleted = True
+        except (OSError, ValueError) as e:
+            log(f'account remove {aid}: folder not deleted ({type(e).__name__})')
+    log(f'account removed: {aid}' + (' (folder deleted)' if deleted else ''))
+    return {'ok': True, 'removed': aid, 'deleted': deleted, 'home': str(home)}
+
+
+LOGIN_METHODS = ('claudeai', 'console')
+
+
+def account_login(req, now, action):
+    """Sign in or out of an account: a one-use token for a terminal (the server mints its ticket with it as the session
+    id), in which Claude Code's own `claude auth login` or `logout` runs with that account's folder. Switchboard never
+    sees what is typed there."""
+    aid = req_account(req, any_agent=True)
+    method = req.get('method')
+    if account_agent(aid) == AGENT_CODEX:
+        if method is not None and method not in CODEX_LOGIN_METHODS:
+            raise ValueError('method must be chatgpt or device')
+        if action == 'login' and any_account(aid).get('auth') == 'api_key':
+            raise ValueError('This account uses an API key. Save the key instead of signing in.')
+        if not codex_exe():
+            raise ValueError(CODEX_MISSING)
+    elif method is not None and method not in LOGIN_METHODS:
+        raise ValueError('method must be claudeai or console')
+    token = os.urandom(16).hex()
+    d = paths()['state'] / 'logins'
+    d.mkdir(parents=True, exist_ok=True)
+    for f in d.glob('*.json'):  # old ones nobody opened
+        try:
+            if now - f.stat().st_mtime > LOGIN_TTL:
+                f.unlink()
+        except OSError:
+            pass
+    _jput(d / f'{token}.json', {'account': aid, 'action': action, 'method': method, 'at': now})
+    try:
+        (paths()['state'] / f'auth_status{_acct_suffix(aid)}.json').unlink()  # asked again after this
+    except OSError:
+        pass
+    return {'ok': True, 'token': token, 'account': aid, 'action': action}
+
+
+def login_take(token, now=None):
+    """The Sign in or Sign out a terminal token stands for, once; None for anything else (a chat to attach to)."""
+    if not (isinstance(token, str) and len(token) == 32):
+        return None
+    p = paths()['state'] / 'logins' / f'{token}.json'
+    d = _jget(p)
+    if not isinstance(d, dict):
+        return None
+    try:
+        p.unlink()
+    except OSError:
+        return None  # another terminal took it
+    now = time.time() if now is None else now
+    if not (isinstance(d.get('at'), (int, float)) and 0 <= now - d['at'] <= LOGIN_TTL):
+        return None
+    if d.get('action') not in ('login', 'logout') or not any_account(d.get('account')):
+        return None
+    return d
+
+
+def login_argv(login, exe=None):
+    if account_agent(login.get('account')) == AGENT_CODEX:  # Codex's own `codex login` / `codex logout`
+        argv = [exe or codex_exe() or 'codex', login['action']]
+        if login['action'] == 'login' and login.get('method') == 'device':
+            argv.append('--device-auth')
+        return argv
+    argv = [exe or _claude_exe(), 'auth', login['action']]
+    if login['action'] == 'login' and login.get('method') in LOGIN_METHODS:
+        argv.append('--' + login['method'])
+    return argv
+
+
+ACCOUNT_VERBS = ('accounts', 'account_add', 'account_set', 'account_remove', 'account_login', 'account_logout',
+                 'account_key')
+
+
+def rpc_accounts(verb, req, now, get_agents):
+    if verb == 'accounts':  # the Accounts window: every account, signed in or not (asked of its agent), its usage
+        rows = all_accounts()
+        fresh = req.get('refresh') is True
+        sts = {}
+
+        def ask(a):
+            sts[a['id']] = account_status(a['id'], now, fresh=fresh)
+        threads = [threading.Thread(target=ask, args=(a,), daemon=True) for a in rows]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(25)
+        out = []
+        for a in rows:
+            w = account_wire(a, now, status=sts.get(a['id']) or {})
+            if a.get('default'):
+                lim = latest_limits(now)
+                if lim:
+                    w['limits'] = lim
+                view = account_view(ACCOUNT_DEFAULT)
+                if view:
+                    w['usage'] = view
+            out.append(w)
+        return {'ok': True, 'accounts': out}
+    if verb == 'account_add':
+        return account_add(req, now)
+    if verb == 'account_set':
+        return account_set(req, now)
+    if verb == 'account_remove':
+        return account_remove(req, now, get_agents)
+    if verb in ('account_login', 'account_logout'):
+        return account_login(req, now, 'login' if verb == 'account_login' else 'logout')
+    if verb == 'account_key':  # an API key for an account: into the OS keychain, nowhere else
+        aid = req_account(req, any_agent=True)
+        if aid == ACCOUNT_DEFAULT:
+            raise ValueError('The default account uses Claude Code as it is set up on this computer.')
+        key = req.get('key')
+        if key is not None and not isinstance(key, str):
+            raise ValueError('key must be text')
+        account_key_put(aid, key)
+        log(f'account {aid}: API key {"saved" if key else "removed"}')
+        if key:  # what failed without it is asked again at the next poll, not after the retry wait
+            account_usage_soon(aid)
+        try:  # whether the API takes the new key is asked again at the next look
+            (paths()['state'] / f'auth_status{_acct_suffix(aid)}.json').unlink()
+        except OSError:
+            pass
+        return {'ok': True, 'account': aid, 'has_key': account_has_key(aid)}
+    raise ValueError(f'unknown verb {verb!r}')
+
+
+def account_cli(args, out=None, stdin=None, ask=None):
+    """`sb.py account list`, `account add <name> [--codex] [--home <folder>] [--api-key] [--silk] [--base-url <url>]`,
+    `account remove <id> [--delete]`, `account key <id>` (asks for it, hidden; into the OS keychain),
+    `account tie <id> <folder>`. --silk: a Claude Code account on Silk Compute; --base-url: on another
+    Anthropic-compatible API."""
+    out, stdin = out or sys.stdout, stdin or sys.stdin
+    sub, now = (args[0] if args else ''), time.time()
+    usage = ('usage: sb.py account list | add <name> [--codex] [--home <folder>] [--api-key] [--silk] [--base-url <url>] | '
+             'remove <id> [--delete] | key <id> | tie <id> <folder>\n')
+    try:
+        if sub == 'list' and len(args) == 1:
+            for a in all_accounts():
+                st = account_status(a['id'], now) or {}
+                state = 'signed in' if st.get('signed_in') else 'not signed in' if st else 'unknown'
+                if (a.get('agent') == AGENT_CODEX and a.get('auth') == 'api_key') or ((a.get('endpoint') or {}).get('preset') and not st):
+                    state = 'API key saved' if account_has_key(a['id']) else 'no API key yet'
+                out.write(f'{a["id"]}: {a["name"]}' + (' (Codex)' if a.get('agent') == AGENT_CODEX else '') + f' ({state})' +
+                          (f', {a["home"]}' if a.get('home') else '') +
+                          ''.join(f'\n  tied: {f}' for f in a.get('folders') or ()) + '\n')
+            return 0
+        if sub == 'add' and len(args) >= 2:
+            req = {'name': args[1]}
+            rest = args[2:]
+            while rest:
+                if rest[0] == '--home' and len(rest) >= 2:
+                    req['home'], rest = rest[1], rest[2:]
+                elif rest[0] == '--api-key':
+                    req['auth'], rest = 'api_key', rest[1:]
+                elif rest[0] == '--codex':
+                    req['agent'], rest = AGENT_CODEX, rest[1:]
+                elif rest[0] == '--silk':
+                    req['preset'], rest = 'silk', rest[1:]
+                elif rest[0] == '--base-url' and len(rest) >= 2:
+                    req['preset'], req['endpoint'], rest = 'custom', {'base_url': rest[1]}, rest[2:]
+                else:
+                    out.write(usage)
+                    return 2
+            r = account_add(req, now)['account']
+            if r.get('agent') == AGENT_CODEX:
+                out.write(f'Added {r["name"]} ({r["id"]}) at {r["home"]}. ' +
+                          (f'Save its key with: sb.py account key {r["id"]}\n' if r.get('auth') == 'api_key' else
+                           f'Sign in with: CODEX_HOME={r["home"]} codex login\n'))
+                return 0
+            if (r.get('endpoint') or {}).get('preset'):
+                what = SILK_NAME if r['endpoint']['preset'] == 'silk' else r['endpoint']['base_url']
+                out.write(f'Added {r["name"]} ({r["id"]}) on {what} at {r["home"]}. '
+                          f'Save its API key with: sb.py account key {r["id"]}\n')
+                return 0
+            out.write(f'Added {r["name"]} ({r["id"]}) at {r["home"]}. Sign in with: '
+                      f'CLAUDE_CONFIG_DIR={r["home"]} claude auth login\n')
+            return 0
+        if sub == 'remove' and len(args) in (2, 3) and (len(args) == 2 or args[2] == '--delete'):
+            r = account_remove({'account': args[1], 'delete': len(args) == 3}, now)
+            out.write(f'Removed {r["removed"]}.' + (' Its folder was deleted.' if r['deleted'] else f' Its folder stays at {r["home"]}.') + '\n')
+            return 0
+        if sub == 'key' and len(args) == 2:
+            aid = req_account({'account': args[1]}, any_agent=True)
+            if ask is None and stdin.isatty():
+                ask = lambda p: getpass.getpass(p)
+            value = ask('API key (typing is hidden): ') if ask else stdin.readline().rstrip('\r\n')
+            rpc_accounts('account_key', {'account': aid, 'key': value.strip() or None}, now, None)
+            out.write(f'Saved the key for {aid} in the {keychain().kind}.\n' if value.strip() else f'Removed the key for {aid}.\n')
+            return 0
+        if sub == 'tie' and len(args) == 3:
+            a = any_account(req_account({'account': args[1]}, any_agent=True))
+            account_set({'account': a['id'], 'folders': list(a.get('folders') or []) + [args[2]]}, now)
+            out.write(f'New chats in {args[2]} now use {a["name"]}.\n')
+            return 0
+    except (ValueError, OSError, EOFError, KeyboardInterrupt) as e:
+        out.write(f'Not done: {e or "cancelled"}\n')
+        return 1
     out.write(usage)
     return 2
 
@@ -12882,19 +14906,66 @@ def install(dry_run=False, home=None):
             print(json.dumps({'setup': apply_setup(cdir, opts, dry_run=True)}, indent=1))
         return 0
     sbdir.mkdir(parents=True, exist_ok=True)
-    had_sb = any(_sb_hook(h.get('command')) for gs in (cur.get('hooks') or {}).values() for g in gs for h in g.get('hooks', []))
-    if not had_sb and not (sbdir / 'setup.json').exists():  # a first install: nothing in ~/.claude is Switchboard's yet
-        _jput(sbdir / 'setup.json', {'added': {k: False for k in SETUP_ITEMS}})
-    prev = sbdir / 'statusline.prev.json'
-    if 'statusLine' in cur and 'sb.py' not in cur['statusLine'].get('command', '') and not prev.exists():
-        prev.write_text(json.dumps(cur['statusLine']), encoding='utf-8')
-    _backup(sp)
-    cfg_write(sp, new)
+    _install_settings(cdir, cur, new, sbdir)
     install_launcher(home, sb_path)
     install_mcp(home, sb_path, python)  # v2: machines, run_on, check, continue_on in every chat
     if isinstance(opts, dict):  # before the server has said, whatever is there stays as it is (the poll applies it)
         apply_setup(cdir, opts)
+    for a in accounts()[1:]:  # every other account's folder gets the same hooks, status line and MCP entry
+        try:
+            install_account_folder(Path(a['home']), sb_path, python)
+        except Exception:
+            log(f'install: account {a["id"]}: {traceback.format_exc(limit=2)}')
+    for a in codex_accounts():  # each Codex account's folder: its hooks point at this sb.py (and are trusted again)
+        try:
+            codex_install_home(Path(a['home']), a.get('auth'), sb_path, python)
+        except Exception:
+            log(f'install: codex account {a["id"]}: {traceback.format_exc(limit=2)}')
     return 0
+
+
+def _install_settings(cdir, cur, new, sbdir):
+    """Write the hooks and status line into one Claude folder's settings.json. A status line that was not
+    Switchboard's is kept in that folder's switchboard/statusline.prev.json, for uninstall to put back."""
+    had_sb = any(_sb_hook(h.get('command')) for gs in (cur.get('hooks') or {}).values() for g in gs for h in g.get('hooks', []))
+    if not had_sb and not (sbdir / 'setup.json').exists():  # a first install: nothing in that folder is Switchboard's yet
+        sbdir.mkdir(parents=True, exist_ok=True)
+        _jput(sbdir / 'setup.json', {'added': {k: False for k in SETUP_ITEMS}})
+    prev = sbdir / 'statusline.prev.json'
+    if 'statusLine' in cur and 'sb.py' not in cur['statusLine'].get('command', '') and not prev.exists():
+        sbdir.mkdir(parents=True, exist_ok=True)
+        prev.write_text(json.dumps(cur['statusLine']), encoding='utf-8')
+    sp = cdir / 'settings.json'
+    _backup(sp)
+    cfg_write(sp, new)
+
+
+def installed_sb_path():
+    """The sb.py the hooks run: the installed copy in Switchboard's own folder (one for every account)."""
+    return str(SB_HOME / 'sb.py')
+
+
+def install_account_folder(cdir, sb_path=None, python=None, opts=None):
+    """Set up a non-default account's Claude folder the way install sets up ~/.claude: hooks and status line in its
+    settings.json, Switchboard's MCP entry in its .claude.json, the opt-in setup the server asks for. Only
+    Switchboard's own entries are added; nothing of the account's sign-in is read or written."""
+    cdir = Path(cdir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    try:
+        if not IS_WIN:
+            os.chmod(cdir, 0o700)
+    except OSError:
+        pass
+    sb_path = sb_path or installed_sb_path()
+    python = python or hook_python(Path.home())
+    sp = cdir / 'settings.json'
+    cur = cfg_read(sp)
+    _install_settings(cdir, cur, merge_settings(cur, sb_path, python), cdir / 'switchboard')
+    install_mcp_at(cdir / '.claude.json', sb_path, python, {'CLAUDE_CONFIG_DIR': str(cdir.resolve())})
+    opts = opts if opts is not None else agent_conf().get('options')
+    if isinstance(opts, dict):
+        apply_setup(cdir, opts)
+    return True
 
 
 def install_launcher(home, sb_path):
@@ -12919,7 +14990,80 @@ def install_launcher(home, sb_path):
 @cfg_step
 def uninstall(home=None):
     home = home or Path.home()
-    cdir = home / '.claude'
+    for a in accounts()[1:]:  # every other account's folder: only what Switchboard added there
+        try:
+            uninstall_account_folder(Path(a['home']))
+        except Exception:
+            log(f'uninstall: account {a["id"]}: {traceback.format_exc(limit=2)}')
+    for a in codex_accounts():  # each Codex account's folder: Switchboard's hooks come out, its sign-in stays
+        try:
+            codex_uninstall_home(Path(a['home']))
+        except Exception:
+            log(f'uninstall: codex account {a["id"]}: {traceback.format_exc(limit=2)}')
+    uninstall_folder(home / '.claude')
+    uninstall_mcp(home)
+    if IS_WIN:  # the logon task install_launcher made; gone already is fine
+        try:
+            subprocess.run(['schtasks', '/delete', '/tn', WIN_TASK, '/f'], capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return 0
+
+
+def uninstall_account_folder(cdir):
+    cdir = Path(cdir)
+    if not cdir.is_dir():
+        return False
+    uninstall_folder(cdir)
+    _drop_key_helper(cdir)
+    uninstall_mcp_at(cdir / '.claude.json')
+    return True
+
+
+@cfg_step
+def drop_endpoint_settings(cdir):
+    """A folder that becomes a plain account's (its endpoint taken off, or a plain account added where an endpoint
+    account was): the endpoint's env keys, Switchboard's apiKeyHelper and a model list that replaces Claude Code's own
+    come out of its settings.json, so its chats talk to Anthropic again. Everything else stays."""
+    sp = Path(cdir) / 'settings.json'
+    if not sp.exists():
+        return False
+    s = cfg_read(sp)
+    changed = False
+    env = s.get('env') if isinstance(s.get('env'), dict) else None
+    if env and endpoint_env_keys() & set(env):
+        s['env'] = {k: v for k, v in env.items() if k not in endpoint_env_keys()}
+        changed = True
+    if _is_key_helper(s.get('apiKeyHelper')):
+        s.pop('apiKeyHelper')
+        changed = True
+    if isinstance(s.get('modelPicker'), dict) and s['modelPicker'].get('replaceBuiltInOptions') is True:
+        s.pop('modelPicker')
+        changed = True
+    if changed:
+        _backup(sp)
+        cfg_write(sp, s)
+    return changed
+
+
+@cfg_step
+def _drop_key_helper(cdir):
+    """Take Switchboard's apiKeyHelper out of a folder's settings.json (an endpoint account's): it runs sb.py, which
+    may not be there any more. The API's base URL and models stay, they are the user's setup."""
+    sp = Path(cdir) / 'settings.json'
+    s = cfg_read(sp)
+    if not _is_key_helper(s.get('apiKeyHelper')):
+        return False
+    s.pop('apiKeyHelper')
+    _backup(sp)
+    cfg_write(sp, s)
+    return True
+
+
+@cfg_step
+def uninstall_folder(cdir):
+    """Take Switchboard out of one Claude folder: its hooks and status line (the one it replaced goes back), and the
+    opt-in setup it added. Anything the user wrote stays."""
     sp = cdir / 'settings.json'
     s = cfg_read(sp)
     owned = _setup_owned(cdir)
@@ -12946,18 +15090,1299 @@ def uninstall(home=None):
         (cdir / 'switchboard' / 'setup.json').unlink()
     except OSError:
         pass
-    uninstall_mcp(home)
-    if IS_WIN:  # the logon task install_launcher made; gone already is fine
-        try:
-            subprocess.run(['schtasks', '/delete', '/tn', WIN_TASK, '/f'], capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return 0
 
 
 # ---------------------------------------------------------------- CLI
 def _compact_window():
     return window_tokens(os.environ.get(COMPACT_KEY))
+
+
+# ---------------------------------------------------------------- Codex (OpenAI's Codex CLI as a second agent)
+# Each Codex account is its own CODEX_HOME folder that Switchboard made (never the user's ~/.codex). Its config.toml
+# keeps the sign-in in a file inside that folder (cli_auth_credentials_store = "file"), so accounts never share one
+# keychain entry; Switchboard never opens that file. An account on an API key gets a provider whose key comes from the
+# OPENAI_API_KEY variable, filled from the OS keychain when a chat starts, and nowhere else.
+# Chats run in a terminal Switchboard holds: tmux, on its own socket and config, so a person's own tmux is never
+# touched. The tmux session is named sb-<run>, and <run> (20 hex) is what the apps call its background id.
+# Switchboard's hooks (in each account's hooks.json, trusted through Codex's own app-server) say what a chat is
+# doing; its transcript (Codex calls it a rollout) says the model, the context and the plan's rate limits.
+CODEX_KEY_NAME = 'OPENAI_API_KEY'
+CODEX_PROVIDER = 'switchboard-openai'
+CODEX_LOGIN_METHODS = ('chatgpt', 'device')
+CODEX_MISSING = 'Codex is not installed on this computer. Install it with: npm i -g @openai/codex'
+CODEX_NO_TMUX = 'Codex chats need tmux on this computer. Install it (brew install tmux, or your package manager).'
+CODEX_RUN_RE = re.compile(r'[0-9a-f]{20}')
+CODEX_MARK_A, CODEX_MARK_B = '# >>> switchboard (managed, do not edit) >>>', '# <<< switchboard <<<'
+CODEX_HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'Stop', 'PermissionRequest', 'Interrupt', 'SessionEnd')
+CODEX_HOOK_SHORT = ('Interrupt', 'SessionEnd')  # Codex holds these to 3 seconds
+CODEX_STATUS = {'SessionStart': 'idle', 'UserPromptSubmit': 'busy', 'Stop': 'idle', 'PermissionRequest': 'waiting',
+                'Interrupt': 'idle', 'SessionEnd': 'stopped'}
+CODEX_PING = {'SessionStart': 'start', 'UserPromptSubmit': 'prompt', 'Stop': 'stop', 'PermissionRequest': 'wait',
+              'Interrupt': 'stop', 'SessionEnd': 'end'}
+CODEX_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')  # a stand-in: model/list says each model's
+CODEX_APPROVALS = ('on-request', 'never', 'auto')
+CODEX_SANDBOXES = ('read-only', 'workspace-write', 'danger-full-access')
+CODEX_MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
+CODEX_EFFORT_RE = re.compile(r'[a-z][a-z0-9_-]{1,23}')  # = server flags.CODEX_EFFORT_RE
+CODEX_PROFILE_RE = re.compile(r'[A-Za-z0-9_-]{1,32}')
+CODEX_RPC_TIMEOUT = 20
+CODEX_KEEP_S = 30 * 86400  # an ended chat stays on the list (resumable) this long
+CODEX_LIST_MAX = 60
+CODEX_TAIL = 512 * 1024
+
+
+def codex_own_home():
+    """The user's own Codex folder: never an account's, never written by Switchboard."""
+    return user_home() / '.codex'
+
+
+def codex_exe():
+    """The codex command on this computer, or None. SB_CODEX_EXE names it for tests."""
+    v = os.environ.get('SB_CODEX_EXE')
+    if v:
+        return v if os.path.isfile(v) else None
+    found = shutil.which('codex')
+    if found:
+        return found
+    h = user_home()
+    for p in (Path('/opt/homebrew/bin/codex'), Path('/usr/local/bin/codex'), h / '.npm-global/bin/codex',
+              h / '.local/bin/codex', h / '.volta/bin/codex', h / '.bun/bin/codex'):
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def tmux_exe():
+    v = os.environ.get('SB_TMUX_EXE')
+    if v:
+        return v if os.path.isfile(v) else None
+    found = shutil.which('tmux')
+    if found:
+        return found
+    for p in ('/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def codex_dir():
+    d = SB_HOME / 'codex'
+    d.mkdir(parents=True, exist_ok=True)
+    if not IS_WIN:
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+    return d
+
+
+def codex_state():
+    d = paths()['state'] / 'codex'
+    (d / 'runs').mkdir(parents=True, exist_ok=True)
+    (d / 'ext').mkdir(parents=True, exist_ok=True)
+    return d
+
+
+_CODEX_VER = {}
+
+
+def codex_version(now=None):
+    """`codex --version` (codex-cli 0.178.0 -> 0.178.0), asked once a day; None when Codex is not here."""
+    now = time.time() if now is None else now
+    exe = codex_exe()
+    if not exe:
+        return None
+    hit = _CODEX_VER.get(exe)
+    if hit and now - hit[1] < 86400:
+        return hit[0]
+    p = paths()['state'] / 'codex_version.json'
+    d = _jget(p)
+    if isinstance(d, dict) and d.get('exe') == exe and isinstance(d.get('at'), (int, float)) and 0 <= now - d['at'] < 86400:
+        _CODEX_VER[exe] = (d.get('version'), d['at'])
+        return d.get('version')
+    try:
+        r = subprocess.run([exe, '--version'], capture_output=True, encoding='utf-8', errors='replace', timeout=15,
+                           env=codex_env_home(None), stdin=subprocess.DEVNULL)
+        m = re.search(r'(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)', r.stdout or '')
+        ver = m.group(1)[:32] if m else None
+    except (OSError, subprocess.SubprocessError):
+        ver = None
+    _CODEX_VER[exe] = (ver, now)
+    try:
+        _jput(p, {'exe': exe, 'version': ver, 'at': now})
+    except OSError:
+        pass
+    return ver
+
+
+def codex_env_home(home, key=None, base=None):
+    """The environment a codex runs in for one CODEX_HOME. Nothing of Claude Code's and no key from outside comes
+    along: the only key a codex ever sees is the one given here (the account's own, from the keychain)."""
+    env = dict(os.environ if base is None else base)
+    for k in list(env):
+        if k in ('CLAUDE_CONFIG_DIR', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_HOME', 'SB_INTERNAL', 'SB_CODEX_RUN',
+                 'CLAUDECODE') or k.startswith(('ANTHROPIC_', 'CLAUDE_CODE_')):
+            env.pop(k, None)
+    if home:
+        env['CODEX_HOME'] = str(Path(home).resolve())
+    if key:
+        env[CODEX_KEY_NAME] = key
+    exe = codex_exe()
+    if exe:  # the npm install is a node script: its own folder (where node usually is) goes first
+        d = str(Path(exe).parent)
+        if d not in env.get('PATH', '').split(os.pathsep):
+            env['PATH'] = d + os.pathsep + env.get('PATH', '')
+    env.setdefault('COLORTERM', 'truecolor')
+    if not IS_WIN and not env.get('LANG', '').lower().endswith(('utf-8', 'utf8')):
+        env['LANG'] = 'en_US.UTF-8'
+    return env
+
+
+def codex_env(aid, term=False, with_key=True):
+    """codex_env_home for an account: its CODEX_HOME, and its API key when it runs on one."""
+    a = any_account(aid)
+    if not a or a.get('agent') != AGENT_CODEX:
+        raise ValueError('That is not a Codex account.')
+    key = account_key_get(aid) if with_key and a.get('auth') == 'api_key' else None
+    return codex_env_home(a['home'], key)
+
+
+def codex_account_of_home(home):
+    """The Codex account whose folder this is, or None."""
+    want = _norm_home(home) if home else None
+    if not want:
+        return None
+    return next((a['id'] for a in codex_accounts() if a.get('home') and _norm_home(a['home']) == want), None)
+
+
+# ---- the account's folder: config.toml, hooks.json
+
+def codex_config_text(old, auth):
+    """config.toml with Switchboard's part in place: the sign-in kept in a file in this folder, and for an account on
+    an API key, a provider whose key comes from OPENAI_API_KEY. Everything else in the file stays as it was; running
+    this twice gives the same file. The marker comments are only a note for a person reading the file: Codex rewrites
+    it (trusting hooks and folders) and its tables can land between them, so what is Switchboard's is found by key."""
+    api = auth == 'api_key'
+    out, top, skip = [], True, False
+    for ln in (old or '').splitlines():
+        s = ln.strip()
+        if s in (CODEX_MARK_A, CODEX_MARK_B):
+            continue  # only the marker lines: Codex's own writes (hooks.state, projects) can land between them
+        if s.startswith('['):
+            top = False
+            skip = bool(re.fullmatch(r'\[\s*model_providers\s*\.\s*"?' + re.escape(CODEX_PROVIDER) + r'"?\s*\]', s))
+            if skip:
+                continue
+        elif skip:
+            continue
+        if top and (re.match(r'cli_auth_credentials_store\s*=', s) or
+                    re.match(r'model_provider\s*=\s*"' + re.escape(CODEX_PROVIDER) + '"', s)):
+            continue
+        if top and api and re.match(r'model_provider\s*=', s):
+            continue  # an account on a key uses Switchboard's provider
+        out.append(ln)
+    head = [CODEX_MARK_A, 'cli_auth_credentials_store = "file"'] + ([f'model_provider = "{CODEX_PROVIDER}"'] if api else []) + [CODEX_MARK_B]
+    body = '\n'.join(out).strip('\n')
+    text = '\n'.join(head) + '\n' + ('\n' + body + '\n' if body else '')
+    if api:
+        text += '\n' + '\n'.join([CODEX_MARK_A, f'[model_providers.{CODEX_PROVIDER}]', 'name = "OpenAI (API key)"',
+                                  'base_url = "https://api.openai.com/v1"', f'env_key = "{CODEX_KEY_NAME}"',
+                                  'wire_api = "responses"', CODEX_MARK_B]) + '\n'
+    return text
+
+
+def codex_write_config(home, auth):
+    p = Path(home) / 'config.toml'
+    try:
+        old = p.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        old = ''
+    new = codex_config_text(old, auth)
+    if new != old:
+        _jput_text(p, new)
+    return p
+
+
+def _codex_hook_cmd(sb_path=None, python=None):
+    return _cmd(python or hook_python(user_home()), sb_path or installed_sb_path(), 'codex-hook')
+
+
+def _is_sb_codex_hook(cmd):
+    return bool(re.search(r'sb\.py"? codex-hook\b', cmd or ''))
+
+
+def codex_hooks_doc(old, cmd=None):
+    """hooks.json with Switchboard's hooks (one per event it follows) and every other hook as it was. cmd None:
+    Switchboard's taken out."""
+    doc = old if isinstance(old, dict) else {}
+    hooks = doc.get('hooks') if isinstance(doc.get('hooks'), dict) else {}
+    new = {}
+    for ev, groups in hooks.items():
+        kept = []
+        for g in groups if isinstance(groups, list) else []:
+            if not isinstance(g, dict):
+                continue
+            hs = [h for h in g.get('hooks') or [] if not (isinstance(h, dict) and _is_sb_codex_hook(h.get('command')))]
+            if hs:
+                kept.append(dict(g, hooks=hs))
+        if kept:
+            new[ev] = kept
+    if cmd:
+        for ev in CODEX_HOOK_EVENTS:
+            new.setdefault(ev, []).append({'hooks': [{'type': 'command', 'command': cmd,
+                                                      'timeout': 3 if ev in CODEX_HOOK_SHORT else 10}]})
+    return dict(doc, hooks=new)
+
+
+def codex_write_hooks(home, cmd=None):
+    p = Path(home) / 'hooks.json'
+    old = _jget(p)
+    new = codex_hooks_doc(old if isinstance(old, dict) else {}, cmd)
+    if new != old:
+        _jput(p, new)
+    return p
+
+
+class CodexAppServer:
+    """`codex app-server` (JSON-RPC, one message a line) for one CODEX_HOME: `with CodexAppServer(home) as c:
+    c.call('account/read', {})`. A call that fails raises CodexRpcError with Codex's own message."""
+
+    def __init__(self, home, timeout=CODEX_RPC_TIMEOUT, exe=None, popen=None):
+        self.home, self.timeout, self.exe, self.popen = home, timeout, exe or codex_exe(), popen or subprocess.Popen
+        self.p, self.n, self.lines = None, 0, None
+
+    def __enter__(self):
+        import queue
+        if not self.exe:
+            raise RuntimeError(CODEX_MISSING)
+        self.lines = queue.Queue()
+        self.p = self.popen([self.exe, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=codex_env_home(self.home), cwd=str(codex_dir()),
+                            text=True, encoding='utf-8', errors='replace')
+
+        def read(out, q):
+            try:
+                for line in out:
+                    q.put(line)
+            finally:
+                q.put(None)
+        threading.Thread(target=read, args=(self.p.stdout, self.lines), daemon=True).start()
+        self.end = time.time() + self.timeout
+        self.call('initialize', {'clientInfo': {'name': 'switchboard', 'title': 'Switchboard', 'version': agent_version() or '0'}})
+        self._send({'method': 'initialized'})
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.p.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.p.kill()
+            self.p.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            self.p.stdout.close()
+        except Exception:
+            pass
+        return False
+
+    def _send(self, msg):
+        self.p.stdin.write(json.dumps(msg) + '\n')
+        self.p.stdin.flush()
+
+    def call(self, method, params=None):
+        import queue
+        self.n += 1
+        msg = {'id': self.n, 'method': method}
+        if params is not None:
+            msg['params'] = params
+        self._send(msg)
+        while True:
+            left = self.end - time.time()
+            if left <= 0:
+                raise subprocess.TimeoutExpired('codex app-server', self.timeout)
+            try:
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                continue
+            if line is None:
+                raise RuntimeError('Codex stopped answering')
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get('id') != self.n:
+                continue  # a notification, or something else
+            if isinstance(d.get('error'), dict):
+                raise CodexRpcError(d['error'])
+            return d.get('result')
+
+
+class CodexRpcError(RuntimeError):
+    def __init__(self, err):
+        self.code = err.get('code')
+        super().__init__(str(err.get('message') or 'Codex said no')[:200])
+
+
+def codex_trust_hooks(home, server=None):
+    """Codex runs a hook from the user's own folder only once its exact command is trusted. Switchboard's own, in an
+    account folder it made, are trusted the way Codex's /hooks screen does it (hooks/list, then config/batchWrite of
+    hooks.state.<key>.trusted_hash). Another hook in that folder is never trusted here. Returns how many."""
+    with (server or CodexAppServer)(home) as c:
+        res = c.call('hooks/list', {'cwds': [str(codex_dir())]}) or {}
+        hooks = [h for d in res.get('data') or [] if isinstance(d, dict) for h in d.get('hooks') or [] if isinstance(h, dict)]
+        want = {h['key']: {'trusted_hash': h['currentHash']} for h in hooks
+                if _is_sb_codex_hook(h.get('command')) and h.get('trustStatus') in ('untrusted', 'modified')
+                and isinstance(h.get('key'), str) and isinstance(h.get('currentHash'), str)}
+        if want:
+            c.call('config/batchWrite', {'edits': [{'keyPath': 'hooks.state', 'value': want, 'mergeStrategy': 'upsert'}],
+                                         'filePath': None, 'expectedVersion': None, 'reloadUserConfig': True})
+        return len(want)
+
+
+def codex_trust_folder(home, folder, server=None):
+    """Let Codex work in a folder Switchboard was allowed into (the way its own "Trust this folder" screen does), so a
+    chat started from the apps does not sit at that screen. Codex keys the trust on the repository root."""
+    p = Path(folder).resolve()
+    root = next((d for d in (p, *p.parents) if (d / '.git').exists()), p)
+    with (server or CodexAppServer)(home) as c:
+        c.call('config/batchWrite', {'edits': [{'keyPath': 'projects', 'value': {str(root): {'trust_level': 'trusted'}},
+                                                'mergeStrategy': 'upsert'}],
+                                     'filePath': None, 'expectedVersion': None, 'reloadUserConfig': True})
+    return str(root)
+
+
+def codex_folder_trusted(home, folder):
+    """Is the folder (or its repository root) trusted in this account's config.toml? Read as text, no TOML parser."""
+    p = Path(folder).resolve()
+    root = next((d for d in (p, *p.parents) if (d / '.git').exists()), p)
+    try:
+        text = (Path(home) / 'config.toml').read_text(encoding='utf-8')
+    except OSError:
+        return False
+    for key in {str(root), str(p)}:
+        head = re.escape(f'[projects.{json.dumps(key)}]')
+        if re.search(head + r'\s*\n(?:[^\[]*\n)*?\s*trust_level\s*=\s*"trusted"', text):
+            return True
+    return False
+
+
+def codex_install_home(home, auth='plan', sb_path=None, python=None, server=None):
+    """Set up a Codex account's folder: config.toml (file sign-in, the key's provider), Switchboard's hooks, trusted.
+    No sign-in is read or written."""
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    if not IS_WIN:
+        try:
+            os.chmod(home, 0o700)
+        except OSError:
+            pass
+    codex_write_config(home, auth)
+    if IS_WIN:  # chats are macOS and Linux for now: no hooks to run
+        return {'hooks': 0}
+    codex_write_hooks(home, _codex_hook_cmd(sb_path, python))
+    n = 0
+    if codex_exe() or server:
+        try:
+            n = codex_trust_hooks(home, server)
+        except Exception as e:
+            log(f'codex: trusting the hooks in {home.name} failed ({type(e).__name__}: {str(e)[:120]})')
+    return {'hooks': n}
+
+
+def codex_uninstall_home(home):
+    """Take Switchboard's hooks out of a Codex account's folder. Its sign-in and config stay."""
+    p = Path(home) / 'hooks.json'
+    if p.exists():
+        codex_write_hooks(home, None)
+
+
+# ---- sign-in state and usage
+
+def codex_status_ask(aid, run=None):
+    """Signed in or not, from `codex login status` (its exit code) in the account's folder, and how (ChatGPT, a key,
+    a token). The line it prints is read for that one word and dropped: no part of it is kept. An account on an API
+    key is signed in when its key is in the keychain."""
+    a = any_account(aid)
+    if not a:
+        return None
+    if a.get('auth') == 'api_key':
+        return {'signed_in': account_has_key(aid), 'method': 'api_key'}
+    exe = codex_exe()
+    if not exe:
+        return None
+    try:
+        r = (run or subprocess.run)([exe, 'login', 'status'], capture_output=True, encoding='utf-8', errors='replace',
+                                    timeout=20, env=codex_env(aid, with_key=False), cwd=str(codex_dir()), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f'account {aid}: codex login status failed ({type(e).__name__})')
+        return None
+    said = ((r.stderr or '') + '\n' + (r.stdout or '')).lower()
+    if r.returncode != 0:
+        return {'signed_in': False, 'method': None} if 'not logged in' in said else None
+    method = 'chatgpt' if 'chatgpt' in said else 'api_key' if 'api key' in said else 'token' if 'token' in said else 'other'
+    return {'signed_in': True, 'method': method}
+
+
+def codex_windows(rl):
+    """A rate-limit snapshot (the transcript's snake_case or app-server's camelCase) as LIMIT_KEYS: the window of 24
+    hours or less is the 5-hour one, a longer one is the week. A plan without a short window leaves five_hour None."""
+    out = dict.fromkeys(LIMIT_KEYS)
+    if not isinstance(rl, dict):
+        return out
+    for w in (rl.get('primary'), rl.get('secondary')):
+        if not isinstance(w, dict):
+            continue
+        pct = _acct_pct(w.get('used_percent', w.get('usedPercent')))
+        mins = _acct_num(w.get('window_minutes', w.get('windowDurationMins')))
+        if pct is None or mins is None:
+            continue
+        slot = 'five_hour' if mins <= 1440 else 'seven_day'
+        if out[slot] is None:
+            out[slot], out[slot + '_reset'] = pct, _acct_time(w.get('resets_at', w.get('resetsAt')))
+    return out
+
+
+def _codex_limits_file(aid):
+    return codex_state() / f'limits.{aid}.json'
+
+
+def codex_sighting_put(aid, rl, at):
+    """What a chat's last reply said about the plan's limits (its token_count event), for latest_limits."""
+    if not isinstance(rl, dict) or rl.get('limit_id', 'codex') not in (None, 'codex'):
+        return None
+    w = codex_windows(rl)
+    if w['five_hour'] is None and w['seven_day'] is None:
+        return None
+    row = dict(w, updated=at, plan=_acct_str(rl.get('plan_type'), 24))
+    try:
+        _jput(_codex_limits_file(aid), row)
+    except OSError:
+        pass
+    return row
+
+
+def codex_sighting(aid):
+    d = _jget(_codex_limits_file(aid))
+    return d if isinstance(d, dict) else None
+
+
+def codex_usage_ask(aid, server=None):
+    """What Codex itself says about the account, through app-server: account/read (only the plan is kept, never the
+    email) and account/rateLimits/read."""
+    a = any_account(aid)
+    with (server or CodexAppServer)(a['home']) as c:
+        acct = c.call('account/read', {}) or {}
+        try:
+            rate = c.call('account/rateLimits/read')
+        except CodexRpcError as e:
+            rate = {'error': str(e)}
+        try:  # the models this account's Codex offers, while it is up anyway
+            models = codex_model_list(c)
+        except (CodexRpcError, RuntimeError, subprocess.TimeoutExpired) as e:
+            log(f'codex {aid}: model/list failed ({type(e).__name__}: {str(e)[:120]})')
+            models = None
+    return {'account': acct, 'rate': rate, 'models': models}
+
+
+CODEX_MODELS_MAX = 64
+
+
+def codex_model_list(c, pages=5):
+    """app-server model/list, every page: the models this account's Codex offers in its picker (hidden ones left
+    out), each {id, label, description, efforts, default_effort, default}. `id` is what `codex -m` takes."""
+    out, cursor = [], None
+    for _ in range(pages):
+        res = c.call('model/list', {'cursor': cursor, 'includeHidden': False}) or {}
+        for m in res.get('data') or [] if isinstance(res, dict) else []:
+            row = codex_model_row(m)
+            if row and row['id'] not in [x['id'] for x in out]:
+                out.append(row)
+        cursor = res.get('nextCursor') if isinstance(res, dict) else None
+        if not isinstance(cursor, str) or not cursor or len(out) >= CODEX_MODELS_MAX:
+            break
+    return out[:CODEX_MODELS_MAX]
+
+
+def codex_model_row(m):
+    """One model of model/list as Switchboard keeps it; None for a hidden one or one that is not a model."""
+    if not isinstance(m, dict) or m.get('hidden') is True:
+        return None
+    mid = m.get('model') if isinstance(m.get('model'), str) else m.get('id')
+    if not (isinstance(mid, str) and ACCOUNT_MODEL_RE.fullmatch(mid) and not mid.startswith('-')):
+        return None
+    efforts = []
+    for e in m.get('supportedReasoningEfforts') or [] if isinstance(m.get('supportedReasoningEfforts'), list) else []:
+        e = e.get('reasoningEffort') if isinstance(e, dict) else e
+        if isinstance(e, str) and CODEX_EFFORT_RE.fullmatch(e) and e not in efforts:
+            efforts.append(e)
+    row = {'id': mid, 'label': _acct_str(m.get('displayName'), 40) or mid}
+    if _acct_str(m.get('description'), 200):
+        row['description'] = _acct_str(m['description'], 200)
+    if efforts:
+        row['efforts'] = efforts[:12]
+    if isinstance(m.get('defaultReasoningEffort'), str) and CODEX_EFFORT_RE.fullmatch(m['defaultReasoningEffort']):
+        row['default_effort'] = m['defaultReasoningEffort']
+    if m.get('isDefault') is True:
+        row['default'] = True
+    return row
+
+
+def _codex_models_file(aid):
+    return paths()['state'] / f'codex_models{_acct_suffix(aid)}.json'
+
+
+def codex_models_put(aid, models, now=None):
+    if isinstance(models, list):
+        _jput(_codex_models_file(aid), {'models': models, 'at': time.time() if now is None else now})
+
+
+def codex_models(aid):
+    """The models this Codex account's Codex last listed (model/list); [] before it first did."""
+    d = _jget(_codex_models_file(aid))
+    rows = d.get('models') if isinstance(d, dict) else None
+    return [m for m in rows if isinstance(m, dict) and isinstance(m.get('id'), str)] if isinstance(rows, list) else []
+
+
+def codex_report(resp, now):
+    """codex_usage_ask's answer as the report account_report makes for Claude Code: `plan`, `limits` (session and
+    weekly_all for Codex's own limit, weekly_scoped or session_scoped for another one, named), `credits`, and
+    `no_session` when the plan has a week but no 5-hour window. Raises when the account is not signed in."""
+    if not isinstance(resp, dict):
+        return None
+    acct = resp.get('account') if isinstance(resp.get('account'), dict) else {}
+    who = acct.get('account') if isinstance(acct.get('account'), dict) else None
+    rate = resp.get('rate') if isinstance(resp.get('rate'), dict) else {}
+    if who is None and acct.get('requiresOpenaiAuth') is not False:
+        raise RuntimeError('Not signed in.')
+    out = {'v': ACCOUNT_V, 'at': now, 'plan': None, 'available': True, 'limits': [], 'extra': None, 'products': None,
+           'agent': AGENT_CODEX}
+    kind = who.get('type') if who else None
+    if kind == 'chatgpt':
+        out['plan'] = _acct_str(who.get('planType'), 24)
+    elif kind:
+        out['plan'] = {'apiKey': 'api_key'}.get(kind, _acct_str(kind, 24))
+    if rate.get('error') or not isinstance(rate.get('rateLimits'), dict):
+        out['available'] = False
+        return out
+    snaps = [rate['rateLimits']]
+    by = rate.get('rateLimitsByLimitId') if isinstance(rate.get('rateLimitsByLimitId'), dict) else {}
+    snaps += [s for k, s in sorted(by.items()) if isinstance(s, dict) and s.get('limitId') != rate['rateLimits'].get('limitId')]
+    rows, have = [], set()
+    for s in snaps:
+        own = s.get('limitId') in (None, 'codex')
+        label = None if own else (_acct_str(s.get('limitName')) or _acct_str(s.get('limitId')))
+        w = codex_windows(s)
+        reached = _acct_str(s.get('rateLimitReachedType'), 32)
+        for pct, reset, k_own, k_other in (('five_hour', 'five_hour_reset', 'session', 'session_scoped'),
+                                           ('seven_day', 'seven_day_reset', 'weekly_all', 'weekly_scoped')):
+            if w[pct] is None:
+                continue
+            k = k_own if own else k_other
+            if (k, label) in have:
+                continue
+            have.add((k, label))
+            rows.append({'kind': k, 'pct': w[pct], 'reset': w[reset], 'label': label,
+                         'severity': 'reached' if reached and w[pct] >= 100 else None, 'active': k == 'weekly_all'})
+        if own and not out['plan']:
+            out['plan'] = _acct_str(s.get('planType'), 24)
+        cr = s.get('credits')
+        if own and isinstance(cr, dict):
+            out['credits'] = {'has': cr.get('hasCredits') is True, 'unlimited': cr.get('unlimited') is True,
+                              'balance': _acct_str(cr.get('balance'), 32)}
+    out['limits'] = rows[:ACCOUNT_ROWS]
+    kinds = {r['kind'] for r in rows}
+    if 'weekly_all' in kinds and 'session' not in kinds:
+        out['no_session'] = True  # the apps say "Not on this plan" for the 5 hours
+    return out
+
+
+def codex_wire_extra(a, wire):
+    """What a Codex account adds to account_wire: whether Codex is installed here, and for one on an API key, its
+    sign-in state is whether its key is kept."""
+    extra = {'installed': bool(codex_exe()), 'models': codex_models(a['id'])}
+    if a.get('auth') == 'api_key':
+        extra.update(signed_in=bool(wire.get('has_key')), method='api_key')
+    rep = (wire.get('usage') or {}) if isinstance(wire.get('usage'), dict) else {}
+    lim = wire.get('limits') if isinstance(wire.get('limits'), dict) else None
+    if rep.get('no_session') or (lim and lim.get('five_hour') is None and lim.get('seven_day') is not None):
+        extra['no_five_hour'] = True
+    return extra
+
+
+# ---- chats: runs (one per start or resume) and what the hooks saw
+
+def _codex_run_path(run):
+    return codex_state() / 'runs' / f'{run}.json'
+
+
+def codex_run_get(run):
+    if not isinstance(run, str) or not CODEX_RUN_RE.fullmatch(run):
+        return None
+    d = _jget(_codex_run_path(run))
+    return d if isinstance(d, dict) and d.get('run') == run else None
+
+
+def codex_run_update(run, fields):
+    return locked_update(_codex_run_path(run), lambda d: dict(d, **fields) if d.get('run') == run else None)
+
+
+def codex_runs():
+    out = []
+    for p in (codex_state() / 'runs').glob('*.json'):
+        d = _jget(p)
+        if isinstance(d, dict) and isinstance(d.get('run'), str) and CODEX_RUN_RE.fullmatch(d['run']):
+            out.append(d)
+    return out
+
+
+def _codex_ext_path(sid):
+    return codex_state() / 'ext' / f'{sid}.json'
+
+
+def codex_tmux(*args):
+    """tmux on Switchboard's own socket and config: [tmux, -S, sock, -f, conf, *args]."""
+    exe = tmux_exe()
+    if not exe:
+        raise ValueError(CODEX_NO_TMUX)
+    d = codex_dir()
+    conf = d / 'tmux.conf'
+    want = '\n'.join(['set -g status off', 'set -g prefix None', 'set -g prefix2 None', 'unbind-key -a',
+                      'set -g escape-time 0', 'set -g default-terminal "xterm-256color"', 'set -g window-size latest',
+                      'set -g aggressive-resize on', 'set -g history-limit 20000', 'set -g exit-empty on',
+                      'set -g destroy-unattached off', 'set -g remain-on-exit off', 'set -g set-titles off',
+                      'set -ga terminal-overrides ",*:Tc"', ''])
+    try:
+        if conf.read_text(encoding='utf-8') != want:
+            raise OSError
+    except OSError:
+        _jput_text(conf, want)
+    return [exe, '-S', str(d / 'tmux.sock'), '-f', str(conf), *args]
+
+
+def codex_alive(runner=None):
+    """The runs whose tmux session is still there (a set of run ids). Empty when tmux or its server is not."""
+    try:
+        argv = codex_tmux('list-sessions', '-F', '#{session_name}')
+    except ValueError:
+        return set()
+    if not (codex_dir() / 'tmux.sock').exists() and runner is None:
+        return set()
+    try:
+        r = (runner or subprocess.run)(argv, capture_output=True, encoding='utf-8', errors='replace', timeout=10,
+                                       stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {ln[3:] for ln in (r.stdout or '').split() if ln.startswith('sb-') and CODEX_RUN_RE.fullmatch(ln[3:])}
+
+
+def codex_opts(o, root=None, account=None):
+    """The start options a request may set (server/flags.py checks the same): model, effort, approval (on-request,
+    never, auto: Codex reviews its own requests), sandbox, bypass (no approvals and no sandbox), search, profile,
+    add_dirs, worktree. A model or effort the account's Codex listed (model/list) is taken whatever it is called.
+    Returns the clean dict."""
+    if o in (None, {}):
+        return {}
+    if not isinstance(o, dict):
+        raise ValueError('bad Codex options')
+    out = {}
+    listed = []
+    for a in ([account] if account else [x['id'] for x in codex_accounts()]):
+        listed += codex_models(a)
+    for k, v in o.items():
+        if v in (None, False, '', []):
+            continue
+        if k == 'model' and isinstance(v, str) and (CODEX_MODEL_RE.fullmatch(v) or
+                                                     (v in [m['id'] for m in listed] and ACCOUNT_MODEL_RE.fullmatch(v))):
+            out[k] = v
+        elif k == 'effort' and isinstance(v, str) and (v in CODEX_EFFORTS or
+                                                        (CODEX_EFFORT_RE.fullmatch(v) and any(v in (m.get('efforts') or []) for m in listed))):
+            out[k] = v
+        elif k == 'approval' and v in CODEX_APPROVALS:
+            out[k] = v
+        elif k == 'sandbox' and v in CODEX_SANDBOXES:
+            out[k] = v
+        elif k in ('bypass', 'search', 'worktree') and v is True:
+            out[k] = True
+        elif k == 'profile' and isinstance(v, str) and CODEX_PROFILE_RE.fullmatch(v):
+            out[k] = v
+        elif k == 'add_dirs' and isinstance(v, list) and len(v) <= 8 and all(isinstance(x, str) for x in v):
+            out[k] = [str(resolve_folder(x)) for x in v]
+        else:
+            raise ValueError(f'bad Codex option: {k}')
+    if out.get('bypass') and (out.get('approval') or out.get('sandbox')):
+        raise ValueError('Bypass already turns approvals and the sandbox off.')
+    if out.get('approval') == 'auto' and out.get('sandbox') not in (None, 'workspace-write'):
+        raise ValueError('Codex reviews its own requests only in the workspace-write sandbox.')
+    return out
+
+
+def codex_flags(o):
+    """codex_opts as command-line flags."""
+    f = []
+    if o.get('model'):
+        f += ['-m', o['model']]
+    if o.get('effort'):
+        f += ['-c', f'model_reasoning_effort="{o["effort"]}"']
+    if o.get('approval') == 'auto':
+        f.append('--approve-for-me')
+    elif o.get('approval'):
+        f += ['-a', o['approval']]
+    if o.get('sandbox'):
+        f += ['-s', o['sandbox']]
+    if o.get('bypass'):
+        f.append('--dangerously-bypass-approvals-and-sandbox')
+    if o.get('search'):
+        f.append('--search')
+    if o.get('profile'):
+        f += ['-p', o['profile']]
+    for d in o.get('add_dirs') or []:
+        f += ['--add-dir', d]
+    if o.get('worktree'):
+        f.append('--worktree')
+    return f
+
+
+def codex_argv(rec, exe):
+    """The codex command a run starts: a new chat with its first message, or `codex resume <id>`. --no-daemon keeps
+    the chat in this terminal (not in Codex's shared background server)."""
+    o = dict(rec.get('opts') or {})
+    if rec.get('fork'):  # `codex fork <id>`: a new chat from that one's history; the original stays as it was
+        o.pop('worktree', None)
+        argv = [exe, 'fork', '--no-daemon', '-C', rec['cwd'], *codex_flags(o), '--', rec['fork']]
+        return argv + ([rec['prompt']] if rec.get('prompt') else [])
+    if rec.get('resume'):
+        o.pop('worktree', None)  # a worktree is made once, at the start
+        argv = [exe, 'resume', '--no-daemon', '-C', rec['cwd'], *codex_flags(o), '--', rec['resume']]
+        return argv + ([rec['prompt']] if rec.get('prompt') else [])
+    return [exe, '--no-daemon', '-C', rec['cwd'], *codex_flags(o)] + (['--', rec['prompt']] if rec.get('prompt') else [])
+
+
+def codex_trusted_get():
+    d = _jget(codex_state() / 'trusted.json')
+    return d if isinstance(d, dict) else {}
+
+
+def codex_start(req, now, runner=None, trust=None, wait_sid=10.0):
+    """The `start` verb for a Codex chat (agent: codex): a new run in Switchboard's tmux, its job answered at once."""
+    if IS_WIN:
+        raise ValueError('Codex chats run on macOS and Linux for now.')
+    root = machine_root()
+    cwd = _job_dir(root, req.get('folder'))
+    acct = resolve_account(req.get('account'), str(cwd), AGENT_CODEX)
+    name = req.get('name') or None
+    if name is not None and not (isinstance(name, str) and SESSION_NAME_RE.fullmatch(name) and name == name.strip()):
+        raise ValueError("name may use letters, digits, spaces and . , : ' + # ( ) - _ (max 64)")
+    prompt = req.get('prompt') or ''
+    if not isinstance(prompt, str) or len(prompt) > 20_000:
+        raise ValueError('message too long')
+    opts = codex_opts(req.get('codex'), root, acct)
+    if req.get('model') and 'model' not in opts:
+        opts.update(codex_opts({'model': req['model']}, account=acct))
+    if not codex_exe():
+        raise ValueError(CODEX_MISSING)
+    codex_tmux()  # tmux is here, or the start says so
+    a = any_account(acct)
+    folder = str(cwd)
+    outside = outside_root(folder) and not _is_home(folder)
+    if outside and folder not in codex_trusted_get() and req.get('trust') is not True:
+        raise TrustNeeded(shown_path(cwd))
+    if outside:
+        locked_update(codex_state() / 'trusted.json', lambda d: dict(d, **{folder: now}))
+    if not codex_folder_trusted(a['home'], folder):
+        try:
+            (trust or codex_trust_folder)(a['home'], folder)
+        except Exception as e:  # the chat still starts: Codex asks in its own terminal
+            log(f'codex: trusting the folder failed ({type(e).__name__}: {str(e)[:120]})')
+    return codex_launch({'account': acct, 'cwd': folder, 'name': name, 'prompt': ' '.join(prompt.split()) if prompt else '',
+                         'opts': opts}, now, runner, wait_sid)
+
+
+def codex_launch(rec, now, runner=None, wait_sid=10.0):
+    """Start a run (rec: account, cwd, name, prompt, opts, and resume: the chat's id for a resume) and answer its job:
+    the job file is written done at once, since nothing waits in a queue."""
+    run = os.urandom(10).hex()
+    rec = dict(rec, run=run, created=now, status='starting', agent=AGENT_CODEX)
+    if rec.get('resume'):
+        rec['sid'] = rec['resume']
+    _jput(_codex_run_path(run), rec)
+    me = installed_sb_path() if Path(installed_sb_path()).exists() else str(Path(__file__).resolve())
+    keep = {k: os.environ[k] for k in ('HOME', 'USER', 'LOGNAME', 'PATH', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'SB_ROOT',
+                                       'SB_HOME', 'SB_CLAUDE_DIR', 'SB_CLAUDE_JSON', 'SB_USER_HOME', 'SB_CODEX_EXE')
+            if k in os.environ}
+    keep.setdefault('TERM', 'xterm-256color')
+    argv = codex_tmux('new-session', '-d', '-s', f'sb-{run}', '-x', '200', '-y', '50', '-c', rec['cwd'], '--',
+                      sys.executable, me, 'codex-run', run)
+    try:
+        r = (runner or subprocess.run)(argv, capture_output=True, encoding='utf-8', errors='replace', timeout=20,
+                                       env=keep, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or '').strip()[:160] or f'tmux exit {r.returncode}')
+    except Exception as e:
+        codex_run_update(run, {'status': 'stopped', 'ended': now, 'error': str(e)[:160]})
+        log(f'codex: start failed: {e}')
+        raise RpcError("Couldn't start Codex on this computer.")
+    log(f'codex: started run {run} for account {rec["account"]}' + (' (resume)' if rec.get('resume') else ''))
+    sid, end = rec.get('sid'), time.time() + wait_sid
+    while not sid and time.time() < end:  # a new chat with a first message names itself within a second or two
+        time.sleep(0.25)
+        sid = (codex_run_get(run) or {}).get('sid')
+    jid = os.urandom(6).hex()
+    res = {'state': 'done', 'bg_id': run, 'cwd': rec['cwd'], 'name': rec.get('name'), 'agent': AGENT_CODEX,
+           'account': rec['account'], 'finished': time.time()}
+    if sid:
+        res['sid'] = sid
+    _jput(paths_q()['queue'] / f'{jid}.result.json', res)
+    return {'ok': True, 'job': jid}
+
+
+def codex_run_main(run, out=None, run_proc=None):
+    """`sb.py codex-run <run>`: what the tmux pane runs. Builds the environment here (the key comes from the keychain
+    now, so it is never on a command line or in tmux), runs codex, and writes down when it ended."""
+    out = out or sys.stdout
+    rec = codex_run_get(run)
+    if not rec:
+        out.write('Switchboard: this Codex chat is not on this computer.\r\n')
+        return 2
+    exe = codex_exe()
+    a = any_account(rec.get('account'))
+    msg = None
+    if not exe:
+        msg = CODEX_MISSING
+    elif not a or a.get('agent') != AGENT_CODEX:
+        msg = 'This Codex account is no longer on this computer.'
+    elif a.get('auth') == 'api_key' and not account_key_get(a['id']):
+        msg = 'This account has no API key yet. Save it in Accounts, then start the chat again.'
+    if msg:
+        codex_run_update(run, {'status': 'stopped', 'ended': time.time(), 'error': msg})
+        out.write(f'Switchboard: {msg}\r\nPress Enter to close.\r\n')
+        out.flush()
+        try:
+            sys.stdin.readline()
+        except Exception:
+            pass
+        return 1
+    env = codex_env(a['id'])
+    env['SB_CODEX_RUN'] = run
+    env.setdefault('TERM', 'xterm-256color')
+    codex_run_update(run, {'pid': os.getpid(), 'status': 'idle' if rec.get('resume') else 'starting'})
+    rc = None
+    try:
+        rc = (run_proc or subprocess.run)(codex_argv(rec, exe), env=env, cwd=rec['cwd']).returncode
+    except OSError as e:
+        out.write(f"Switchboard: couldn't start Codex here ({e.strerror or e}).\r\n")
+    finally:
+        codex_run_update(run, {'status': 'stopped', 'ended': time.time(), 'rc': rc})
+    return 0 if rc is None else rc
+
+
+def codex_attach(rec, execve=None, runner=None):
+    """The hub's terminal for a Codex chat: tmux attach to its session. Leaving it ends the tab (TERM_LEFT) once
+    the chat has ended; Codex's own quit (Ctrl+C twice, /quit) ends the chat."""
+    run = rec['run']
+    argv = codex_tmux('attach-session', '-t', f'sb-{run}')
+    if run not in codex_alive(runner):
+        sys.stderr.write('Switchboard: this Codex chat has ended. Resume it from the list.\r\n')
+        return TERM_LEFT
+    env = dict(os.environ)
+    env.setdefault('TERM', 'xterm-256color')
+    env.setdefault('COLORTERM', 'truecolor')
+    env.pop('TMUX', None)
+    try:
+        os.chdir(Path.home())
+    except OSError:
+        pass
+    if execve:
+        execve(argv[0], argv, env)
+        return 0
+    try:
+        subprocess.run(argv, env=env)
+    except OSError as e:
+        sys.stderr.write(f"Switchboard: couldn't open the terminal ({e.strerror or e}).\r\n")
+        return 127
+    return TERM_LEFT if run not in codex_alive(runner) else 0
+
+
+def codex_stop_run(run, runner=None):
+    """End a run's tmux session: Codex exits, its chat stays and can be resumed."""
+    try:
+        (runner or subprocess.run)(codex_tmux('kill-session', '-t', f'sb-{run}'), capture_output=True, timeout=10,
+                                   stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    codex_run_update(run, {'status': 'stopped', 'ended': time.time()})
+
+
+# ---- the transcript (rollout)
+
+def codex_tail_info(tp):
+    """From a rollout's head and tail: model and effort (turn_context), context in use and the model's window
+    (token_count), the plan's limits as last seen, whether a turn is open, the first and last time, the first prompt."""
+    out = {'model': None, 'effort': None, 'ctx': 0, 'limit': None, 'rl': None, 'rl_at': None, 'turn_open': None,
+           'first_ts': None, 'last_ts': None, 'first_prompt': None}
+    if not tp:
+        return out
+    try:
+        with open(tp, 'rb') as f:
+            head = f.read(64 * 1024)
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - CODEX_TAIL))
+            tail = f.read()
+    except OSError:
+        return out
+    for raw in head.split(b'\n')[:200]:
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        p = d.get('payload') if isinstance(d.get('payload'), dict) else {}
+        if d.get('type') == 'session_meta' and not out['first_ts']:
+            out['first_ts'] = _acct_time(p.get('timestamp') or d.get('timestamp'))
+        if d.get('type') == 'event_msg' and p.get('type') == 'user_message' and isinstance(p.get('message'), str):
+            out['first_prompt'] = ' '.join(p['message'].split())[:200] or None
+            break
+    lines = tail.split(b'\n')
+    if size > CODEX_TAIL:
+        lines = lines[1:]
+    for raw in lines:
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        ts = d.get('timestamp')
+        p = d.get('payload') if isinstance(d.get('payload'), dict) else {}
+        if isinstance(ts, str):
+            out['last_ts'] = ts
+        if d.get('type') == 'turn_context':
+            out['model'] = _acct_str(p.get('model')) or out['model']
+            out['effort'] = _acct_str(p.get('effort'), 16) or out['effort']
+        elif d.get('type') == 'event_msg':
+            t = p.get('type')
+            if t in ('task_started', 'turn_started'):
+                out['turn_open'] = True
+            elif t in ('task_complete', 'turn_complete', 'turn_aborted'):
+                out['turn_open'] = False
+            elif t == 'token_count':
+                info = p.get('info') if isinstance(p.get('info'), dict) else {}
+                last = info.get('last_token_usage') if isinstance(info.get('last_token_usage'), dict) else {}
+                if isinstance(last.get('total_tokens'), int):
+                    out['ctx'] = last['total_tokens']
+                if isinstance(info.get('model_context_window'), int):
+                    out['limit'] = info['model_context_window']
+                if isinstance(p.get('rate_limits'), dict):
+                    out['rl'], out['rl_at'] = p['rate_limits'], _acct_time(ts) or None
+    return out
+
+
+def codex_thread_name(home, sid):
+    """The name Codex gave the chat (session_index.jsonl), or None."""
+    p = Path(home) / 'session_index.jsonl'
+    try:
+        if p.stat().st_size > 8 * 1024 * 1024:
+            return None
+        name = None
+        with open(p, 'rb') as f:
+            for raw in f:
+                if sid.encode() not in raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and d.get('id') == sid and _acct_str(d.get('thread_name'), 120):
+                    name = _acct_str(d['thread_name'], 120)
+        return name
+    except OSError:
+        return None
+
+
+# ---- hooks
+
+def codex_budget_gate(aid, inp, now, budget=None):
+    """Before a typed prompt in a Codex chat: the account's hard limit blocks it, as for Claude Code (budget_gate)."""
+    prompt = inp.get('prompt') or ''
+    if not isinstance(prompt, str) or SEED_RE.match(prompt):
+        return None
+    try:
+        b = budget_status(now, account=aid) if budget is None else budget_clean(budget)
+    except Exception:
+        log(f'budget (codex): {traceback.format_exc(limit=2)}')
+        return None
+    if b and b['blocking'] and b['block']:
+        log(f'budget: blocked a Codex prompt for {str(inp.get("session_id"))[:8]} (hard limit)')
+        return {'decision': 'block', 'reason': b['block']}
+    return None
+
+
+def codex_hook(inp, now, env=None, ping=None, budget=None):
+    """One Codex hook (`sb.py codex-hook`). Writes down what the chat is doing (its run, or for a chat Switchboard did
+    not start, a record by its id), blocks a prompt over the hard limit, keeps the plan's limits a reply saw, and
+    tells the server. Returns what to print: Stop always gets a JSON object (Codex wants one there)."""
+    env = os.environ if env is None else env
+    ev = inp.get('hook_event_name') if isinstance(inp, dict) else None
+    done = {} if ev == 'Stop' else None
+    sid = inp.get('session_id') if isinstance(inp, dict) else None
+    if ev not in CODEX_STATUS or not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
+        return done
+    rec = codex_run_get(env.get('SB_CODEX_RUN'))
+    aid = (rec or {}).get('account') or codex_account_of_home(env.get('CODEX_HOME'))
+    if not aid or account_agent(aid) != AGENT_CODEX:
+        return done  # not one of Switchboard's Codex folders
+    out = codex_budget_gate(aid, inp, now, budget) if ev == 'UserPromptSubmit' else None
+    tp = inp.get('transcript_path') if isinstance(inp.get('transcript_path'), str) else None
+    fields = {'sid': sid, 'status': 'idle' if out else CODEX_STATUS[ev], 'hook_at': now, 'event': ev}
+    if tp:
+        fields['transcript'] = tp
+    if isinstance(inp.get('cwd'), str):
+        fields['cwd'] = inp['cwd']
+    if _acct_str(inp.get('model')):
+        fields['model'] = _acct_str(inp.get('model'))
+    if ev == 'UserPromptSubmit' and not out:
+        fields['prompt_at'] = now
+    if ev == 'Stop' and tp:
+        info = codex_tail_info(tp)
+        if info['rl']:
+            codex_sighting_put(aid, info['rl'], info['rl_at'] or now)
+    if rec:
+        codex_run_update(rec['run'], fields)
+    else:
+        locked_update(_codex_ext_path(sid), lambda d: dict(d, account=aid, home=env.get('CODEX_HOME'), **fields))
+    why = CODEX_PING.get(ev)
+    if why and not (out and why == 'prompt'):
+        e = {'event': 'ping', 'why': why, 'machine': machine_name(), 'session_id': sid, 'ts': now, 'account': aid,
+             'agent': AGENT_CODEX}
+        try:
+            ping_server(e, wait=net_left(PING_WAIT)) if ping is None else ping(e)
+        except Exception:
+            pass
+    return out if out else done
+
+
+# ---- the list
+
+def codex_rows(now, alive=None):
+    """Rows for `list`, the same shape list_sessions gives Claude Code's, agent 'codex': the newest run of each chat
+    (background, in Switchboard's tmux), and chats Switchboard did not start that its hooks saw (interactive)."""
+    alive = codex_alive() if alive is None else alive
+    newest = {}
+    for r in codex_runs():
+        sid = r.get('sid')
+        if not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
+            continue
+        cur = newest.get(sid)
+        if cur is None or (r.get('created') or 0) > (cur.get('created') or 0):
+            newest[sid] = r
+    rows = [(r, 'background') for r in newest.values()]
+    for p in (codex_state() / 'ext').glob('*.json'):
+        d = _jget(p)
+        if isinstance(d, dict) and isinstance(d.get('sid'), str) and d['sid'] not in newest:
+            rows.append((d, 'interactive'))
+    out = []
+    for r, kind in rows:
+        a = any_account(r.get('account'))
+        if not a or a.get('agent') != AGENT_CODEX:
+            continue
+        tp = r.get('transcript')
+        try:
+            mtime = Path(tp).stat().st_mtime if tp else None
+        except OSError:
+            mtime = None
+        last = max(x for x in (mtime, r.get('hook_at'), r.get('created'), r.get('ended')) if isinstance(x, (int, float))) \
+            if any(isinstance(x, (int, float)) for x in (mtime, r.get('hook_at'), r.get('created'))) else now
+        if kind == 'background':
+            live = r.get('run') in alive
+            status = (r.get('status') if r.get('status') in ('idle', 'busy', 'waiting') else 'idle') if live else 'stopped'
+        else:
+            live = r.get('status') not in ('stopped', None)
+            status = r.get('status') if live else 'stopped'
+        if not live and now - last > CODEX_KEEP_S:
+            continue
+        info = codex_tail_info(tp)
+        title = r.get('name') or codex_thread_name(a['home'], r['sid']) or info['first_prompt'] or 'Codex chat'
+        model = info['model'] or r.get('model') or (r.get('opts') or {}).get('model')
+        opts = r.get('opts') or {}
+        flags = {k: v for k, v in (('model', model), ('effort', info['effort'] or opts.get('effort')),
+                                   ('approval', opts.get('approval')), ('sandbox', opts.get('sandbox')),
+                                   ('bypass', opts.get('bypass')), ('search', opts.get('search')),
+                                   ('profile', opts.get('profile'))) if v}
+        if opts.get('add_dirs'):
+            flags['dirs'] = list(opts['add_dirs'])
+        cwd = r.get('cwd')
+        s = {'sid': r['sid'], 'title': str(title)[:200], 'cwd': cwd, 'folder': folder_of(cwd) if cwd else None,
+             'mtime': mtime or last, 'active': last, 'ctx': info['ctx'], 'limit': info['limit'], 'model': model,
+             'cold': False, 'cache_left': None, 'cache_expires_at': None, 'cache_ttl': None,
+             'turn_open': info['turn_open'] if status in ('busy', 'waiting') else None,
+             'kind': kind, 'status': status, 'state': None, 'bg_id': r.get('run') if kind == 'background' else None,
+             'url': None, 'handoff': False, 'handoff_fresh': False, 'flags': flags, 'started': info['first_ts'] or r.get('created'),
+             'now': dict(flags), 'launch': None, 'handoff_of': None, 'last_ts': info['last_ts'], 'archived': None,
+             'account': a['id'], 'agent': AGENT_CODEX}
+        if kind == 'background' and live and isinstance(r.get('pid'), int):
+            s['pid'] = r['pid']
+        out.append(s)
+    out.sort(key=lambda s: -(s['active'] or 0))
+    return out[:CODEX_LIST_MAX]
+
+
+def codex_prune(now):
+    """Runs that ended long ago (and records of chats Switchboard did not start that went quiet) are let go."""
+    for sub in ('runs', 'ext'):
+        for p in (codex_state() / sub).glob('*.json'):
+            d = _jget(p)
+            at = max([x for x in ((d or {}).get('ended'), (d or {}).get('hook_at'), (d or {}).get('created')) if isinstance(x, (int, float))] or [0])
+            if isinstance(d, dict) and (sub == 'ext' or d.get('status') == 'stopped') and now - at > CODEX_KEEP_S:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+
+def codex_find(sid):
+    """The newest run of a Codex chat, else its record from the hooks; None when it is not a Codex chat here."""
+    if not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
+        return None
+    runs = [r for r in codex_runs() if r.get('sid') == sid]
+    if runs:
+        return max(runs, key=lambda r: r.get('created') or 0)
+    d = _jget(_codex_ext_path(sid))
+    return dict(d, ext=True) if isinstance(d, dict) and d.get('sid') == sid else None
+
+
+def codex_pids(alive=None):
+    """The wrappers of the Codex chats Switchboard runs (the reaper keeps them and everything under them)."""
+    alive = codex_alive() if alive is None else alive
+    return {r['pid'] for r in codex_runs() if r.get('run') in alive and isinstance(r.get('pid'), int) and r['pid'] > 1}
+
+
+def rpc_codex(verb, req, now, rec, alive=None, runner=None):
+    """A verb about a Codex chat (rec: codex_find's answer)."""
+    sid = rec['sid']
+    alive = codex_alive(runner) if alive is None else alive
+    running = not rec.get('ext') and rec.get('run') in alive
+    if verb == 'busy':
+        busy = running and rec.get('status') in ('busy', 'waiting')
+        return {'ok': True, 'live': busy, 'subagents': [], 'commands': [], 'replying': busy, 'pending': [], 'lasting': [],
+                'summary': 'Codex is still replying' if busy else ''}
+    if verb in ('stop', 'dismiss'):
+        if verb == 'stop' and req.get('if_idle'):
+            raise RpcError('Codex chats are only stopped when you ask.')
+        if verb == 'dismiss':
+            mark = {'at': now} if rec.get('status') == 'busy' else now
+            locked_update(paths()['state'] / 'dismissed.json', lambda d: dict(d, **{sid: mark}))
+        if running:
+            codex_stop_run(rec['run'], runner)
+            log_event('stop', now, sid=sid, by='user')
+            return {'ok': True}
+        if verb == 'stop' and rec.get('ext') and rec.get('status') not in ('stopped', None):
+            raise RpcError('This session is open in a terminal on that computer. Close it there.')
+        return {'ok': True, 'note': 'not running'} if verb == 'stop' else {'ok': True}
+    if verb == 'resume' and req.get('fork') is True:  # a copy under a new id (its hooks name it): running or not
+        a = any_account(rec.get('account'))
+        if not a:
+            raise ValueError('That account is not on this computer.')
+        if not rec.get('cwd') or not Path(rec['cwd']).is_dir():
+            raise ValueError('session folder unknown')
+        if not codex_exe():
+            raise ValueError(CODEX_MISSING)
+        name = compose_name(rec.get('name') or rec.get('prompt') or 'Codex chat', 'fork', name_stamp(now))
+        return codex_launch({'account': a['id'], 'cwd': rec['cwd'], 'name': name, 'opts': dict(rec.get('opts') or {}),
+                             'fork': sid, 'prompt': ''}, now, runner, wait_sid=0)
+    if verb == 'resume':
+        if running and not req.get('relaunch'):
+            jid = os.urandom(6).hex()
+            _jput(paths_q()['queue'] / f'{jid}.result.json', {'state': 'done', 'bg_id': rec['run'], 'sid': sid, 'cwd': rec.get('cwd'),
+                                                             'agent': AGENT_CODEX, 'finished': now})
+            return {'ok': True, 'job': jid}
+        if rec.get('ext') and rec.get('status') not in ('stopped', None):
+            raise ValueError('This chat is open in a terminal. Close it there first.')
+        a = any_account(rec.get('account'))
+        if not a:
+            raise ValueError('That account is not on this computer.')
+        if not rec.get('cwd') or not Path(rec['cwd']).is_dir():
+            raise ValueError('session folder unknown')
+        opts = dict(rec.get('opts') or {})
+        if req.get('relaunch'):
+            new = codex_opts(req.get('codex'), account=a['id']) if req.get('codex') is not None else {}
+            if req.get('model'):
+                new.update(codex_opts({'model': req['model']}, account=a['id']))
+            opts.update(new)
+            if running:
+                codex_stop_run(rec['run'], runner)
+        prompt = req.get('prompt')
+        if prompt is not None and (not isinstance(prompt, str) or len(prompt) > 20_000):
+            raise ValueError('message too long')
+        return codex_launch({'account': a['id'], 'cwd': rec['cwd'], 'name': rec.get('name'), 'opts': opts, 'resume': sid,
+                             'prompt': ' '.join(prompt.split()) if prompt else ''}, now, runner, wait_sid=0)
+    if verb == 'rename':
+        name = req.get('name')
+        if name is not None and not (isinstance(name, str) and SESSION_NAME_RE.fullmatch(name) and name == name.strip()):
+            raise ValueError("name may use letters, digits, spaces and . , : ' + # ( ) - _ (max 64)")
+        if rec.get('ext'):
+            locked_update(_codex_ext_path(sid), lambda d: dict(d, name=name or None))
+        else:
+            codex_run_update(rec['run'], {'name': name or None})
+        return {'ok': True, 'name': name or None}
+    raise ValueError('Codex chats do not do that yet.')
+
+
+CODEX_VERBS = ('busy', 'stop', 'dismiss', 'resume', 'rename', 'fresh', 'handoff', 'compact', 'summary', 'tail')
+
+
+def codex_budget_stop(account, runner=None):
+    """The hard limit for a Codex account: its busy chats are ended (each can be resumed); the hook blocks the rest."""
+    alive = codex_alive(runner)
+    stopped = []
+    for r in codex_runs():
+        if r.get('account') == account and r.get('run') in alive and r.get('status') in ('busy', 'waiting'):
+            codex_stop_run(r['run'], runner)
+            stopped.append({'sid': r.get('sid'), 'bg_id': r['run']})
+            log_event('stop', time.time(), sid=r.get('sid'), by='budget')
+    log(f'budget: hard limit stopped {len(stopped)} Codex chats')
+    return {'ok': True, 'stopped': stopped, 'failed': []}
+
+
+def codex_account_remove(a, req, now, runner=None):
+    """Take a Codex account off the list. Its folder stays (Switchboard's hooks come out of it) unless delete is
+    true; its running chats must be stopped first."""
+    aid = a['id']
+    alive = codex_alive(runner)
+    busy = [r for r in codex_runs() if r.get('account') == aid and r.get('run') in alive]
+    if busy:
+        raise ValueError(f'Stop the {len(busy)} running chat{"s" if len(busy) != 1 else ""} on this account first.')
+    home = Path(a['home'])
+    try:
+        codex_uninstall_home(home)
+    except Exception:
+        log(f'account remove {aid}: taking Switchboard out of its folder failed: {traceback.format_exc(limit=2)}')
+    try:
+        account_key_put(aid, None)
+    except Exception:
+        pass
+    accounts_update(lambda rows: [r for r in rows if r['id'] != aid])
+    for f in list(paths()['state'].glob(f'*{_acct_suffix(aid)}.json')) + [_codex_limits_file(aid)]:
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    deleted = False
+    if req.get('delete') is True:
+        try:
+            _home_ok(str(home))
+            if _norm_home(home) == _norm_home(codex_own_home()):
+                raise ValueError('not that one')
+            if home.is_dir() and not home.is_symlink():
+                shutil.rmtree(home)
+                deleted = True
+        except (OSError, ValueError) as e:
+            log(f'account remove {aid}: folder not deleted ({type(e).__name__})')
+    log(f'account removed: {aid} (codex)' + (' (folder deleted)' if deleted else ''))
+    return {'ok': True, 'removed': aid, 'deleted': deleted, 'home': str(home)}
 
 
 def main(argv):
@@ -13013,13 +16438,38 @@ def main(argv):
                 pass
             return 0
         if cmd == 'handoff':
-            generate_handoff(argv[2], argv[3])
+            with as_account(account_of_path(argv[2])):  # the summary is written on the chat's own account
+                generate_handoff(argv[2], argv[3])
             return 0
-        if cmd == 'account-usage':  # the background ask for Claude Code's own usage report
-            run_account_refresh()
+        if cmd == 'account-usage':  # the background ask for Claude Code's own usage report (of one account)
+            aid = argv[2] if len(argv) > 2 and any_account(argv[2]) else ACCOUNT_DEFAULT
+            if account_agent(aid) == AGENT_CODEX:
+                run_account_refresh(aid)
+                return 0
+            with as_account(aid):
+                run_account_refresh(aid)
             return 0
+        if cmd == 'codex-hook':  # a Codex chat's hook (installed in each Codex account's hooks.json)
+            raw = sys.stdin.read()
+            try:
+                inp = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                inp = {}
+            out = None
+            try:
+                out = codex_hook(inp if isinstance(inp, dict) else {}, time.time())
+            except Exception:
+                log(f'codex-hook failed: {traceback.format_exc(limit=3)}')
+                out = {} if isinstance(inp, dict) and inp.get('hook_event_name') == 'Stop' else None
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
+                sys.stdout.flush()
+            return 0
+        if cmd == 'codex-run':  # what a Codex chat's tmux pane runs (codex_launch)
+            return codex_run_main(argv[2] if len(argv) > 2 else '')
         if cmd == 'need-ask':  # the background Haiku pass behind a waiting chat's ask card
-            run_need_ask(argv[2], argv[3], argv[4] if len(argv) > 4 else '')
+            with as_account(account_of_path(argv[2])):
+                run_need_ask(argv[2], argv[3], argv[4] if len(argv) > 4 else '')
             return 0
         if cmd == 'launch-queue':  # Windows scheduled task; on a Mac a retired LaunchAgent may still fire it
             if not IS_WIN:
@@ -13042,6 +16492,10 @@ def main(argv):
             return tool_run(argv[2:])
         if cmd == 'secret':
             return secret_cli(argv[2:])
+        if cmd == 'account':
+            return account_cli(argv[2:])
+        if cmd == 'key-helper':  # an endpoint account's apiKeyHelper: its key from the keychain, on stdout only
+            return key_helper(argv[2] if len(argv) > 2 else '')
         if cmd == 'rpc':
             if term_request(os.environ.get('SSH_ORIGINAL_COMMAND')):
                 return run_term(os.environ['SSH_ORIGINAL_COMMAND'])
@@ -13081,7 +16535,7 @@ def lean_argv(argv, environ=None, exe=None):
     not named sb.py, or a folder Python cannot keep bytecode in."""
     environ = os.environ if environ is None else environ
     cmd = argv[1] if len(argv) > 1 else ''
-    long_lived = cmd in ('mcp', 'launcher') or (cmd == 'rpc' and bool(term_request(environ.get('SSH_ORIGINAL_COMMAND'))))
+    long_lived = cmd in ('mcp', 'launcher', 'codex-run') or (cmd == 'rpc' and bool(term_request(environ.get('SSH_ORIGINAL_COMMAND'))))
     exe = sys.executable if exe is None else exe
     me = Path(__file__).resolve()
     if IS_WIN or not long_lived or not exe or me.name != 'sb.py' or sys.dont_write_bytecode or environ.get('PYTHONDONTWRITEBYTECODE'):

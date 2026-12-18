@@ -24,6 +24,31 @@ const REFRESH_AWAY: Duration = Duration::from_secs(5);
 const TOAST_SECS: f64 = 3.8;
 /// While the usage panel is open its numbers are read again this often (seconds).
 const USAGE_EVERY: f64 = 120.0;
+/// How often the accounts list is read again (seconds); a minute while the Accounts window or the chip's panel is open.
+const ACCOUNTS_EVERY: f64 = 300.0;
+const ACCOUNTS_OPEN_EVERY: f64 = 60.0;
+
+/// Adding an account or signing one in: the agent's own login runs in a terminal tab, and this waits for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignIn {
+    pub account: String,
+    pub machine: String,
+    pub name: String,
+    pub agent: sb_core::accounts::Agent,
+    /// Codex's sign-in method ("chatgpt" or "device"); None for Claude Code.
+    pub method: Option<&'static str>,
+    pub state: SignInState,
+    /// Which try this is: a login tab or a poll from an earlier try leaves this one alone.
+    pub attempt: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SignInState {
+    /// The login is open in a tab; the account is checked every few seconds.
+    Waiting,
+    Done,
+    Failed(String),
+}
 
 /// Whether `open_link` may open this URL. Links come from the server too (a chat's link, "What's new"), and the
 /// app trusts whoever answers. Only web, mail and the system settings panes open; `file:`, custom app handlers and
@@ -466,6 +491,14 @@ pub enum AppEvent {
         label: String,
         title: String,
     },
+    /// From the Accounts window: an account's sign-in or sign-out runs in a terminal tab of the board window.
+    OpenLogin {
+        ticket: sb_core::term::TermTicket,
+        title: String,
+        account: String,
+        /// The sign-in try it belongs to (0 for a sign-out).
+        attempt: u64,
+    },
     /// v2, from Files: a new session in that folder.
     NewIn {
         machine: String,
@@ -648,6 +681,27 @@ pub struct AppState {
     pub pair_win: Option<gpui::AnyWindowHandle>,
     pub settings_win: Option<gpui::AnyWindowHandle>,
     pub about_win: Option<gpui::AnyWindowHandle>,
+    pub accounts_win: Option<gpui::AnyWindowHandle>,
+    /// GET /api/accounts as last read (the signed-in states), why the last read failed, and when it was read.
+    pub accounts_list: Option<sb_core::accounts::ApiAccounts>,
+    pub accounts_err: Option<String>,
+    pub accounts_loading: bool,
+    accounts_at: f64,
+    /// Asked to read the accounts again while a read was under way: read them again when it ends.
+    accounts_again: bool,
+    /// The chip's panel or the Accounts window was drawn at this time (they keep the list current while open).
+    pub accounts_shown: std::cell::Cell<f64>,
+    /// One account's usage report (GET /api/usage?account=), for the Accounts window's details.
+    pub acct_usage: HashMap<String, sb_core::api::ApiUsage>,
+    /// Each other account's budget, read when its details open (the default account's is `snap.budget`).
+    pub acct_budget: HashMap<String, sb_core::api::ApiBudget>,
+    /// A sign-in under way from the Accounts window.
+    pub sign_in: Option<SignIn>,
+    /// The last sign-in try's number.
+    sign_in_tries: u64,
+    /// How many account changes are on their way, and the last one's error.
+    pub acct_busy: u32,
+    pub acct_err: Option<String>,
     /// The usage panel's numbers (GET /api/usage), read each time the Week chip's panel opens; whether a read is
     /// under way, and why the last one failed.
     pub usage: Option<sb_core::api::ApiUsage>,
@@ -863,6 +917,19 @@ impl AppState {
                 pair_win: None,
                 settings_win: None,
                 about_win: None,
+                accounts_win: None,
+                accounts_list: None,
+                accounts_err: None,
+                accounts_loading: false,
+                accounts_at: 0.0,
+                accounts_again: false,
+                accounts_shown: std::cell::Cell::new(0.0),
+                acct_usage: HashMap::new(),
+                acct_budget: HashMap::new(),
+                sign_in: None,
+                sign_in_tries: 0,
+                acct_busy: 0,
+                acct_err: None,
                 usage: None,
                 usage_loading: false,
                 usage_error: None,
@@ -1081,6 +1148,14 @@ impl AppState {
                 }
                 self.live = true;
                 self.send_tabs(cx);
+                // The accounts and the default account's plan name, for the header chip: read once at the start
+                // (only what the server already has, no machine is asked).
+                if self.accounts_at == 0.0 {
+                    self.load_accounts(cx);
+                }
+                if self.usage.is_none() && self.usage_loaded == 0.0 {
+                    self.reload_usage(cx);
+                }
                 if now - self.prefs_at > 30.0 {
                     self.prefs_at = now;
                     self.load_prefs(|_, _| {}, cx);
@@ -1283,6 +1358,10 @@ impl AppState {
         // The usage panel is open (it was drawn within the last minute and a half): keep its numbers current.
         if now - self.usage_shown.get() < 90.0 && now - self.usage_loaded >= USAGE_EVERY {
             self.load_usage(cx);
+        }
+        let open = now - self.accounts_shown.get() < 5.0;
+        if self.live && now - self.accounts_at >= if open { ACCOUNTS_OPEN_EVERY } else { ACCOUNTS_EVERY } {
+            self.load_accounts(cx);
         }
     }
 
@@ -1919,7 +1998,7 @@ impl AppState {
         } else {
             return;
         };
-        let busy = format!("{key}:{verb}");
+        let busy = format!("{key}:{}", if id == ActionId::Fork { "fork" } else { verb });
         if !self.busy.insert(busy.clone()) {
             return;
         }
@@ -1936,7 +2015,9 @@ impl AppState {
         let (m2, s2, v2) = (machine.clone(), sid.clone(), verb.to_string());
         self.call(
             cx,
-            move |core| core.act_when(&m2, &v2, &s2, close, when),
+            move |core| {
+                if id == ActionId::Fork { core.fork(&m2, &s2, when) } else { core.act_when(&m2, &v2, &s2, close, when) }
+            },
             move |st, res, cx| {
                 st.busy.remove(&busy);
                 let off = id == ActionId::Stop && st.stop_off.remove(&key);
@@ -1970,6 +2051,7 @@ impl AppState {
                                 (JobKind::Fresh, Some(names::fresh(&topic, names::fresh_n(tag.as_deref()))))
                             }
                             ActionId::Resume => (JobKind::Resume, Some(names::resumed(&topic))),
+                            ActionId::Fork => (JobKind::Fork, Some(names::forked(&topic))),
                             _ => (JobKind::Handoff, None),
                         };
                         match job {
@@ -2301,6 +2383,279 @@ impl AppState {
                         log::info!("usage: {e}");
                         st.usage_error = Some(e.to_string());
                     }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Every account, as the chip, its panel, the Accounts window and the switcher show them.
+    pub fn accounts(&self) -> Vec<sb_core::accounts::Account> {
+        let src = sb_core::accounts::Sources {
+            machines: &self.snap.machines,
+            listed: self.accounts_list.as_ref(),
+            plan: &self.snap.plan,
+            default_usage: self.usage.as_ref().and_then(|u| u.account.as_ref()),
+        };
+        sb_core::accounts::build(&src, Self::now())
+    }
+
+    /// Reads GET /api/accounts (what the server learned on its last poll; nothing is asked of the machines).
+    pub fn load_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.accounts_loading {
+            return;
+        }
+        self.accounts_loading = true;
+        self.accounts_at = Self::now();
+        self.call(
+            cx,
+            |core| core.accounts(),
+            |st, res, cx| {
+                st.accounts_loading = false;
+                match res {
+                    Ok(a) => {
+                        st.accounts_list = Some(a);
+                        st.accounts_err = None;
+                    }
+                    // An older server has no accounts: the machines' own rows (or the default alone) stand.
+                    Err(sb_core::CoreError::Server { status: 404, .. }) => st.accounts_err = None,
+                    Err(e) => {
+                        log::info!("accounts: {e}");
+                        st.accounts_err = Some(e.to_string());
+                    }
+                }
+                // A change landed while this read was out, so what it changed may be missing here: read again.
+                if std::mem::take(&mut st.accounts_again) {
+                    st.load_accounts(cx);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Reads the accounts now, after an account change: a read already under way is followed by one more, so the
+    /// change shows without waiting for the next minute's read.
+    pub fn reload_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.accounts_loading {
+            self.accounts_again = true;
+        } else {
+            self.load_accounts(cx);
+        }
+    }
+
+    /// Asks every machine whether each account is signed in now (op status, refresh).
+    pub fn refresh_accounts(&mut self, cx: &mut Context<Self>) {
+        let machines: Vec<String> =
+            self.snap.machines.iter().filter(|m| !m.is_offline()).map(|m| m.name.clone()).collect();
+        for m in machines {
+            let body = serde_json::json!({"op": "status", "machine": m, "refresh": true});
+            self.call(cx, move |core| core.account_op(&body), |st, _res, cx| st.reload_accounts(cx));
+        }
+    }
+
+    /// POST /api/accounts with `body`; `done` hears the answer.
+    pub fn account_op(
+        &mut self,
+        body: serde_json::Value,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(Result<sb_core::accounts::ApiAccountReply, CoreError>, &mut App) + 'static,
+    ) {
+        self.acct_busy += 1;
+        self.acct_err = None;
+        cx.notify();
+        self.call(
+            cx,
+            move |core| core.account_op(&body),
+            move |st, res, cx| {
+                st.acct_busy = st.acct_busy.saturating_sub(1);
+                if let Err(e) = &res {
+                    st.acct_err = Some(e.to_string());
+                }
+                st.reload_accounts(cx);
+                cx.notify();
+                // Deferred, and run outside any AppState update: `done` updates the Accounts window, which reads
+                // and updates AppState itself (selecting a row loads its usage). Running it inside `me.update` made
+                // that a nested update, which panics ("already being updated") when an account is added.
+                cx.defer(move |cx| done(res, cx));
+            },
+        );
+    }
+
+    /// One account's usage, for its details (the default account's is `usage`).
+    pub fn load_acct_usage(&mut self, id: String, cx: &mut Context<Self>) {
+        if id == sb_core::accounts::DEFAULT_ID {
+            return self.reload_usage(cx);
+        }
+        self.call(
+            cx,
+            {
+                let id = id.clone();
+                move |core| core.account_usage(&id)
+            },
+            {
+                let id = id.clone();
+                move |st, res, cx| {
+                    if let Ok(u) = res {
+                        st.acct_usage.insert(id, u);
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        self.call(
+            cx,
+            {
+                let id = id.clone();
+                move |core| core.account_budget(&id)
+            },
+            move |st, res, cx| {
+                if let Ok(b) = res {
+                    st.acct_budget.insert(id, b);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Sign in (or Add account's last step): the agent's own login opens in a terminal tab of the board window, and
+    /// the account is checked every few seconds until it says it's signed in. Five minutes without that is a
+    /// failure, with Try again.
+    pub fn start_sign_in(
+        &mut self,
+        machine: String,
+        a: &sb_core::accounts::Account,
+        method: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        let (account, name, agent) = (a.id.clone(), a.name.clone(), a.agent);
+        // One try at a time per account: a second click while it waits would open a second tab and poll.
+        if self.sign_in_waiting(&account) {
+            return;
+        }
+        self.sign_in_tries += 1;
+        let attempt = self.sign_in_tries;
+        self.sign_in = Some(SignIn {
+            account: account.clone(),
+            machine: machine.clone(),
+            name: name.clone(),
+            agent,
+            method,
+            state: SignInState::Waiting,
+            attempt,
+        });
+        cx.notify();
+        let mut body = serde_json::json!({"op": "login", "machine": machine, "account": account});
+        if let Some(m) = method {
+            body["method"] = m.into();
+        }
+        let title = format!("Sign in, {name}");
+        self.call(
+            cx,
+            move |core| core.account_login(&body),
+            move |st, res, cx| {
+                match res {
+                    Ok(ticket) => {
+                        cx.emit(AppEvent::OpenLogin { ticket, title, account: account.clone(), attempt });
+                        st.poll_sign_in(attempt, Self::now(), cx);
+                    }
+                    Err(e) => {
+                        if let Some(si) = st.sign_in.as_mut().filter(|s| s.attempt == attempt) {
+                            si.state = SignInState::Failed(e.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// A sign-in for this account is waiting for its login to finish.
+    pub fn sign_in_waiting(&self, account: &str) -> bool {
+        self.sign_in.as_ref().is_some_and(|s| s.account == account && s.state == SignInState::Waiting)
+    }
+
+    /// Asks the sign-in's machine again (op status, refresh) every 5 seconds while that try waits.
+    fn poll_sign_in(&mut self, attempt: u64, began: f64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let go = this
+                    .update(cx, |st, cx| {
+                        let Some(si) = st.sign_in.clone().filter(|s| s.attempt == attempt) else { return false };
+                        if si.state != SignInState::Waiting {
+                            return false;
+                        }
+                        if Self::now() - began > 300.0 {
+                            st.sign_in_failed(attempt, cx);
+                            return false;
+                        }
+                        st.check_sign_in(si.machine, si.account, attempt, false, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !go {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One look at whether the sign-in's account is signed in now. Only try `attempt` hears the answer (0: none,
+    /// the account is only read again). `last`: that try's login has ended, so no is a failure.
+    fn check_sign_in(&mut self, machine: String, account: String, attempt: u64, last: bool, cx: &mut Context<Self>) {
+        let body = serde_json::json!({"op": "status", "machine": machine, "refresh": true});
+        self.call(
+            cx,
+            move |core| core.account_op(&body),
+            move |st, res, cx| {
+                let signed = res
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.accounts.iter().find(|a| a.id == account))
+                    .is_some_and(|a| a.signed_in == Some(true) && a.method.as_deref() != Some("none"));
+                if let Some(si) = st
+                    .sign_in
+                    .as_mut()
+                    .filter(|s| s.attempt == attempt && s.account == account && s.state == SignInState::Waiting)
+                {
+                    if signed {
+                        si.state = SignInState::Done;
+                    } else if last {
+                        st.sign_in_failed(attempt, cx);
+                    }
+                }
+                st.reload_accounts(cx);
+                cx.notify();
+            },
+        );
+    }
+
+    fn sign_in_failed(&mut self, attempt: u64, cx: &mut Context<Self>) {
+        if let Some(si) = self.sign_in.as_mut().filter(|s| s.attempt == attempt) {
+            si.state = SignInState::Failed("Sign-in didn't finish".into());
+            cx.notify();
+        }
+    }
+
+    /// A sign-in or sign-out tab ended: the account is read again now. Only the try that opened the tab can fail
+    /// by it; a tab from an earlier try (or a sign-out, attempt 0) leaves a newer one waiting.
+    pub fn login_closed(&mut self, machine: &str, account: &str, attempt: u64, cx: &mut Context<Self>) {
+        self.check_sign_in(machine.to_string(), account.to_string(), attempt, true, cx);
+    }
+
+    /// Sign out: the agent's own logout runs in a terminal tab; the account is read again when it ends.
+    pub fn sign_out(&mut self, machine: String, a: &sb_core::accounts::Account, cx: &mut Context<Self>) {
+        let body = serde_json::json!({"op": "logout", "machine": machine, "account": a.id});
+        let (title, account) = (format!("Sign out, {}", a.name), a.id.clone());
+        self.acct_err = None;
+        self.call(
+            cx,
+            move |core| core.account_login(&body),
+            move |st, res, cx| {
+                match res {
+                    Ok(ticket) => cx.emit(AppEvent::OpenLogin { ticket, title, account, attempt: 0 }),
+                    Err(e) => st.acct_err = Some(e.to_string()),
                 }
                 cx.notify();
             },
@@ -3488,7 +3843,10 @@ mod tests {
                 !l.contains("cx.defer(move |cx| done(")
                     && !deferred(i)
                     && *l != "done(st, cx);"
-                    && !l.contains("|s, cx| done(s, res, cx)")
+                    // Only `call` itself runs `done` inside the update, by design. Anywhere else (the 0.9.16 crash:
+                    // account_op deferred, then ran `done` inside `me.update`) a view's callback could update AppState
+                    // again and panic.
+                    && *l != "let _ = this.update(cx, |s, cx| done(s, res, cx));"
             })
             .map(|(_, l)| *l)
             .collect();

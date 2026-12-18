@@ -1,0 +1,606 @@
+"""Claude Code accounts (docs/specs/2026-12-16-accounts-and-agents.md, issue 91): the registry, each account's own
+Claude folder, launches and look-ups routed by account, per-account limits, week and budget on the server, and the
+rules that never bend: no secret is ever read or written outside the keychain, and nothing picks an account by usage."""
+import json, os, sys, tempfile, unittest
+from pathlib import Path
+from tempfile import mkdtemp
+from tests.helpers import fresh_sb, user, assistant, entry, write_transcript
+from tests.test_library import FakeKeys
+from tests.test_rpc import NOW, SID_A, SID_B
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+import fleet, server  # noqa: E402
+
+SID_W = 'cccccccc-1111-2222-3333-444444444444'
+
+
+class AccountsBase(unittest.TestCase):
+    """A home folder with the default Claude folder and a second account, Work, tied to ~/work."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.home = self.tmp / 'home'
+        self.root = self.home / 'Claude'
+        (self.root / 'proj').mkdir(parents=True)
+        (self.home / 'work' / 'api').mkdir(parents=True)
+        self.cdir = self.home / '.claude'
+        (self.cdir / 'projects' / 'p1').mkdir(parents=True)
+        self.cjson = self.home / '.claude.json'
+        self.saved = {k: os.environ.get(k) for k in ('SB_ROOT', 'SB_CLAUDE_DIR', 'SB_CLAUDE_JSON', 'SB_USER_HOME', 'CLAUDE_CONFIG_DIR')}
+        os.environ.update(SB_ROOT=str(self.root), SB_CLAUDE_DIR=str(self.cdir), SB_CLAUDE_JSON=str(self.cjson),
+                          SB_USER_HOME=str(self.home))
+        os.environ.pop('CLAUDE_CONFIG_DIR', None)
+        self.sb = fresh_sb(self.tmp)
+        self.keys = FakeKeys()
+        self.sb.KEYCHAIN = self.keys
+        self.calls = []
+
+        def run(args, timeout=30, rc=None, account=None):
+            aid = account or self.sb.current_account()
+            self.calls.append((aid, list(args)))
+            if rc is not None:
+                rc.append(0)
+            if args[0] == 'agents':
+                return json.dumps(self.agents.get(aid, []))
+            if args[:2] == ['auth', 'status']:
+                return json.dumps({'loggedIn': aid == 'default', 'authMethod': 'claude.ai' if aid == 'default' else 'none',
+                                   'apiProvider': 'firstParty', 'email': 'someone@example.com', 'orgName': 'Example'})
+            return ''
+        self.agents = {}
+        self.sb.run_claude_cmd = run
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def add_work(self, **kw):
+        req = dict({'name': 'Work', 'color': '#3a7bd5', 'folders': [str(self.home / 'work')]}, **kw)
+        return self.sb.account_add(req, NOW, install=lambda p: p.mkdir(parents=True, exist_ok=True))['account']
+
+    def work_home(self):
+        return Path(self.sb.account_get('work')['home'])
+
+
+class RegistryTest(AccountsBase):
+    def test_no_registry_is_exactly_today(self):
+        self.assertEqual(self.sb.account_ids(), ['default'])
+        self.assertEqual(self.sb.claude_dir(), self.cdir)
+        self.assertEqual(self.sb.claude_json_path(), self.cjson)
+        env = self.sb.claude_env()
+        self.assertNotIn('CLAUDE_CONFIG_DIR', env)
+        self.assertEqual(self.sb.accounts_wire(NOW), [])
+        self.assertEqual(self.sb.resolve_account(None, str(self.root)), 'default')
+
+    def test_add_makes_a_folder_and_routes_by_it(self):
+        w = self.add_work()
+        self.assertEqual(w['id'], 'work')
+        self.assertEqual(w['home'], str(self.home / '.claude-work'))
+        self.assertTrue(self.work_home().is_dir())
+        self.assertEqual(self.sb.claude_dir('work'), self.work_home())
+        self.assertEqual(self.sb.claude_json_path('work'), self.work_home() / '.claude.json')
+        self.assertEqual(self.sb.claude_dir(), self.cdir)  # the default account is untouched
+        env = self.sb.claude_env(account='work')
+        self.assertEqual(env['CLAUDE_CONFIG_DIR'], str(self.work_home()))
+        self.assertTrue(os.path.isabs(env['CLAUDE_CONFIG_DIR']))
+        with self.sb.as_account('work'):
+            self.assertEqual(self.sb.claude_dir(), self.work_home())
+            self.assertEqual(self.sb.claude_env()['CLAUDE_CONFIG_DIR'], str(self.work_home()))
+        self.assertNotIn('CLAUDE_CONFIG_DIR', self.sb.claude_env())
+
+    def test_a_process_started_under_an_account_knows_it(self):
+        self.add_work()
+        os.environ['CLAUDE_CONFIG_DIR'] = str(self.work_home())
+        self.assertEqual(self.sb.current_account(), 'work')
+        self.assertEqual(self.sb.claude_dir(), self.work_home())
+        # asked for the default account, the inherited folder is dropped (the launcher, started from a Work hook)
+        self.assertNotIn('CLAUDE_CONFIG_DIR', self.sb.claude_env(account='default'))
+        os.environ['CLAUDE_CONFIG_DIR'] = str(self.tmp / 'somewhere-else')  # not one of ours: left as it is
+        self.assertEqual(self.sb.current_account(), 'default')
+
+    def test_bad_requests_are_refused(self):
+        self.add_work()
+        for req in ({'name': ''}, {'name': 'Work'}, {'name': 'Default'}, {'name': 'X', 'color': 'blue'}, {'name': 'X', 'auth': 'token'},
+                    {'name': 'X', 'home': '/etc/x'}, {'name': 'X', 'home': str(self.cdir)}, {'name': 'X', 'home': str(self.home)},
+                    {'name': 'X', 'id': 'default'}, {'name': 'X', 'folders': ['/etc']}):
+            with self.assertRaises(ValueError, msg=req):
+                self.sb.account_add(req, NOW, install=lambda p: None)
+        self.assertEqual(self.sb.account_ids(), ['default', 'work'])
+
+    def test_bindings_pick_the_account_and_a_request_overrides(self):
+        self.add_work()
+        self.sb.account_add({'name': 'Personal'}, NOW, install=lambda p: p.mkdir(parents=True, exist_ok=True))
+        self.assertEqual(self.sb.resolve_account(None, str(self.home / 'work' / 'api')), 'work')
+        self.assertEqual(self.sb.resolve_account(None, str(self.root / 'proj')), 'default')
+        self.assertEqual(self.sb.resolve_account('personal', str(self.home / 'work')), 'personal')
+        with self.assertRaises(ValueError):
+            self.sb.resolve_account('nope', str(self.root))
+        # a folder is tied to one account: tying it to another moves it
+        self.sb.account_set({'account': 'personal', 'folders': [str(self.home / 'work' / 'api')]}, NOW)
+        self.assertEqual(self.sb.resolve_account(None, str(self.home / 'work' / 'api')), 'personal')
+        self.assertEqual(self.sb.resolve_account(None, str(self.home / 'work')), 'work')
+
+    def test_tied_folders_are_trusted_in_that_accounts_own_file(self):
+        self.add_work()
+        cj = json.loads((self.work_home() / '.claude.json').read_text())
+        self.assertTrue(cj['projects'][self.sb.trust_key(self.home / 'work')]['hasTrustDialogAccepted'])
+        self.assertFalse(self.cjson.exists())  # the default account's file was never written
+        with self.sb.as_account('work'):
+            self.assertTrue(self.sb.pretrust(self.root / 'proj'))
+        self.assertIn(self.sb.trust_key(self.root / 'proj'), json.loads((self.work_home() / '.claude.json').read_text())['projects'])
+        self.assertFalse(self.cjson.exists())
+
+    def test_remove_keeps_the_folder_unless_asked(self):
+        self.add_work()
+        with self.assertRaises(ValueError):
+            self.sb.account_remove({'account': 'default'}, NOW, lambda: [])
+        busy = [{'id': 'abcd1234', 'kind': 'background', 'status': 'busy', 'account': 'work'}]
+        with self.assertRaises(ValueError):
+            self.sb.account_remove({'account': 'work'}, NOW, lambda: busy)
+        r = self.sb.account_remove({'account': 'work'}, NOW, lambda: [])
+        self.assertEqual((r['removed'], r['deleted']), ('work', False))
+        self.assertTrue(Path(r['home']).is_dir())
+        self.assertEqual(self.sb.account_ids(), ['default'])
+        self.add_work()
+        r = self.sb.account_remove({'account': 'work', 'delete': True}, NOW, lambda: [])
+        self.assertTrue(r['deleted'])
+        self.assertFalse(Path(r['home']).exists())
+        self.assertTrue(self.cdir.is_dir())
+
+
+class SecretsTest(AccountsBase):
+    def test_an_api_key_lives_only_in_the_keychain(self):
+        self.add_work(auth='api_key')
+        secret = 'sk-test-' + 'x' * 30
+        r = self.sb.rpc({'verb': 'account_key', 'account': 'work', 'key': secret}, NOW, agents=[])
+        self.assertEqual(r, {'ok': True, 'account': 'work', 'has_key': True})
+        self.assertEqual(self.keys.get('account-work', 'ANTHROPIC_API_KEY'), secret)
+        env = self.sb.claude_env(account='work')
+        self.assertEqual(env['ANTHROPIC_API_KEY'], secret)
+        self.assertNotIn('ANTHROPIC_API_KEY', self.sb.claude_env())  # never the default account's
+        wire = json.dumps(self.sb.accounts_wire(NOW))
+        self.assertNotIn(secret, wire)
+        self.assertIn('"has_key": true', wire)
+        for f in [p for p in self.tmp.rglob('*') if p.is_file()]:
+            self.assertNotIn(secret, f.read_text(errors='replace'), f)  # no file anywhere, logs included
+
+    def test_a_replaced_key_is_used_at_once_and_a_miss_is_not_kept(self):
+        self.add_work(auth='api_key')
+        self.assertIsNone(self.sb.account_key_get('work'))  # asked before the key was saved
+        self.keys.set('account-work', 'ANTHROPIC_API_KEY', 'sk-old-' + 'a' * 20)
+        self.assertEqual(self.sb.account_key_get('work'), 'sk-old-' + 'a' * 20)  # the miss was not cached
+        # Another process (the rpc) replaces it: this long-lived one sees the stamp move and asks again.
+        self.keys.set('account-work', 'ANTHROPIC_API_KEY', 'sk-new-' + 'b' * 20)
+        os.utime(self.sb.SB_HOME / 'keys.stamp', ns=(1, 1)) if (self.sb.SB_HOME / 'keys.stamp').exists() else None
+        self.sb._keys_touch()
+        self.assertEqual(self.sb.account_key_get('work'), 'sk-new-' + 'b' * 20)
+
+    def test_no_keychain_means_no_key_is_saved(self):
+        self.add_work(auth='api_key')
+        self.sb.KEYCHAIN = self.sb.FileSecrets(self.tmp / 'secrets.json')
+        with self.assertRaises(ValueError) as e:
+            self.sb.account_key_put('work', 'sk-test-' + 'x' * 30)
+        self.assertIn('no keychain', str(e.exception))
+        self.assertFalse((self.tmp / 'secrets.json').exists())
+
+    def test_linux_saves_an_account_key_only_in_the_secret_service(self):
+        self.add_work(auth='api_key')
+        ls = self.sb.LinuxSecrets(self.tmp / 'secrets.json')
+        ls.tool, ls.bus, ls.kind = 'secret-tool', True, 'Secret Service'
+        store = {}
+
+        class R:
+            def __init__(self, rc, out=''):
+                self.returncode, self.stdout, self.stderr = rc, out, 'no keyring' if rc else ''
+
+        def st(args, stdin=None, up=[True]):
+            k = args[-1]
+            if args[0] == 'store':
+                if not up[0]:
+                    return R(1)
+                store[k] = stdin
+                return R(0)
+            if args[0] == 'lookup':
+                return R(0, store[k] + '\n') if k in store else R(1)
+            store.pop(k, None)
+            return R(0)
+        ls._st = st
+        self.sb.KEYCHAIN = ls
+        # An old copy in the file (saved once over SSH) is dropped when the Secret Service takes the new one.
+        self.sb.FileSecrets.set(ls, 'account-work', 'ANTHROPIC_API_KEY', 'sk-old-' + 'a' * 20)
+        self.sb.account_key_put('work', 'sk-new-' + 'b' * 20)
+        self.assertEqual(ls.get('account-work', 'ANTHROPIC_API_KEY'), 'sk-new-' + 'b' * 20)
+        self.assertIsNone(self.sb.FileSecrets.get(ls, 'account-work', 'ANTHROPIC_API_KEY'))
+        st.__defaults__[1][0] = False  # the Secret Service will not save: no file fallback for an account key
+        with self.assertRaises(ValueError):
+            self.sb.account_key_put('work', 'sk-third-' + 'c' * 20)
+        self.assertIsNone(self.sb.FileSecrets.get(ls, 'account-work', 'ANTHROPIC_API_KEY'))
+
+    def test_key_helper_tells_a_keychain_error_from_no_key(self):
+        import io
+        self.add_work(auth='api_key')
+        acct = self.sb.account_get('work')
+        acct.setdefault('endpoint', {})['preset'] = 'silk'
+        self.sb.account_get = lambda aid: acct
+
+        class Locked(FakeKeys):
+            def get(self, tool, name):
+                raise ValueError('The keychain did not answer in 30 seconds.')
+        self.sb.KEYCHAIN = Locked()
+        err = io.StringIO()
+        self.assertEqual(self.sb.key_helper('work', out=io.StringIO(), err=err), 1)
+        self.assertIn('did not give the key', err.getvalue())
+
+    def test_sign_in_state_keeps_only_whether_and_how(self):
+        self.add_work()
+        r = self.sb.rpc({'verb': 'accounts'}, NOW, agents=[])
+        by = {a['id']: a for a in r['accounts']}
+        self.assertEqual((by['default']['signed_in'], by['work']['signed_in']), (True, False))
+        self.assertIn(('work', ['auth', 'status', '--json']), self.calls)
+        text = json.dumps(r) + ''.join(p.read_text(errors='replace') for p in self.tmp.rglob('*.json') if p.is_file())
+        for leak in ('someone@example.com', 'Example', 'oauthAccount'):
+            self.assertNotIn(leak, text)
+
+    def test_nothing_reads_credentials(self):
+        src = (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').read_text()
+        for word in ('.credentials.json', 'oauthAccount', "'accessToken'", "'refreshToken'"):
+            self.assertNotIn(word, src)
+
+
+class AgentsAndTranscriptsTest(AccountsBase):
+    def test_every_account_is_asked_and_rows_say_whose(self):
+        self.add_work()
+        self.agents = {'default': [{'id': 'aaaa1111', 'kind': 'background', 'status': 'idle', 'sessionId': SID_A}],
+                       'work': [{'id': 'bbbb2222', 'kind': 'background', 'status': 'busy', 'sessionId': SID_W}]}
+        rows = self.sb.claude_agents()
+        self.assertTrue(self.sb.agents_known(rows))
+        self.assertEqual({(a['id'], a['account']) for a in rows}, {('aaaa1111', 'default'), ('bbbb2222', 'work')})
+        self.assertEqual(self.sb.bg_account('bbbb2222'), 'work')
+
+    def test_one_account_failing_makes_the_answer_unknown(self):
+        self.add_work()
+        self.agents = {'default': [{'id': 'aaaa1111', 'kind': 'background', 'status': 'idle', 'sessionId': SID_A}]}
+        real = self.sb.run_claude_cmd
+
+        def run(args, timeout=30, rc=None, account=None):
+            if args[0] == 'agents' and (account or self.sb.current_account()) == 'work':
+                raise RuntimeError('no answer')
+            return real(args, timeout=timeout, rc=rc, account=account)
+        self.sb.run_claude_cmd = run
+        rows = self.sb.claude_agents()
+        self.assertFalse(self.sb.agents_known(rows))
+        self.assertEqual([a['id'] for a in rows], ['aaaa1111'])
+
+    def test_transcripts_of_every_account_are_found(self):
+        self.add_work()
+        rows = [dict(user('2026-10-01T00:00:01Z', 'hi'), cwd=str(self.home / 'work'), sessionId=SID_W)]
+        (self.work_home() / 'projects' / 'w1').mkdir(parents=True)
+        p = write_transcript(self.work_home() / 'projects' / 'w1', rows, name=f'{SID_W}.jsonl')
+        self.assertEqual(self.sb.account_of_path(p), 'work')
+        self.assertEqual(self.sb.account_of_path(str(self.cdir / 'projects' / 'x.jsonl')), 'default')
+        tp, _ = self.sb.find_session(SID_W)
+        self.assertEqual(Path(tp), Path(p))
+        self.assertEqual(self.sb.spend_accounts(), {SID_W: 'work'})
+
+    def test_stop_and_the_hard_limit_stay_in_their_account(self):
+        self.add_work()
+        rows = [{'id': 'aaaa1111', 'kind': 'background', 'status': 'busy', 'sessionId': SID_A, 'account': 'default'},
+                {'id': 'bbbb2222', 'kind': 'background', 'status': 'busy', 'sessionId': SID_W, 'account': 'work'}]
+        r = self.sb.budget_stop(rows, account='work')
+        self.assertEqual([s['bg_id'] for s in r['stopped']], ['bbbb2222'])
+        self.assertEqual(self.calls, [('work', ['stop', 'bbbb2222'])])
+        self.calls.clear()
+        r = self.sb.budget_stop(rows)
+        self.assertEqual(self.calls, [('default', ['stop', 'aaaa1111'])])
+
+    def test_each_accounts_budget_reaches_only_its_hooks(self):
+        self.add_work()
+        over = {'known': True, 'day': '2026-12-16', 'over_budget': True, 'blocking': True, 'summary': 's', 'notice': 'n', 'block': 'Stop.'}
+        fine = dict(over, over_budget=False, blocking=False, block=None, notice=None)
+        self.sb.rpc({'verb': 'list', 'budget': fine, 'budgets': {'work': over, 'nope': over}}, NOW, agents=[])
+        self.assertTrue(self.sb.budget_status(NOW, fetch=lambda: None, account='work')['blocking'])
+        self.assertFalse(self.sb.budget_status(NOW, fetch=lambda: None)['blocking'])
+
+
+class ReaperTest(AccountsBase):
+    def test_a_second_accounts_background_chat_is_never_reaped(self):
+        self.add_work()
+        P = lambda ppid, name, age_h=10: {'ppid': ppid, 'name': name, 'age': age_h * 3600, 'mb': 100, 'tty': '??'}
+        (self.cdir / 'daemon').mkdir()
+        (self.cdir / 'daemon' / 'roster.json').write_text(json.dumps({'supervisorPid': 100, 'workers': {'w1': {'pid': 110}}}))
+        (self.work_home() / 'daemon').mkdir()
+        (self.work_home() / 'daemon' / 'roster.json').write_text(json.dumps({'supervisorPid': 200, 'workers': {'w1': {'pid': 210}}}))
+        procs = {100: P(1, 'claude'), 110: P(100, 'claude bg-pty-host'), 111: P(110, 'claude bg-spare'),
+                 200: P(1, 'claude'), 210: P(200, 'claude bg-pty-host'), 211: P(210, 'claude bg-spare'),
+                 220: P(1, 'claude bg-pty-host', 40), 221: P(220, 'claude bg-spare', 40),  # re-adopted Work worker
+                 300: P(1, 'claude', 30)}                                                  # a real stray
+        args = {100: ['claude', 'daemon', 'run'], 200: ['claude', 'daemon', 'run'], 110: ['claude', '--bg-pty-host'],
+                210: ['claude', '--bg-pty-host'], 111: ['claude', '--bg-spare'], 211: ['claude', '--bg-spare'],
+                220: ['claude', '--bg-pty-host'], 221: ['claude', '--bg-spare'], 300: ['claude', '-p']}
+        agents = [{'kind': 'background', 'pid': 221, 'account': 'work'}]  # Work's claude agents knows its chat
+        roster = self.sb._roster()
+        self.assertEqual(sorted(roster['supervisorPids']), [100, 200])
+        keep = self.sb.protected_pids(agents, procs, roster)
+        for pid in (100, 110, 111, 200, 210, 211, 220, 221):
+            self.assertIn(pid, keep)
+        found = self.sb.find_orphans(agents, procs, roster, cmdlines=lambda pids: {p: args[p] for p in pids if p in args})
+        self.assertEqual([o['pid'] for o in found], [300])
+
+    def test_an_unreadable_roster_of_any_account_means_no_reaping_helpers(self):
+        self.add_work()
+        (self.cdir / 'daemon').mkdir()
+        (self.cdir / 'daemon' / 'roster.json').write_text(json.dumps({'supervisorPid': 100, 'workers': {}}))
+        (self.work_home() / 'daemon').mkdir()
+        (self.work_home() / 'daemon' / 'roster.json').write_text('{broken')
+        self.assertIsNone(self.sb._roster())
+
+
+class LaunchTest(AccountsBase):
+    def setUp(self):
+        super().setUp()
+        self.sb.trigger_launcher = lambda: None
+
+        def no_claude(*a, **kw):
+            raise RuntimeError('no claude in tests')
+        self.sb.run_claude_opus = no_claude
+        self.launched = []
+
+    def drain(self):
+        def run(argv, cwd, env):
+            self.launched.append({'argv': argv, 'cwd': cwd, 'env': env})
+            return 0, '  claude stop 3022c163    stop this session\n'
+        self.sb.launch_queue(runner=run, find_url=lambda bg: 'https://claude.ai/code/session_X',
+                             make_handoff=lambda tp, sid: None, now=NOW + 5, live=lambda bg: 'ready')
+
+    def start(self, **req):
+        r = self.sb.rpc(dict({'verb': 'start', 'prompt': 'hello', 'trust': True}, **req), NOW, agents=[])
+        self.assertTrue(r['ok'], r)
+        self.drain()
+        return self.launched[-1]
+
+    def test_a_tied_folder_launches_in_its_account(self):
+        self.add_work()
+        os.environ['SB_ROOT'] = str(self.home)
+        l = self.start(folder='work/api')
+        self.assertEqual(l['env']['CLAUDE_CONFIG_DIR'], str(self.work_home()))
+        l = self.start(folder='Claude/proj')
+        self.assertNotIn('CLAUDE_CONFIG_DIR', l['env'])
+        l = self.start(folder='work/api', account='default')  # a request that names one wins over the tie
+        self.assertNotIn('CLAUDE_CONFIG_DIR', l['env'])
+        r = self.sb.rpc({'verb': 'start', 'folder': 'Claude/proj', 'account': 'nope'}, NOW, agents=[])
+        self.assertFalse(r['ok'])
+
+    def test_limits_never_change_the_account(self):
+        """However full an account is, a launch stays in the account asked for (or tied, or the default)."""
+        self.add_work()
+        os.environ['SB_ROOT'] = str(self.home)
+        full = {'five_hour': 100, 'seven_day': 100, 'five_hour_reset': NOW + 3600, 'seven_day_reset': NOW + 86400, 'updated': NOW}
+        for aid in ('default', 'work'):
+            self.sb._jput(self.sb.paths()['state'] / f'{aid}.json', dict(limits=full, account=aid))
+        self.sb.budget_put({'known': True, 'blocking': True, 'over_budget': True, 'day': 'd', 'block': 'x'}, NOW)
+        self.assertNotIn('CLAUDE_CONFIG_DIR', self.start(folder='Claude/proj')['env'])
+        self.assertEqual(self.start(folder='work/api')['env']['CLAUDE_CONFIG_DIR'], str(self.work_home()))
+        # and no code reads limits or usage when it picks one
+        import inspect
+        for fn in (self.sb.resolve_account, self.sb.account_for_folder, self.sb.mcp_account):
+            src = inspect.getsource(fn)
+            for word in ('limits', 'budget', 'usage', 'seven_day', 'five_hour'):
+                self.assertNotIn(word, src.split('"""')[-1], (fn.__name__, word))
+
+    def test_sign_in_opens_claude_codes_own_login_for_that_account(self):
+        self.add_work()
+        import time
+        r = self.sb.rpc({'verb': 'account_login', 'account': 'work', 'method': 'claudeai'}, time.time(), agents=[])
+        tok = r['token']
+        self.assertRegex(tok, r'^[0-9a-f]{32}$')
+        ran = []
+        os.environ['SSH_ORIGINAL_COMMAND'] = f'term {tok}'
+        try:
+            rc = self.sb.run_term(f'term {tok}', isatty=lambda: True, execve=lambda exe, argv, env: ran.append((argv, env)))
+        finally:
+            os.environ.pop('SSH_ORIGINAL_COMMAND', None)
+        self.assertEqual(rc, 0)
+        argv, env = ran[0]
+        self.assertEqual(argv[1:], ['auth', 'login', '--claudeai'])
+        self.assertEqual(env['CLAUDE_CONFIG_DIR'], str(self.work_home()))
+        self.assertIsNone(self.sb.login_take(tok))  # one use only
+        self.assertIsNone(self.sb.login_take('0' * 32))
+
+    def test_old_tokens_do_not_open(self):
+        self.add_work()
+        tok = self.sb.rpc({'verb': 'account_logout', 'account': 'work'}, NOW, agents=[])['token']
+        self.assertIsNone(self.sb.login_take(tok, now=NOW + self.sb.LOGIN_TTL + 1))
+
+    def test_attach_runs_under_the_chats_account(self):
+        self.add_work()
+        self.agents = {'work': [{'id': 'bbbb2222', 'kind': 'background', 'status': 'busy', 'sessionId': SID_W}]}
+        ran = []
+        self.sb.run_term('term bbbb2222', isatty=lambda: True, execve=lambda exe, argv, env: ran.append((argv, env)))
+        self.assertEqual(ran[0][0][1:], ['attach', 'bbbb2222'])
+        self.assertEqual(ran[0][1]['CLAUDE_CONFIG_DIR'], str(self.work_home()))
+
+
+class InstallTest(AccountsBase):
+    def test_every_account_folder_gets_hooks_and_tools_and_loses_them_on_uninstall(self):
+        self.sb.account_add({'name': 'Work'}, NOW, install=lambda p: None)
+        wh = self.work_home()
+        self.sb.install_account_folder(wh, sb_path='/x/sb.py', python='python3', opts={})
+        s = json.loads((wh / 'settings.json').read_text())
+        self.assertIn('sb.py', s['statusLine']['command'])
+        self.assertTrue(s['hooks'])
+        cj = json.loads((wh / '.claude.json').read_text())
+        self.assertEqual(cj['mcpServers']['switchboard']['env'], {'CLAUDE_CONFIG_DIR': str(wh)})
+        self.assertFalse((self.cdir / 'settings.json').exists())  # the default account's folder is not touched
+        (wh / '.credentials.json').write_text('{"not": "read"}')
+        self.sb.uninstall_account_folder(wh)
+        s = json.loads((wh / 'settings.json').read_text())
+        self.assertNotIn('statusLine', s)
+        self.assertFalse(s.get('hooks'))
+        self.assertNotIn('switchboard', json.loads((wh / '.claude.json').read_text()).get('mcpServers') or {})
+        self.assertEqual((wh / '.credentials.json').read_text(), '{"not": "read"}')
+
+    def test_a_status_line_the_user_had_comes_back(self):
+        self.sb.account_add({'name': 'Work'}, NOW, install=lambda p: None)
+        wh = self.work_home()
+        wh.mkdir(parents=True, exist_ok=True)
+        (wh / 'settings.json').write_text(json.dumps({'statusLine': {'type': 'command', 'command': 'my-line'}}))
+        self.sb.install_account_folder(wh, sb_path='/x/sb.py', python='python3', opts={})
+        self.assertTrue((wh / 'switchboard' / 'statusline.prev.json').exists())
+        self.sb.uninstall_account_folder(wh)
+        self.assertEqual(json.loads((wh / 'settings.json').read_text())['statusLine']['command'], 'my-line')
+
+
+class HooksAndToolsTest(AccountsBase):
+    def test_pings_and_state_say_whose_chat(self):
+        self.add_work()
+        os.environ['CLAUDE_CONFIG_DIR'] = str(self.work_home())
+        sent = []
+        self.sb.hook_ping({'hook_event_name': 'UserPromptSubmit', 'session_id': SID_W}, {}, NOW, ping=sent.append)
+        self.assertEqual((sent[0]['account'], sent[0]['agent']), ('work', 'claude'))
+
+    def test_run_on_and_continue_on_carry_the_callers_account(self):
+        self.add_work()
+        os.environ['CLAUDE_CONFIG_DIR'] = str(self.work_home())
+        got = []
+
+        def call(method, path, body=None):
+            got.append((method, path, body))
+            return {'id': 'd-0123456789ab', 'machine': 'tower', 'job': 'j'}
+        self.sb.mcp_tool('run_on', {'machine': 'auto', 'task': 'do it'}, call=call, me='desk', sid=SID_W)
+        self.assertEqual(got[-1][2]['account'], 'work')
+        self.sb.mcp_tool('run_on', {'machine': 'auto', 'task': 'do it', 'account': 'default'}, call=call, me='desk', sid=SID_W)
+        self.assertEqual(got[-1][2]['account'], 'default')
+        self.sb.mcp_tool('continue_on', {'machine': 'tower'}, call=call, me='desk', sid=SID_W, cwd=str(self.home))
+        self.assertEqual(got[-1][2]['account'], 'work')
+        self.sb.mcp_tool('usage', {}, call=lambda m, p, b=None: got.append((m, p, b)) or {'status': {'summary': 'ok'}}, me='desk', sid=SID_W)
+        self.assertEqual(got[-1][1], '/api/budget?account=work')
+        os.environ.pop('CLAUDE_CONFIG_DIR')
+        self.sb.mcp_tool('run_on', {'machine': 'auto', 'task': 'do it'}, call=call, me='desk', sid=SID_A)
+        self.assertEqual(got[-1][2]['account'], 'default')
+        r, err = self.sb.mcp_tool('run_on', {'machine': 'auto', 'task': 'x', 'account': '../x'}, call=call, me='desk', sid=SID_A)
+        self.assertTrue(err)
+
+    def test_the_list_carries_accounts_and_asks_for_their_usage(self):
+        self.add_work()
+        spawned = []
+        self.sb.spawn_account_refresh = lambda now, account=None: spawned.append(account)
+        r = self.sb.rpc({'verb': 'list', 'usage_by': {'work': 900, 'nope': 900}}, NOW, agents=[])
+        self.assertIn('accounts', r['features'])
+        self.assertEqual([a['id'] for a in r['accounts']], ['default', 'work'])
+        self.assertEqual(spawned, ['work'])
+
+
+# ---------------------------------------------------------------- server
+MACH = [{'name': 'desk', 'label': 'Desk', 'target': 'me@x', 'os': 'mac'},
+        {'name': 'tower', 'label': 'Tower', 'target': 'me@y', 'os': 'windows'}]
+T0 = 1_800_000_000.0
+
+
+class Machines:
+    """desk has Default and Work; tower has Default only."""
+
+    def __init__(self):
+        self.calls = []
+        self.week = {'desk': 30.0, 'tower': 32.0}
+        self.work = 70.0
+
+    def lim(self, pct):
+        return {'five_hour': 5, 'five_hour_reset': T0 + 3600, 'seven_day': pct, 'seven_day_reset': T0 + 3 * 86400,
+                'updated': T0 - 5, 'merged': True}
+
+    def __call__(self, target, req, timeout):
+        name = 'desk' if target == 'me@x' else 'tower'
+        self.calls.append((name, req))
+        if req['verb'] == 'list':
+            out = {'ok': True, 'sessions': [], 'features': ['budget_stop', 'accounts', 'account_usage'], 'limits': self.lim(self.week[name])}
+            if name == 'desk':
+                out['accounts'] = [{'id': 'default', 'name': 'Default', 'default': True},
+                                   {'id': 'work', 'name': 'Work', 'color': '#3a7bd5', 'limits': self.lim(self.work),
+                                    'token': 'never-kept', 'signed_in': True}]
+            return out
+        if req['verb'] == 'budget_stop':
+            return {'ok': True, 'stopped': [], 'failed': []}
+        if req['verb'] == 'account_login':
+            return {'ok': True, 'token': 'ab' * 16, 'account': req['account'], 'action': 'login'}
+        return {'ok': True}
+
+
+class ServerAccountsTest(unittest.TestCase):
+    def setUp(self):
+        self.m, self.clock = Machines(), [T0]
+        self.cfg, self.state = Path(mkdtemp()), Path(mkdtemp())
+        self.f = fleet.Fleet(MACH, self.m, clock=lambda: self.clock[0])
+        self.app = server.App(self.f, state_dir=self.state, web_dir=self.state, clock=lambda: self.clock[0], cfg_dir=self.cfg,
+                              pusher=lambda *a: None)
+        self.app._refresh_soon = lambda *a, **k: None
+        self.f.poll()
+
+    def test_each_account_has_its_own_limits_and_week(self):
+        self.assertEqual(self.f.account_ids(), ['default', 'work'])
+        self.assertEqual(self.f.limits()['seven_day'], 32.0)
+        self.assertEqual(self.f.limits(account='work')['seven_day'], 70.0)
+        self.assertEqual(self.f.accounts_of('tower'), ['default'])
+        self.assertEqual(self.f.accounts_of('desk'), ['default', 'work'])
+        w = json.loads((self.state / 'week_history.work.json').read_text())
+        self.assertEqual((w['account'], w['samples'][-1][1]), ('work', 70.0))
+        d = json.loads((self.state / 'week_history.json').read_text())
+        self.assertEqual((d['account'], d['samples'][-1][1]), ('default', 32.0))
+        self.assertEqual(self.app.get('/api/usage', {'account': ['work']})['week']['pct'], 70.0)
+        self.assertEqual(self.app.get('/api/usage')['week']['pct'], 32.0)
+        with self.assertRaises(server.HttpError):
+            self.app.get('/api/usage', {'account': ['nope']})
+
+    def test_what_a_machine_says_of_its_accounts_is_cleaned(self):
+        rows = self.f.state['desk']['accounts']
+        self.assertNotIn('token', json.dumps(rows))
+        self.assertEqual(fleet.clean_accounts([{'id': '../x'}, {'id': 'ok', 'name': 'x' * 99, 'color': 'red'}, 'x']),
+                         [{'id': 'ok', 'name': 'x' * 40, 'agent': 'claude', 'auth': 'plan', 'default': False}])
+
+    def test_old_week_files_are_the_default_accounts(self):
+        p = Path(mkdtemp()) / 'week_history.json'
+        p.write_text(json.dumps({'reset': T0 + 3 * 86400, 'samples': [[T0 - 600, 12.0]]}))
+        h = fleet.WeekHistory(p)
+        self.assertEqual(h.last(), (T0 + 3 * 86400, 12.0))
+        other = fleet.WeekHistory(p, account='work')  # never read as another account's
+        self.assertIsNone(other.last())
+
+    def test_the_poll_asks_only_the_machine_that_has_an_account(self):
+        self.f.poll()
+        desk = [r for n, r in self.m.calls if n == 'desk' and r['verb'] == 'list'][-1]
+        tower = [r for n, r in self.m.calls if n == 'tower' and r['verb'] == 'list'][-1]
+        self.assertEqual(set(desk.get('usage_by') or {}), {'work'})
+        self.assertNotIn('usage_by', tower)
+        self.assertIn('work', desk['budgets'])
+        self.assertNotIn('budgets', tower)
+
+    def test_an_accounts_hard_limit_stops_only_its_own_chats(self):
+        self.app.post('/api/budget', {'op': 'set', 'account': 'work', 'hard': {'on': True, 'daily': 5}})
+        self.assertTrue(json.loads((self.cfg / 'budget.work.json').read_text())['hard']['on'])
+        self.assertFalse((self.cfg / 'budget.json').exists())
+        self.m.calls.clear()
+        self.app.feat.budget_for('work').stop_all()
+        stops = [(n, r) for n, r in self.m.calls if r['verb'] == 'budget_stop']
+        self.assertEqual(stops, [('desk', {'verb': 'budget_stop', 'account': 'work'})])
+
+    def test_a_launch_names_an_account_the_machine_has(self):
+        with self.assertRaises(server.HttpError):
+            self.app.post('/api/new', {'machine': 'tower', 'folder': '', 'account': 'work', 'trust': True})
+        with self.assertRaises(server.HttpError):
+            self.app.post('/api/new', {'machine': 'desk', 'folder': '', 'account': 'nope', 'trust': True})
+
+    def test_sign_in_comes_back_as_a_terminal(self):
+        self.app.terms.key = lambda: b'k' * 32
+        r = self.app.post('/api/accounts', {'op': 'login', 'machine': 'desk', 'account': 'work'})
+        self.assertTrue(r['ws'].startswith('ws://'))
+        self.assertEqual((r['bg'], r['account']), ('ab' * 16, 'work'))
+        sent = [q for n, q in self.m.calls if q['verb'] == 'account_login'][-1]
+        self.assertEqual(sent['account'], 'work')
+        with self.assertRaises(server.HttpError):
+            self.app.post('/api/accounts', {'op': 'steal', 'machine': 'desk'})
+        g = self.app.get('/api/accounts')
+        self.assertEqual({a['id']: a['machines'] for a in g['accounts']}, {'default': ['desk', 'tower'], 'work': ['desk']})
+
+
+if __name__ == '__main__':
+    unittest.main()

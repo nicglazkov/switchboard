@@ -306,6 +306,12 @@ pub struct Session {
     /// Claude started this chat (the server's `started_by`), not you. False from a server that does not say.
     #[serde(default)]
     pub by_claude: bool,
+    /// The account it runs on (None: the default one).
+    #[serde(default)]
+    pub account: Option<String>,
+    /// The agent it runs: "codex", or None for Claude Code.
+    #[serde(default)]
+    pub agent: Option<String>,
     /// The tab group its thread is in (an id of `Snapshot::groups`). Kept in step with `groups` by `Snapshot::regroup`.
     #[serde(default)]
     pub group: Option<String>,
@@ -456,6 +462,11 @@ impl Reaped {
 }
 
 impl Session {
+    /// A Codex chat: no fresh start, handoff, compact, summary or Continue on.
+    pub fn is_codex(&self) -> bool {
+        self.agent.as_deref() == Some("codex")
+    }
+
     pub fn background(&self) -> bool {
         self.kind == Kind::Background
     }
@@ -907,14 +918,20 @@ impl Session {
                     "ultracode" => chip("ultracode", "UltraCode", "UltraCode", "spark"),
                     "max" => chip("max", "Max", "Max effort", "gauge"),
                     "xhigh" => chip("xhigh", "xhigh", "xhigh effort", "gauge"),
-                    "high" => chip("effort", "High", "High effort", "gauge"),
-                    "medium" => chip("effort", "Medium", "Medium effort", "gauge"),
-                    "low" => chip("effort", "Low", "Low effort", "gauge"),
-                    other => chip("effort", other, other, "gauge"),
+                    other => {
+                        let w = crate::actions::effort_word(other);
+                        chip("effort", &w, &format!("{w} effort"), "gauge")
+                    }
                 });
             }
         }
-        let fam = ["Sonnet", "Haiku", "Fable"].into_iter().find(|p| self.model.starts_with(p));
+        // The family it ran on when no model was asked for: any family but the usual one (Opus), which goes unsaid.
+        let fam = self
+            .model
+            .split(' ')
+            .next()
+            .filter(|w| w.len() > 1 && w.chars().all(|c| c.is_ascii_alphabetic()) && *w != "Opus" && *w != "Unknown")
+            .filter(|_| self.model.split(' ').nth(1).is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())));
         if let Some(m) = &f.model {
             let long = if self.model.to_lowercase().starts_with(m.as_str()) { self.model.clone() } else { cap(m) };
             out.push(chip("model", &cap(m), &long, "cube"));
@@ -1082,6 +1099,9 @@ pub struct Machine {
     /// Setup problems its agent found.
     #[serde(default)]
     pub setup: Vec<crate::api::ApiSetupIssue>,
+    /// Its accounts as its helper reports them (empty: only the default one).
+    #[serde(default)]
+    pub accounts: Vec<crate::accounts::ApiAccountRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1573,6 +1593,8 @@ pub fn session_at(
         cost: s.cost.clone().filter(|c| c.ctx > 0.0 || !c.text.cold.is_empty()),
         tools: s.tools.clone(),
         tools_mode: s.tools_mode.clone().filter(|m| m == "auto" || m == "pick"),
+        account: s.account.clone().filter(|a| !a.trim().is_empty()),
+        agent: s.agent.clone().filter(|a| !a.trim().is_empty() && a != "claude"),
         needs: text_field(s.needs.as_deref(), 300),
         suggested_reply: text_field(s.suggested_reply.as_deref(), 200),
         ask: s.ask.as_ref().map(|a| crate::ask::Ask::from_api(a, s.needs.as_deref())),
@@ -1683,6 +1705,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
                 computer_use: m.computer_use.clone(),
                 chrome_pref: m.chrome_pref == Some(true),
                 setup: m.setup.clone(),
+                accounts: m.accounts.clone(),
             }
         })
         .collect();
@@ -1840,6 +1863,17 @@ impl Snapshot {
     }
     /// Whether a machine's chats can be renamed: its agent says so. One not heard from yet (no feature list, not
     /// online) is given the benefit: the server keeps the name and tells the machine when it is back.
+    /// Fork needs the machine's helper to know it (feature "fork"; "codex_fork" for a Codex chat).
+    pub fn can_fork(&self, machine: &str) -> bool {
+        self.machine(machine).is_some_and(|m| m.features.iter().any(|f| f == "fork"))
+    }
+
+    /// Fork for one chat: Codex chats need the helper to know `codex fork` too.
+    pub fn can_fork_chat(&self, s: &Session) -> bool {
+        self.can_fork(&s.machine)
+            && (!s.is_codex() || self.machine(&s.machine).is_some_and(|m| m.features.iter().any(|f| f == "codex_fork")))
+    }
+
     pub fn can_rename(&self, machine: &str) -> bool {
         self.machine(machine).is_none_or(|m| {
             m.features.iter().any(|f| f == "rename") || (m.features.is_empty() && m.online != Some(true))
@@ -2048,6 +2082,25 @@ mod tests {
         ))
         .unwrap();
         normalize(&raw, NOW)
+    }
+
+    #[test]
+    fn a_codex_chat_has_no_fresh_start_handoff_or_continue() {
+        let snap = fleet(
+            &format!(
+                r#"{{"sid":"cx1","title":"Fix tests","kind":"background","status":"stopped","agent":"codex",
+                    "bg_id":"0123456789abcdef0123","ctx":250000,"active":{}}}"#,
+                NOW - 7200.0
+            ),
+            false,
+        );
+        let s = snap.session("studio:cx1").unwrap();
+        assert!(s.is_codex());
+        let ids: Vec<_> = crate::actions::for_session(s, &snap, NOW).iter().map(|a| a.id).collect();
+        use crate::actions::ActionId::*;
+        assert!(ids.contains(&Resume) && ids.contains(&Dismiss));
+        assert!(!ids.iter().any(|i| matches!(i, Fresh | Continue | Handoff | Attach | Keep | Open)));
+        assert_eq!(crate::actions::suggest(s, NOW).pick, Some(crate::actions::Pick::Resume));
     }
 
     #[test]

@@ -1,0 +1,292 @@
+//! What every accounts view draws with: an agent's mark in a profile's color, the limit meter (it fills from where it
+//! was, never replays on a redraw), a window as "label, meter, number", and the reduced-motion switch.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Duration;
+
+use gpui::{
+    AnimationExt, Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px,
+    relative, svg,
+};
+use sb_core::Tone;
+use sb_core::accounts::{Account, Agent, Color, Shape, Win};
+
+use crate::theme::{NUM, Theme};
+
+/// How long a meter takes to fill, and the gap between rows that fill one after another.
+pub const FILL: Duration = Duration::from_millis(700);
+pub const STAGGER_MS: u64 = 50;
+
+/// The user asked the system for less motion (macOS: Accessibility > Display > Reduce motion). SB_REDUCE_MOTION=1
+/// forces it, for checking.
+/// Read again at most every 2 seconds: it is asked on every frame that draws a meter.
+pub fn reduce_motion() -> bool {
+    thread_local! {
+        static SEEN: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    SEEN.with(|c| match c.get() {
+        Some((at, on)) if at.elapsed().as_secs() < 2 => on,
+        _ => {
+            let on = read_reduce_motion();
+            c.set(Some((std::time::Instant::now(), on)));
+            on
+        }
+    })
+}
+
+#[allow(unexpected_cfgs)] // objc 0.2's msg_send! checks a cfg newer rustc does not know
+fn read_reduce_motion() -> bool {
+    if std::env::var("SB_REDUCE_MOTION").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc::{class, msg_send, sel, sel_impl};
+        // SAFETY: a read-only property of the shared workspace, answered on any thread.
+        unsafe {
+            let ws: *mut objc::runtime::Object = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if ws.is_null() {
+                return false;
+            }
+            let on: objc::runtime::BOOL = msg_send![ws, accessibilityDisplayShouldReduceMotion];
+            on != objc::runtime::NO
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// The design's ease: cubic-bezier(.22, 1, .36, 1), close enough as an ease-out quint.
+pub fn ease(x: f32) -> f32 {
+    1. - (1. - x.clamp(0., 1.)).powi(5)
+}
+
+/// A profile color as the theme draws it.
+pub fn color(c: Color, t: &Theme) -> Hsla {
+    gpui::rgb(c.rgb(t.dark)).into()
+}
+
+pub fn tone_color(t: &Theme, tone: Tone) -> Hsla {
+    match tone {
+        Tone::Ok => t.fill,
+        Tone::Warn => t.cold,
+        Tone::Bad => t.bad,
+    }
+}
+
+/// The number's color: ink while fine, the tone past 80.
+pub fn value_color(t: &Theme, tone: Tone) -> Hsla {
+    match tone {
+        Tone::Ok => t.ink,
+        Tone::Warn => t.cold,
+        Tone::Bad => t.bad,
+    }
+}
+
+fn shape_icon(s: Shape, outline: bool) -> &'static str {
+    match (s, outline) {
+        (Shape::Circle, false) => "icons/agent-circle.svg",
+        (Shape::Hexagon, false) => "icons/agent-hex.svg",
+        (Shape::Gem, false) => "icons/agent-gem.svg",
+        (Shape::Square, false) => "icons/agent-square.svg",
+        (Shape::Circle, true) => "icons/agent-circle-o.svg",
+        (Shape::Hexagon, true) => "icons/agent-hex-o.svg",
+        (Shape::Gem, true) => "icons/agent-gem-o.svg",
+        (Shape::Square, true) => "icons/agent-square-o.svg",
+    }
+}
+
+/// An agent's mark filled with the profile's color, the letter on it.
+pub fn mark(t: &Theme, agent: Agent, c: Color, size: f32) -> Div {
+    let ink: Hsla = gpui::rgb(Color::letter_rgb(t.dark)).into();
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            svg()
+                .path(shape_icon(agent.shape(), false))
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(size))
+                .text_color(color(c, t)),
+        )
+        .child(
+            div()
+                .relative()
+                .font_family(NUM)
+                .font_weight(FontWeight::BOLD)
+                .text_size(px((size * 0.46).max(7.)))
+                .line_height(px(size))
+                .text_color(ink)
+                .child(agent.letter()),
+        )
+}
+
+/// An account's mark.
+pub fn acct_mark(t: &Theme, a: &Account, size: f32) -> Div {
+    mark(t, a.agent, a.color, size)
+}
+
+/// The agent's mark as an outline in the text color, for group headers.
+pub fn outline_mark(agent: Agent, size: f32, ink: Hsla) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(svg().path(shape_icon(agent.shape(), true)).absolute().top_0().left_0().size(px(size)).text_color(ink))
+        .child(
+            div()
+                .relative()
+                .font_family(NUM)
+                .font_weight(FontWeight::BOLD)
+                .text_size(px((size * 0.45).max(6.)))
+                .line_height(px(size))
+                .text_color(ink)
+                .child(agent.letter()),
+        )
+}
+
+thread_local! {
+    /// Per meter: the epoch it was drawn in, and the value it filled from and to.
+    static METERS: RefCell<HashMap<SharedString, (u64, f32, f32)>> = RefCell::new(HashMap::new());
+}
+
+/// Where a meter fills from: zero the first time it is drawn in `epoch` (a panel that just opened), else the value
+/// it showed last, so a live update moves on from there and a redraw changes nothing.
+fn meter_from(id: &SharedString, epoch: u64, to: f32) -> f32 {
+    METERS.with(|m| {
+        let mut m = m.borrow_mut();
+        let e = m.entry(id.clone()).or_insert((epoch, 0., to));
+        if e.0 != epoch {
+            *e = (epoch, 0., to);
+        } else if (e.2 - to).abs() > 0.0005 {
+            *e = (epoch, e.2, to);
+        }
+        e.1
+    })
+}
+
+/// A limit meter. `id` names it across redraws, `epoch` says when it was opened (0: always there), `delay` staggers
+/// rows. `tick` is the even pace (0 to 1). `absent`: the plan has no such window, a dashed track.
+#[allow(clippy::too_many_arguments)]
+pub fn meter(
+    t: &Theme,
+    id: impl Into<SharedString>,
+    epoch: u64,
+    delay_ms: u64,
+    frac: f32,
+    fill: Hsla,
+    tick: Option<f32>,
+    h: f32,
+    absent: bool,
+) -> Div {
+    let base = div().relative().w_full().h(px(h)).flex_none();
+    if absent {
+        let mut dash = div().absolute().inset_0().flex().gap(px(4.)).overflow_hidden().opacity(0.7);
+        for _ in 0..40 {
+            dash = dash.child(div().flex_none().w(px(4.)).h_full().rounded(px(1.)).bg(t.track));
+        }
+        return base.child(dash);
+    }
+    let to = frac.clamp(0., 1.);
+    let id: SharedString = id.into();
+    let from = meter_from(&id, epoch, to);
+    let bar = div().absolute().top_0().left_0().h_full().rounded_full().bg(fill);
+    let bar = if reduce_motion() || (from - to).abs() < 0.0005 {
+        bar.w(relative(to)).into_any_element()
+    } else {
+        let total = FILL.as_millis() as u64 + delay_ms;
+        let wait = delay_ms as f32 / total as f32;
+        bar.with_animation(
+            SharedString::from(format!("{id}-{epoch}-{from:.4}-{to:.4}")),
+            gpui::Animation::new(Duration::from_millis(total))
+                .with_easing(move |x| if x <= wait { 0. } else { ease((x - wait) / (1. - wait)) }),
+            move |d, k| d.w(relative(from + (to - from) * k)),
+        )
+        .into_any_element()
+    };
+    base.rounded_full().bg(t.track).child(bar).when_some(tick, |d, k| {
+        d.child(
+            div().absolute().top(px(-2.)).h(px(h + 4.)).w(px(2.)).left(relative(k.clamp(0., 1.))).bg(t.ink.alpha(0.55)),
+        )
+    })
+}
+
+/// A window's meter as it is drawn everywhere.
+pub fn win_meter(t: &Theme, id: impl Into<SharedString>, epoch: u64, delay: u64, w: &Win, h: f32) -> Div {
+    meter(t, id, epoch, delay, w.frac(), tone_color(t, w.tone()), w.pace, h, w.absent)
+}
+
+/// A number in mono, bold, colored by its tone.
+pub fn value(t: &Theme, text: impl Into<SharedString>, tone: Tone, size: f32) -> Div {
+    div()
+        .flex_none()
+        .font_family(NUM)
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(size))
+        .text_color(value_color(t, tone))
+        .child(text.into())
+}
+
+/// "This chat": accent text in an accent ring, pill shaped.
+pub fn this_chat(t: &Theme) -> Div {
+    div()
+        .flex_none()
+        .h(px(18.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .border_color(t.accent)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(t.accent)
+        .child("This chat")
+}
+
+/// The state pill of the Accounts table: a dot and the word, on a tint of its color.
+pub fn state_pill(t: &Theme, a: &Account, now: f64) -> Div {
+    let (word, c): (String, Hsla) = if a.limit(now).is_some() && a.state.ok() {
+        ("Limit reached".into(), t.bad)
+    } else if a.state.alarm() {
+        (a.state.word().into(), t.bad)
+    } else if a.state.ok() {
+        (a.state.word().into(), t.warm)
+    } else {
+        (a.state.word().into(), t.dim)
+    };
+    div()
+        .flex_none()
+        .h(px(24.))
+        .px(px(9.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded_full()
+        .bg(c.alpha(if t.dark { 0.16 } else { 0.12 }))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if c == t.warm && !t.dark { gpui::rgb(0x23804A).into() } else { c })
+        .child(div().size(px(6.)).rounded_full().bg(c))
+        .child(word)
+}
+
+/// The quiet run lamp's color for counts.
+pub fn run_text(t: &Theme, text: impl Into<SharedString>, running: bool) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if running { t.run } else { t.dim })
+        .child(text.into())
+}

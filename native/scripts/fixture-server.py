@@ -38,6 +38,31 @@ CATALOG = {'fetched': 1, 'targets': {'fable': 'claude-fable-5-2', 'opus': 'claud
                ('sonnet-5', 'Sonnet 5'), ('sonnet-4-6', 'Sonnet 4.6'), ('haiku-4-5-20251001', 'Haiku 4.5')]]}
 
 
+# The effort levels each model takes, as a newer server adds them to GET /api/models (efforts, default_effort).
+EFFORTS = {'haiku': [], 'sonnet': ['low', 'medium', 'high', 'max']}
+
+
+def with_efforts(v):
+    every = []
+    for r in list(v.get('models') or []) + list(v.get('more') or []):
+        fam = next((f for f in ('haiku', 'sonnet') if f in r.get('id', '') or f in r.get('version', '')), None)
+        r['efforts'] = EFFORTS[fam] if fam else ['low', 'medium', 'high', 'xhigh', 'max']
+        r['default_effort'] = 'high' if r['efforts'] else None
+        every += [e for e in r['efforts'] if e not in every]
+    v['efforts'] = every
+    return v
+
+
+# A Codex account's list (GET /api/models?account=codex), as its Codex reports it.
+CODEX_MODELS = {'models': [
+    {'id': 'gpt-5.5-codex', 'label': 'gpt-5.5-codex', 'description': 'Tuned for coding work', 'default': True,
+     'efforts': ['low', 'medium', 'high', 'xhigh'], 'default_effort': 'medium'},
+    {'id': 'gpt-5.5', 'label': 'gpt-5.5', 'description': 'For broad work', 'efforts': ['minimal', 'low', 'medium', 'high'],
+     'default_effort': 'medium'},
+    {'id': 'gpt-5.5-mini', 'label': 'gpt-5.5-mini', 'description': 'Faster and cheaper', 'efforts': ['medium', 'high'],
+     'default_effort': 'medium'}], 'more': [], 'efforts': ['minimal', 'low', 'medium', 'high', 'xhigh']}
+
+
 # SB_FIXTURE_SERVER=ok|old|updating|failed|stopped: Settings > Server. "old" is a server from before 0.8.11 (no
 # /api/server), "updating" is part way through a download, "stopped" has the hub down.
 SERVER_MODE = os.environ.get('SB_FIXTURE_SERVER') or 'ok'
@@ -281,7 +306,8 @@ def shifted():
     # Memory per machine, and the cleanup card: open chats nobody used for an hour.
     items = []
     for m in d['machines']:
-        m['features'] = ['files', 'upload', 'flags', 'summary', 'rename', 'browse'] + (['places'] if PLACES and m['name'] in ROAM else [])
+        m['features'] = ['files', 'upload', 'flags', 'summary', 'rename', 'browse', 'mcp', 'settings_flags', 'fork',
+                         'computer_use'] + (['places'] if PLACES and m['name'] in ROAM else [])
         if PLACES and m['name'] == 'studio' and len(m['sessions']) > 2:
             m['sessions'][1]['folder'], m['sessions'][2]['folder'] = '~/Documents/site', ICLOUD + '/Notes'
         alive = [s for s in m['sessions'] if s.get('status') == 'idle']
@@ -576,6 +602,116 @@ def account_usage(now, reset, pct, sm):
     return {'updated': at, 'account': account, 'account_support': {'able': 2, 'online': 2, 'machines': 3}}
 
 
+
+# SB_FIXTURE_ACCOUNTS: accounts on the computers (docs/features/accounts.md). Unset or `one`: only the default
+# account (an older install). `several`: Personal (the default) on every computer plus Work and Client on Studio,
+# some chats on Work. `signedout`: as several, Client signed out. `error`: as several, Work's sign-in check failed.
+# `limit`: as several, Work at its 5-hour limit and the focused chat on Work. `added`: an account is added and its
+# sign-in waits (the add flow's last step stays waiting, nothing signs in).
+ACCT_MODE = os.environ.get('SB_FIXTURE_ACCOUNTS') or ''
+ACCT_ADDED = []
+
+
+def acct_rows(machine):
+    """The account rows one computer reports (agent accounts_wire), [] for the default only."""
+    if ACCT_MODE in ('', 'one'):
+        return []
+    now = time.time()
+    sm = FIX['summary']
+    base = {'agent': 'claude', 'auth': 'plan', 'endpoint': None, 'has_key': None, 'method': 'claude.ai', 'signed_in': True}
+    rows = [dict(base, id='default', name='Personal', color='#0C7480', default=True, folders=[])]
+    if machine != 'studio':
+        return rows
+    work_five = 100 if ACCT_MODE == 'limit' else 34
+    work = dict(base, id='work', name='Work', color='#6B4FD8', default=False, folders=['/Users/you/Claude/work', '/Users/you/Claude/site'],
+                home='/Users/you/.claude-work',
+                limits={'five_hour': work_five, 'five_hour_reset': now + 2 * 3600 + 600, 'seven_day': 62,
+                        'seven_day_reset': now + 3 * 86400 + 5000, 'updated': now - 120, 'merged': False},
+                usage={'plan': 'team', 'at': now - 120})
+    client = dict(base, id='client', name='Client', color='#B4541A', default=False, folders=[], home='/Users/you/.claude-client',
+                  limits={'five_hour': 12, 'five_hour_reset': now + 4 * 3600, 'seven_day': 88,
+                          'seven_day_reset': now + 1 * 86400 + 3600, 'updated': now - 300, 'merged': False},
+                  usage={'plan': 'pro', 'at': now - 300})
+    if ACCT_MODE == 'signedout':
+        client.update(signed_in=False, method='none', limits=None, usage=None)
+    if ACCT_MODE == 'error':
+        work['error'] = "Claude Code didn't answer the sign-in check"
+    extra = []
+    if ACCT_MODE == 'codex':
+        # Codex (#94): a Plus account with no 5-hour window and credits, and an API-key one with no key yet.
+        extra = [dict(id='codex', name='Codex', color='#2E7D4F', agent='codex', auth='plan', default=False, folders=[],
+                      home='/Users/you/.codex-codex', signed_in=True, method='chatgpt', installed=True, no_five_hour=True,
+                      limits={'seven_day': 22, 'seven_day_reset': now + 4 * 86400, 'updated': now - 60, 'no_five_hour': True},
+                      usage={'plan': 'plus', 'at': now - 60, 'no_session': True,
+                             'limits': [{'kind': 'weekly_all', 'pct': 22, 'reset': now + 4 * 86400}],
+                             'credits': {'has': True, 'unlimited': False, 'balance': '120'}}),
+                 dict(id='codex-api', name='Codex API', color='#3A6EA5', agent='codex', auth='api_key', default=False,
+                      folders=[], home='/Users/you/.codex-codex-api', signed_in=False, has_key=False, installed=True),
+                 # Silk Compute (#96): a Claude Code account on Silk's API, paid by credit, with that API's models.
+                 dict(id='silk', name='Silk', color='#9A4FB0', agent='claude', auth='api_key', default=False, folders=[],
+                      home='/Users/you/.claude-silk', signed_in=True, has_key=True, method='api_key', metered=True,
+                      no_five_hour=True, endpoint={'preset': 'silk', 'base_url': 'https://api.example.com', 'models': {}},
+                      models=[{'id': 'kimi-k3', 'label': 'Kimi K3'}, {'id': 'glm-5.4', 'label': 'GLM 5.4'},
+                              {'id': 'qwen-4-coder', 'label': 'Qwen 4 Coder'}],
+                      models_note='GLM 5.3 is no longer offered, so chats that used it now start on GLM 5.4.',
+                      usage={'at': now - 90, 'plan': 'Silk Compute', 'available': True, 'metered': True, 'no_session': True,
+                             'limits': [], 'balance': 42.5, 'currency': 'USD', 'plan_active': True, 'plan_remaining': 3.75,
+                             'plan_allowance': None, 'plan_used_pct': None, 'resets_at': now + 3 * 86400 + 7200})]
+    return rows + [work, client] + extra + ACCT_ADDED
+
+
+def acct_decorate(d):
+    """Rows on each computer, and an account on each chat (some of Studio's on Work)."""
+    for m in d['machines']:
+        m['accounts'] = acct_rows(m['name'])
+        if ACCT_MODE == 'codex' and m['name'] == 'studio':
+            m['features'] = list(m.get('features') or []) + ['codex', 'codex_fork']
+        for i, x in enumerate(m['sessions']):
+            x['agent'] = 'claude'
+            x['account'] = 'work' if (m['name'] == 'studio' and ACCT_MODE not in ('', 'one') and i in (0, 1, 3)) else 'default'
+            if ACCT_MODE == 'codex' and m['name'] == 'studio' and i == 4:
+                x.update(account='silk', model='kimi-k3')
+            if ACCT_MODE == 'codex' and m['name'] == 'studio' and i == 2:
+                x.update(agent='codex', account='codex', title='Fix the flaky upload tests', model='gpt-5.5-codex',
+                         flags={'model': 'gpt-5.5-codex', 'effort': 'high'})
+
+
+def accounts_view():
+    d = shifted()
+    acct_decorate(d)
+    out, seen = [], {}
+    for m in d['machines']:
+        rows = m['accounts'] or [{'id': 'default', 'name': 'Default', 'color': None, 'agent': 'claude', 'default': True}]
+        out.append({'machine': m['name'], 'label': m.get('label') or m['name'], 'online': True, 'can': True, 'accounts': m['accounts']})
+        for r in rows:
+            s = seen.setdefault(r['id'], {k: r.get(k) for k in ('id', 'name', 'color', 'agent', 'default')} | {'machines': []})
+            s['machines'].append(m['name'])
+    return {'ok': True, 'machines': out, 'accounts': list(seen.values())}
+
+
+def accounts_post(body):
+    op, machine = body.get('op'), body.get('machine') or 'studio'
+    if op == 'status':
+        return {'ok': True, 'accounts': acct_rows(machine)}
+    if op == 'add':
+        name = (body.get('name') or '').strip()
+        if any(r['name'].lower() == name.lower() for r in acct_rows(machine)):
+            raise HttpError(400, 'There is already an account with that name.')
+        row = {'id': name.lower().replace(' ', '-'), 'name': name, 'color': body.get('color'), 'agent': body.get('agent') or 'claude',
+               'auth': body.get('auth') or 'plan',
+               'default': False, 'folders': [], 'home': f'/Users/you/.claude-{name.lower()}', 'signed_in': False, 'method': 'none'}
+        ACCT_ADDED.append(row)
+        return {'ok': True, 'account': row}
+    if op in ('login', 'logout'):
+        return {'ok': True, 'ws': '/term?t=fixture', 'bg': '0' * 32, 'machine': machine, 'account': body.get('account'),
+                'action': op, 'label': machine.title()}
+    if op == 'remove':
+        return {'ok': True, 'removed': body.get('account'), 'deleted': bool(body.get('delete')), 'home': ''}
+    if op == 'set':
+        return {'ok': True, 'account': next((r for r in acct_rows(machine) if r['id'] == body.get('account')), None)}
+    raise HttpError(400, 'Unknown op')
+
+
 def session_of(machine, sid):
     for m in FIX['machines']:
         if m['name'] == machine:
@@ -673,6 +809,10 @@ MCP = [{'name': 'github', 'scope': 'user', 'type': 'stdio', 'command': 'npx', 'a
         'env': [], 'headers': [], 'status': None, 'folder': ''},
        {'name': 'playwright', 'scope': 'plugin', 'plugin': 'browser-tools', 'type': 'stdio', 'command': 'npx',
         'args': ['@playwright/mcp@latest'], 'env': [], 'headers': [], 'status': None}]
+# Subagents and output styles saved on the machine (~/.claude/agents, ~/.claude/output-styles), for the New sheet.
+NAMED_AGENTS = [{'name': 'code-reviewer', 'description': 'Reviews a diff for bugs before you merge'},
+                {'name': 'test-writer', 'description': 'Writes tests for the code you point it at'}]
+NAMED_STYLES = [{'name': 'Teacher', 'description': 'Explains each step as it goes'}]
 DIRS = {'': ['Applications', 'Desktop', 'Documents', 'Downloads', 'Library', 'Movies', 'Music', 'Pictures', 'Public'],
         'Desktop': ['Claude', 'Screenshots'], 'Desktop/Claude': ['switchboard', 'course-notes', 'parser'],
         'Documents': ['code', 'Taxes']}
@@ -785,7 +925,8 @@ def machines():
                     'root_shown': root or ('C:\\Users\\you' if win else '/Users/you'), 'needs_root': not root,
                     'root_suggest': '~/Desktop/Claude' if m.get('os') == 'mac' else '~', 'updated': time.time() - 20,
                     'versions': {'agent': '4e73c65'[:7], 'claude': '2.1.296' if name != 'tower' else '2.1.290'},
-                    'features': ['mcp', 'root_dirs', 'files'] + (['places'] if PLACES and name in ROAM else [])
+                    'features': ['mcp', 'root_dirs', 'files', 'settings_flags', 'fork', 'computer_use']
+                    + (['places'] if PLACES and name in ROAM else [])
                     + (['compact_at'] if compact_seen(name) is not None else []),
                     'compact': compact_seen(name),
                     'auto': caps_view(m)['on'], 'can': caps_view(m)['can']})
@@ -1081,7 +1222,32 @@ class H(BaseHTTPRequestHandler):
         if p == '/api/sessions':
             d = shifted()
             GROUPS.decorate(d)
+            acct_decorate(d)
             return self._json(d)
+        if p == '/api/accounts':
+            return self._json(accounts_view())
+        if p == '/api/usage' and (q.get('account') or [''])[0] not in ('', 'default'):
+            a = (q.get('account') or [''])[0]
+            u = usage()
+            row = next((r for r in acct_rows('studio') if r['id'] == a), None)
+            if not row:
+                return self._json({'ok': False, 'error': 'No such account'}, 404)
+            lim = row.get('limits') or {}
+            u['week'] = {'pct': lim.get('seven_day'), 'reset': lim.get('seven_day_reset'), 'pace': None}
+            u['days'] = [dict(x, used=round((x['used'] or 0) * (1.4 if a == 'work' else 0.6), 1)) for x in u['days']]
+            u['account_id'] = a
+            u['account'] = None
+            return self._json(u)
+        if p == '/api/budget' and (q.get('account') or [''])[0] == 'silk':
+            return self._json({'ok': True, 'settings': {'daily': None, 'five_hour': None, 'hard': {'on': False, 'daily': None},
+                                                        'lifted_until': None},
+                               'status': {'known': True, 'metered': True, 'blocking': False, 'over_budget': False,
+                                          'summary': 'This account pays by credit on its API, so it has no plan limits '
+                                                     'to budget. Its balance is on its usage page.'}})
+        if p == '/api/budget' and (q.get('account') or [''])[0] not in ('', 'default'):
+            return self._json({'ok': True, 'settings': {'daily': 12.0, 'five_hour': None, 'hard': {'on': True, 'daily': 20.0},
+                                                        'lifted_until': None},
+                               'status': {'known': True, 'today': 9.0, 'daily': 12.0}})
         if p == '/api/groups':
             return self._json({'ok': True, 'groups': GROUPS.all()})
         if p == '/api/usage':
@@ -1093,9 +1259,12 @@ class H(BaseHTTPRequestHandler):
         if p == '/api/summary':
             return self._json(shifted()['summary'])
         if p == '/api/models':
+            acct = (q.get('account') or [''])[0]
+            if acct in ('codex', 'codex-api') or (q.get('agent') or [''])[0] == 'codex':
+                return self._json(CODEX_MODELS)
             ms = [dict(m, models={'aliases': ['fable', 'opus', 'sonnet'], 'allowed': None, 'catalog': CATALOG})
                   for m in shifted().get('machines') or []]
-            return self._json(models_mod.view(ms))
+            return self._json(with_efforts(models_mod.view(ms)))
         if p == '/api/prefs':
             return self._json(prefs_view())
         if PLACES and p.startswith('/api/places/'):
@@ -1118,7 +1287,8 @@ class H(BaseHTTPRequestHandler):
             if what == 'caps':
                 return self._json(caps_view(m))
             if what == 'mcp':
-                return self._json({'ok': True, 'servers': MCP if m.get('os') == 'mac' else MCP[:2], 'root': m.get('root')})
+                return self._json({'ok': True, 'servers': MCP if m.get('os') == 'mac' else MCP[:2], 'root': m.get('root'),
+                                   'agents': NAMED_AGENTS, 'styles': NAMED_STYLES})
             return self._json(root_dirs((q.get('path') or [''])[0]))
         if p == '/api/flags':
             return self._json(flags_view((q.get('machine') or [''])[0], (q.get('sid') or [''])[0]))
@@ -1176,6 +1346,11 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         p = urlsplit(self.path).path
+        if p == '/api/accounts':
+            try:
+                return self._json(accounts_post(body))
+            except HttpError as e:
+                return self._json({'ok': False, 'error': e.msg}, e.code)
         if p == '/api/upload':
             # Where the file lands on its machine, in that machine's own path style (a Windows one gets C:\...).
             q = parse_qs(urlsplit(self.path).query)

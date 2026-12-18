@@ -4,6 +4,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod about;
+mod accounts;
+mod acct_ui;
 mod archive;
 mod askcard;
 mod assets;

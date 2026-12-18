@@ -39,6 +39,9 @@ pub enum ActionId {
     Rename,
     /// A task a chat sent (run_on): from here on it is one of the person's own chats (POST /api/action verb adopt).
     Adopt,
+    /// A copy of the chat with the same history, to try something another way (POST /api/action verb resume with
+    /// fork). The chat itself stays as it is.
+    Fork,
 }
 
 impl ActionId {
@@ -47,7 +50,7 @@ impl ActionId {
         match self {
             ActionId::Fresh => Some("fresh"),
             ActionId::Pass => Some("pass"),
-            ActionId::Resume => Some("resume"),
+            ActionId::Resume | ActionId::Fork => Some("resume"),
             ActionId::Handoff => Some("handoff"),
             ActionId::Stop => Some("stop"),
             ActionId::Dismiss => Some("dismiss"),
@@ -63,7 +66,7 @@ impl ActionId {
     }
     /// Verbs the server runs as a job (followed with GET /api/job/server/<id>).
     pub fn is_job(self) -> bool {
-        matches!(self, ActionId::Fresh | ActionId::Resume | ActionId::Handoff)
+        matches!(self, ActionId::Fresh | ActionId::Resume | ActionId::Handoff | ActionId::Fork)
     }
 }
 
@@ -189,6 +192,19 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     resume.disabled = alive;
     resume.key = Some("R".into());
     items.push(resume);
+    let can_fork = snap.can_fork_chat(s);
+    let mut fork = a(
+        ActionId::Fork,
+        "Fork",
+        if can_fork {
+            "A copy with the same history. This chat stays as it is."
+        } else {
+            "Update Switchboard on that computer to fork its chats"
+        },
+        "copy",
+    );
+    fork.disabled = !can_fork;
+    items.push(fork);
     let mut cont = a(ActionId::Continue, "Continue on another computer", "Writes a handoff and starts there", "cont");
     cont.key = Some("C".into());
     cont.disabled = snap.other_machines(&s.machine).is_empty();
@@ -260,6 +276,15 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
             &format!("Splits it from {what} in its history"),
             "unlink",
         ));
+    }
+    if s.is_codex() {
+        // Codex chats do not do these yet (agent/sb.py answers "Codex chats do not do that yet"), and a claude.ai link
+        // is not theirs. Fork is `codex fork` (helper feature "codex_fork").
+        use ActionId::*;
+        items.retain(|x| !matches!(x.id, Fresh | Continue | Handoff | Attach | Keep | Open));
+        if !snap.can_fork_chat(s) {
+            items.retain(|x| x.id != Fork); // an older helper: `codex fork` is not there to ask for
+        }
     }
     if snap.away.is_some() {
         away(&mut items);
@@ -367,7 +392,67 @@ pub const MODES: [(&str, &str, &str); 3] = [
     ("max", "Max effort", "Deepest reasoning on every turn"),
     ("ultracode", "UltraCode", "Multi-agent workflows for big builds"),
 ];
+/// UltraCode runs on this model: the machine's helper starts it on no other (agent/sb.py). Where the machines'
+/// Claude Code no longer offers it, UltraCode is not offered (ultra_model).
+pub const ULTRA_MODEL: &str = "opus";
+
+/// The model UltraCode runs on, or None when the machines' list (GET /api/models) no longer has it. Before the
+/// list is read, the stand-in.
+pub fn ultra_model(list: Option<&crate::api::ApiModels>) -> Option<&'static str> {
+    match list {
+        Some(l) if !l.models.is_empty() => l.models.iter().any(|m| m.id == ULTRA_MODEL).then_some(ULTRA_MODEL),
+        _ => Some(ULTRA_MODEL),
+    }
+}
+
+/// How an effort level reads: the usual ones by name, any other title-cased ("turbo" is "Turbo").
+pub fn effort_word(e: &str) -> String {
+    match e {
+        "" => "Default".into(),
+        "xhigh" => "Extra high".into(),
+        "ultracode" => "UltraCode".into(),
+        other => {
+            let mut c = other.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
+    }
+}
+
+/// The effort menu for model `model` ("" is Default, first): the levels the server says that model takes, else
+/// every level its machines' models take, else `standin` (an older server, or nothing read yet). Max and UltraCode
+/// are modes of their own on the New sheet: `modes_apart` leaves them out.
+pub fn effort_choices(
+    list: Option<&crate::api::ApiModels>,
+    model: &str,
+    standin: &[(&str, &str)],
+    modes_apart: bool,
+) -> Vec<(String, String)> {
+    let row = list.and_then(|l| {
+        l.models.iter().chain(&l.more).find(|m| !model.is_empty() && (m.id == model || m.version == model))
+    });
+    let levels: Vec<String> = match (row, list) {
+        (Some(r), _) if !r.efforts.is_empty() => r.efforts.clone(),
+        (_, Some(l)) if !l.efforts.is_empty() => l.efforts.clone(),
+        _ => standin.iter().filter(|e| !e.0.is_empty()).map(|e| e.0.to_string()).collect(),
+    };
+    // lowest to highest where the level is a usual one; any other keeps its place after them
+    const RANK: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultracode"];
+    let mut levels = levels;
+    levels.sort_by_key(|e| RANK.iter().position(|r| r == e).unwrap_or(RANK.len()));
+    let mut out = vec![(String::new(), "Default".to_string())];
+    for e in levels {
+        if modes_apart && (e == "max" || e == "ultracode") {
+            continue;
+        }
+        if !out.iter().any(|x| x.0 == e) {
+            out.push((e.clone(), effort_word(&e)));
+        }
+    }
+    out
+}
+
 /// The model picker when the server has not said (an older one, or offline): the aliases every Claude Code takes.
+/// Only a stand-in until GET /api/models answers.
 pub const MODELS: [(&str, &str); 5] =
     [("", "Default"), ("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
 
@@ -521,6 +606,8 @@ pub fn suggest(s: &Session, now: f64) -> Suggest {
     };
     let (pick, why) = match s.lamp(now) {
         Lamp::Run => (None, "It's working right now. Open the terminal to watch or steer it.".to_string()),
+        // Codex chats only resume (no summary to start fresh from yet).
+        _ if s.is_codex() => (Some(Pick::Resume), "Codex chats pick up where they left off.".to_string()),
         _ if s.held => (
             Some(Pick::Fresh),
             format!("It went cold at {kk}. Sending your held message would re-read all of it first."),
@@ -560,5 +647,44 @@ pub fn suggest(s: &Session, now: f64) -> Suggest {
             (Some(pick), why)
         }
     };
-    Suggest { pick, why, resume_cost, cost: s.cost_line(now), how: s.cost_how() }
+    let codex = s.is_codex();
+    Suggest { pick, why, resume_cost, cost: s.cost_line(now).filter(|_| !codex), how: s.cost_how().filter(|_| !codex) }
+}
+
+#[cfg(test)]
+mod live_models {
+    use super::*;
+    use crate::api::{ApiModel, ApiModels};
+
+    fn row(id: &str, efforts: &[&str]) -> ApiModel {
+        ApiModel { id: id.into(), efforts: efforts.iter().map(|e| e.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn efforts_follow_what_the_server_says() {
+        let l = ApiModels {
+            models: vec![row("opus", &["low", "high", "turbo", "max"]), row("haiku", &[])],
+            more: vec![],
+            efforts: vec!["low".into(), "high".into(), "turbo".into(), "max".into()],
+        };
+        let words: Vec<String> = effort_choices(Some(&l), "opus", &[], true).into_iter().map(|e| e.1).collect();
+        assert_eq!(words, ["Default", "Low", "High", "Turbo"]);
+        let l2 = ApiModels { efforts: vec!["high".into(), "minimal".into(), "low".into()], ..Default::default() };
+        let order: Vec<String> = effort_choices(Some(&l2), "", &[], false).into_iter().map(|e| e.0).collect();
+        assert_eq!(order, ["", "minimal", "low", "high"]);
+        // a model that says nothing gets every level the machines' models take
+        assert_eq!(effort_choices(Some(&l), "haiku", &[], false).len(), 5);
+        // before the server has said: the stand-in
+        assert_eq!(effort_choices(None, "opus", &[("", "Default"), ("low", "Low")], false).len(), 2);
+        assert_eq!(effort_word("xhigh"), "Extra high");
+    }
+
+    #[test]
+    fn ultracode_needs_its_model_listed() {
+        assert_eq!(ultra_model(None), Some("opus"));
+        let l = ApiModels { models: vec![row("sonnet", &[])], ..Default::default() };
+        assert_eq!(ultra_model(Some(&l)), None);
+        let l = ApiModels { models: vec![row("opus", &[])], ..Default::default() };
+        assert_eq!(ultra_model(Some(&l)), Some("opus"));
+    }
 }

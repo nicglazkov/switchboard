@@ -264,3 +264,86 @@ usage that will expire unused protects nothing.
   replaces the 2026-10-16 docking rule). The board is laid out for the whole window, so opening, closing or
   resizing the panel moves no column. A selected card under the panel is brought out by scrolling the whole
   board sideways. Mockups of the five options weighed: `docs/plans/board-panel-mockups.html`.
+- 2026-12-16: Accounts (#91). Each Claude Code account other than the default one is a folder named by
+  `CLAUDE_CONFIG_DIR`, registered in `SB_HOME/accounts.json`. The default account sets no variable, so a
+  computer with no registry runs exactly as before. Every call to Claude Code, every read of a Claude folder and
+  every trust write goes through the account in effect: the one a job, chat or terminal belongs to, else the one
+  the process was started under, else the default. A hook, the status line and the MCP server learn their account
+  from the `CLAUDE_CONFIG_DIR` Claude Code started them with.
+- 2026-12-16: Nothing picks or changes an account because of usage or limits. A start uses the account it names,
+  else the folder's tied account, else the default one. Auto picks a machine among those that have the account,
+  never an account. run_on and continue_on keep the calling chat's account unless told otherwise.
+- 2026-12-16: Switchboard never reads, copies, stores or sends Claude Code's credentials, `oauthAccount` or
+  keychain items. Signed in or not comes from `claude auth status --json`, of which only `loggedIn` and
+  `authMethod` are kept. Sign in and sign out run Claude Code's own `claude auth login` or `logout` in a terminal
+  the apps open: the helper hands out a one-use token that the server mints a terminal ticket with, in place of a
+  background id. An API key the user types goes only into the OS keychain under Switchboard's own service and
+  reaches Claude Code as `ANTHROPIC_API_KEY` in the launch environment.
+- 2026-12-16: Each account has its own limits, week history (`week_history.<id>.json`), usage report, budget
+  (`budget.<id>.json`) and hard limit. A stored file says whose it is; a file from before accounts says nothing
+  and is the default account's. An account with the same id on several machines is one account. A hard limit
+  stops only its own account's chats, and only on machines whose helper can stop one account alone.
+- 2026-12-16: A list of what runs is known only when every account's `claude agents` answered. When one did not,
+  the answer holds what the others said and every destructive step refuses, as with one account. The orphan
+  reaper protects every account's background service and workers (each has its own roster), and does not judge
+  background helpers when any account's roster cannot be read.
+- 2026-12-16: Codex CLI adapter (#94). Each Codex account is a folder Switchboard makes (`~/.codex-<id>`, used as
+  `CODEX_HOME`), never the user's own `~/.codex`. Its `config.toml` gets `cli_auth_credentials_store = "file"`, so
+  accounts never share a keychain item, and Switchboard never opens the sign-in file. Signed in or not comes from
+  the exit code of `codex login status`. An API-key account gets a provider in its `config.toml` whose
+  `env_key` is `OPENAI_API_KEY`, filled from the OS keychain by the run wrapper when the chat starts, so the key is
+  never on a command line, in tmux or in a file. Switchboard's parts of `config.toml` are found by key, not by the
+  marker comments: Codex rewrites the file when it trusts a hook or folder, and its tables can land between them.
+- 2026-12-16: Codex chats run in tmux on Switchboard's own socket and config (`SB_HOME/codex/tmux.sock`, no
+  prefix key, no status bar), one session `sb-<run>` per start or resume. The 20-hex run id is the chat's
+  background id, so the hub's terminal attaches with the same `term <id>` call as Claude Code. Codex runs with
+  `--no-daemon` so the chat lives in that terminal and not in Codex's shared background server. Windows is not
+  supported yet. A Codex chat is never stopped by the idle cleanup.
+- 2026-12-16: Codex hooks (SessionStart, UserPromptSubmit, Stop, PermissionRequest, Interrupt, SessionEnd) go in
+  each Codex account's `hooks.json` and call `sb.py codex-hook`. Codex runs a user hook only once its command's hash
+  is trusted, so Switchboard trusts its own hooks, and only those, through app-server (`hooks/list` then
+  `config/batchWrite` of `hooks.state`), the way Codex's /hooks screen does. A folder a chat starts in is trusted
+  in the account's config the same way (`projects.<repo root>.trust_level`), after the usual consent for folders
+  outside the Claude folder. The Stop hook always prints a JSON object, which Codex requires. Codex fires
+  SessionStart at the first message, so a chat with no message yet has no row.
+- 2026-12-16: Switchboard's MCP server is not added to Codex. Its tools (run_on, continue_on, check, usage) assume
+  a Claude Code chat: they find the calling chat by its Claude Code process and session files.
+- 2026-12-16: Codex usage comes from two places. app-server's `account/rateLimits/read` (asked in the background,
+  one account at a time, as for Claude Code) gives the report: `rateLimits` and `rateLimitsByLimitId`, each with
+  `primary` and `secondary` windows of `usedPercent`, `windowDurationMins` and `resetsAt` (unix seconds), plus
+  `credits` and `planType`. Each reply's `token_count` event in the rollout carries the same windows in
+  snake_case (`used_percent`, `window_minutes`, `resets_at`), and the Stop hook keeps the last one. A window of
+  24 hours or less is the 5-hour one, a longer one is the week. A plan with a week and no short window is marked
+  `no_five_hour` so the apps can say "Not on this plan". Only the plan type is kept from `account/read`, never
+  the email.
+- 2026-12-16: Silk Compute preset (#96). A Silk account is a Claude Code account (its own `CLAUDE_CONFIG_DIR`)
+  whose `settings.json` is written the way Silk's Claude Code page sets it up: `ANTHROPIC_BASE_URL`,
+  `ANTHROPIC_DEFAULT_MODEL` and the Fable, Opus, Sonnet, Haiku and small fast slots, Silk's context and output
+  sizes, and `modelPicker` with Silk's models. The key is not in that file or the environment: `apiKeyHelper` runs
+  `sb.py key-helper <id>`, which prints it from the OS keychain each time Claude Code asks. Switchboard's own
+  `claude -p` runs read no settings (`--setting-sources ''`), so they pass the same helper with `--settings`, and
+  the base URL and model slots also go in the launch environment. We checked on Claude Code 2.1.351 against a local
+  stand-in that both reach the API with the key and that a run without the helper sends nothing. Launches drop
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_UNIX_SOCKET` and `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`,
+  as Silk's own launcher does. The same code takes any Anthropic-compatible API (preset `custom`, with a base URL
+  and models); Silk is the one built-in preset.
+- 2026-12-16: A Silk account is signed in when a key is kept and `GET /models` answers 200 with it; that answer
+  also fills its model picker. Its usage is `GET /v1/balance`: `balance`, `currency`, `plan_remaining`,
+  `resets_at` and, only when Silk sends a whole allowance, `plan_used_pct`. It has no 5-hour window or week, so it
+  is `metered`: the agent never reports plan limits for it, the server's `limits` for it are empty whatever a
+  machine sends, and its budget never blocks or stops chats. Model names shown are Silk's own from its page, else
+  the id as given.
+- 2026-12-16: Models always follow what upstream reports, so a new model, family, id format or effort level needs
+  no change in Switchboard. Claude Code: the picker's aliases are the ones its help names plus its model catalog's
+  `provider_alias_targets` (a retired family drops out), each model's `runtime.effort_levels` and
+  `runtime.default_effort` come from the catalog, and the server and agent take any model name or effort a
+  machine's Claude Code reports (help, catalog, `availableModels`) for `--model`, `--fallback-model` and
+  `--effort`. The built-in aliases and effort list only stand in before any machine has sent a catalog. Codex: the
+  account's app-server `model/list` (every page, hidden models left out), kept per account, asked with the usage
+  refresh and at least hourly; a start takes any model or effort it listed. Silk Compute and other endpoints:
+  `GET /models` is the picker, labels are read from the id (provider tags such as "uncensored" are dropped), and
+  the account's slots are reconciled with it. A slot the user did not set moves up to the newest model of its
+  family (same words and sizes, higher numbers); a slot whose model is gone gets the closest one listed (same
+  family, else same maker and most shared words, else the first listed), and the change shows in the account's
+  `models_note` for a week. A slot the user set is `pinned` and only moves when its model is gone. The Silk ids in
+  the code are a first-run stand-in until `/models` answers.

@@ -9,7 +9,7 @@ use gpui_base::input;
 use crate::ui::MAC;
 use crate::{term, view};
 
-actions!(menubar, [Hide, HideOthers, ShowAll, Minimize, Zoom, FullScreen, Close, Help]);
+actions!(menubar, [OpenAccounts, Hide, HideOthers, ShowAll, Minimize, Zoom, FullScreen, Close, Help]);
 
 /// The menu bar, left to right.
 pub fn menus() -> Vec<Menu> {
@@ -18,6 +18,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::action("About Switchboard", view::About),
             MenuItem::separator(),
             MenuItem::action("Settings\u{2026}", view::Settings),
+            MenuItem::action("Accounts", OpenAccounts),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
@@ -69,6 +70,7 @@ pub fn menus() -> Vec<Menu> {
 /// closes the tab first. The rows act on whichever window is in front.
 pub fn install(cx: &mut App) {
     cx.set_menus(menus());
+    cx.on_action(|_: &OpenAccounts, cx: &mut App| crate::accounts::open(None, cx));
     cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
     cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());

@@ -1169,43 +1169,135 @@ impl BoardView {
         .detach();
     }
 
+    /// The account the focused chat runs on: the shown terminal's chat, else the selected one. None on the board
+    /// with nothing selected (the default account stands in).
+    pub fn focus_account(&self, c: &Ctx) -> Option<String> {
+        let key = self
+            .tab
+            .checked_sub(1)
+            .and_then(|i| self.tabs.get(i))
+            .and_then(|tb| tb.read(c.cx).key.clone())
+            .or_else(|| self.sel.clone())?;
+        c.app.snap.session(&key).map(|s| sb_core::accounts::account_of(s).to_string())
+    }
+
+    /// The usage chip: who the focused chat runs on (mark, name, plan), that account's windows as labeled meters,
+    /// then any other account that is busy or at its limit. It opens the usage panel.
     fn week_chip(&self, c: &Ctx) -> AnyElement {
+        use crate::acct_ui as au;
+        use sb_core::accounts::{self as ac, ChipBody, WinKind};
         let t = c.t;
-        let plan = &c.app.snap.plan;
-        // With no weekly number yet the chip still shows ("--"): it is the way into the Usage panel.
-        // Old numbers stay readable but quieter, with how old they are next to them.
-        let old = plan.limits_old(c.now) || plan.week.is_none();
-        let week = if plan.week_label(c.now) == "--" { 0.0 } else { plan.week.unwrap_or(0.0) };
-        // Over the daily budget turns the chip amber; the hard limit stopping chats turns it red.
+        let accts = c.app.accounts();
+        let focus = self.focus_account(c);
+        let Some(chip) = ac::chip(&accts, focus.as_deref(), c.now) else { return div().into_any_element() };
+        let w = self.win_w;
+        let show_others = w >= 1180.;
+        let show_five = w >= 900.;
+        // The daily budget stopping chats is an alarm too.
         let st = c.app.snap.budget.as_ref().map(|b| b.status()).unwrap_or_default();
-        let alarm = if st.blocking() {
-            Some(t.bad)
-        } else if st.over_budget() {
-            Some(t.cold)
-        } else {
-            None
-        };
-        let tone = match (alarm, plan.week_tone()) {
-            (Some(a), _) => a,
-            (None, sb_core::Tone::Ok) => t.fill,
-            (None, sb_core::Tone::Warn) => t.cold,
-            (None, sb_core::Tone::Bad) => t.bad,
-        };
+        let alarm = chip.alarm() || st.blocking();
+        let old = c.app.snap.plan.limits_old(c.now) && chip.who.default;
+        let who = &chip.who;
+        let mut row = div().flex().items_center().gap(px(10.)).child(
+            div().flex().items_center().gap(px(7.)).child(au::acct_mark(&t, who, 18.)).child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(5.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(who.name.clone()))
+                    // (an account not in the list has no plan to name)
+                    .when(chip.body != ChipBody::Unlisted, |d| {
+                        d.child(div().text_color(t.dim).child(who.plan_short()))
+                    }),
+            ),
+        );
+        match &chip.body {
+            ChipBody::Windows => {
+                if let Some(b) = who.balance.clone() {
+                    row = row.child(au::value(&t, b, sb_core::Tone::Ok, 12.));
+                }
+                for (i, win) in who.windows.iter().enumerate() {
+                    if win.kind == WinKind::Five && (!show_five || win.absent) {
+                        continue;
+                    }
+                    // (a plan paid in money with no known allowance: the balance says it, no meter)
+                    if who.metered && win.pct.is_none() {
+                        continue;
+                    }
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(old, |d| d.opacity(0.7))
+                            .child(div().text_size(px(11.5)).text_color(t.dim).child(win.label()))
+                            .child(div().w(px(40.)).child(au::win_meter(
+                                &t,
+                                format!("chip-{}-{i}", who.id),
+                                0,
+                                0,
+                                win,
+                                5.,
+                            )))
+                            .child(au::value(&t, win.value(), win.tone(), 11.5)),
+                    );
+                }
+            }
+            ChipBody::Limit(words) => {
+                row = row.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.bad).child(words.clone()))
+            }
+            ChipBody::SignedOut => {
+                row = row.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.dim).child("Signed out"))
+            }
+            ChipBody::Alarm(words) => {
+                row = row.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.bad).child(words.clone()))
+            }
+            ChipBody::Checking => row = row.child(div().text_color(t.dim).child("Checking limits")),
+            ChipBody::Unlisted => row = row.child(div().text_color(t.dim).child("Not in Accounts")),
+        }
+        if show_others && !chip.others.is_empty() {
+            row = row.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.line2));
+            for o in &chip.others {
+                row = row.child(
+                    div().flex().items_center().gap(px(5.)).child(au::mark(&t, o.agent, o.color, 14.)).child(
+                        if o.limit {
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.))
+                                .text_color(t.bad)
+                                .child(o.value.clone())
+                        } else {
+                            au::value(&t, o.value.clone(), o.tone, 11.5)
+                        },
+                    ),
+                );
+            }
+        }
+        let open = self.plan_open;
+        let bad = t.bad;
         // A keyboard stop like the buttons beside it: Tab reaches it, Enter or Space opens Usage.
         ui::focusable(div().id("week"), &t)
             .flex_none()
-            .h(px(28.))
-            .px(px(10.))
-            .gap(px(8.))
+            .h(px(30.))
+            .pl(px(7.))
+            .pr(px(10.))
             .flex()
             .items_center()
             .rounded(px(ui::R_CTRL))
-            .shadow(vec![Theme::ring(alarm.map(|a| a.alpha(0.7)).unwrap_or(t.line))])
-            .when_some(alarm, |d, a| d.bg(a.alpha(if t.dark { 0.12 } else { 0.08 })))
+            .text_size(px(13.))
+            .whitespace_nowrap()
+            .bg(if alarm { bad.alpha(0.07) } else { t.panel })
+            .shadow(vec![if open {
+                gpui::BoxShadow { spread_radius: px(2.), ..Theme::ring(t.accent) }
+            } else if alarm {
+                Theme::ring(bad.alpha(0.65))
+            } else {
+                Theme::ring(t.line2)
+            }])
             .cursor_pointer()
-            .when(self.plan_open, |d| d.bg(t.press))
-            .hover(move |s| s.bg(t.hover))
+            .hover(move |s| s.bg(if alarm { bad.alpha(0.11) } else { t.hover }))
             .when_some(c.app.away_reason(), |d, why| d.opacity(ui::OFF).tooltip(ui::tip_text(why)))
+            .when(c.app.away_reason().is_none(), |d| d.tooltip(ui::tip_text(chip.label())))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
                 if this.plan_open {
@@ -1215,30 +1307,7 @@ impl BoardView {
                     this.open_plan(cx);
                 }
             }))
-            .child(div().text_size(px(13.)).text_color(t.ink2).child("Week"))
-            .child(div().w(px(44.)).child(ui::meter(
-                &t,
-                (week / 100.0) as f32,
-                tone,
-                plan.week_pace(c.now).map(|p| (p / 100.0) as f32),
-                4.,
-            )))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(match alarm {
-                        Some(a) => a,
-                        None if old => t.dim,
-                        None => t.ink,
-                    })
-                    .child(plan.week_label(c.now)),
-            )
-            .children(
-                plan.as_of(c.now)
-                    .filter(|_| plan.week.is_some())
-                    .map(|a| div().text_size(px(12.)).text_color(t.faint).child(a)),
-            )
+            .child(row)
             .into_any_element()
     }
 

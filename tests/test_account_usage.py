@@ -168,6 +168,14 @@ class CacheTest(AgentBase):
         self.assertTrue(self.sb.account_due(NOW + 30, 20), 'Refresh may try again')
         self.assertFalse(self.sb.account_due(NOW + 10, 20))
 
+    def test_a_failure_from_before_this_helper_was_installed_is_retried_at_once(self):
+        import os
+        t0 = os.stat(self.sb.__file__).st_mtime - 100
+        self.sb.refresh_account(t0, lambda: (_ for _ in ()).throw(OSError('no certificates')))
+        self.assertTrue(self.sb.account_due(t0 + 1000, 900), 'the update may be the fix')
+        self.sb.refresh_account(t0 + 1000, lambda: (_ for _ in ()).throw(OSError('still')))
+        self.assertFalse(self.sb.account_due(t0 + 1950, 900), 'a failure since the update waits as before')
+
     def test_the_verb_asks_now_and_answers_with_the_report(self):
         asked = []
 

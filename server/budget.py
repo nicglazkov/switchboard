@@ -38,6 +38,9 @@ def _jsave(p, obj):
                 keep_bak=True, force=True)
 
 
+ACCOUNT_DEFAULT = 'default'  # = fleet.ACCOUNT_DEFAULT
+
+
 class BudgetError(ValueError):
     pass
 
@@ -292,11 +295,14 @@ def stop_text(n, st):
 
 
 class Budget:
-    def __init__(self, app, cfg_dir, http_error):
-        self.app, self.HttpError = app, http_error
-        self.path = Path(cfg_dir) / 'budget.json'
-        self.state_path = app.state_dir / 'budget_state.json'
-        self.events_path = app.state_dir / 'budget_events.json'
+    def __init__(self, app, cfg_dir, http_error, account=ACCOUNT_DEFAULT):
+        """account: the Claude Code account this budget is for. Each account has its own limits, so its own budget,
+        in its own files (the default account's keep their old names)."""
+        self.app, self.HttpError, self.account = app, http_error, account or ACCOUNT_DEFAULT
+        sfx = '' if self.account == ACCOUNT_DEFAULT else f'.{self.account}'
+        self.path = Path(cfg_dir) / f'budget{sfx}.json'
+        self.state_path = app.state_dir / f'budget_state{sfx}.json'
+        self.events_path = app.state_dir / f'budget_events{sfx}.json'
         # lock: every read-change-save of budget.json and budget_state.json is one step under it (it can be taken
         # again by the thread that holds it). Two devices changing the budget, or a lift during a check, each read
         # the file, changed their part and wrote all of it back, and one of the two changes was lost.
@@ -349,12 +355,18 @@ class Budget:
     def status(self, now=None):
         now = self.app.clock() if now is None else now
         f = self.app.fleet
-        lim = f.limits(now) if hasattr(f, 'limits') else {}
+        other = self.account != ACCOUNT_DEFAULT
+        lim = (f.limits(now, account=self.account) if other else f.limits(now)) if hasattr(f, 'limits') else {}
         week, reset = lim.get('seven_day'), lim.get('seven_day_reset')
-        h = getattr(f, 'history', None)
+        h = f.history_for(self.account) if other and hasattr(f, 'history_for') else getattr(f, 'history', None)
         today = h.today(week, reset, now) if h is not None and hasattr(h, 'today') else None
         st = compute(self.settings(), week, reset, lim.get('five_hour'), lim.get('five_hour_reset'), today, now,
                      self._tz(), lim.get('updated'))
+        if other and hasattr(f, 'metered') and f.metered(self.account):
+            # An API account (Silk Compute) pays by credit: no plan limits, so no budget by them and no hard stop.
+            st.update(metered=True, blocking=False, over_budget=False, over_hard=False, notice=None, block=None,
+                      summary='This account pays by credit on its API, so it has no plan limits to budget. '
+                              'Its balance is on its usage page.')
         return st
 
     def agent_view(self):
@@ -418,7 +430,8 @@ class Budget:
             f'stopped {n}' + (f', {len(failed)} machines failed' if failed else ''))
         self._event({'kind': 'hard', 'day': st['day'], 'reason': st['hard_reason'], 'today': st['today'],
                      'five_hour': st['five_hour'], 'stopped': stopped, 'failed': failed, 'text': f'Hard limit hit: {text}'})
-        self.app._push('Hard limit hit', text, EVENTS_URL, 'budget', 'budget')
+        title = 'Hard limit hit' if self.account == ACCOUNT_DEFAULT else f'Hard limit hit ({self.account})'
+        self.app._push(title, text, EVENTS_URL, 'budget', 'budget')
         if hasattr(self.app, 'bump'):
             self.app.bump()
         return {'stopped': stopped, 'failed': failed}
@@ -427,12 +440,17 @@ class Budget:
         """Ask every online machine whose agent knows budget_stop to stop its busy background chats (claude stop:
         they can be resumed; nothing is deleted)."""
         f = self.app.fleet
+        other = self.account != ACCOUNT_DEFAULT
         names = [n for n in f.order if (f.state.get(n) or {}).get('online')
-                 and 'budget_stop' in ((f.state.get(n) or {}).get('features') or [])]
+                 and 'budget_stop' in ((f.state.get(n) or {}).get('features') or [])
+                 # another account: only the machines that have it, and whose agent stops one account's chats alone
+                 and (not other or ('accounts' in ((f.state.get(n) or {}).get('features') or [])
+                                    and any(a.get('id') == self.account for a in (f.state.get(n) or {}).get('accounts') or [])))]
+        req = {'verb': 'budget_stop'} if not other else {'verb': 'budget_stop', 'account': self.account}
 
         def one(name):
             try:
-                r = self.app._call(name, {'verb': 'budget_stop'}, timeout=STOP_TIMEOUT)
+                r = self.app._call(name, dict(req), timeout=STOP_TIMEOUT)
                 return name, [s for s in r.get('stopped') or [] if isinstance(s, dict)], None
             except Exception as e:
                 return name, [], str(e)[:160]

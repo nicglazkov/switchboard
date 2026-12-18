@@ -1,0 +1,172 @@
+---
+description: Run Claude Code on more than one account on the same computer, such as a Personal plan and a Work plan, each with its own limits, budget and chats.
+---
+
+# Accounts
+
+<p class="sb-meta">Last validated: Dec 16, 2026</p>
+
+A computer can run Claude Code on more than one account, such as Personal and Work. Each account has its own
+Claude folder, its own sign-in, its own chats and its own plan limits. Switchboard keeps them apart: a chat
+started on Work stays on Work, and Work's hard limit stops only Work's chats.
+
+Add, sign in and remove accounts in the Accounts window on the Mac, or with the helper on each computer, as
+shown below.
+
+## In the apps
+
+### The usage chip
+
+The chip at the top right of the Mac app names the account the chat in front runs on, such as Personal Max,
+then its 5-hour and week meters. The tick on a meter marks an even pace for the week. Other accounts that are
+running chats or at a limit show after a thin line. Each one shows as its mark and a number. With only the default account,
+the chip shows that account and nothing more.
+
+When an account is at a limit, the chip says when it's back, such as "Limit, back Fri 2:00 PM". It also says
+"Signed out" or names the problem when an account can't run chats.
+
+A chat on an account that isn't in the list, such as one removed since, shows that account's name and "Not in
+Accounts".
+
+Click the chip for the usage panel. It lists every account, the one in front first and tagged "This chat". A
+row shows the account's windows, when they reset and how many chats run on it. Open Accounts at the bottom opens the Accounts window.
+
+On iPhone the chip is in the chat header and the inbox, and opens the same list as a sheet.
+
+### The Accounts window
+
+Open it from the usage panel, the Switchboard menu or the command palette. On iPhone it's under Settings.
+
+Accounts are grouped by agent. Each row has the account's color on its left edge, its state, its main limit and
+5-hour meters, when they reset, how many chats run on it and its share this week. An account that can't show
+limits says why and has one button to fix it: Sign in, Replace key or Get it.
+
+Click a row for its details: limits, use by day, today's use against the daily budget, the hard limit, chats
+running now, tied folders and the computers it's on. A folder is tied on one computer: Tie a folder ties it on the
+first computer the account is on that's online, and untying it changes only the computer it's tied on. Sign out runs Claude Code's own sign-out in a terminal
+tab. Remove asks first, and can delete the account's folder too.
+
+### Add an account
+
+1. Click Add account and pick the agent: Claude Code, Codex CLI or Silk Compute.
+2. Name the account and pick one of eight colors. "Default" is taken by the default account. With more than one computer, pick the one it goes on. A Codex
+   account can only go on a computer that runs Codex. A name can be used once on each computer, so the same
+   account goes on a second computer by the same name.
+3. Click Add and sign in. The agent's own sign-in opens in a terminal tab. Finish it there and the window shows
+   the account signed in.
+
+A Codex account signs in with ChatGPT, with a device code (for a computer that isn't in front of you), or with an
+API key. For a key, paste it in the last step. It goes into that computer's keychain and nowhere else. Replace
+key on the account's row does the same later, on every computer the account is on, and says which.
+
+A Silk Compute account is Claude Code on Silk's models, paid from its credit. It has no sign-in: name it, then
+paste its API key. Its row shows the balance and what is left of its plan in place of the limit meters. With no
+plan limits there is no budget for it either. New chat lists its models when you pick it.
+
+If the sign-in doesn't finish within five minutes, the window says so and offers Try again. The account stays
+added either way.
+
+### Pick an account for a new chat
+
+With more than one account, New chat shows one button for the account and model, such as Work, Opus 5.5. It
+opens a menu with the accounts on the left and the model and effort on the right. Changing the model never
+changes the account.
+
+A folder tied to an account opens on it, and the button shows a lock. Picking another account there is for that
+chat only.
+
+Picking a Codex account moves the chat to a computer that runs Codex, and hides Auto, the modes and the Claude
+Code options. The menu then lists Codex's models and efforts. A Codex chat with no first message shows on the
+board once you send one. Start fresh, handoff and Continue on another computer are for Claude Code chats.
+
+## How it works
+
+The account you already use is the **default** account. It uses Claude Code as it is set up today, in
+`~/.claude`, and nothing about it changes when you add another one.
+
+Each other account gets its own Claude folder, `~/.claude-<id>` unless you pick another. Claude Code keeps that
+account's sign-in, settings, chats and background service there. Switchboard adds its hooks, status line and
+tools to the folder, the same as it does for `~/.claude`.
+
+Switchboard never reads your sign-in. It doesn't open, copy or send Claude Code's credentials or keychain items.
+To see whether an account is signed in, it runs `claude auth status` and keeps only yes or no and the kind of
+sign-in.
+
+## Add an account
+
+On the computer, run:
+
+```
+python3 ~/.claude/switchboard/sb.py account add Work
+```
+
+Then sign in to it with Claude Code's own login:
+
+```
+CLAUDE_CONFIG_DIR=~/.claude-work claude auth login
+```
+
+To use an API key instead of a plan, add the account with `--api-key`, then save the key:
+
+```
+python3 ~/.claude/switchboard/sb.py account add Work --api-key
+python3 ~/.claude/switchboard/sb.py account key work
+```
+
+The key goes into the computer's keychain and nowhere else. Switchboard passes it to Claude Code when a chat on
+that account starts. Replace key works for the next chat that starts.
+
+That's the macOS Keychain on a Mac, Credential Manager on Windows and the Secret Service on Linux. A Linux computer
+without the Secret Service (gnome-keyring and `secret-tool`), or a session with no desktop sign-in, can't keep an API
+key, and Switchboard says so instead of saving it anywhere else.
+
+## Tie a folder to an account
+
+A new chat in a tied folder, or in any folder inside it, starts on that account:
+
+```
+python3 ~/.claude/switchboard/sb.py account tie work ~/work
+```
+
+A start that names an account uses that one, even in a tied folder.
+
+## Which account a chat uses
+
+- The account the start names, when it names one.
+- Otherwise the account the folder is tied to.
+- Otherwise the default account.
+
+Switchboard never changes a chat's account because an account is near or over its limits. When a chat asks
+another computer to run a task, or moves to another computer, it stays on its own account, the default one
+included, even in a folder there that's tied to another account. That computer needs the same account, added with
+the same name.
+
+If an account is removed while a chat on it is waiting to start, the start fails with "That account isn't on this
+computer any more." It never starts on another account instead.
+
+After you sign in or save a key, the account's limits are read again at the next refresh of the list, so an
+earlier "signed out" or "no key" message clears within a few minutes.
+
+## Limits and budget
+
+Each account has its own 5-hour session, week, daily budget and hard limit. An account with the same id on
+several computers counts as one account, the way the default account always has.
+
+## Remove an account
+
+```
+python3 ~/.claude/switchboard/sb.py account remove work
+```
+
+Stop the account's background chats first. Removing takes Switchboard out of the account's folder and off the
+list, and the folder stays with its chats. Add `--delete` to delete the folder as well.
+
+Adding a plan or API key account again with the same name reuses that folder. If the account was on Silk Compute
+or another API, its API address, models and key helper come out of the folder's `settings.json`, so the new
+account talks to Anthropic.
+
+## Limitations
+
+- Each computer's accounts are added on that computer.
+- Codex CLI accounts work the same way with `--codex`. See [Codex](codex.md).
+- A Claude Code account can use Silk Compute's API with `--silk`. See [Silk Compute](silk.md).

@@ -19,13 +19,24 @@ pub const PERMS: [(&str, &str); 7] = [
 ];
 /// Flags whose value may be left out.
 pub const OPTIONAL: [&str; 1] = ["--worktree"];
-/// Effort: "" leaves it to the machine; Max and UltraCode set their own.
+/// Effort: "" leaves it to the machine; Max and UltraCode set their own. Only a stand-in: the menu lists what the
+/// server says the model takes (actions::effort_choices).
 pub const EFFORTS: [(&str, &str); 5] =
     [("", "Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high")];
 /// Extra folders (--add-dir) at most.
 pub const DIRS_MAX: usize = 8;
 
-/// The options under the message: Claude in Chrome, permissions, effort, extra folders and anything else typed.
+/// Output styles every Claude Code has: the flag's value and the menu's name. "" is Claude Code's own default.
+pub const STYLES: [(&str, &str); 5] = [
+    ("", "Default"),
+    ("Proactive", "Proactive"),
+    ("Concise", "Concise"),
+    ("Explanatory", "Explanatory"),
+    ("Learning", "Learning"),
+];
+
+/// The options under the message: Claude in Chrome, permissions, effort, extra folders, the More options (fast mode,
+/// output style, worktree, agent, extra instructions, allowed and blocked tools) and anything else typed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Opts {
     pub chrome: bool,
@@ -33,6 +44,53 @@ pub struct Opts {
     pub effort: String,
     pub dirs: Vec<String>,
     pub other: String,
+    /// Fast mode (Switchboard's --fast-mode: the machine passes it as --settings).
+    pub fast: bool,
+    /// An output style by name ("" is the default).
+    pub style: String,
+    /// A new git worktree, with its name ("" lets Claude Code name it).
+    pub worktree: bool,
+    pub worktree_name: String,
+    /// A saved agent by name.
+    pub agent: String,
+    /// Extra instructions (--append-system-prompt), as typed; sent as one line.
+    pub append: String,
+    /// Allowed and blocked tools, as typed ("Bash(git *) Read").
+    pub allowed: String,
+    pub blocked: String,
+}
+
+/// The rules the server and the machine check each value against (server/flags.py), so the sheet can say so first.
+pub fn is_word(v: &str, max: usize) -> bool {
+    let mut c = v.chars();
+    c.next().is_some_and(|f| f.is_ascii_alphanumeric())
+        && v.chars().count() <= max
+        && c.all(|x| x.is_ascii_alphanumeric() || "_.-".contains(x))
+}
+
+/// A chat's name: letters, digits, spaces and . , : ' + # ( ) - _ (64 at most).
+pub fn name_ok(v: &str) -> bool {
+    let v = v.trim();
+    !v.is_empty()
+        && v.chars().count() <= 64
+        && v.chars().all(|x| x.is_ascii_alphanumeric() || " ._,:'+#()-".contains(x))
+}
+
+/// Extra instructions as they go out: one line, the spaces between words kept single.
+pub fn one_line(v: &str) -> String {
+    v.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn text_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.chars().count() <= 2000
+        && v.chars().all(|x| x.is_ascii_alphanumeric() || " .,:;'?()[]/_+=*#@$-".contains(x))
+}
+
+fn tools_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.chars().count() <= 400
+        && v.chars().all(|x| x.is_ascii_alphanumeric() || "_*:().,/ @-".contains(x))
 }
 
 impl Opts {
@@ -48,7 +106,72 @@ impl Opts {
         for d in &self.dirs {
             f.push(vec!["--add-dir".to_string(), d.clone()]);
         }
+        if self.worktree {
+            let n = self.worktree_name.trim();
+            f.push(if n.is_empty() { vec!["--worktree".into()] } else { vec!["--worktree".into(), n.to_string()] });
+        }
+        if !self.agent.trim().is_empty() {
+            f.push(vec!["--agent".into(), self.agent.trim().to_string()]);
+        }
+        if self.fast {
+            f.push(vec!["--fast-mode".into()]);
+        }
+        if !self.style.is_empty() {
+            f.push(vec!["--output-style".into(), self.style.clone()]);
+        }
+        let text = one_line(&self.append);
+        if !text.is_empty() {
+            f.push(vec!["--append-system-prompt".into(), text]);
+        }
+        for (name, v) in [("--allowed-tools", &self.allowed), ("--disallowed-tools", &self.blocked)] {
+            if !v.trim().is_empty() {
+                f.push(vec![name.to_string(), v.trim().to_string()]);
+            }
+        }
         f
+    }
+
+    /// How many of the More options are set, for the folded row's count.
+    pub fn more_set(&self) -> usize {
+        [
+            self.fast,
+            !self.style.is_empty(),
+            self.worktree,
+            !self.agent.trim().is_empty(),
+            !one_line(&self.append).is_empty(),
+            !self.allowed.trim().is_empty(),
+            !self.blocked.trim().is_empty(),
+        ]
+        .iter()
+        .filter(|x| **x)
+        .count()
+    }
+
+    /// What is wrong with one of the More options, in words, or None.
+    pub fn more_error(&self) -> Option<String> {
+        let wt = self.worktree_name.trim();
+        if self.worktree && !wt.is_empty() && !is_word(wt, 64) {
+            return Some("A worktree name uses letters, digits, dots, dashes and underscores, with no spaces.".into());
+        }
+        let ag = self.agent.trim();
+        if !ag.is_empty() && !is_word(ag, 64) {
+            return Some("An agent's name uses letters, digits, dots, dashes and underscores, with no spaces.".into());
+        }
+        if !self.style.is_empty() && !is_word(&self.style, 40) {
+            return Some("That output style's name can't be passed on.".into());
+        }
+        let text = one_line(&self.append);
+        if !text.is_empty() && !text_ok(&text) {
+            return Some(
+                "Extra instructions take letters, digits, spaces and . , : ; ' ? ( ) [ ] / _ + = * # @ $ -".into(),
+            );
+        }
+        for (what, v) in [("Allowed tools", &self.allowed), ("Blocked tools", &self.blocked)] {
+            if !v.trim().is_empty() && !tools_ok(v.trim()) {
+                return Some(format!("{what} take tool names and patterns like Bash(git *), up to 400 characters."));
+            }
+        }
+        None
     }
 
     /// What a setup (the last one used, or a preset) sets here. Flags without a control of their own go to Other.
@@ -57,7 +180,9 @@ impl Opts {
             effort: s
                 .effort
                 .clone()
-                .filter(|e| EFFORTS.iter().any(|x| !x.0.is_empty() && x.0 == e))
+                // any level a machine's model may take (the server checks it against what they report)
+                .filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_ascii_lowercase()))
+                .filter(|e| e != "max" && e != "ultracode")
                 .unwrap_or_default(),
             ..Default::default()
         };
@@ -70,6 +195,17 @@ impl Opts {
                     o.perm = v.clone()
                 }
                 (Some("--add-dir"), Some(v)) if o.dirs.len() < DIRS_MAX => o.dirs.push(v.clone()),
+                (Some("--fast-mode"), None) => o.fast = true,
+                (Some("--output-style"), Some(v)) if is_word(v, 40) => o.style = v.clone(),
+                (Some("--worktree"), None) => o.worktree = true,
+                (Some("--worktree"), Some(v)) if is_word(v, 64) => {
+                    o.worktree = true;
+                    o.worktree_name = v.clone()
+                }
+                (Some("--agent"), Some(v)) if is_word(v, 64) => o.agent = v.clone(),
+                (Some("--append-system-prompt"), Some(v)) if text_ok(v) => o.append = v.clone(),
+                (Some("--allowed-tools"), Some(v)) if tools_ok(v) => o.allowed = v.clone(),
+                (Some("--disallowed-tools"), Some(v)) if tools_ok(v) => o.blocked = v.clone(),
                 (Some(name), Some(v)) => rest.push(format!("{name} {}", shq(v))),
                 (Some(name), None) => rest.push(name.to_string()),
                 (None, _) => {}
@@ -184,6 +320,19 @@ pub fn check_other(
         if name == "--chrome" && o.chrome {
             return Some("Claude in Chrome is already on above.".into());
         }
+        let set = match name.as_str() {
+            "--worktree" => o.worktree,
+            "--agent" => !o.agent.trim().is_empty(),
+            "--fast-mode" => o.fast,
+            "--output-style" => !o.style.is_empty(),
+            "--append-system-prompt" => !one_line(&o.append).is_empty(),
+            "--allowed-tools" => !o.allowed.trim().is_empty(),
+            "--disallowed-tools" => !o.blocked.trim().is_empty(),
+            _ => false,
+        };
+        if set {
+            return Some(format!("{name} is already set in More options."));
+        }
         if name == "--permission-mode" && !o.perm.is_empty() {
             return Some("Permissions are already picked above.".into());
         }
@@ -221,7 +370,7 @@ pub fn check_other(
 pub fn cmd_text(o: &Opts, model: &str, mode: &str) -> String {
     let ultra = mode == "ultracode";
     let mut a: Vec<String> = vec!["claude".into(), "--bg".into(), "--remote-control".into()];
-    let mdl = if ultra { "opus" } else { model };
+    let mdl = if ultra { crate::actions::ULTRA_MODEL } else { model };
     if !mdl.is_empty() {
         a.extend(["--model".to_string(), mdl.to_string()]);
     }
@@ -235,7 +384,19 @@ pub fn cmd_text(o: &Opts, model: &str, mode: &str) -> String {
     if !eff.is_empty() {
         a.extend(["--effort".to_string(), eff.to_string()]);
     }
+    // fast mode and a style go in as one --settings value, the way the machine passes them (agent: launch_argv)
+    let mut own: Vec<String> = Vec::new();
     for f in o.flags() {
+        match (f[0].as_str(), f.get(1)) {
+            ("--fast-mode", _) => own.push("\"fastMode\":true".into()),
+            ("--output-style", Some(v)) => own.push(format!("\"outputStyle\":\"{v}\"")),
+            _ => {}
+        }
+    }
+    if !own.is_empty() {
+        a.extend(["--settings".to_string(), shq(&format!("{{{}}}", own.join(",")))]);
+    }
+    for f in o.flags().into_iter().filter(|f| f[0] != "--fast-mode" && f[0] != "--output-style") {
         a.push(f[0].clone());
         if let Some(v) = f.get(1) {
             a.push(shq(v));
@@ -297,6 +458,7 @@ mod tests {
             effort: "high".into(),
             dirs: vec!["My Notes".into()],
             other: "--agent reviewer".into(),
+            ..Default::default()
         };
         assert_eq!(
             cmd_text(&o, "sonnet", "normal"),
@@ -333,12 +495,11 @@ mod tests {
         assert!(words("--x \\").is_err());
         assert!(words("--x 'open").is_err());
         // what a setup writes into Other reads back as the same words
-        let s =
-            ApiSetup { flags: vec![vec!["--append-system-prompt".into(), "don't stop".into()]], ..Default::default() };
+        let s = ApiSetup { flags: vec![vec!["--note".into(), "don't stop".into()]], ..Default::default() };
         let o = Opts::from_setup(&s);
-        assert_eq!(w(&o.other), ["--append-system-prompt", "don't stop"]);
+        assert_eq!(w(&o.other), ["--note", "don't stop"]);
         let (t, a) = takes();
-        let t: HashMap<String, bool> = t.into_iter().chain([("--append-system-prompt".to_string(), true)]).collect();
+        let t: HashMap<String, bool> = t.into_iter().chain([("--note".to_string(), true)]).collect();
         assert!(check_other(&o, "", "normal", &t, &a).is_none());
     }
 
@@ -407,8 +568,53 @@ mod tests {
         };
         let o = Opts::from_setup(&s);
         assert!(o.chrome && o.dirs == ["notes"] && o.effort == "high");
+        // an agent the picker can't hold (a space) stays in Other, as typed
         assert_eq!(o.other, "--verbose --agent 'code reviewer'");
         assert!(same_setup(&setup(&o, "", "normal", None), &setup(&o, "", "normal", Some("x".into()))));
         assert!(!same_setup(&setup(&o, "", "normal", None), &setup(&Opts::default(), "", "normal", None)));
+    }
+
+    #[test]
+    fn more_options_go_out_as_flags_and_come_back_from_a_setup() {
+        let o = Opts {
+            fast: true,
+            style: "Concise".into(),
+            worktree: true,
+            worktree_name: "fix-login".into(),
+            agent: "reviewer".into(),
+            append: "Keep answers short.\nUse tabs.".into(),
+            allowed: "Bash(git *) Read".into(),
+            blocked: "WebFetch".into(),
+            ..Default::default()
+        };
+        assert_eq!(o.more_set(), 7);
+        assert!(o.more_error().is_none());
+        let f = o.flags();
+        assert!(f.contains(&vec!["--append-system-prompt".to_string(), "Keep answers short. Use tabs.".to_string()]));
+        assert!(f.contains(&vec!["--worktree".to_string(), "fix-login".to_string()]));
+        assert!(f.contains(&vec!["--fast-mode".to_string()]));
+        let back = Opts::from_setup(&setup(&o, "", "normal", None));
+        assert_eq!(back.flags(), f);
+        assert!(back.other.is_empty());
+        let cmd = cmd_text(&o, "", "normal");
+        assert!(cmd.contains(r#"--settings '{"fastMode":true,"outputStyle":"Concise"}'"#), "{cmd}");
+        assert!(!cmd.contains("--fast-mode"));
+        // a bare worktree lets Claude Code pick its name
+        let w = Opts { worktree: true, ..Default::default() };
+        assert_eq!(w.flags(), vec![vec!["--worktree".to_string()]]);
+    }
+
+    #[test]
+    fn more_options_are_checked_before_start() {
+        let bad = |o: Opts| o.more_error().is_some();
+        assert!(bad(Opts { worktree: true, worktree_name: "a b".into(), ..Default::default() }));
+        assert!(!bad(Opts { worktree: false, worktree_name: "a b".into(), ..Default::default() }));
+        assert!(bad(Opts { agent: "../x".into(), ..Default::default() }));
+        assert!(bad(Opts { append: "a & calc".into(), ..Default::default() }));
+        assert!(bad(Opts { allowed: "Bash(rm -rf ~)".into(), ..Default::default() }));
+        assert!(name_ok("Fix the login page") && !name_ok("") && !name_ok("a;b"));
+        let (t, a) = takes();
+        let o = Opts { agent: "reviewer".into(), other: "--agent other".into(), ..Default::default() };
+        assert_eq!(check_other(&o, "", "normal", &t, &a).unwrap(), "--agent is already set in More options.");
     }
 }

@@ -176,6 +176,14 @@ class Terms:
             out['sid'] = s.get('sid')  # not the chat that was asked for: the one that carries on from it
         return out
 
+    def login_ticket(self, name, token, host):
+        """A terminal for an account's Sign in or Sign out: the machine's one-use token (agent/sb.py account_login)
+        goes where a chat's background id would; the machine runs Claude Code's own login there."""
+        if name not in self.fleet.machines or not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{32}', token):
+            raise BadRequest('bad sign-in token')
+        t = mint(self.key(), name, token, self.clock())
+        return {'ok': True, 'ws': f'ws://{ws_host(host)}:{self.hub_port}/term?t={t}', 'bg': token, 'machine': name}
+
     @staticmethod
     def _open_somewhere(s):
         return s.get('kind') in ('background', 'interactive') and s.get('status') not in GONE and \

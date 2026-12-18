@@ -329,7 +329,8 @@ class Mcp(unittest.TestCase):
         out, bad = self.sb.mcp_tool('run_on', {'machine': 'auto', 'task': 'Build it', 'folder': 'sb'}, call=call, me='desk', sid=FROM)
         self.assertEqual((out['id'], out['machine'], out['why'], bad), ('d-0123456789ab', 'laptop', 'Has Xcode 26.', False))
         self.assertEqual(sent[0], ('POST', '/api/dispatch', {'from': {'machine': 'desk', 'sid': FROM}, 'machine': 'auto',
-                                                             'task': 'Build it', 'folder': 'sb', 'mode': 'normal'}))
+                                                             'task': 'Build it', 'folder': 'sb', 'mode': 'normal',
+                                                         'account': 'default'}))
         clock, slept = [0.0], []
         out, bad = self.sb.mcp_tool('check', {'id': 'd-0123456789ab', 'wait_s': 999}, call=call,
                                     sleep=lambda s: (slept.append(s), clock.__setitem__(0, clock[0] + s)), clock=lambda: clock[0])
@@ -396,7 +397,8 @@ class Mcp(unittest.TestCase):
             return {'ok': True, 'job': 's-0123456789ab', 'machine': 'server'}
         out, bad = self.sb.mcp_tool('continue_on', {'machine': 'laptop'}, call=call, me='desk', sid=FROM, cwd='/Users/you/x/switchboard')
         self.assertFalse(bad)
-        self.assertEqual(sent[-1], ('POST', '/api/continue', {'machine': 'desk', 'sid': FROM, 'to': 'laptop', 'folder': 'work/Switchboard'}))
+        self.assertEqual(sent[-1], ('POST', '/api/continue', {'machine': 'desk', 'sid': FROM, 'to': 'laptop', 'folder': 'work/Switchboard',
+                                                      'account': 'default'}))
         self.assertEqual(out['job'], 's-0123456789ab')
         out, bad = self.sb.mcp_tool('continue_on', {'machine': 'desk'}, call=call, me='desk', sid=FROM)
         self.assertTrue(bad)

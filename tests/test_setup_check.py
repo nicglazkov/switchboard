@@ -29,6 +29,8 @@ class SetupCheckTest(unittest.TestCase):
         f.chmod(f.stat().st_mode | stat.S_IEXEC)
         self.sb._service_path = lambda roster=None: str(self.svc)
         self.sb._login_path = lambda now: f'{self.bin}:{self.svc}'
+        self.signed = {'signed_in': True, 'method': 'claude.ai'}
+        self.sb.account_status_ask = lambda aid: self.signed  # never the real `claude auth status`
 
     def tearDown(self):
         os.environ.pop('SB_CLAUDE_JSON', None)
@@ -54,6 +56,49 @@ class SetupCheckTest(unittest.TestCase):
         self.assertIsNotNone(self.sb._chrome_bg_issue([old, new]))
         self.assertIsNone(self.sb._chrome_bg_issue([dict(old, started=3), new]))
         self.assertIsNone(self.sb._chrome_bg_issue([]))
+
+    def test_chrome_issue_counts_only_plan_chats_this_claude_code_ran(self):
+        miss = {'kind': 'background', 'chrome_missing': True, 'started': 2, 'title': 'b', 'chrome_ver': '2.1.351',
+                'signin': 'login'}
+        i = self.sb._chrome_bg_issue([miss], current='2.1.351')
+        self.assertEqual(i['id'], 'chrome-bg-2.1.351')
+        self.assertIn('2.1.351', i['text'])
+        # an older Claude Code's miss says nothing about the newer one installed since
+        self.assertIsNone(self.sb._chrome_bg_issue([miss], current='2.1.352'))
+        # Silk or an API key: Claude Code offers Chrome only to a plan sign-in, so no miss to report
+        self.assertIsNone(self.sb._chrome_bg_issue([dict(miss, signin='token')], current='2.1.351'))
+        self.assertIsNone(self.sb._chrome_bg_issue([dict(miss, signin='api_key')], current='2.1.351'))
+        # an older plan miss under a key-signed newer chat still counts
+        key = dict(miss, started=3, signin='api_key')
+        self.assertIsNotNone(self.sb._chrome_bg_issue([miss, key], current='2.1.351'))
+        # a record without a version (older helpers) falls back to the installed one
+        self.assertIsNotNone(self.sb._chrome_bg_issue([dict(miss, chrome_ver=None)], current='2.1.352'))
+
+    def test_transcript_names_the_version_and_sign_in_behind_chrome(self):
+        f = Path(self.tmp) / 't.jsonl'
+        f.write_text('\n'.join(json.dumps(d) for d in [
+            {'type': 'api-request-route', 'provider': 'anthropic', 'credential': 'login'},
+            {'type': 'attachment', 'version': '2.1.352', 'timestamp': '2026-12-17T10:00:00Z',
+             'attachment': {'type': 'mcp_instructions_delta', 'addedNames': ['switchboard'], 'removedNames': []}},
+        ]) + '\n')
+        c = self.sb.transcript_stats(f)
+        self.assertEqual((c['chrome_loaded'], c['chrome_ver'], c['signin']), (False, '2.1.352', 'login'))
+
+    def test_cached_index_entries_are_read_again_for_the_chrome_fields(self):
+        # chrome_ver and signin came with index version 8: entries kept by an older helper lack them
+        self.assertGreaterEqual(self.sb.META_V, 8)
+
+    def test_signed_out_default_is_a_setup_issue(self):
+        self.cj.write_text('{}')
+        self.assertEqual(self.sb.setup_issues([], time.time(), force=True), [])
+        self.signed = {'signed_in': False, 'method': 'none'}
+        issues = self.sb.setup_issues([], time.time() + 10_000, force=True)
+        self.assertEqual([i['id'] for i in issues], ['signed-out'])
+        self.assertIn('/login', issues[0]['text'])
+        self.signed = None  # unknown (no Claude Code here): no claim either way
+        self.sb.account_status_ask = lambda aid: None
+        (self.sb.paths()['state'] / 'auth_status.json').unlink(missing_ok=True)
+        self.assertEqual(self.sb.setup_issues([], time.time() + 20_000, force=True), [])
 
 
 if __name__ == '__main__':

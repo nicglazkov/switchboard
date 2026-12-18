@@ -75,9 +75,20 @@ pub fn dhms(sec: f64) -> String {
 
 /// "opus-5-5" -> "Opus 5.5", "claude-sonnet-4-5-20250929" -> "Sonnet 4.5", "<synthetic>" -> "Unknown"
 pub fn model(raw: &str) -> String {
-    for fam in ["opus", "sonnet", "haiku", "fable"] {
-        if let Some(i) = raw.find(&format!("{fam}-")) {
-            let rest = &raw[i + fam.len() + 1..];
+    // Any family: "claude-<family>-<major>[-<minor>]" wherever it sits in the id ("us.anthropic.claude-lyric-1").
+    // Without "claude-", only the aliases Claude Code has long had ("opus-5-5"): another provider's ids
+    // ("gpt-5.2", "glm-5.3") keep their own spelling.
+    let claude = raw.find("claude-");
+    let tail = claude.map(|i| &raw[i + 7..]).unwrap_or(raw);
+    let first = tail.split('-').next().unwrap_or("");
+    let fams: Vec<&str> = if claude.is_some() {
+        vec![first].into_iter().filter(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_lowercase())).collect()
+    } else {
+        ["opus", "sonnet", "haiku", "fable"].into_iter().filter(|f| *f == first).collect()
+    };
+    for fam in fams {
+        if let Some(i) = tail.find(&format!("{fam}-")).filter(|i| *i == 0) {
+            let rest = &tail[i + fam.len() + 1..];
             let major: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if major.is_empty() {
                 continue;
@@ -98,7 +109,9 @@ pub fn model(raw: &str) -> String {
     if raw.is_empty() || raw.starts_with('<') {
         "Unknown".into()
     } else {
-        raw.strip_prefix("claude-").unwrap_or(raw).to_string()
+        // (some providers tag a model id with a word the apps never show: the name goes without it)
+        let id = raw.strip_prefix("claude-").unwrap_or(raw);
+        id.split('-').filter(|w| !w.eq_ignore_ascii_case("uncensored")).collect::<Vec<_>>().join("-")
     }
 }
 
@@ -341,6 +354,13 @@ pub fn now_epoch() -> f64 {
 mod tests {
 
     #[test]
+    fn a_provider_tag_never_shows_in_a_model_name() {
+        assert_eq!(super::model("glm-5.3-uncensored"), "glm-5.3");
+        assert_eq!(super::model("kimi-k3"), "kimi-k3");
+        assert_eq!(super::model("claude-opus-5-5"), "Opus 5.5");
+    }
+
+    #[test]
     fn a_windows_folder_is_shown_with_backslashes() {
         assert_eq!(os_path("C:/Users/you/Documents/code", true), r"C:\Users\you\Documents\code");
         assert_eq!(os_path(r"D:\code/mixed", true), r"D:\code\mixed");
@@ -436,6 +456,10 @@ mod tests {
         assert_eq!(model("<synthetic>"), "Unknown");
         assert_eq!(model(""), "Unknown");
         assert_eq!(model("claude-mystery"), "mystery");
+        // a family the app has never seen, wherever the id puts it
+        assert_eq!(model("claude-lyric-1-preview"), "Lyric 1");
+        assert_eq!(model("us.anthropic.claude-lyric-2-1"), "Lyric 2.1");
+        assert_eq!(model("gpt-5.2"), "gpt-5.2");
     }
 
     #[test]

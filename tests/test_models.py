@@ -38,7 +38,8 @@ class ModelListTest(unittest.TestCase):
 
     def test_catalog_names_a_new_version_before_any_chat_runs_on_it(self):
         old = {'fetched': 100, 'targets': {'fable': 'claude-fable-5-1'}, 'models': [{'id': 'claude-fable-5-1', 'name': 'Fable 5.1', 'main': True}]}
-        new = {'fetched': 200, 'targets': {'fable': 'claude-fable-5-2', 'opus': 'claude-opus-5-5', 'bad': 'rm -rf'},
+        new = {'fetched': 200, 'targets': {'fable': 'claude-fable-5-2', 'opus': 'claude-opus-5-5', 'sonnet': 'claude-sonnet-5-5',
+                                           'haiku': 'claude-haiku-5-5', 'bad': 'rm -rf'},
                'models': [{'id': 'claude-fable-5-2', 'name': 'Fable 5.2', 'main': True},
                           {'id': 'claude-opus-5-5', 'name': 'Opus 5.5', 'main': True},
                           {'id': 'claude-zephyr-2', 'name': 'Zephyr 2', 'main': True},
@@ -47,7 +48,7 @@ class ModelListTest(unittest.TestCase):
                      'sessions': [{'model': 'claude-fable-5-1'}, {'model': 'claude-sonnet-5-5'}]},
                     {'models': {'aliases': ['fable'], 'allowed': None, 'catalog': old}, 'sessions': []}]
         got = [(m['id'], m['detail']) for m in models_mod.view(machines)['models']]
-        self.assertEqual(got, [('fable', 'Fable 5.2'), ('opus', 'Opus 5.5'), ('sonnet', 'Sonnet 5.5'), ('haiku', ''),
+        self.assertEqual(got, [('fable', 'Fable 5.2'), ('opus', 'Opus 5.5'), ('sonnet', 'Sonnet 5.5'), ('haiku', 'Haiku 5.5'),
                                ('claude-zephyr-2', '')])
         new['models'] += [{'id': 'claude-opus-4-8', 'name': 'Opus 4.8'}, {'id': 'claude-fable-5', 'name': 'Fable 5'},
                           {'id': 'claude-fable-5-1', 'name': 'Fable 5.1', 'desc': 'Older'}]

@@ -8,6 +8,7 @@ import json, os, re, threading, time, traceback, urllib.request
 from pathlib import Path
 
 import budget as budget_mod
+from fleet import ACCOUNT_DEFAULT
 import durable
 import flags as flags_mod
 import fleet as fleet_mod
@@ -1930,34 +1931,41 @@ class Auto:
             return have[0], f'{self.app._label(have[0])} is the only computer online with Claude in Chrome.'
         return None
 
-    def candidates(self):
+    def candidates(self, account=None):
+        """Online machines that share what they can do; with another account named, only those that have it (Auto
+        picks a machine, never an account)."""
         snap = self.app.fleet.snapshot()
-        out = [(m['name'], m.get('label') or m['name'], self.caps(m['name'])) for m in snap['machines'] if m.get('online')]
+        has = lambda m: account in (None, ACCOUNT_DEFAULT) or any(a.get('id') == account for a in m.get('accounts') or [])
+        out = [(m['name'], m.get('label') or m['name'], self.caps(m['name'])) for m in snap['machines'] if m.get('online') and has(m)]
         return [x for x in out if x[2]], snap
+
+    def _cands(self, account):
+        return self.candidates() if account in (None, ACCOUNT_DEFAULT) else self.candidates(account)
 
     def none_reason(self):
         return ('Auto is off: no computer shares what it can do yet.' if not self.enabled()
                 else 'No computer Auto can use is online right now.')
 
-    def route(self, prompt, folder='', rules_only=False, chrome=False, chrome_machine=None):
+    def route(self, prompt, folder='', rules_only=False, chrome=False, chrome_machine=None, account=None):
         """{'machine', 'label', 'folder', 'create', 'why', 'by'}: Claude's pick when the user turned that on
         (ai_auto_machine), else the rules'; the rules' also when Claude cannot. "ai": False says Claude picks are off. A
         session with Chrome goes to its own Chrome machine (chrome_machine), or the only one that has it."""
         prompt, folder = str(prompt or '')[:8000], str(folder or '').strip().strip('/\\')
         if chrome:
-            got = self.chrome_pick(want=chrome_machine)
+            names = None if account in (None, ACCOUNT_DEFAULT) else [n for n, _, _ in self._cands(account)[0]]
+            got = self.chrome_pick(names, want=chrome_machine)
             if got:
                 name, why = got
                 caps = self.caps(name) or {}
                 given = folder and repo_match(caps.get('repos'), folder)
                 return {'ok': True, 'machine': name, 'label': self.app._label(name), 'why': why, 'by': 'chrome',
                         'folder': given or folder, 'create': bool(folder and caps.get('repos') is not None and not given)}
-        cands, snap = self.candidates()
+        cands, snap = self._cands(account)
         fresh = False
         if not cands and not rules_only and any(m.get('online') and self.enabled().get(m['name']) for m in snap['machines']):
             # a first start: machines are online but none has said what it can do yet, so ask before saying none can
             self.refresh([m for m in snap['machines'] if self.enabled().get(m['name'])], force=True, wait=CAPS_FRESH_S)
-            cands, snap, fresh = *self.candidates(), True
+            cands, snap, fresh = *self._cands(account), True
         if chrome:  # several machines with Chrome and the chosen one is away: Auto picks among them
             with_chrome = [x for x in cands if (self.chrome(x[0]) or {}).get('connector')]
             cands = with_chrome or cands
@@ -1966,7 +1974,7 @@ class Auto:
         if not rules_only and not fresh:
             self.refresh([m for m in snap['machines'] if self.enabled().get(m['name'])], force=True, wait=CAPS_FRESH_S)
             keep = {n for n, _, _ in cands}
-            cands, snap = self.candidates()
+            cands, snap = self._cands(account)
             cands = [x for x in cands if x[0] in keep] or cands
             if not cands:
                 raise self.HttpError(400, self.none_reason())
@@ -2046,7 +2054,7 @@ class Auto:
         plan = j['plan']
         req, auto = dict(plan['req']), plan.get('auto') or {}
         pick = self.route(req.get('prompt') or auto.get('task') or '', auto.get('folder') or '', chrome=req.get('chrome') is True,
-                          chrome_machine=plan.get('chrome_machine'))
+                          chrome_machine=plan.get('chrome_machine'), **({'account': req['account']} if req.get('account') else {}))
         if req.get('flags') and 'flags' not in (app.fleet.state.get(pick['machine'], {}).get('features') or []):
             raise self.HttpError(400, f'{pick["label"]} needs the Switchboard update before it can take these flags.')
         if req.get('flags'):  # "Asks first" by the name the picked machine's Claude Code takes
@@ -2129,12 +2137,20 @@ class Dispatch:
             raise self.HttpError(400, 'bad folder')
         if mode not in ('normal', 'max', 'ultracode'):
             raise self.HttpError(400, 'unknown mode')
+        acct = body.get('account')  # the sending chat's account unless it named another; never picked by usage
+        named_default = acct == ACCOUNT_DEFAULT  # said outright: it wins over a folder tied to another account there
+        if acct in (None, '', ACCOUNT_DEFAULT):
+            acct = None
+        elif not isinstance(acct, str) or acct not in app.fleet.account_ids():
+            raise self.HttpError(400, 'No computer has that account.')
         target, pick = body.get('machine'), None
         if target == 'auto':
-            pick = self.auto.route(task, folder)
+            pick = self.auto.route(task, folder, **({'account': acct} if acct else {}))
             target, folder = pick['machine'], pick['folder']
         elif not isinstance(target, str) or target not in app.fleet.machines:
             raise self.HttpError(400, 'unknown machine')
+        elif acct and acct not in app.fleet.accounts_of(target):
+            raise self.HttpError(400, f'{app._label(target)} does not have that account.')
         a = re.sub(r'[^A-Za-z0-9 ]', '', app._label(fm))[:20].strip() or 'another computer'
         tail = f' (for {a})'
         name = quick_topic(task, 64 - len(tail)) + tail
@@ -2142,11 +2158,15 @@ class Dispatch:
                'mode': mode, 'name': name}
         if mode == 'ultracode':
             req['model'] = 'opus'
+        if acct:
+            req['account'] = acct
+        elif named_default and fleet_mod.ACCOUNTS_FEATURE in ((app.fleet.state.get(target) or {}).get('features') or []):
+            req['account'] = ACCOUNT_DEFAULT
         mkdir = folder if pick and pick.get('create') else None
         r = app._submit('start', target, {'req': req, 'mkdir': mkdir, 'sent': True}, name)  # sent: no push for its launch
         did = 'd-' + os.urandom(6).hex()
         rec = {'job': r['job'], 'from': {'machine': fm, 'sid': fsid}, 'machine': target, 'task': task[:300], 'folder': folder,
-               'name': name, 'created': app.clock(), 'state': 'starting'}
+               'name': name, 'created': app.clock(), 'state': 'starting', 'account': acct or ACCOUNT_DEFAULT}
         if pick:
             rec.update(why=pick['why'], by=pick['by'])
             picked = f'Auto picked {pick["label"]}. {pick["why"]}'
@@ -2158,7 +2178,8 @@ class Dispatch:
             j = dict(app.jobs.get(r['job']) or {})
         if j.get('state') in ('done', 'error'):  # it finished before the task was written down
             self.launched(r['job'], j)
-        out = {'ok': True, 'id': did, 'machine': target, 'label': app._label(target), 'job': r['job']}
+        out = {'ok': True, 'id': did, 'machine': target, 'label': app._label(target), 'job': r['job'],
+               'account': acct or ACCOUNT_DEFAULT}
         if pick:
             out['why'] = pick['why']
         return out
@@ -2600,6 +2621,8 @@ class Browse:
                      last=max(s.get('last_ts') or s.get('active') or 0, r.get('last') or 0) or None,
                      started=r.get('started') or s.get('started'), url=s.get('url') or r.get('url'),
                      archived=s.get('archived') or r.get('archived'))
+            if s.get('agent'):  # a Codex chat says so, so History offers only what Codex chats can do
+                r['agent'] = s['agent']
             out[(name, sid)] = r
         res = []
         for (name, sid), r in out.items():
@@ -2682,7 +2705,7 @@ class Browse:
         page = found[offset:offset + limit]
         slim = ('machine', 'label', 'sid', 'title', 'folder', 'cwd', 'model', 'ctx', 'size', 'last', 'mtime', 'started', 'state', 'status',
                 'kind', 'bg_id', 'url', 'archived', 'first_prompt', 'last_prompt', 'history', 'history_count', 'replaced', 'handoff',
-                'sent')
+                'sent', 'agent')
         return {'ok': True, 'total': len(found), 'offset': offset, 'rows': [{k: r.get(k) for k in slim if k in r} for r in page],
                 'facets': {'machines': [{'name': n, 'label': l} for n, l in facets['machines']], 'folders': facets['folders'],
                            'states': facets['states'], 'sent': facets['sent']}, 'index': status}
@@ -2939,8 +2962,10 @@ class Features:
         self.stars = Stars(self.cfg_dir / 'stars.json', self.threads)
         self.groups = Groups(self.cfg_dir / 'groups.json', http_error)
         self.budget = budget_mod.Budget(app, self.cfg_dir, http_error)
+        self.budgets, self._http_error = {}, http_error  # each other Claude Code account's own budget (budget_for)
         if hasattr(app.fleet, 'budget_view'):
             app.fleet.budget_view = self.budget.agent_view  # every poll carries it to the agents' hooks
+            app.fleet.budget_views = lambda ids: {a: self.budget_for(a).agent_view() for a in ids}
 
     def after_poll(self):
         try:
@@ -2965,6 +2990,8 @@ class Features:
         except Exception:
             log('library failed: ' + traceback.format_exc())
         self.budget.after_poll()
+        for aid in (self.app.fleet.account_ids()[1:] if hasattr(self.app.fleet, 'account_ids') else ()):
+            self.budget_for(aid).after_poll()  # each account's hard limit stops only its own chats
         try:
             self.dispatch.after_poll()
         except Exception:
@@ -2991,7 +3018,7 @@ class Features:
         if path == '/api/groups':
             return {'ok': True, 'groups': self.groups.all()}
         if path == '/api/budget':
-            return self.budget.view()
+            return self.budget_for(self.account_arg((query.get('account') or [None])[0])).view()
         m = re.fullmatch(r'/api/thread/([a-z0-9]+)/([0-9a-f-]{36})', path)
         if m:
             self.app._machine(m.group(1))
@@ -3047,8 +3074,27 @@ class Features:
         if path == '/api/groups':
             return self.groups.op(body)
         if path == '/api/budget':
-            return self.budget.op(body)
+            body = dict(body)
+            return self.budget_for(self.account_arg(body.pop('account', None))).op(body)
         return None
+
+    def budget_for(self, aid):
+        """The budget of one Claude Code account (the default one's is self.budget)."""
+        if aid in (None, ACCOUNT_DEFAULT):
+            return self.budget
+        b = self.budgets.get(aid)
+        if b is None:
+            b = self.budgets[aid] = budget_mod.Budget(self.app, self.cfg_dir, self._http_error, account=aid)
+        return b
+
+    def account_arg(self, aid):
+        """An account a request names: one a machine reported, else 404. None: the default one."""
+        if aid in (None, '', ACCOUNT_DEFAULT):
+            return ACCOUNT_DEFAULT
+        ids = self.app.fleet.account_ids() if hasattr(self.app.fleet, 'account_ids') else [ACCOUNT_DEFAULT]
+        if not isinstance(aid, str) or aid not in ids:
+            raise self.HttpError(404, 'No computer has that account.')
+        return aid
 
     def cleanup(self, body):
         """The cleanup card: {action: 'stop', items: [{machine, sid} | {machine, pid}]} or {action: 'keep', machine,

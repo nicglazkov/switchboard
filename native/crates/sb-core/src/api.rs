@@ -226,6 +226,9 @@ pub struct ApiBudgetStatus {
     /// One plain sentence or two on where usage stands.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub summary: Option<String>,
+    /// An API account that pays by credit (Silk Compute): no plan limits, so nothing to budget.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub metered: Option<bool>,
 }
 
 impl ApiBudget {
@@ -282,7 +285,7 @@ pub struct ApiGroupsReply {
     pub group: Option<ApiGroup>,
 }
 
-fn lenient_string<'de, D>(d: D) -> Result<String, D::Error>
+pub(crate) fn lenient_string<'de, D>(d: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -341,6 +344,9 @@ pub struct ApiMachine {
     /// Problems with its Claude Code setup that would bite a chat later (agent setup_issues).
     #[serde(default, deserialize_with = "lenient_vec")]
     pub setup: Vec<ApiSetupIssue>,
+    /// Its accounts (empty: only the default one, or an older helper).
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub accounts: Vec<crate::accounts::ApiAccountRow>,
 }
 
 /// One setup problem on a machine. `fix` names the repair its agent can make (POST /api/setup_fix), if any.
@@ -670,15 +676,26 @@ pub struct ApiModel {
     pub description: String,
     #[serde(default)]
     pub version: String,
+    /// The effort levels this model takes and the one it starts at, as the machine's catalog says (empty: not said).
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub efforts: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub default_effort: Option<String>,
+    /// The agent's own default model (Codex).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub default: Option<bool>,
 }
 
 /// GET /api/models: the main list, and `more`, the other versions the catalog offers (an older server sends none).
+/// `efforts`: every level the machines' models take (an older server sends none).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ApiModels {
     #[serde(default)]
     pub models: Vec<ApiModel>,
     #[serde(default)]
     pub more: Vec<ApiModel>,
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub efforts: Vec<String>,
 }
 
 /// A New sheet setup: the last one used, or a preset.
@@ -1035,6 +1052,12 @@ pub struct ApiChatNote {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiSession {
     pub sid: String,
+    /// The account it runs on ("default" when missing: a chat from before accounts).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub account: Option<String>,
+    /// The agent that runs it ("claude").
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub agent: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -1330,6 +1353,63 @@ pub struct ApiAccount {
     pub extra: Option<ApiExtra>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub products: Option<ApiProducts>,
+    /// Codex: the plan has a week and no 5-hour window.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub no_session: Option<bool>,
+    /// Codex: the account's credits, as Codex says them.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub credits: Option<ApiCredits>,
+    /// An API account (Silk Compute): it pays by credit, so a balance in money stands in for the plan windows.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub metered: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub balance: Option<f64>,
+    /// "USD".
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub currency: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub plan_active: Option<bool>,
+    /// What is left of the plan, in money.
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub plan_remaining: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub plan_allowance: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub plan_used_pct: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub resets_at: Option<f64>,
+}
+
+/// Money as the apps show it: "$42.50", or "42.50 EUR" in another currency.
+pub fn money(v: f64, currency: Option<&str>) -> String {
+    match currency.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) if !c.eq_ignore_ascii_case("usd") => format!("{v:.2} {}", c.to_uppercase()),
+        _ => format!("${v:.2}"),
+    }
+}
+
+/// Codex credits: whether the account has any, unlimited, and the balance as Codex writes it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiCredits {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub has: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub unlimited: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub balance: Option<String>,
+}
+
+impl ApiCredits {
+    /// "Unlimited", "120 credits", or None with no credits.
+    pub fn text(&self) -> Option<String> {
+        if self.unlimited == Some(true) {
+            return Some("Unlimited".into());
+        }
+        if self.has != Some(true) {
+            return None;
+        }
+        self.balance.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(|b| format!("{b} credits"))
+    }
 }
 
 /// One limit of the plan: `kind` is "session" (the 5-hour window), "weekly_all" or "weekly_scoped" (one model or
@@ -1450,7 +1530,7 @@ pub struct ApiUsageWeek {
 }
 
 /// A number, or None for null, a string or anything else.
-fn lenient_f64<'de, D>(d: D) -> Result<Option<f64>, D::Error>
+pub(crate) fn lenient_f64<'de, D>(d: D) -> Result<Option<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -1866,7 +1946,7 @@ pub struct ApiKeep {
     pub star: Option<bool>,
 }
 
-fn lenient_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+pub(crate) fn lenient_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
@@ -1881,7 +1961,7 @@ where
 }
 
 /// An optional object that is dropped (None) when it is not the expected shape, so one odd field never sinks a refresh.
-fn lenient_opt<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+pub(crate) fn lenient_opt<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
@@ -2121,6 +2201,20 @@ pub struct ApiMcp {
     pub servers: Vec<ApiMcpServer>,
     #[serde(default)]
     pub root: Option<String>,
+    /// The saved agents (--agent) and output styles in that Claude Code's own folder, for the New sheet's pickers.
+    /// Empty from a machine whose Switchboard predates them.
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub agents: Vec<ApiNamed>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub styles: Vec<ApiNamed>,
+}
+
+/// A saved agent or output style: its name and the line it describes itself with.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiNamed {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2275,7 +2369,7 @@ pub struct ApiHandoff {
 }
 
 /// A list of strings that drops anything that is not one (and reads null or a non-list as empty).
-fn lenient_strings<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+pub(crate) fn lenient_strings<'de, D>(d: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

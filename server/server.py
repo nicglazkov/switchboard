@@ -29,7 +29,7 @@ PORT = int(os.environ.get('SWITCHBOARD_PORT') or 8130)
 LOCAL_HOSTS = ('localhost', '127.0.0.1')
 ACTION_VERBS = {'resume', 'fresh', 'handoff', 'stop', 'dismiss', 'pass'}
 MODES = {'normal', 'max', 'ultracode'}
-EFFORTS = {'low', 'medium', 'high', 'xhigh', 'max', None}
+EFFORTS = {'low', 'medium', 'high', 'xhigh', 'max', None}  # a stand-in: the machines' model catalogs add theirs (effort_ok)
 PING_WHY = {'prompt', 'stop', 'wait', 'start', 'end', 'status'}
 OVERLAY_FOR = 45      # a ping's guess at a session (busy, idle, its context) holds until the machine's next answer
 STREAM_FOR, STREAM_MAX, STREAM_BEAT = 600, 64, 15  # live pages: reconnect every 10 min, at most 64, a beat every 15 s
@@ -515,6 +515,125 @@ class App:
                         return s.get('title')
         return None
 
+    ACCOUNT_OPS = {'status': 'accounts', 'add': 'account_add', 'set': 'account_set', 'remove': 'account_remove',
+                   'key': 'account_key', 'login': 'account_login', 'logout': 'account_logout'}
+    ACCOUNT_FIELDS = ('account', 'name', 'color', 'auth', 'home', 'folders', 'endpoint', 'id', 'delete', 'key', 'method',
+                      'refresh', 'agent', 'preset')
+
+    def accounts_view(self):
+        """GET /api/accounts: each machine's Claude Code accounts as its last poll said (signed in or not as last
+        asked, limits, usage), and every account once, with the machines that have it."""
+        snap = self.fleet.snapshot()['machines']
+        machines, merged, made_up = [], {}, set()
+        keys = ('id', 'name', 'color', 'agent', 'default')
+        for m in snap:
+            rows = m.get('accounts') or []
+            machines.append({'machine': m['name'], 'label': m.get('label') or m['name'], 'online': bool(m.get('online')),
+                             'can': fleet_mod.ACCOUNTS_FEATURE in (m.get('features') or []), 'accounts': rows})
+            for a in rows or [{'id': fleet_mod.ACCOUNT_DEFAULT, 'name': 'Default', 'default': True}]:
+                e = merged.get(a['id'])
+                if e is None:
+                    e = merged[a['id']] = {k: a.get(k) for k in keys}
+                    if not rows:  # a machine with only the default account says nothing of its name or color
+                        made_up.add(a['id'])
+                elif rows and a['id'] in made_up:  # what a machine reported wins over the stand-in
+                    e.update({k: a.get(k) for k in keys})
+                    made_up.discard(a['id'])
+                e.setdefault('machines', []).append(m['name'])
+        return {'ok': True, 'machines': machines, 'accounts': list(merged.values())}
+
+    def accounts_op(self, body, host):
+        """POST /api/accounts {op, machine, ...}: passed to that machine's helper. An API key goes through in memory
+        only (never logged here); a sign-in comes back as a terminal to open."""
+        op = body.get('op')
+        if op not in self.ACCOUNT_OPS:
+            raise HttpError(400, 'op is one of ' + ', '.join(self.ACCOUNT_OPS))
+        name = self._machine(body)
+        if fleet_mod.ACCOUNTS_FEATURE not in (self.fleet.state.get(name, {}).get('features') or []):
+            raise HttpError(409, f'Update Switchboard on {self._label(name)} to use accounts there.')
+        if body.get('preset') and fleet_mod.ENDPOINTS_FEATURE not in (self.fleet.state.get(name, {}).get('features') or []):
+            # An older helper would drop the preset and make a plain Claude Code account that sends this key to Anthropic.
+            raise HttpError(409, f'Update Switchboard on {self._label(name)} to add this kind of account there.')
+        req = {'verb': self.ACCOUNT_OPS[op]}
+        req.update({k: body[k] for k in self.ACCOUNT_FIELDS if k in body})
+        r = self._call(name, req, timeout=60)
+        if op in ('add', 'set', 'remove', 'key'):
+            self._refresh_soon(name, 0.5)
+        if op in ('login', 'logout'):
+            try:
+                return dict(self.terms.login_ticket(name, r.get('token'), host), account=r.get('account'), action=r.get('action'),
+                            label=self._label(name))
+            except term_mod.BadRequest as e:
+                raise HttpError(502, str(e))
+            except OSError as e:
+                log(f'terminal key: {e}')
+                raise HttpError(500, "Switchboard couldn't read its terminal key.")
+        return r
+
+    def _has_accounts(self, name):
+        """Does the machine's helper know accounts (and so take account "default" in a start)?"""
+        return fleet_mod.ACCOUNTS_FEATURE in ((self.fleet.state.get(name) or {}).get('features') or [])
+
+    def _account_agent(self, name, aid):
+        """The agent (claude, codex) of an account a machine reported; None when it did not report that one."""
+        if not isinstance(aid, str) or not aid:
+            return None
+        with self.fleet.lock:
+            rows = list((self.fleet.state.get(name) or {}).get('accounts') or [])
+        return next((a.get('agent') or 'claude' for a in rows if a.get('id') == aid), None)
+
+    def _new_codex(self, name, body, origin):
+        """POST /api/new for a Codex chat (agent: codex, or a Codex account): its own options (flags.parse_codex),
+        no Claude flags, modes or tools. The machine picks the account the same way (asked, else the folder's, else its
+        only Codex account) and never by usage."""
+        if name == 'auto':
+            raise HttpError(400, 'Pick a computer for a Codex chat.')
+        if 'codex' not in (self.fleet.state.get(name, {}).get('features') or []):
+            raise HttpError(409, f'Update Switchboard on {self._label(name)} to start Codex chats there.')
+        folder = body.get('folder') or ''
+        for k in ('folder', 'model', 'prompt', 'name'):
+            if not isinstance(body.get(k), (str, type(None))):
+                raise HttpError(400, f'{k} must be text')
+        try:
+            snap = self.fleet.snapshot()['machines']
+            acct = body.get('account') if isinstance(body.get('account'), str) else None
+            # a model or effort the machine's Codex listed is taken as it is (model/list), whatever it is called
+            opts = flags_mod.parse_codex(body.get('codex'), body.get('model') or None,
+                                         models_mod.account_ids(snap, acct) if acct else models_mod.codex_ids(snap),
+                                         models_mod.account_efforts(snap, acct) if acct
+                                         else models_mod.account_efforts(snap, agent='codex'))
+        except flags_mod.FlagError as e:
+            raise HttpError(400, str(e))
+        req = {'verb': 'start', 'agent': 'codex', 'folder': folder, 'prompt': body.get('prompt') or '', 'origin': origin}
+        if opts:
+            req['codex'] = opts
+        if body.get('account'):
+            acct = self.feat.account_arg(body.get('account'))
+            if acct not in self.fleet.accounts_of(name):
+                raise HttpError(400, f'{self._label(name)} does not have that account.')
+            if self._account_agent(name, acct) != 'codex':
+                raise HttpError(400, 'That account is not a Codex account.')
+            req['account'] = acct
+        if body.get('trust') is True:  # the user said yes to working in this folder (the machine asks otherwise)
+            req['trust'] = True
+        if body.get('name'):
+            req['name'] = body['name']
+        by = body.get('by', 'you' if origin in features_mod.APP_ORIGINS else 'claude')
+        if by not in features_mod.STARTED_BY:
+            raise HttpError(400, 'by is "you" or "claude"')
+        r = self._submit('start', name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
+                                         'tools': None, 'by': by}, 'New session')
+        return r
+
+    def _chat_account(self, name, sid):
+        """The Claude Code account a chat runs on, as its machine last listed it (the default one when unknown)."""
+        with self.fleet.lock:
+            rows = list((self.fleet.state.get(name) or {}).get('sessions') or [])
+        for s in rows:
+            if s.get('sid') == sid and isinstance(s.get('account'), str) and fleet_mod.ACCOUNT_ID_RE.fullmatch(s['account']):
+                return s['account']
+        return fleet_mod.ACCOUNT_DEFAULT
+
     def _call(self, name, req, timeout=40):
         try:
             r = self.fleet.call(name, req, timeout)
@@ -582,21 +701,23 @@ class App:
         t.daemon = True  # never what keeps a stopping server alive
         t.start()
 
-    def usage(self):
-        """GET /api/usage: the fleet's plan numbers and, under `top`, the chats that used the most this week."""
-        u = self.fleet.usage()
+    def usage(self, account=None):
+        """GET /api/usage: the fleet's plan numbers and, under `top`, the chats that used the most this week, of one
+        Claude Code account (the default one unless asked: ?account=<id>)."""
+        acct = self.feat.account_arg(account)
+        u = self.fleet.usage(account=acct) if acct != fleet_mod.ACCOUNT_DEFAULT else self.fleet.usage()
         if not hasattr(self.fleet, 'spend_view'):
             return u
         try:
-            u['top'] = self.top_chats()
+            u['top'] = self.top_chats(acct if len(self.fleet.account_ids()) > 1 else None)
         except Exception:
             log('top chats failed: ' + traceback.format_exc())
         return u
 
-    def top_chats(self):
+    def top_chats(self, account=None):
         """The week's biggest chats as the apps can show them (fleet.top_chats): by thread, with the name and the
-        machine of the chat the apps list for it."""
-        view = self.fleet.spend_view()
+        machine of the chat the apps list for it. account: that account's chats only."""
+        view = self.fleet.spend_view(account) if account else self.fleet.spend_view()
         if not view['reports']:
             return fleet_mod.top_chats(view)
         hide = self.feat.started.hider()  # a chat the lists leave out is not named here; the week's total still has it
@@ -763,7 +884,7 @@ class App:
         _, s = self._session(name, sid)
         try:
             return dict(flags_mod.plan(s, body.get('want'), (self.fleet.state.get(name) or {}).get('root'),
-                                       self.ask_mode(name)), ok=True)
+                                       self.ask_mode(name), *self.reported()), ok=True)
         except flags_mod.FlagError as e:
             raise HttpError(400, str(e))
 
@@ -783,6 +904,12 @@ class App:
         return (f"{label} can't be told to ask first until Switchboard is updated there, so the chat starts in "
                 f"{label}'s own default mode.")
 
+    def settings_ok(self, name, flags):
+        """Fast mode and an output style go to the machine as Switchboard's own names (flags.SETTINGS), which only an
+        agent with the feature "settings_flags" turns into Claude Code's --settings."""
+        if flags_mod.settings_in(flags) and 'settings_flags' not in ((self.fleet.state.get(name) or {}).get('features') or []):
+            raise HttpError(409, f'Update Switchboard on {self._label(name)} to set fast mode or an output style from here.')
+
     def relaunch(self, body):
         """POST /api/relaunch {machine, sid, flags, other, model, effort, when: "idle"|"now"}: the chat restarts with
         exactly these flags and carries on where it left off (claude --bg --resume <sid> <flags>, in the chat's own
@@ -792,17 +919,19 @@ class App:
         if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
             raise HttpError(400, 'bad session id')
         try:
-            f = flags_mod.parse(body.get('flags') or [], body.get('other') or '')
+            f = flags_mod.parse(body.get('flags') or [], body.get('other') or '', *self.reported())
         except flags_mod.FlagError as e:
             raise HttpError(400, str(e))
         model = body.get('model') or f.get('model')
         effort = body.get('effort') or f.get('effort')
-        if not isinstance(effort, (str, type(None))) or not self.model_ok(model) or (effort not in EFFORTS and effort != 'ultracode'):
+        if not isinstance(effort, (str, type(None))) or not self.model_ok(model, self._chat_account(name, sid)) or \
+                (not self.effort_ok(effort) and effort != 'ultracode'):
             raise HttpError(400, 'unknown model or effort')
         m, s = self._session(name, sid)
         label = m.get('label') or name
         if 'relaunch' not in ((self.fleet.state.get(name) or {}).get('features') or []):  # an older agent would just resume
             raise HttpError(409, f'Update Switchboard on {label} to relaunch with new flags.')
+        self.settings_ok(name, f['flags'])
         # "Asks first" under the name that machine's Claude Code takes; a worktree is made once, at the start, and
         # the relaunch already runs inside it (an older app sends the flag back with the rest)
         note = self.asks_note(name, f['flags'])
@@ -838,7 +967,8 @@ class App:
         r = self._submit('relaunch', name, {'req': req, 'wait_idle': when == 'idle'}, self._title(name, sid))
         return dict(r, note=note) if note else r
 
-    EDIT_FLAGS = {'perm': '--permission-mode', 'agent': '--agent', 'dirs': '--add-dir', 'chrome': '--chrome'}
+    EDIT_FLAGS = {'perm': '--permission-mode', 'agent': '--agent', 'dirs': '--add-dir', 'chrome': '--chrome',
+                  'fast': '--fast-mode', 'style': '--output-style'}
 
     def relaunch_edit(self, body):
         """POST /api/action {verb: "relaunch", machine, sid, flags: {perm|agent|model|effort|chrome|dirs: [values],
@@ -899,9 +1029,9 @@ class App:
         for k, flag in self.EDIT_FLAGS.items():
             if k not in vals or k in remove:
                 continue
-            if k == 'chrome':
+            if k in ('chrome', 'fast'):  # on or off: the flag alone
                 if vals[k][0].lower() not in ('', 'off', 'false', '0'):
-                    flags.append(['--chrome'])
+                    flags.append([flag])
             elif k == 'dirs':
                 have = [f[1] for f in flags if f[0] == '--add-dir' and len(f) > 1]
                 for d in vals[k]:
@@ -1088,6 +1218,9 @@ class App:
         if why == 'status' and all(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in (exp, ts)) \
                 and 0 < exp - ts < 2 * 3600:
             o['cold_at'] = round(exp + (self.clock() - ts), 3)  # its machine's clock, as of the ping, on ours
+        acct = body.get('account')
+        if o and isinstance(acct, str) and fleet_mod.ACCOUNT_ID_RE.fullmatch(acct) and acct != fleet_mod.ACCOUNT_DEFAULT:
+            o['account'] = acct  # the chat's Claude Code account, before the next poll lists it
         if o:
             with self.overlay_lock:
                 if len(self.overlay) > 500:  # nobody is looking (a look clears the old ones): keep it small anyway
@@ -1116,6 +1249,8 @@ class App:
                     o = None
                 if o and 'ctx' in o:
                     s['ctx'] = o['ctx']
+                if o and 'account' in o and not s.get('account'):
+                    s['account'] = o['account']
                 if o and 'status' in o and s.get('status') in ('idle', 'busy', 'waiting'):
                     s['status'] = o['status']
                 s['held'] = self.guard.held(m['name'], s.get('sid'))
@@ -1537,10 +1672,22 @@ class App:
         log('options: ' + ('this server ran before this change, so every opt-in setting stays on' if had_state
                            else 'a new server: every opt-in setting starts off'))
 
-    def model_ok(self, m):
-        """No model (the machine's default), an alias or a full model id, or an alias a machine's Claude Code names
-        (flags.model_ok, models.py)."""
-        return m is None or flags_mod.model_ok(m, models_mod.reported_aliases(self.fleet.snapshot()['machines']))
+    def model_ok(self, m, account=None):
+        """No model (the machine's default), an alias or a full model id, or any model a machine's Claude Code
+        reports (its help, its model catalog, availableModels: flags.model_ok, models.py), so a model or family that
+        ships later is taken with no change here. On an endpoint account (Silk Compute), also a model its API lists."""
+        snap = self.fleet.snapshot()['machines']
+        more = models_mod.reported_names(snap) + (models_mod.account_ids(snap, account) if account else [])
+        return m is None or flags_mod.model_ok(m, more)
+
+    def effort_ok(self, e):
+        """No effort, a known level, or a level a machine's Claude Code catalog names for a model."""
+        return e in EFFORTS or (isinstance(e, str) and e in models_mod.reported_efforts(self.fleet.snapshot()['machines']))
+
+    def reported(self):
+        """(model names, effort levels) the machines' Claude Code reports, for flags.parse and flags.plan."""
+        snap = self.fleet.snapshot()['machines']
+        return models_mod.reported_names(snap), models_mod.reported_efforts(snap)
 
     def flag_set(self, d):
         """A New sheet setup (the last one used, or a preset), checked: model, effort, mode, flags, Other flags."""
@@ -1550,10 +1697,13 @@ class App:
                'flags': d.get('flags') or [], 'other': d.get('other') or ''}
         if not all(isinstance(out[k], (str, type(None))) for k in ('model', 'effort', 'mode')):
             raise HttpError(400, 'unknown model, effort or mode')
-        if not self.model_ok(out['model']) or out['effort'] not in EFFORTS or out['mode'] not in MODES:
+        acct = d.get('account')  # a setup on an endpoint account (Silk Compute) may name one of its models
+        if isinstance(acct, str) and fleet_mod.ACCOUNT_ID_RE.fullmatch(acct) and acct != fleet_mod.ACCOUNT_DEFAULT:
+            out['account'] = acct
+        if not self.model_ok(out['model'], out.get('account')) or not self.effort_ok(out['effort']) or out['mode'] not in MODES:
             raise HttpError(400, 'unknown model, effort or mode')
         try:
-            flags_mod.parse(out['flags'], out['other'])
+            flags_mod.parse(out['flags'], out['other'], *self.reported())
         except flags_mod.FlagError as e:
             raise HttpError(400, str(e))
         return out
@@ -1635,7 +1785,7 @@ class App:
     def _remember(self, body):
         """The New sheet opens with the setup used last."""
         try:
-            last = self.flag_set({k: body.get(k) for k in ('model', 'effort', 'mode', 'flags', 'other')})
+            last = self.flag_set({k: body.get(k) for k in ('model', 'effort', 'mode', 'flags', 'other', 'account')})
             with self.prefs_lock:
                 d = self.prefs()
                 d['last'] = last
@@ -1778,7 +1928,8 @@ class App:
                 for other, j in self.jobs.items():
                     r = (j.get('plan') or {}).get('req') or {}
                     if (j.get('kind') == kind and j.get('machine') == machine and r.get('sid') == req['sid']
-                            and not r.get('relaunch') and j.get('state') not in ('done', 'error') and not j.get('cancel')):
+                            and not r.get('relaunch') and bool(r.get('fork')) == bool(req.get('fork'))
+                            and j.get('state') not in ('done', 'error') and not j.get('cancel')):
                         if (j.get('plan') or {}).get('wait_idle') and not (plan or {}).get('wait_idle') and not j.get('started'):
                             # The first one waits for the chat's work to end, and this one said "now" (or was not
                             # asked, the work being over): the wait ends here. Before, "now" was handed the waiting
@@ -1890,6 +2041,8 @@ class App:
         if p.get('create'):
             folder = self._reach(jid, dst, {'verb': 'mkdir', 'folder': folder}).get('folder') or folder
         req = {'verb': 'start', 'folder': folder, 'handoff_text': text, 'from': self._label(src)}
+        if p.get('account') and (p['account'] != fleet_mod.ACCOUNT_DEFAULT or self._has_accounts(dst)):
+            req['account'] = p['account']  # the default one too: a folder there tied to another account must not win
         if p.get('trust'):
             req['trust'] = True
         if p.get('topic'):
@@ -1919,7 +2072,7 @@ class App:
         out, seen = [], {}
         for f in flags[:flags_mod.FLAGS_MAX]:
             try:
-                got = flags_mod.fit_perm(flags_mod.parse([f])['flags'], self.ask_mode(dst))
+                got = flags_mod.fit_perm(flags_mod.parse([f], None, *self.reported())['flags'], self.ask_mode(dst))
             except flags_mod.FlagError:
                 continue
             for name, *val in got:
@@ -2135,10 +2288,19 @@ class App:
         if path == '/api/summary':
             return self.summary()
         if path == '/api/usage':
-            return self.usage()
+            return self.usage((query or {}).get('account', [None])[0])
+        if path == '/api/accounts':
+            return self.accounts_view()
         if path == '/api/app':
             return self.app_latest(host)
         if path == '/api/models':  # the New sheet's and flags drawer's model picker (models.py)
+            acct = (query or {}).get('account', [None])[0]
+            if (query or {}).get('agent', [None])[0] == 'codex' and not acct:  # every machine's Codex models
+                return models_mod.codex_view(self.fleet.snapshot()['machines'])
+            if acct and acct != fleet_mod.ACCOUNT_DEFAULT:  # an endpoint account's own models (Silk Compute)
+                v = models_mod.account_view(self.fleet.snapshot()['machines'], self.feat.account_arg(acct))
+                if v:
+                    return v
             return models_mod.view(self.fleet.snapshot()['machines'])
         if path == '/api/server':  # Settings > Server (serverctl.py)
             return dict(serverctl.info(self.state_dir, keys=self.server_cfg.keys if self.server_cfg else None), stores=self.stores())
@@ -2213,6 +2375,8 @@ class App:
                   else 'desktop' if 'SwitchboardDesktop' in ua else 'web')
         if path == '/api/term':
             return self.term_ticket(body, host)
+        if path == '/api/accounts':  # the Accounts window: add, change, remove, sign in or out, an API key
+            return self.accounts_op(body, host)
         if path == '/api/pair':  # Add a machine: a code for switchboard-node (nodes.py)
             try:
                 return nodes_mod.pair(host, cfg_dir=self.cfg_dir, origins=self.server_cfg.origins if self.server_cfg else ())
@@ -2287,8 +2451,9 @@ class App:
             self.refresh()
             return self.sessions()
         if path == '/api/usage/refresh':  # Refresh on the usage page: Claude Code's own report, asked for now
-            asked = self.fleet.refresh_account()
-            return dict(self.usage(), asked=asked)
+            acct = self.feat.account_arg(body.get('account'))
+            asked = self.fleet.refresh_account() if acct == fleet_mod.ACCOUNT_DEFAULT else self.fleet.refresh_account(account=acct)
+            return dict(self.usage(acct), asked=asked)
         if path == '/api/action':
             name, verb = self._machine(body), body.get('verb')
             if isinstance(verb, str) and verb in self.feat.ACTIONS:
@@ -2303,6 +2468,15 @@ class App:
             req = {'verb': verb, 'sid': sid}
             if verb == 'handoff':
                 req['close'] = bool(body.get('close'))
+            if verb == 'resume' and body.get('fork') is True:  # a copy of the chat under a new id; the original stays
+                if 'fork' not in ((self.fleet.state.get(name) or {}).get('features') or []):
+                    raise HttpError(409, f'Update Switchboard on {self._label(name)} to fork its chats.')
+                if 'codex_fork' not in ((self.fleet.state.get(name) or {}).get('features') or []):
+                    m = next((m for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
+                    s = next((s for s in (m or {}).get('sessions') or [] if s.get('sid') == sid), None)
+                    if (s or {}).get('agent') == 'codex':
+                        raise HttpError(409, f'Update Switchboard on {self._label(name)} to fork its Codex chats.')
+                req['fork'] = True
             ends = verb in ('fresh', 'stop') or (verb == 'handoff' and req['close'])  # the chat stops or moves on
             when = body.get('when')
             if ends:
@@ -2324,20 +2498,24 @@ class App:
         if path == '/api/new':
             auto = body.get('machine') == 'auto'  # v2: Claude picks the machine when the job runs (features.Auto)
             name = 'auto' if auto else self._machine(body)
+            if body.get('agent') == 'codex' or (not auto and self._account_agent(name, body.get('account')) == 'codex'):
+                return self._new_codex(name, body, origin)
+            if body.get('agent') not in (None, 'claude'):
+                raise HttpError(400, 'agent is claude or codex')
             folder, model, mode = body.get('folder') or '', body.get('model') or None, body.get('mode') or 'normal'
             effort = body.get('effort') or None
             for k, v in (('folder', folder), ('model', model), ('mode', mode), ('effort', effort), ('prompt', body.get('prompt')),
                          ('name', body.get('name')), ('chrome_machine', body.get('chrome_machine'))):
                 if not isinstance(v, (str, type(None))):  # a client's slip is a 400 that says so, not a server error
                     raise HttpError(400, f'{k} must be text')
-            if not self.model_ok(model):
+            if not self.model_ok(model, body.get('account') if isinstance(body.get('account'), str) else None):
                 raise HttpError(400, 'unknown model')
             if mode not in MODES:
                 raise HttpError(400, 'unknown mode')
-            if effort not in EFFORTS:
+            if not self.effort_ok(effort):
                 raise HttpError(400, 'unknown effort')
             try:  # the chips and Other flags (flags.py); the machine checks them again against its own Claude Code
-                fl = flags_mod.parse(body.get('flags'), body.get('other'))
+                fl = flags_mod.parse(body.get('flags'), body.get('other'), *self.reported())
             except flags_mod.FlagError as e:
                 raise HttpError(400, str(e))
             for k, v in (('model', model), ('effort', effort)):
@@ -2345,6 +2523,13 @@ class App:
                     raise HttpError(400, f'The {k} is set twice ({v} and {fl[k]} in Other flags).')
             model, effort = fl['model'] or model, fl['effort'] or effort
             req = {'verb': 'start', 'folder': folder, 'prompt': body.get('prompt') or '', 'mode': mode, 'origin': origin}
+            acct = self.feat.account_arg(body.get('account'))  # the account asked for; none: the folder's, else the default
+            if acct != fleet_mod.ACCOUNT_DEFAULT:
+                if not auto and acct not in self.fleet.accounts_of(name):
+                    raise HttpError(400, f'{self._label(name)} does not have that account.')
+                req['account'] = acct
+            elif body.get('account') == fleet_mod.ACCOUNT_DEFAULT:  # asked for by name: it wins over a tied folder there
+                req['account'] = acct
             # Who started it: the apps name themselves (User-Agent), so a call that names no app is a script or an
             # assistant. `by` says it outright, for a tool that starts a chat on a person's own word.
             by = body.get('by', 'you' if origin in features_mod.APP_ORIGINS else 'claude')
@@ -2375,6 +2560,8 @@ class App:
                 req['name'] = body['name']
             if not auto and fl['flags'] and 'flags' not in (self.fleet.state.get(name, {}).get('features') or []):
                 raise HttpError(400, f'{self._label(name)} needs the Switchboard update before it can take these flags.')
+            if not auto:
+                self.settings_ok(name, fl['flags'])
             tools = self.feat.library.check_tools(body.get('tools'))  # the defaults join them when the job is submitted
             if tools and tools != 'auto' and not auto and not self.feat.library.has_feature(name):
                 raise HttpError(409, f'Update Switchboard on {self._label(name)} to use tools from the library.')
@@ -2394,7 +2581,7 @@ class App:
             if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
                 raise HttpError(400, 'bad session id')
             model = body.get('model') or None
-            if not self.model_ok(model):
+            if not self.model_ok(model, body.get('account') if isinstance(body.get('account'), str) else self._chat_account(src, sid)):
                 raise HttpError(400, 'unknown model')
             title = self._title(src, sid)
             need = self.busy_need(src, sid, body.get('when'), BUSY_THEN['continue'])
@@ -2402,7 +2589,12 @@ class App:
                 return need
             if not body.get('create'):
                 self.check_folder(dst, body.get('folder') or '', body.get('trust') is True)
+            # the chat keeps its account where it goes: the one asked for, else its own. Never another by itself.
+            acct = self.feat.account_arg(body.get('account')) if body.get('account') else self._chat_account(src, sid)
+            if acct != fleet_mod.ACCOUNT_DEFAULT and acct not in self.fleet.accounts_of(dst):
+                raise HttpError(400, f'{self._label(dst)} does not have this chat\'s account. Add it there first.')
             return self._submit('continue', dst, {'src': src, 'sid': sid, 'dst': dst, 'folder': body.get('folder') or '',
+                                                  'account': acct,
                                                   'create': bool(body.get('create')), 'model': model, 'topic': title,
                                                   'trust': body.get('trust') is True,
                                                   'wait_idle': body.get('when') == 'idle'}, title)

@@ -186,6 +186,10 @@ pub fn resumed(topic: &str) -> String {
     format!("{topic} (copy)")
 }
 
+pub fn forked(topic: &str) -> String {
+    format!("{topic} (fork)")
+}
+
 /// A new chat's name: only its run mode is tagged ("UltraCode", "Max effort"); a normal one has no tag.
 pub fn created(topic: &str, mode: &str) -> String {
     match mode {

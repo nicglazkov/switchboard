@@ -308,6 +308,7 @@ impl BoardView {
             ActionId::Resume,
             ActionId::Continue,
             ActionId::Handoff,
+            ActionId::Fork,
             ActionId::Stop,
         ];
         // Rename is the pencil by the star (in the popped-out window, a row here).
@@ -431,9 +432,10 @@ impl BoardView {
             .child(self.ins_places(c, s, offline))
             .child(self.ins_facts(c, s))
             .child(self.ins_flags(c, s))
-            .children(self.ins_tools(c, s))
-            .children(self.ins_chrome(c, s))
-            .child(self.ins_computer(c, s))
+            // (tools, Chrome and computer use are Claude Code's)
+            .children(self.ins_tools(c, s).filter(|_| !s.is_codex()))
+            .children(self.ins_chrome(c, s).filter(|_| !s.is_codex()))
+            .when(!s.is_codex(), |d| d.child(self.ins_computer(c, s)))
             .child(self.ins_more(c, s, offline))
             .when(!rest.is_empty(), |d| d.child(self.ins_actions(c, &s.key, &rest)))
             .children(self.ins_history(c, s));
@@ -564,6 +566,7 @@ impl BoardView {
         // One card per choice, stacked: at the sheet's 400 to 452 px two cards side by side squeeze their words, so
         // they never sit side by side here. Each card owns its badge, meter and button, all inside its own padding.
         let away = c.app.away().is_some();
+        let codex = s.is_codex();
         let opt = |id: &'static str,
                    k: Pick,
                    ic: &'static str,
@@ -614,21 +617,24 @@ impl BoardView {
                         }),
                 )
                 .child(ui::wrap(what).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .child(
-                            div()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(t.track)
-                                .overflow_hidden()
-                                .child(div().h_full().w(relative(w)).rounded_full().bg(bar_c)),
-                        )
-                        .child(ui::wrap(cost).text_size(px(12.)).line_height(relative(1.45)).text_color(t.ink2)),
-                )
+                // (Codex chats have no cost model here: no meter, no estimate)
+                .when(!codex, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(t.track)
+                                    .overflow_hidden()
+                                    .child(div().h_full().w(relative(w)).rounded_full().bg(bar_c)),
+                            )
+                            .child(ui::wrap(cost).text_size(px(12.)).line_height(relative(1.45)).text_color(t.ink2)),
+                    )
+                })
                 .child({
                     let b = if sug { ui::primary_btn(&t, id, 32.) } else { ui::line_btn(&t, id, 32.) };
                     b.justify_center()
@@ -678,23 +684,28 @@ impl BoardView {
                 Pick::Resume,
                 "resume",
                 "Resume this chat",
-                "Opens the same chat. Claude still has everything said so far.".into(),
+                format!(
+                    "Opens the same chat. {} still has everything said so far.",
+                    if codex { "Codex" } else { "Claude" }
+                ),
                 resume_cost,
                 r_w,
                 resume_label,
                 resume_id,
             ))
-            .child(opt(
-                "ch-fresh",
-                Pick::Fresh,
-                "fresh",
-                "Start fresh",
-                fresh_what.into(),
-                fresh_cost,
-                f_w,
-                "Start fresh",
-                ActionId::Fresh,
-            ))
+            .when(!codex, |d| {
+                d.child(opt(
+                    "ch-fresh",
+                    Pick::Fresh,
+                    "fresh",
+                    "Start fresh",
+                    fresh_what.into(),
+                    fresh_cost,
+                    f_w,
+                    "Start fresh",
+                    ActionId::Fresh,
+                ))
+            })
             .children(how.map(|how| {
                 div()
                     .flex()
@@ -721,11 +732,13 @@ impl BoardView {
                         d.child(ui::wrap(how).text_size(px(12.)).line_height(relative(1.5)).text_color(t.dim))
                     })
             }))
-            .child(
-                ui::wrap("Once the new chat is ready, Switchboard offers to open its terminal.")
-                    .text_size(px(12.))
-                    .text_color(t.faint),
-            )
+            .when(!codex, |d| {
+                d.child(
+                    ui::wrap("Once the new chat is ready, Switchboard offers to open its terminal.")
+                        .text_size(px(12.))
+                        .text_color(t.faint),
+                )
+            })
             .into_any_element()
     }
 
@@ -863,13 +876,18 @@ impl BoardView {
                             .text_color(t.dim)
                             .child("Flags"),
                     )
-                    .child(
-                        ui::ghost(&t, "ins-flags", Some("Change"), Some("flag"))
-                            .h(px(26.))
-                            .px(px(8.))
-                            .text_size(px(12.5))
-                            .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_flags(k.clone(), cx))),
-                    ),
+                    // Codex chats have no Claude Code flags to change
+                    .when(!s.is_codex(), |d| {
+                        d.child(
+                            ui::ghost(&t, "ins-flags", Some("Change"), Some("flag"))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .text_size(px(12.5))
+                                .on_click(
+                                    c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_flags(k.clone(), cx)),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -877,7 +895,13 @@ impl BoardView {
                     .flex_wrap()
                     .gap(px(5.))
                     .child(ui::tag(&t, if s.model.is_empty() { "Default model" } else { &s.model }))
-                    .children(chips.iter().map(|ch| ui::tag(&t, &ch.long))),
+                    // (a Codex chat's model also comes as a flag: once is enough)
+                    .children(
+                        chips
+                            .iter()
+                            .filter(|ch| !(s.is_codex() && ch.long.eq_ignore_ascii_case(&s.model)))
+                            .map(|ch| ui::tag(&t, &ch.long)),
+                    ),
             )
             .into_any_element()
     }
@@ -1260,7 +1284,9 @@ impl BoardView {
         let (k1, k2) = (s.key.clone(), s.key.clone());
         let others = c.app.snap.other_machines(&s.machine).len();
         let mut more = div().mt(px(14.)).pt(px(8.)).border_t_1().border_color(t.line).flex().flex_col();
-        if !offline && others > 0 {
+        // Codex chats have no handoff, so they neither continue elsewhere nor write one.
+        let codex = s.is_codex();
+        if !offline && others > 0 && !codex {
             more = more.child(
                 mrow(
                     format!("m-cont-{}", s.key),
@@ -1276,7 +1302,7 @@ impl BoardView {
                 more = more.child(self.continue_menu(c, &s.key));
             }
         }
-        if !offline {
+        if !offline && !codex {
             more = more.child(
                 mrow(
                     format!("m-hand-{}", s.key),
@@ -1290,6 +1316,20 @@ impl BoardView {
                 )
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.run_action(ActionId::Handoff, k2.clone(), cx)),
+                ),
+            );
+        }
+        if !offline && c.app.snap.can_fork_chat(s) {
+            let k4 = s.key.clone();
+            more = more.child(
+                mrow(
+                    format!("m-fork-{}", s.key),
+                    "copy",
+                    "Fork",
+                    "A copy with the same history. This chat stays as it is.".into(),
+                )
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.run_action(ActionId::Fork, k4.clone(), cx)),
                 ),
             );
         }
