@@ -1388,13 +1388,13 @@ mod tests {
                    {"id":"c2","name":"Codex","agent":"codex","no_five_hour":true,"signed_in":true,
                     "usage":{"at":NOW,"plan":"plus","no_session":true,
                              "limits":[{"kind":"weekly_all","pct":40,"reset":NOW+86400.0}],
-                             "credits":{"has":true,"unlimited":false,"balance":"120"}}}]),
+                             "credits":{"has":true,"unlimited":false,"balance":"2500.0000000000"}}}]),
         )];
         let a2 = build_from(&ms2, None);
         let c2 = a2.iter().find(|x| x.id == "c2").unwrap();
         assert!(c2.five().unwrap().absent);
         assert_eq!(c2.main().unwrap().value(), "40%");
-        assert_eq!(c2.balance.as_deref(), Some("120 credits"));
+        assert_eq!(c2.balance.as_deref(), Some("2,500 credits"));
         let sk = a.iter().find(|x| x.id == "sk").unwrap();
         assert_eq!(sk.balance.as_deref(), Some("$38.20"));
         assert_eq!(sk.main().unwrap().sub.as_deref(), Some("61% of the plan left"));

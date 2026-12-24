@@ -215,6 +215,20 @@ impl BoardView {
     /// Opens the drawer for a chat and reads what it runs with.
     pub fn open_flags(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(s) = self.app.read(cx).snap.session(&key) else { return };
+        if s.is_codex() {
+            // The drawer changes Claude Code's flags; a Codex chat takes none of them.
+            self.menu = None;
+            self.app.update(cx, |a, cx| {
+                a.toast(
+                    "Codex chats keep their options",
+                    Some("Change the model or approvals in the chat with /model or /permissions.".into()),
+                    false,
+                    cx,
+                )
+            });
+            cx.notify();
+            return;
+        }
         self.menu = None;
         self.flags_hint = None;
         self.flags = Some(Drawer {

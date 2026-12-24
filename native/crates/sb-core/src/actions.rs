@@ -607,6 +607,10 @@ pub fn suggest(s: &Session, now: f64) -> Suggest {
     let (pick, why) = match s.lamp(now) {
         Lamp::Run => (None, "It's working right now. Open the terminal to watch or steer it.".to_string()),
         // Codex chats only resume (no summary to start fresh from yet).
+        _ if s.is_codex() && left > 0 => (
+            Some(Pick::Resume),
+            format!("It's still warm for {}, so resuming only pays for your new message.", crate::fmt::mins(left)),
+        ),
         _ if s.is_codex() => (Some(Pick::Resume), "Codex chats pick up where they left off.".to_string()),
         _ if s.held => (
             Some(Pick::Fresh),

@@ -83,6 +83,12 @@ only the efforts Codex lists for it.
 The first time a chat starts in a folder, Switchboard trusts that folder in the account's Codex config, the same
 as answering yes on Codex's "Trust this folder" screen. A folder outside your Claude folder asks you first.
 
+## Warm and cold
+
+Codex keeps a chat's cache for 30 minutes after its last request, on GPT-5.6 and newer. The chat shows as warm with
+the time left, then cold with how much the next message re-reads. For older models Switchboard shows nothing, because
+OpenAI doesn't give a fixed time for those.
+
 ## Limits and budget
 
 Codex says how much of the plan is used, and Switchboard shows it for each account: the week, and the 5-hour
@@ -93,7 +99,7 @@ account's busy chats are stopped. A stopped chat can be resumed.
 ## Stop and resume
 
 Stop ends Codex in that chat. The chat stays on the board and resumes with `codex resume`, in the same folder and
-with the same options. Codex chats aren't stopped on their own when idle. Leaving the terminal leaves the chat
+with the same options. Codex chats aren't stopped on their own when idle, even once their cache is cold. Leaving the terminal leaves the chat
 running.
 
 ## Limitations

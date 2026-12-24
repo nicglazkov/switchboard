@@ -289,6 +289,8 @@ def model_word(m):
         return MODEL_WORD[m[:-4]]
     if m in MODEL_WORD:
         return MODEL_WORD[m]
+    if re.match(r'gpt-\d', m):  # as Codex writes it: GPT-6.3-Astra
+        return 'GPT-' + '-'.join(w[:1].upper() + w[1:] for w in m[4:].split('-'))
     x = MODEL_ID_RE.fullmatch(m)
     if x:
         return f'{x.group(1).capitalize()} {x.group(2)}' + (f'.{x.group(3)}' if x.group(3) else '')
@@ -334,8 +336,9 @@ def view(s):
         out.append(_item('--model', model, (model_word(model) or model) + (' (1M)' if model.endswith('[1m]') else ''), 'live'))
     if now.get('effort'):
         out.append(_item('--effort', now['effort'], EFFORT_WORD.get(now['effort'], now['effort']), 'live'))
-    perm = now.get('perm') or 'default'
-    out.append(_item('--permission-mode', perm, PERM_WORD.get(perm, perm), 'live' if perm == 'plan' else 'relaunch'))
+    perm = now.get('perm') or (None if s.get('agent') == 'codex' else 'default')  # Codex: said only when it is known
+    if perm:
+        out.append(_item('--permission-mode', perm, PERM_WORD.get(perm, perm), 'live' if perm == 'plan' else 'relaunch'))
     if now.get('chrome'):
         out.append(_item('--chrome', None, 'On', 'relaunch', brief='Chrome'))
     if now.get('computer'):  # Switchboard's, not a claude flag: computer use is on for the chat's folder

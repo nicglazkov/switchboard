@@ -10,7 +10,7 @@ from tests.helpers import user, assistant, entry, write_transcript  # noqa: E402
 from tests.test_rpc import RpcBase, NOW, SID_A, SID_B, _iso  # noqa: E402
 
 SID_C = 'cccccccc-1111-2222-3333-444444444444'
-LIVE = ('activity', 'cache', 'cold_at', 'heavy')
+LIVE = ('activity', 'cache', 'cold_at', 'heavy', 'working_since')
 
 
 def snapshot(*roots):

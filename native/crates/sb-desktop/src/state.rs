@@ -1916,6 +1916,8 @@ impl AppState {
                 None => {
                     let sub = if s.alive && !s.background() {
                         format!("It's open in the terminal on {}.", s.machine_label)
+                    } else if s.is_codex() {
+                        format!("Codex chats have none. Open its terminal to use it on {}.", s.machine_label)
                     } else if let (true, Some(id)) = (s.alive, &s.bg_id) {
                         format!(
                             "It runs in the background on {}. Run claude attach {id} there to watch it.",

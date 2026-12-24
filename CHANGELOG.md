@@ -3,6 +3,26 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.23 (2026-12-24)
+
+### Added
+
+- Codex chats show whether their cache is warm or cold, with the time left, like Claude chats do. Codex keeps it for 30 minutes after the last request.
+- The board shows how much memory a running Codex chat uses, and what it's asking for when it needs a permission.
+
+### Changed
+
+- Codex models show the way Codex writes them, so gpt-6.3-astra is now GPT-6.3-Astra.
+- "Working for" counts from when the turn started. Before, a Codex chat's timer started when you opened its terminal.
+
+### Fixed
+
+- History loads again. One Codex chat with a badly written time made the whole screen say it couldn't load the chats.
+- Codex credits read 2,500 instead of 2500.0000000000.
+- The line under a Codex terminal said "Asks first" on chats set to never ask. It now shows the chat's real approval setting.
+- A Codex chat you gave permission to goes back to Working. It used to say it was waiting until the whole turn was done.
+- Codex chats no longer mention Claude, Start fresh or claude attach where those don't apply.
+
 ## 0.9.22 (2026-12-18)
 
 ### Added

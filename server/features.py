@@ -463,6 +463,8 @@ class Reaper:
         they call stalled, one held by a leftover command, or one that asked something, may go only on a machine
         that saves a note of it first."""
         feats = m.get('features') or []
+        if s.get('agent') == 'codex':
+            return 'Codex chats are only stopped when you ask'
         if not m.get('online') or m.get('agents_ok') is False:
             return 'its computer has not said what is running'
         if 'stop_if_idle' not in feats:
@@ -2565,7 +2567,7 @@ class Browse:
                 rows = {k: v for k, v in rows.items() if k in alive}
                 for row in r.get('rows') or []:
                     if isinstance(row, dict) and isinstance(row.get('sid'), str):
-                        rows[row['sid']] = row
+                        rows[row['sid']] = fleet_mod.clean_times(row)
                 since = max([v.get('mtime') or 0 for v in rows.values()] + [0]) if not r.get('partial') else cur.get('since') or 0
                 self.idx[name] = {'rows': rows, 'since': since, 'at': self.app.clock(), 'error': None, 'partial': bool(r.get('partial'))}
                 jsave(self.path, self.idx)

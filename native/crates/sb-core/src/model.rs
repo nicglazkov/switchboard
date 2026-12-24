@@ -287,6 +287,8 @@ pub struct Session {
     /// When the prompt cache goes cold, on this computer's clock (the server's `cold_at` corrected for clock skew);
     /// 0 when not known.
     pub cache_until: f64,
+    /// When its turn began, on this computer's clock; 0 when it does not work or nobody says.
+    pub working_since: f64,
     /// When its machine last answered the server, on this computer's clock (0: not known). Older than LIVE_STALE,
     /// every view greys its state.
     #[serde(default)]
@@ -462,6 +464,11 @@ impl Reaped {
 }
 
 impl Session {
+    /// Who answers in it, for a sentence: "Claude" or "Codex".
+    pub fn who(&self) -> &'static str {
+        if self.is_codex() { "Codex" } else { "Claude" }
+    }
+
     /// A Codex chat: no fresh start, handoff, compact, summary or Continue on.
     pub fn is_codex(&self) -> bool {
         self.agent.as_deref() == Some("codex")
@@ -635,11 +642,12 @@ impl Session {
         self.background() && self.alive
     }
     pub fn needs_fresh(&self, now: f64) -> bool {
-        !self.held && !self.busy() && self.is_cold(now) && self.ctx >= GUARD
+        !self.is_codex() && !self.held && !self.busy() && self.is_cold(now) && self.ctx >= GUARD
     }
     /// What to recommend first: a fresh start instead of going back.
     pub fn recommend_fresh(&self, now: f64) -> bool {
-        self.held || self.lamp(now) == Lamp::Cold || self.needs_fresh(now)
+        // (a Codex chat has no Start fresh: going back is all it does)
+        !self.is_codex() && (self.held || self.lamp(now) == Lamp::Cold || self.needs_fresh(now))
     }
 
     /// Waiting for an answer for more than a day (PARKED): still in the Needs you column while its cache is not
@@ -774,7 +782,9 @@ impl Session {
         match l {
             Lamp::Warm => format!("Warm, {} left", fmt::mins(self.cache_left(now))),
             Lamp::Cold => {
-                if self.handoff {
+                if self.is_codex() {
+                    format!("Cold, re-reads {}", self.ctx_label())
+                } else if self.handoff {
                     "Cold, handoff ready".into()
                 } else {
                     "Cold, start fresh".into()
@@ -798,12 +808,14 @@ impl Session {
     pub fn explain(&self, now: f64) -> Vec<TextRun> {
         let l = self.lamp(now);
         let kk = self.ctx_label();
+        let codex = self.is_codex();
+        let who = self.who();
         let mut r = Runs::default();
         if self.ctx == 0 && !self.asked() && matches!(l, Lamp::Run | Lamp::Warm | Lamp::Idle) {
-            r.t(if l == Lamp::Run {
-                "Starting. Claude is working on the first reply."
+            r.t(&if l == Lamp::Run {
+                format!("Starting. {who} is working on the first reply.")
             } else {
-                "No replies yet, so there's nothing to re-read."
+                "No replies yet, so there's nothing to re-read.".to_string()
             });
         } else if self.held {
             r.t("Your last message is held because going back would re-read ")
@@ -812,7 +824,7 @@ impl Session {
                 .b("Start fresh")
                 .t(" carries your notes and that message into a new chat.");
         } else if self.asked() {
-            r.t("Claude asked something and is waiting for your answer");
+            r.t(&format!("{who} asked something and is waiting for your answer"));
             if self.url.is_some() {
                 r.t(". ").b("Open in Claude").t(" to reply.");
             } else if self.background() {
@@ -830,6 +842,16 @@ impl Session {
                 "It says it's working, but nothing's happened for {quiet}. It might be stuck, so open it to check{}.",
                 if self.background() && self.alive { ", or stop it" } else { "" }
             ));
+        } else if codex && self.cache_now(now) == Cache::Unknown && l != Lamp::Run {
+            r.t(&format!("Going back picks up where it left off, at {kk}."));
+        } else if codex && self.cache_now(now) == Cache::Cold && l != Lamp::Run {
+            r.t("The cache expired, so your next message re-reads all ").b(&kk).t(".");
+        } else if codex && l == Lamp::Warm && self.band() != Band::Small {
+            r.t("Replies stay cheap for ")
+                .b(&fmt::mins(self.cache_left(now)))
+                .t(". After that, going back re-reads all ")
+                .b(&kk)
+                .t(".");
         } else if l == Lamp::Cold {
             r.t("The cache expired, so replying here re-reads all ")
                 .b(&kk)
@@ -1578,6 +1600,7 @@ pub fn session_at(
         activity,
         cache,
         cache_until,
+        working_since: local(s.working_since).unwrap_or(0.0),
         as_of: local(m.as_of.or(m.updated)).unwrap_or(0.0),
         flags: Flags::from_api(s.flags.as_ref()),
         keep: s.keep.unwrap_or(false),

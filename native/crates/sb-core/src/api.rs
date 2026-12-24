@@ -1092,6 +1092,9 @@ pub struct ApiSession {
     /// When the cache goes cold, on the server's clock (epoch seconds), when known.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub cold_at: Option<f64>,
+    /// When its turn began (server clock), while it works and the server knows.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub working_since: Option<f64>,
     /// ctx at or over the guard's 150k: an "expensive" badge.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub heavy: Option<bool>,
@@ -1408,7 +1411,10 @@ impl ApiCredits {
         if self.has != Some(true) {
             return None;
         }
-        self.balance.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(|b| format!("{b} credits"))
+        self.balance.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(|b| match crate::fmt::count(b) {
+            n if n == "1" => "1 credit".into(),
+            n => format!("{n} credits"),
+        })
     }
 }
 

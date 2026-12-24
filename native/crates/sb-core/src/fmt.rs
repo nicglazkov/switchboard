@@ -11,6 +11,27 @@ pub fn k(n: u64) -> String {
     }
 }
 
+/// A count that comes as text, as Codex sends its credits: "2500.0000000000" -> "2,500", "12.50" -> "12.5". Two
+/// decimals at most; anything that is not a number stays as it is.
+pub fn count(raw: &str) -> String {
+    let Some(v) = raw.trim().parse::<f64>().ok().filter(|v| v.is_finite() && v.abs() < 1e15) else {
+        return raw.trim().to_string();
+    };
+    let cents = (v.abs() * 100.0).round() as u64;
+    let digits = (cents / 100).to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if cents % 100 > 0 {
+        out.push_str(format!(".{:02}", cents % 100).trim_end_matches('0'));
+    }
+    if v < 0.0 && cents > 0 { format!("-{out}") } else { out }
+}
+
 fn two(n: u64) -> String {
     format!("{:02}", n)
 }
@@ -77,7 +98,12 @@ pub fn dhms(sec: f64) -> String {
 pub fn model(raw: &str) -> String {
     // Any family: "claude-<family>-<major>[-<minor>]" wherever it sits in the id ("us.anthropic.claude-lyric-1").
     // Without "claude-", only the aliases Claude Code has long had ("opus-5-5"): another provider's ids
-    // ("gpt-5.2", "glm-5.3") keep their own spelling.
+    // ("glm-5.3") keep their own spelling, and Codex's are written as Codex writes them ("GPT-6.3-Astra").
+    if let Some(rest) = raw.strip_prefix("gpt-").filter(|r| r.starts_with(|c: char| c.is_ascii_digit())) {
+        let up = |w: &str| w[..1].to_ascii_uppercase() + &w[1..];
+        let words = rest.split('-').map(|w| if w.is_ascii() && !w.is_empty() { up(w) } else { w.to_string() });
+        return format!("GPT-{}", words.collect::<Vec<_>>().join("-"));
+    }
     let claude = raw.find("claude-");
     let tail = claude.map(|i| &raw[i + 7..]).unwrap_or(raw);
     let first = tail.split('-').next().unwrap_or("");
@@ -459,7 +485,20 @@ mod tests {
         // a family the app has never seen, wherever the id puts it
         assert_eq!(model("claude-lyric-1-preview"), "Lyric 1");
         assert_eq!(model("us.anthropic.claude-lyric-2-1"), "Lyric 2.1");
-        assert_eq!(model("gpt-5.2"), "gpt-5.2");
+        assert_eq!(model("gpt-5.2"), "GPT-5.2");
+        assert_eq!(model("gpt-6.3-astra"), "GPT-6.3-Astra");
+        assert_eq!(model("glm-5.3"), "glm-5.3");
+    }
+
+    #[test]
+    fn a_count_reads_as_a_person_writes_it() {
+        assert_eq!(count("2500.0000000000"), "2,500");
+        assert_eq!(count("120"), "120");
+        assert_eq!(count("12.50"), "12.5");
+        assert_eq!(count("1234567.891"), "1,234,567.89");
+        assert_eq!(count("0.0000"), "0");
+        assert_eq!(count("-0.001"), "0");
+        assert_eq!(count("a lot"), "a lot");
     }
 
     #[test]

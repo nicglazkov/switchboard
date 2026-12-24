@@ -777,6 +777,11 @@ impl TermTab {
         self.app.read(cx).snap.chat_for(&self.machine, self.bg.as_deref(), self.key.as_deref())
     }
 
+    /// It shows a Codex chat (false until the tab knows its chat).
+    fn is_codex(&self, cx: &App) -> bool {
+        self.chat(cx).is_some_and(|s| s.is_codex())
+    }
+
     /// The chat this tab shows, for Rename: its board key and its name as the server has it.
     pub fn chat_name(&self, cx: &App) -> Option<(String, String)> {
         self.chat(cx).map(|s| (s.key.clone(), s.raw_title.clone()))
@@ -1458,10 +1463,11 @@ impl TermTab {
                     self.exit_note = note;
                 }
                 FromHub::Exit { code, note } => {
+                    let what = if self.is_codex(cx) { "The Codex terminal" } else { "claude attach" };
                     self.exit_code = Some(code);
                     self.exit_note = Some(note.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| match code {
-                        Some(c) if c != 0 => format!("claude attach ended with code {c}. The chat may have stopped."),
-                        _ => "claude attach ended. Reconnect to attach again.".into(),
+                        Some(c) if c != 0 => format!("{what} ended with code {c}. The chat may have stopped."),
+                        _ => format!("{what} ended. Reconnect to attach again."),
                     }));
                 }
                 FromHub::Error(e) => self.exit_note = Some(e),
@@ -2748,6 +2754,7 @@ impl TermTab {
                 let step = match self.phase {
                     Phase::Ticket => "Asking Switchboard for a terminal.",
                     Phase::Dial => "Reaching the terminal hub.",
+                    _ if self.is_codex(cx) => "Opening Codex on its computer.",
                     _ => "Starting claude attach on its computer.",
                 };
                 let held = self.ahead.state(Instant::now());
@@ -3357,7 +3364,12 @@ impl TermTab {
             })
             // The attach command and the grid size only mean something once it has been attached.
             .when(attached, |d| {
-                d.when_some(self.bg.clone(), |d, b| d.child(ui::num(format!("claude attach {b}"), 12., t.faint)))
+                // (a Codex chat is attached through Switchboard's own tmux: there is no short command to show)
+                let codex = self.is_codex(cx);
+                d.when(codex, |d| d.child(ui::num("codex".to_string(), 12., t.faint))).when_some(
+                    self.bg.clone().filter(|_| !codex),
+                    |d, b| d.child(ui::num(format!("claude attach {b}"), 12., t.faint)),
+                )
             })
             .child(ui::spacer())
             .children(self.size_chip(t, cx))
@@ -3520,8 +3532,10 @@ impl Render for TermTab {
             // on the right its cache (Warm 4:12, Cold). A chat that needs you still says whether its cache is warm.
             let quiet = matches!(l.kind, K::Warm | K::Cold | K::Idle) && !l.working();
             let word = if quiet { "Idle" } else { l.word };
-            // Working says for how long (this terminal saw it start); everything else is the shared detail.
-            let detail = match self.work_since {
+            // Working says for how long: since its turn began when the server knows that, else since this terminal
+            // first showed it working. Everything else is the shared detail.
+            let turn = snap_s.as_ref().map(|s| s.working_since).filter(|t| *t > 0. && *t <= now);
+            let detail = match turn.or(self.work_since) {
                 Some(t) if l.working() && l.stale.is_none() => {
                     format!("for {}", sb_core::live::span((now - t).max(0.) as u64))
                 }
@@ -3538,7 +3552,7 @@ impl Render for TermTab {
             let big = ctx_k >= sb_core::model::GUARD;
             let fresh_key = snap_s
                 .as_ref()
-                .filter(|s| s.ctx > 0 && !l.working() && !matches!(l.kind, K::Stall) && self.local.is_none())
+                .filter(|s| !s.is_codex() && s.ctx > 0 && !l.working() && !matches!(l.kind, K::Stall) && self.local.is_none())
                 .map(|s| s.key.clone());
             // The detail goes first as room runs out (an ellipsis), then the context label shortens, then the meter.
             let ctx_short = strip_w < 700.;

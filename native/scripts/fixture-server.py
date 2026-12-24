@@ -24,6 +24,7 @@ import sb  # noqa: E402  (the agent's cost model, so every chat carries the cost
 LIMITS_AGE = float(os.environ.get('SB_FIXTURE_LIMITS_AGE') or 60)
 import features  # noqa: E402  (tab groups: the server's own store and rules, kept in a scratch file)
 import options as options_mod  # noqa: E402  (the opt-in switches, as the server words them)
+import flags as flags_mod  # noqa: E402  (what a chat runs with, in the server's words)
 import models as models_mod  # noqa: E402  (the model menu, as the server builds it)
 
 # The model catalog an agent reports (agent model_catalog), for GET /api/models: a new Fable the chats have not run on.
@@ -644,7 +645,7 @@ def acct_rows(machine):
                       limits={'seven_day': 22, 'seven_day_reset': now + 4 * 86400, 'updated': now - 60, 'no_five_hour': True},
                       usage={'plan': 'plus', 'at': now - 60, 'no_session': True,
                              'limits': [{'kind': 'weekly_all', 'pct': 22, 'reset': now + 4 * 86400}],
-                             'credits': {'has': True, 'unlimited': False, 'balance': '120'}}),
+                             'credits': {'has': True, 'unlimited': False, 'balance': '2500.0000000000'}}),
                  dict(id='codex-api', name='Codex API', color='#3A6EA5', agent='codex', auth='api_key', default=False,
                       folders=[], home='/Users/you/.codex-codex-api', signed_in=False, has_key=False, installed=True),
                  # Silk Compute (#96): a Claude Code account on Silk's API, paid by credit, with that API's models.
@@ -672,8 +673,12 @@ def acct_decorate(d):
             if ACCT_MODE == 'codex' and m['name'] == 'studio' and i == 4:
                 x.update(account='silk', model='kimi-k3')
             if ACCT_MODE == 'codex' and m['name'] == 'studio' and i == 2:
-                x.update(agent='codex', account='codex', title='Fix the flaky upload tests', model='gpt-5.5-codex',
-                         flags={'model': 'gpt-5.5-codex', 'effort': 'high'})
+                x.update(agent='codex', account='codex', title='Fix the flaky upload tests', model='gpt-6.3-astra', status='idle',
+                         kind='background', bg_id='b78eb26082b98e3fb564',
+                         activity='quiet', cost=None, limit=258_400, **(  # SB_FIXTURE_CODEX=cold: big and gone cold
+                             dict(cache='cold', cold_at=time.time() - 7200, ctx=173_000, heavy=True) if os.environ.get('SB_FIXTURE_CODEX') == 'cold'
+                             else dict(cache='warm', cold_at=time.time() + 1500, ctx=73_000, heavy=False)),
+                         flags={'model': 'gpt-6.3-astra', 'effort': 'medium', 'perm': 'dontAsk', 'chrome': True})
 
 
 def accounts_view():
@@ -723,6 +728,11 @@ def session_of(machine, sid):
 
 def flags_view(machine, sid):
     m, x = session_of(machine, sid)
+    d = shifted()
+    acct_decorate(d)
+    x = next((y for n in d['machines'] if n['name'] == machine for y in n['sessions'] if y['sid'] == sid), x)
+    if (x or {}).get('agent') == 'codex':  # the server's own words for it
+        return dict(flags_mod.view(dict(x, now=x.get('flags'))), ok=True, kind=x.get('kind'), status=x.get('status'))
     active = [{'name': '--model', 'value': 'opus', 'label': 'Model', 'text': 'Opus', 'how': 'live'},
               {'name': '--effort', 'value': 'high', 'label': 'Effort', 'text': 'High', 'how': 'live'},
               {'name': '--permission-mode', 'value': 'default', 'label': 'Permissions', 'text': 'Asks first', 'how': 'relaunch'},

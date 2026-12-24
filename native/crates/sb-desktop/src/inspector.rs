@@ -96,7 +96,7 @@ fn state_sentence(s: &Session, l: &Live, now: f64, offline: bool) -> String {
             format!("Cold since {}.", fmt::when(s.cache_until, now))
         }
         LiveKind::Cold => format!("Last used {}.", fmt::when(s.active, now)),
-        LiveKind::Idle if s.ctx > 0 => {
+        LiveKind::Idle if s.ctx > 0 && !s.is_codex() => {
             format!("Quiet since {}. Not sure yet if its cache is still warm.", fmt::when(s.active, now))
         }
         LiveKind::Idle => format!("Quiet since {}.", fmt::when(s.active, now)),
@@ -617,7 +617,10 @@ impl BoardView {
                         }),
                 )
                 .child(ui::wrap(what).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim))
-                // (Codex chats have no cost model here: no meter, no estimate)
+                // (Codex chats have no cost model here: what the next message re-reads, and no meter to compare)
+                .when(codex, |d| {
+                    d.child(ui::wrap(cost.clone()).text_size(px(12.)).line_height(relative(1.45)).text_color(t.ink2))
+                })
                 .when(!codex, |d| {
                     d.child(
                         div()

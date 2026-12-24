@@ -1,7 +1,7 @@
 """Talks to the machines: one forced-command SSH call per request, JSON in and out."""
 import json, os, re, subprocess, threading, time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import durable
@@ -249,13 +249,38 @@ def _num(x):
     return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 else None
 
 
+ROW_TIMES = ('mtime', 'active', 'last', 'last_ts', 'child_ts', 'started', 'archived', 'turn_started')
+
+
+def clean_times(s):
+    """A chat's row with every time in it a number (or None). The server compares and sorts chats by these, so one
+    row with text in one of them (helpers up to 0.9.22 sent a Codex chat's last_ts as ISO 8601) failed History, the
+    cleanup card and "Stop idle chats" for every chat on every computer."""
+    bad = {k: s[k] for k in ROW_TIMES if s.get(k) is not None and not isinstance(s[k], (int, float))}
+    if not bad:
+        return s
+    for k, v in bad.items():
+        try:
+            t = datetime.fromisoformat(v.strip().replace('Z', '+00:00'))
+            bad[k] = (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+        except (AttributeError, ValueError, OverflowError):
+            bad[k] = None
+    return dict(s, **bad)
+
+
+def plain_count(v):
+    """A count Codex writes as text ("2500.0000000000") without the zeros that say nothing: "2500", "12.5"."""
+    return re.sub(r'\.?0+$', '', v) if isinstance(v, str) and re.fullmatch(r'-?\d+\.\d+', v) else v
+
+
 def derive(s, now, skew=0.0, held=False, hook=None, updated=None):
     """The one answer every app shows for a chat (docs/specs/2026-10-14-live-state.md): `activity`, `cache`,
-    `cold_at` and `heavy`, from the agent's raw signals, the guard's held messages and the latest hook ping.
+    `cold_at`, `heavy` and `working_since` (when its turn began, while it works and that is known), from the agent's raw
+    signals, the guard's held messages and the latest hook ping.
 
     s: the session as its machine reported it. skew: seconds to add to the machine's timestamps to get the server's
     clock. hook: a ping newer than the machine's last answer ({'why': 'prompt'|'stop'|'wait', 'at', 'cold_at'}).
-    updated: when the machine answered (server clock), for an older agent's cache_left. Returns the four fields."""
+    updated: when the machine answered (server clock), for an older agent's cache_left. Returns the five fields."""
     t = lambda x: (_num(x) + skew) if _num(x) else None
     status, state, kind, turn = s.get('status'), s.get('state'), s.get('kind'), s.get('turn_open')
     active = t(s.get('active')) or t(s.get('mtime')) or now
@@ -302,8 +327,10 @@ def derive(s, now, skew=0.0, held=False, hook=None, updated=None):
         cache = 'cold'  # an older agent knew it was cold, but not since when
     else:
         cache = 'unknown'
+    since = t(s.get('turn_started')) or (_num(hook.get('at')) if why == 'prompt' else None)
     return {'activity': activity, 'cache': cache, 'cold_at': round(cold_at, 3) if cold_at else None,
-            'heavy': (s.get('ctx') or 0) >= GUARD_CTX}
+            'heavy': (s.get('ctx') or 0) >= GUARD_CTX,
+            'working_since': round(since, 3) if since and activity == 'working' else None}
 
 
 def mark_age(s, now):
@@ -655,7 +682,7 @@ class Fleet:
             got = self.clock()
             sent = _num(r.get('clock')) or _num(r.get('now'))  # the machine's own clock as it answered
             # only rows and limits of the right shape: one machine's odd answer never breaks the list for the others
-            rows = lambda k: [s for s in r[k] if isinstance(s, dict)] if isinstance(r.get(k), list) else []
+            rows = lambda k: [clean_times(s) for s in r[k] if isinstance(s, dict)] if isinstance(r.get(k), list) else []
             upd = {'online': True, 'error': None, 'sessions': rows('sessions'), 'replaced': rows('replaced'),
                    'limits': r.get('limits') if isinstance(r.get('limits'), dict) else None,
                    'account': clean_account(r.get('account')),
@@ -1298,7 +1325,7 @@ def clean_account(a):
         out['plan_used_pct'] = pct(a.get('plan_used_pct'))
     cr = a.get('credits')
     if isinstance(cr, dict):  # Codex: the account's credits, as Codex says them (a balance is text)
-        out['credits'] = {'has': cr.get('has') is True, 'unlimited': cr.get('unlimited') is True, 'balance': text(cr.get('balance'), 32)}
+        out['credits'] = {'has': cr.get('has') is True, 'unlimited': cr.get('unlimited') is True, 'balance': plain_count(text(cr.get('balance'), 32))}
     if out['at'] is None and not out['error']:
         return None
     return out

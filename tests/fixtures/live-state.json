@@ -1102,6 +1102,86 @@
    }
   },
   {
+   "name": "codex, warm",
+   "server_now": 1791782309.0,
+   "received": 1791782319.0,
+   "now": 1791782321.0,
+   "link": true,
+   "out_ago": null,
+   "machine": {
+    "name": "studio",
+    "label": "Studio",
+    "online": true,
+    "as_of": 1791782304.0,
+    "updated": 1791782304.0
+   },
+   "session": {
+    "sid": "11111111-2222-3333-4444-555555555555",
+    "title": "Fix the lights",
+    "kind": "background",
+    "status": "idle",
+    "active": 1791782009.0,
+    "mtime": 1791782009.0,
+    "ctx": 41000,
+    "activity": "quiet",
+    "cache": "warm",
+    "cold_at": 1791782434.0,
+    "heavy": false,
+    "agent": "codex"
+   },
+   "expect": {
+    "kind": "warm",
+    "word": "Warm",
+    "detail": "cache good for 2:03",
+    "pill": "warm",
+    "left": 123,
+    "urgent": false,
+    "expensive": null,
+    "stale": null,
+    "hint": false
+   }
+  },
+  {
+   "name": "codex, cache not known",
+   "server_now": 1791782309.0,
+   "received": 1791782319.0,
+   "now": 1791782321.0,
+   "link": true,
+   "out_ago": null,
+   "machine": {
+    "name": "studio",
+    "label": "Studio",
+    "online": true,
+    "as_of": 1791782304.0,
+    "updated": 1791782304.0
+   },
+   "session": {
+    "sid": "11111111-2222-3333-4444-555555555555",
+    "title": "Fix the lights",
+    "kind": "background",
+    "status": "idle",
+    "active": 1791782009.0,
+    "mtime": 1791782009.0,
+    "ctx": 41000,
+    "activity": "quiet",
+    "cache": "unknown",
+    "cold_at": null,
+    "heavy": false,
+    "agent": "codex"
+   },
+   "expect": {
+    "kind": "idle",
+    "word": "Quiet",
+    "detail": "",
+    "pill": null,
+    "left": 0,
+    "urgent": false,
+    "expensive": null,
+    "stale": null,
+    "hint": false
+   }
+  },
+  {
    "name": "older server, warm",
    "server_now": 1791782309.0,
    "received": 1791782319.0,

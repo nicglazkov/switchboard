@@ -5,14 +5,14 @@ format, hooks docs) and from a signed-out run of Codex 0.178.0; nothing here eve
 
 The rules that never bend are tested too: no sign-in file is read, no key leaves the keychain except into the one codex
 it is for, and no account is picked by usage."""
-import io, json, os, sys, tempfile, threading, unittest
+import datetime, io, json, os, sys, tempfile, threading, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 from tests.helpers import fresh_sb
 from tests.test_library import FakeKeys
 from tests.test_rpc import NOW
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-import fleet, server, flags  # noqa: E402
+import features, fleet, server, flags  # noqa: E402
 
 SID_X = '01a281a7-9056-7752-a151-c2a76d1ed775'  # Codex thread ids are UUIDs (v7)
 SID_Y = '01a281ac-c1cb-7a61-80c1-0123456789ab'
@@ -453,7 +453,7 @@ class UsageTest(CodexBase):
         self.assertEqual(rows[('session', None)]['reset'], self.sb._acct_time(NOW + 3600))
         self.assertEqual(rows[('weekly_all', None)]['pct'], 40)
         self.assertEqual(rows[('weekly_scoped', 'GPT-5.5-Codex-Spark')]['pct'], 7)
-        self.assertEqual(rep['credits'], {'has': True, 'unlimited': False, 'balance': '12.50'})
+        self.assertEqual(rep['credits'], {'has': True, 'unlimited': False, 'balance': '12.5'})
         self.assertNotIn('no_session', rep)
         self.assertNotIn('someone@example.com', json.dumps(rep))
         lim = self.sb.account_limits(rep)
@@ -585,6 +585,7 @@ class ChatsTest(CodexBase):
         conf = (self.tmp / 'sbhome' / 'codex' / 'tmux.conf').read_text()
         self.assertIn('set -g prefix None', conf)
         self.assertIn('set -g status off', conf)
+        self.assertIn('set -g mouse on', conf.splitlines())
 
     def test_a_folder_outside_the_claude_folder_is_asked_about_first(self):
         self.add()
@@ -681,10 +682,100 @@ class ChatsTest(CodexBase):
         self.assertEqual((row['status'], row['model'], row['ctx'], row['limit'], row['title']),
                          ('idle', 'gpt-5.5-codex', 9100, 258400, 'Fix the tests'))
         self.assertEqual(row['flags']['effort'], 'high')
+        self.assertEqual(row['last_ts'], self.sb._ts('2026-12-17T01:39:32.393Z'))  # a number, as in a Claude row
         self.assertEqual(self.sb.codex_sighting('personal')['five_hour'], 20.0)
         self.assertEqual(self.sb.codex_rows(NOW, alive=set())[0]['status'], 'stopped')  # its tmux went away
         self.assertEqual([p['why'] for p in self.pings], ['start', 'prompt', 'wait', 'stop'])
         self.assertTrue(all(p['agent'] == 'codex' and p['account'] == 'personal' for p in self.pings))
+
+    def chat(self, model='gpt-6.3-astra', **opts):
+        """A running chat mid-turn: its run, its transcript, and a way to add lines to it (seconds after NOW)."""
+        self.add()
+        r = self.start(**({'codex': opts} if opts else {}))
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        tp = rollout(self.chome('personal') / 'sessions' / '2026' / '12' / '18' / f'rollout-x-{SID_X}.jsonl', SID_X,
+                     str(self.root / 'proj'), done=False, model=model)
+        self.hook('SessionStart', run, source='startup', transcript_path=tp)
+        self.hook('UserPromptSubmit', run, prompt='Fix the tests', transcript_path=tp)
+
+        def write(at, typ, **p):
+            stamp = datetime.datetime.fromtimestamp(NOW + at, datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+            with open(tp, 'a') as f:
+                f.write(json.dumps({'timestamp': stamp, 'type': typ, 'payload': p}) + '\n')
+            os.utime(tp, (NOW + at, NOW + at))
+        return run, tp, write
+
+    def row(self, run, at, **kw):
+        return self.sb.codex_rows(NOW + at, alive={run}, **kw)[0]
+
+    def tokens(self, write, at, total):
+        write(at, 'event_msg', type='token_count', info={'total_token_usage': {'total_tokens': total},
+              'last_token_usage': {'input_tokens': 9000, 'total_tokens': 9100}, 'model_context_window': 258400}, rate_limits=None)
+
+    def test_its_cache_lives_half_an_hour_from_the_last_request(self):
+        run, tp, write = self.chat()
+        self.tokens(write, 10, 500)
+        self.tokens(write, 60, 500)  # the same totals again: only the limits were read, no request
+        row = self.row(run, 70)
+        self.assertEqual((row['cache_expires_at'], row['cache_ttl'], row['cold'], row['cache_left']), (NOW + 10 + 1800, 1800, False, 1740))
+        row = self.row(run, 1811)
+        self.assertEqual((row['cold'], row['cache_left']), (True, 0))
+
+    def test_an_older_models_cache_is_not_guessed(self):
+        for m, want in (('gpt-6.3-astra', 1800), ('gpt-5.6', 1800), ('gpt-6', 1800), ('gpt-5.5-codex', None), ('gpt-5', None),
+                        ('o4-mini', None), (None, None)):
+            self.assertEqual(self.sb.codex_cache_ttl(m), want, m)
+
+    def test_a_turn_says_when_it_began(self):
+        run, tp, write = self.chat()
+        write(3, 'event_msg', type='task_started', turn_id='t2', started_at=int(NOW) + 3)
+        self.assertEqual(self.row(run, 4)['turn_started'], int(NOW) + 3)
+        write(9, 'event_msg', type='task_complete', turn_id='t2')
+        row = self.row(run, 10)
+        self.assertEqual((row['status'], row['turn_started']), ('idle', None))
+
+    def test_a_granted_permission_is_no_longer_waiting(self):
+        run, tp, write = self.chat()
+        write(1, 'response_item', type='function_call', call_id='c1', name='shell')
+        self.hook('PermissionRequest', run, transcript_path=tp, tool_name='Bash', tool_input={'command': 'npm  test'})
+        self.assertEqual(self.pings[-1]['kind'], 'permission_prompt')  # the server shows it at once
+        row = self.row(run, 2)
+        self.assertEqual((row['status'], row['needs']), ('waiting', 'OK to run npm test'))
+        write(5, 'response_item', type='function_call_output', call_id='c1', output='ok')
+        row = self.row(run, 6)
+        self.assertEqual((row['status'], row.get('needs')), ('busy', None))
+        write(7, 'event_msg', type='turn_aborted', turn_id='t1')
+        self.assertEqual(self.row(run, 8)['status'], 'idle')
+
+    def test_a_cold_one_is_never_stopped_by_itself(self):
+        why = features.Reaper.auto_refusal({'online': True, 'features': ['stop_if_idle']}, {'agent': 'codex'}, NOW)
+        self.assertEqual(why, 'Codex chats are only stopped when you ask')
+
+    def test_it_waits_while_another_tool_still_does(self):
+        run, tp, write = self.chat()
+        write(1, 'response_item', type='function_call', call_id='c1', name='shell')
+        write(1, 'response_item', type='function_call', call_id='c2', name='shell')
+        self.hook('PermissionRequest', run, transcript_path=tp)
+        write(5, 'response_item', type='function_call_output', call_id='c1', output='ok')
+        self.assertEqual(self.row(run, 6)['status'], 'waiting')
+
+    def test_approvals_are_what_its_last_turn_ran_with(self):
+        run, tp, write = self.chat()
+        self.assertEqual(self.row(run, 1)['now']['perm'], 'default')
+        write(2, 'turn_context', turn_id='t2', approval_policy='never', model='gpt-6.3-astra', effort='medium')
+        row = self.row(run, 3)
+        self.assertEqual(row['now']['perm'], 'dontAsk')
+        self.assertEqual(flags.view(row)['summary'], 'GPT-6.3-Astra · Medium · Never asks')
+
+    def test_its_memory_is_everything_under_it(self):
+        procs = {10: {'ppid': 1, 'mb': 5}, 11: {'ppid': 10, 'mb': 100}, 12: {'ppid': 11, 'mb': 20.5}, 13: {'ppid': 1, 'mb': 900}}
+        self.assertEqual(self.sb.codex_mb(10, procs), 125)
+        self.assertIsNone(self.sb.codex_mb(99, procs))
+        self.assertIsNone(self.sb.codex_mb(10, None))
+
+    def test_credits_lose_the_zeros_that_say_nothing(self):
+        for raw, want in (('2500.0000000000', '2500'), ('12.50', '12.5'), ('0.0000', '0'), ('100', '100'), ('lots', 'lots'), (None, None)):
+            self.assertEqual((self.sb.plain_count(raw), fleet.plain_count(raw)), (want, want))
 
     def test_the_name_codex_gave_it_is_the_title(self):
         self.add()

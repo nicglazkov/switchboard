@@ -7787,7 +7787,7 @@ def _own_num(x):
 
 
 def own_derive(s, now, skew=0.0, held=False, hook=None, updated=None):
-    """server/fleet.py derive(), copied: `activity`, `cache`, `cold_at` and `heavy` for one chat."""
+    """server/fleet.py derive(), copied: `activity`, `cache`, `cold_at`, `heavy` and `working_since` for one chat."""
     t = lambda x: (_own_num(x) + skew) if _own_num(x) else None
     status, state, kind, turn = s.get('status'), s.get('state'), s.get('kind'), s.get('turn_open')
     active = t(s.get('active')) or t(s.get('mtime')) or now
@@ -7830,8 +7830,10 @@ def own_derive(s, now, skew=0.0, held=False, hook=None, updated=None):
         cache = 'cold'
     else:
         cache = 'unknown'
+    since = t(s.get('turn_started')) or (_own_num(hook.get('at')) if why == 'prompt' else None)
     return {'activity': activity, 'cache': cache, 'cold_at': round(cold_at, 3) if cold_at else None,
-            'heavy': (s.get('ctx') or 0) >= GUARD_CTX}
+            'heavy': (s.get('ctx') or 0) >= GUARD_CTX,
+            'working_since': round(since, 3) if since and activity == 'working' else None}
 
 
 def own_mark_age(s, now):
@@ -7955,7 +7957,7 @@ def rpc(req, now, agents=None):
             sessions = list_sessions(now, ags, replaced, procs)
             try:  # Codex chats: their own rows (agent 'codex'), from Switchboard's runs and the hooks
                 if codex_accounts():
-                    sessions += codex_rows(now)
+                    sessions += codex_rows(now, procs=procs)
                     codex_prune(now)
             except Exception:
                 log(f'codex rows failed: {traceback.format_exc(limit=2)}')
@@ -15123,6 +15125,12 @@ CODEX_STATUS = {'SessionStart': 'idle', 'UserPromptSubmit': 'busy', 'Stop': 'idl
                 'Interrupt': 'idle', 'SessionEnd': 'stopped'}
 CODEX_PING = {'SessionStart': 'start', 'UserPromptSubmit': 'prompt', 'Stop': 'stop', 'PermissionRequest': 'wait',
               'Interrupt': 'stop', 'SessionEnd': 'end'}
+# How long Codex's prompt cache lives after a request: OpenAI's own figure for GPT-5.6 and later, and what 59,000
+# requests on a GPT-6.3 account showed (99% re-used up to 30 minutes apart, under half after that). Older models vary,
+# so nothing is said about theirs.
+CODEX_CACHE_S = 30 * 60
+CODEX_CACHE_FROM = (5, 6)
+CODEX_PERM = {'never': 'dontAsk', 'auto': 'auto', 'on-request': 'default'}  # approvals in the words the apps know
 CODEX_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')  # a stand-in: model/list says each model's
 CODEX_APPROVALS = ('on-request', 'never', 'auto')
 CODEX_SANDBOXES = ('read-only', 'workspace-write', 'danger-full-access')
@@ -15759,7 +15767,7 @@ def codex_report(resp, now):
         cr = s.get('credits')
         if own and isinstance(cr, dict):
             out['credits'] = {'has': cr.get('hasCredits') is True, 'unlimited': cr.get('unlimited') is True,
-                              'balance': _acct_str(cr.get('balance'), 32)}
+                              'balance': plain_count(_acct_str(cr.get('balance'), 32))}
     out['limits'] = rows[:ACCOUNT_ROWS]
     kinds = {r['kind'] for r in rows}
     if 'weekly_all' in kinds and 'session' not in kinds:
@@ -15831,11 +15839,12 @@ def codex_tmux(*args):
         raise ValueError(CODEX_NO_TMUX)
     d = codex_dir()
     conf = d / 'tmux.conf'
+    # Codex checks tmux's mouse setting before enabling wheel input in its fullscreen transcript.
     want = '\n'.join(['set -g status off', 'set -g prefix None', 'set -g prefix2 None', 'unbind-key -a',
                       'set -g escape-time 0', 'set -g default-terminal "xterm-256color"', 'set -g window-size latest',
                       'set -g aggressive-resize on', 'set -g history-limit 20000', 'set -g exit-empty on',
                       'set -g destroy-unattached off', 'set -g remain-on-exit off', 'set -g set-titles off',
-                      'set -ga terminal-overrides ",*:Tc"', ''])
+                      'set -g mouse on', 'set -ga terminal-overrides ",*:Tc"', ''])
     try:
         if conf.read_text(encoding='utf-8') != want:
             raise OSError
@@ -16131,11 +16140,20 @@ def codex_stop_run(run, runner=None):
 
 # ---- the transcript (rollout)
 
+def plain_count(v):
+    """A count Codex writes as text ("2500.0000000000") without the zeros that say nothing: "2500", "12.5"."""
+    return re.sub(r'\.?0+$', '', v) if isinstance(v, str) and re.fullmatch(r'-?\d+\.\d+', v) else v
+
+
 def codex_tail_info(tp):
     """From a rollout's head and tail: model and effort (turn_context), context in use and the model's window
-    (token_count), the plan's limits as last seen, whether a turn is open, the first and last time, the first prompt."""
+    (token_count), the plan's limits as last seen, whether a turn is open and since when, when it last asked the model
+    (req_at: its prompt cache lives from then), its last tool result and the tools still running, the first and last
+    time, the first prompt."""
     out = {'model': None, 'effort': None, 'ctx': 0, 'limit': None, 'rl': None, 'rl_at': None, 'turn_open': None,
+           'turn_at': None, 'req_at': None, 'tool_at': None, 'tools_open': 0, 'approval': None,
            'first_ts': None, 'last_ts': None, 'first_prompt': None}
+    calls, total = set(), None
     if not tp:
         return out
     try:
@@ -16172,27 +16190,62 @@ def codex_tail_info(tp):
             continue
         ts = d.get('timestamp')
         p = d.get('payload') if isinstance(d.get('payload'), dict) else {}
-        if isinstance(ts, str):
-            out['last_ts'] = ts
+        at = _ts(ts) if isinstance(ts, str) else None
+        if at:  # seconds, as a Claude chat's row has it: the server compares and sorts by it
+            out['last_ts'] = max(out['last_ts'] or 0, at)
         if d.get('type') == 'turn_context':
             out['model'] = _acct_str(p.get('model')) or out['model']
             out['effort'] = _acct_str(p.get('effort'), 16) or out['effort']
+            out['approval'] = _acct_str(p.get('approval_policy'), 16) or out['approval']
         elif d.get('type') == 'event_msg':
             t = p.get('type')
             if t in ('task_started', 'turn_started'):
-                out['turn_open'] = True
+                out['turn_open'], out['turn_at'] = True, _acct_num(p.get('started_at')) or at
+                calls.clear()
             elif t in ('task_complete', 'turn_complete', 'turn_aborted'):
-                out['turn_open'] = False
+                out['turn_open'], out['turn_at'] = False, None
+                calls.clear()
             elif t == 'token_count':
                 info = p.get('info') if isinstance(p.get('info'), dict) else {}
                 last = info.get('last_token_usage') if isinstance(info.get('last_token_usage'), dict) else {}
                 if isinstance(last.get('total_tokens'), int):
                     out['ctx'] = last['total_tokens']
+                now_total = info.get('total_token_usage')
+                if at and last.get('input_tokens') and (now_total is None or now_total != total):
+                    out['req_at'] = at  # a repeat with the same totals (new limits only) is no request
+                total = now_total
                 if isinstance(info.get('model_context_window'), int):
                     out['limit'] = info['model_context_window']
                 if isinstance(p.get('rate_limits'), dict):
                     out['rl'], out['rl_at'] = p['rate_limits'], _acct_time(ts) or None
+        elif d.get('type') == 'response_item' and isinstance(p.get('call_id'), str):
+            if p.get('type') in ('function_call', 'custom_tool_call', 'local_shell_call'):
+                calls.add(p['call_id'])
+            elif p.get('type') in ('function_call_output', 'custom_tool_call_output'):
+                calls.discard(p['call_id'])
+                out['tool_at'] = at or out['tool_at']
+    out['tools_open'] = len(calls)
     return out
+
+
+def codex_cache_ttl(model):
+    """How long this model's prompt cache lives after a request, or None when that is not known."""
+    m = re.match(r'gpt-(\d+)(?:\.(\d+))?(?![\d.])', model or '')
+    return CODEX_CACHE_S if m and (int(m.group(1)), int(m.group(2) or 0)) >= CODEX_CACHE_FROM else None
+
+
+def codex_wants(inp):
+    """What a Codex permission question is about, for the board: "OK to run npm test"."""
+    ti = inp.get('tool_input') if isinstance(inp.get('tool_input'), dict) else {}
+    cmd = ti.get('command') or ti.get('cmd')
+    if isinstance(cmd, list):
+        cmd = ' '.join(str(x) for x in cmd)
+    if isinstance(cmd, str) and cmd.strip():
+        return ('OK to run ' + ' '.join(cmd.split()))[:300]
+    why, tool = ti.get('description'), inp.get('tool_name')
+    if isinstance(why, str) and why.strip():
+        return ' '.join(why.split())[:300]
+    return f'OK to use {tool}'[:300] if isinstance(tool, str) and tool.strip() else None
 
 
 def codex_thread_name(home, sid):
@@ -16260,6 +16313,7 @@ def codex_hook(inp, now, env=None, ping=None, budget=None):
         fields['model'] = _acct_str(inp.get('model'))
     if ev == 'UserPromptSubmit' and not out:
         fields['prompt_at'] = now
+    fields['needs'] = codex_wants(inp) if ev == 'PermissionRequest' else None
     if ev == 'SessionStart' and not env.get('SB_INTERNAL'):
         ctx = shared_context(AGENT_CODEX, inp.get('cwd'), env.get('CODEX_HOME'))
         if ctx:
@@ -16276,6 +16330,8 @@ def codex_hook(inp, now, env=None, ping=None, budget=None):
     if why and not (out and why == 'prompt'):
         e = {'event': 'ping', 'why': why, 'machine': machine_name(), 'session_id': sid, 'ts': now, 'account': aid,
              'agent': AGENT_CODEX}
+        if why == 'wait':
+            e['kind'] = 'permission_prompt'  # the server shows Needs you at once only for one of these
         try:
             ping_server(e, wait=net_left(PING_WAIT)) if ping is None else ping(e)
         except Exception:
@@ -16629,10 +16685,11 @@ def shared_context(agent, cwd, home=None):
 # ---- the list
 
 def codex_status_now(r, mtime=None, info=None):
-    """A run's status from its hooks, except a busy one whose transcript ended the turn after the last hook is idle:
-    Codex sends no Stop when a turn ends in an error (seen live: a 401 from the API)."""
+    """A run's status from its hooks, except where its transcript has gone on since the last one: a turn that ended is
+    idle (Codex sends no Stop when it ends in an error, seen live: a 401 from the API), and a chat that waited for a
+    permission is working again once a tool has answered and none is left waiting (no hook says it was granted)."""
     status = r.get('status')
-    if status != 'busy' or not r.get('transcript'):
+    if status not in ('busy', 'waiting') or not r.get('transcript'):
         return status
     if mtime is None:
         try:
@@ -16642,10 +16699,30 @@ def codex_status_now(r, mtime=None, info=None):
     if mtime <= (r.get('hook_at') or 0):
         return status
     info = codex_tail_info(r['transcript']) if info is None else info
-    return 'idle' if info['turn_open'] is False else status
+    if info['turn_open'] is False:
+        return 'idle'
+    if status == 'waiting' and (info['tool_at'] or 0) > (r.get('hook_at') or 0) and not info['tools_open']:
+        return 'busy'
+    return status
 
 
-def codex_rows(now, alive=None):
+def codex_mb(pid, procs):
+    """The memory of a run: its wrapper (r['pid']) and everything under it, or None when it is not known."""
+    if not isinstance(pid, int) or pid not in (procs or {}):
+        return None
+    kids = {}
+    for p, x in procs.items():
+        kids.setdefault(x.get('ppid'), []).append(p)
+    seen, todo = set(), [pid]
+    while todo:
+        p = todo.pop()
+        if p not in seen:
+            seen.add(p)
+            todo.extend(kids.get(p, ()))
+    return int(sum(procs[p].get('mb') or 0 for p in seen))
+
+
+def codex_rows(now, alive=None, procs=None):
     """Rows for `list`, the same shape list_sessions gives Claude Code's, agent 'codex': the newest run of each chat
     (background, in Switchboard's tmux), and chats Switchboard did not start that its hooks saw (interactive)."""
     alive = codex_alive() if alive is None else alive
@@ -16683,7 +16760,7 @@ def codex_rows(now, alive=None):
         if not live and now - last > CODEX_KEEP_S:
             continue
         info = codex_tail_info(tp)
-        if status == 'busy':
+        if status in ('busy', 'waiting'):
             status = codex_status_now(r, mtime, info)
         title = r.get('name') or codex_thread_name(a['home'], r['sid']) or info['first_prompt'] or 'Codex chat'
         model = info['model'] or r.get('model') or (r.get('opts') or {}).get('model')
@@ -16694,17 +16771,33 @@ def codex_rows(now, alive=None):
                                    ('profile', opts.get('profile')), ('chrome', opts.get('chrome'))) if v}
         if opts.get('add_dirs'):
             flags['dirs'] = list(opts['add_dirs'])
+        # What its last turn ran with (/permissions changes it in the chat), else what it was started with. "auto" is
+        # Switchboard's word: the transcript says on-request there.
+        asks = info['approval'] or opts.get('approval')
+        if asks == 'on-request' and opts.get('approval') == 'auto':
+            asks = 'auto'
+        perm = 'bypassPermissions' if opts.get('bypass') else CODEX_PERM.get(asks)
+        if perm:
+            flags['perm'] = perm
+        ttl = codex_cache_ttl(model)
+        exp = info['req_at'] + ttl if ttl and info['req_at'] else None
         cwd = r.get('cwd')
         s = {'sid': r['sid'], 'title': str(title)[:200], 'cwd': cwd, 'folder': folder_of(cwd) if cwd else None,
              'mtime': mtime or last, 'active': last, 'ctx': info['ctx'], 'limit': info['limit'], 'model': model,
-             'cold': False, 'cache_left': None, 'cache_expires_at': None, 'cache_ttl': None,
+             'cold': bool(exp) and now > exp, 'cache_left': cache_left(exp, now), 'cache_expires_at': exp, 'cache_ttl': ttl,
+             'turn_started': (info['turn_at'] or r.get('prompt_at')) if status == 'busy' else None,
              'turn_open': info['turn_open'] if status in ('busy', 'waiting') else None,
              'kind': kind, 'status': status, 'state': None, 'bg_id': r.get('run') if kind == 'background' else None,
              'url': None, 'handoff': False, 'handoff_fresh': False, 'flags': flags, 'started': info['first_ts'] or r.get('created'),
              'now': dict(flags), 'launch': None, 'handoff_of': None, 'last_ts': info['last_ts'], 'archived': None,
              'account': a['id'], 'agent': AGENT_CODEX}
+        if status == 'waiting' and r.get('needs'):
+            s['needs'] = r['needs']
         if kind == 'background' and live and isinstance(r.get('pid'), int):
             s['pid'] = r['pid']
+            mb = codex_mb(r['pid'], procs)
+            if mb:
+                s['mb'] = mb  # what stopping it gives back
         out.append(s)
     out.sort(key=lambda s: -(s['active'] or 0))
     return out[:CODEX_LIST_MAX]
