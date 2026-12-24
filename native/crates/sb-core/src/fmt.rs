@@ -21,12 +21,12 @@ pub fn count(raw: &str) -> String {
     let digits = (cents / 100).to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
     }
-    if cents % 100 > 0 {
+    if !cents.is_multiple_of(100) {
         out.push_str(format!(".{:02}", cents % 100).trim_end_matches('0'));
     }
     if v < 0.0 && cents > 0 { format!("-{out}") } else { out }

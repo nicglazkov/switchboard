@@ -3366,10 +3366,10 @@ impl TermTab {
             .when(attached, |d| {
                 // (a Codex chat is attached through Switchboard's own tmux: there is no short command to show)
                 let codex = self.is_codex(cx);
-                d.when(codex, |d| d.child(ui::num("codex".to_string(), 12., t.faint))).when_some(
-                    self.bg.clone().filter(|_| !codex),
-                    |d, b| d.child(ui::num(format!("claude attach {b}"), 12., t.faint)),
-                )
+                d.when(codex, |d| d.child(ui::num("codex".to_string(), 12., t.faint)))
+                    .when_some(self.bg.clone().filter(|_| !codex), |d, b| {
+                        d.child(ui::num(format!("claude attach {b}"), 12., t.faint))
+                    })
             })
             .child(ui::spacer())
             .children(self.size_chip(t, cx))
@@ -3552,7 +3552,9 @@ impl Render for TermTab {
             let big = ctx_k >= sb_core::model::GUARD;
             let fresh_key = snap_s
                 .as_ref()
-                .filter(|s| !s.is_codex() && s.ctx > 0 && !l.working() && !matches!(l.kind, K::Stall) && self.local.is_none())
+                .filter(|s| {
+                    !s.is_codex() && s.ctx > 0 && !l.working() && !matches!(l.kind, K::Stall) && self.local.is_none()
+                })
                 .map(|s| s.key.clone());
             // The detail goes first as room runs out (an ellipsis), then the context label shortens, then the meter.
             let ctx_short = strip_w < 700.;
