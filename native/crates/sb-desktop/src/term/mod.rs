@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEv, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point as GridPoint, Side};
+use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, TermMode, viewport_to_point};
@@ -216,9 +216,14 @@ fn reviving_text(held: typeahead::Held, step: &str) -> String {
     }
 }
 
-/// Claude Code draws its prompt a moment after the attach: what was typed while a stopped chat came back goes in
-/// after this, and keys typed in that moment go in behind it, in order.
+/// A chat that was just brought back can be typed into once it has taken input for this long: Claude Code draws its
+/// prompt a moment after it starts to. What was typed or pasted meanwhile goes in then, and keys typed until then go
+/// in behind it, in order.
 const REVIVE_SETTLE: Duration = Duration::from_millis(1200);
+/// How often a chat that was just brought back is looked at.
+const REVIVE_LOOK: Duration = Duration::from_millis(300);
+/// A chat that shows no sign of taking input for this long isn't waited for any more.
+const REVIVE_LIMIT: Duration = Duration::from_secs(15);
 
 /// How long something that waits for a tab to attach (a reply from the answer card, a paste, typed commands) waits,
 /// in half-second looks: long enough for a stopped chat's resume (about 20 s, at worst a little over a minute) and
@@ -434,6 +439,21 @@ pub fn same_chat(tab_key: Option<&str>, tab_bg: Option<&str>, key: &str, bg: Opt
     tab_key == Some(key) || (bg.is_some() && tab_bg == bg)
 }
 
+/// The program in a sign-in tab ended by itself. 255 is a link that dropped on the way to its computer, and no code
+/// at all means the hub cut it off.
+fn login_ended(exit: Option<Option<i64>>) -> bool {
+    matches!(exit, Some(Some(c)) if c != 255)
+}
+
+/// What a sign-in tab says when its link went before the program was done. `said`: the hub's own error.
+fn login_lost(said: Option<String>, closed: &Closed) -> String {
+    match (said, closed) {
+        (Some(e), _) => e,
+        (None, Closed::Normal | Closed::ByClient) => "The connection dropped before this was done.".into(),
+        (None, c) => c.message(),
+    }
+}
+
 /// A clean exit (code 0: Ctrl-D) closes the tab. An error, a lost connection (ssh's 255) or no code keeps it open
 /// with the last output.
 pub fn exit_closes_tab(exit: Option<Option<i64>>) -> bool {
@@ -472,6 +492,11 @@ pub struct TermTab {
     prefer_bg: bool,
     /// A sign-in tab (Start::Login): the account it signs in, and the sign-in try that opened it.
     login: Option<(String, u64)>,
+    /// Try again was clicked in a sign-in tab: the new try's tab takes its place when it opens.
+    login_retry: bool,
+    /// The program a test says runs here.
+    #[cfg(test)]
+    pub test_busy: Option<String>,
     pub phase: Phase,
     pub focus: FocusHandle,
     pub(crate) term: Term<Listener>,
@@ -518,6 +543,10 @@ pub struct TermTab {
     /// The hub has not answered what was typed for a few seconds: the bar says so. The link is given up and comes
     /// back by itself if the silence lasts (sb-core term/ws.rs).
     pub(crate) quiet: bool,
+    /// Pastes sent that the hub has not said it has all of.
+    pasting: usize,
+    /// The link went during one of them: said once it is back.
+    paste_cut: bool,
     /// Output parsed so far (a count), against the count the grid view last drew (stale.rs).
     content: u64,
     stale: stale::Stale,
@@ -559,8 +588,10 @@ pub struct TermTab {
     revive: revive::Revive,
     /// A resume is on its way (its job, then the attach): what is typed waits for it, as for a dropped link.
     reviving: bool,
-    /// The connection (its `epoch`) a resumed chat just opened on, until the keys that waited have gone in.
+    /// The connection (its `epoch`) a resumed chat just opened on, until the chat is ready to take input.
     settling: Option<u64>,
+    /// `REVIVE_LIMIT` went by and the resumed chat still didn't take input.
+    never_ready: bool,
     /// Keys waited for a resume that did not bring the chat back: the card says they were not sent.
     unsent: bool,
     /// Replies from the answer card on their way into this chat (upload.rs). While there is one, typed keys are
@@ -624,6 +655,9 @@ impl TermTab {
             url: None,
             prefer_bg: false,
             login: None,
+            login_retry: false,
+            #[cfg(test)]
+            test_busy: None,
             phase: Phase::Ticket,
             focus: cx.focus_handle(),
             term,
@@ -654,6 +688,8 @@ impl TermTab {
             pending: Default::default(),
             reconnect: None,
             quiet: false,
+            pasting: 0,
+            paste_cut: false,
             patient: false,
             content: 0,
             stale: Default::default(),
@@ -680,6 +716,7 @@ impl TermTab {
             revive: Default::default(),
             reviving: false,
             settling: None,
+            never_ready: false,
             unsent: false,
             replies: 0,
             unchecked: false,
@@ -828,7 +865,11 @@ impl TermTab {
     /// The tab is no longer on screen (another tab shows, or it closed): it stops counting as focused, so its bell
     /// shows on the tab again. Hidden, it gets no frame to notice by itself.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
+        self.close_colors(cx);
         self.revive.hidden();
+        // The blink stops where the tab is drawn, and it's not drawn now.
+        self.blink_task = None;
+        self.blink_on = true;
         if self.local.is_none() && self.hidden_since.is_none() {
             // off screen from now: after a while it lets go of its connection (park.rs)
             self.park_watch(cx);
@@ -920,6 +961,8 @@ impl TermTab {
                 || self.reviving
                 || self.leaving
                 || self.fake_live.is_some()
+                // a sign-in's program ends with its connection, and there is no chat to come back to
+                || self.login.is_some()
                 || self.uploads.iter().any(|u| matches!(u.state, upload::UpState::Sending)),
         };
         if park::parks(&h) {
@@ -1038,6 +1081,14 @@ impl TermTab {
 
     /// The server's list changed.
     fn on_list(&mut self, cx: &mut Context<Self>) {
+        if self.login_retry
+            && let Some((account, attempt)) = &self.login
+            && let Some(why) = self.app.read(cx).login_refused(account, *attempt)
+        {
+            self.login_retry = false;
+            self.phase = Phase::Ended { note: why, retry: true, code: None };
+            return self.changed(cx);
+        }
         if self.local.is_some() {
             return;
         }
@@ -1089,6 +1140,9 @@ impl TermTab {
 
     /// Asks for a ticket, then dials. Also Reconnect and Try again.
     pub fn connect(&mut self, cx: &mut Context<Self>) {
+        if self.login.is_some() {
+            return self.login_again(cx);
+        }
         self.patient = false;
         self.reviving = false;
         self.unsent = false;
@@ -1098,6 +1152,24 @@ impl TermTab {
             return self.start_local(cx);
         }
         self.dial_again(cx);
+    }
+
+    /// Try again in a sign-in or sign-out tab: its ticket is used up, so the whole thing starts over in a new tab,
+    /// and this one goes when that opens (`on_app`).
+    fn login_again(&mut self, cx: &mut Context<Self>) {
+        let Some((account, attempt)) = self.login.clone() else { return };
+        self.epoch += 1;
+        self.quiet = false;
+        self.cut_conn();
+        self.pending.clear();
+        self.login_retry = true;
+        self.phase = Phase::Ticket;
+        let machine = self.machine.clone();
+        if !self.app.update(cx, |s, cx| s.login_again(machine, &account, attempt, cx)) {
+            // another tab is already on it
+            cx.emit(TermEvent::Close);
+        }
+        self.changed(cx);
     }
 
     /// A local terminal: the shell starts in its PTY, and its events are read as the hub's are. Restart comes here
@@ -1134,6 +1206,10 @@ impl TermTab {
     /// A local terminal running something other than its shell (a build, an editor): its name, so closing the tab
     /// asks first.
     pub fn busy(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(what) = &self.test_busy {
+            return Some(what.clone());
+        }
         self.pty.as_ref().filter(|_| self.phase == Phase::Open).and_then(|p| p.busy())
     }
 
@@ -1192,7 +1268,14 @@ impl TermTab {
     /// The server has gone quiet and the person does not want to wait for the link to be given up: a new one now.
     fn reconnect_quiet(&mut self, cx: &mut Context<Self>) {
         log::warn!("terminal {}: reconnecting at the person's ask, the hub was not answering", self.log_name());
+        if let Some((account, attempt)) = self.login.clone() {
+            // the try on the silent connection is over, so a new one may start
+            let machine = self.machine.clone();
+            self.app.update(cx, |s, cx| s.login_closed(&machine, &account, attempt, cx));
+            return self.login_again(cx);
+        }
         self.reconnect.get_or_insert_with(Reconnect::default).wait_id += 1;
+        self.paste_cut |= self.pasting > 0;
         self.dial_again(cx);
     }
 
@@ -1227,7 +1310,7 @@ impl TermTab {
         self.epoch += 1;
         let epoch = self.epoch;
         self.quiet = false;
-        self.drop_conn();
+        self.cut_conn();
         self.pending.clear();
         self.phase = Phase::Ticket;
         self.exit_note = None;
@@ -1306,7 +1389,7 @@ impl TermTab {
         r.wait_id += 1;
         let g = r.wait_id;
         self.epoch += 1;
-        self.drop_conn();
+        self.cut_conn();
         self.phase = Phase::Ticket;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
@@ -1429,6 +1512,7 @@ impl TermTab {
                     self.resize_grid(cols, rows);
                 }
                 FromHub::Owner(o) => self.owner = o,
+                FromHub::Pasted => self.pasting = self.pasting.saturating_sub(1),
                 FromHub::SnapshotBegin => {
                     // the screen follows, for a clean grid: this view's scrollback stays above it
                     self.rebuild();
@@ -1486,6 +1570,8 @@ impl TermTab {
                         log::warn!("terminal {}: link closed: {}", self.log_name(), c.message());
                     }
                     self.quiet = false;
+                    let cut = std::mem::take(&mut self.pasting) > 0;
+                    self.paste_cut |= cut && matches!(c, Closed::Lost(_));
                     self.conn = None;
                     self.mouse_held = None;
                     self.pending.clear();
@@ -1509,12 +1595,14 @@ impl TermTab {
                         continue;
                     }
                     if let Some((account, attempt)) = self.login.clone() {
-                        // A sign-in is done when its program is: no reconnect, the account is read again.
-                        self.exit_note = None;
-                        self.phase = Phase::Ended {
-                            note: "Done. You can close this tab.".into(),
-                            retry: false,
-                            code: exit.flatten().filter(|c| *c != 0),
+                        // A sign-in is done when its program is: no reconnect, the account is read again. When
+                        // the link went first, the program went with it, so it says so and offers another try.
+                        let said = self.exit_note.take().filter(|_| exit.is_none());
+                        self.phase = if login_ended(exit) {
+                            let code = exit.flatten().filter(|c| *c != 0);
+                            Phase::Ended { note: "Done. You can close this tab.".into(), retry: false, code }
+                        } else {
+                            Phase::Ended { note: login_lost(said, &c), retry: true, code: None }
                         };
                         let machine = self.machine.clone();
                         self.app.update(cx, |s, cx| s.login_closed(&machine, &account, attempt, cx));
@@ -1668,7 +1756,12 @@ impl TermTab {
             }
         }
         self.unsent = false;
-        let revived = std::mem::take(&mut self.reviving);
+        self.never_ready = false;
+        if std::mem::take(&mut self.paste_cut) {
+            self.paste_cut_note(cx);
+        }
+        // (the link may have dropped before a resumed chat was ready: the wait for that starts over)
+        let revived = std::mem::take(&mut self.reviving) || self.settling.is_some();
         let step = revive::flush(revived, self.replies > 0);
         if step == revive::Flush::Discard {
             // a reply from the answer card is on its way in: it goes in alone
@@ -1676,34 +1769,55 @@ impl TermTab {
             self.settling = None;
             return;
         }
-        if step == revive::Flush::Settle && self.ahead.state(Instant::now()) != typeahead::Held::Nothing {
+        if step == revive::Flush::Settle {
             // A stopped chat is back: what was typed meanwhile goes in once Claude Code has drawn its prompt, and
-            // keys typed until then go in behind it.
-            let epoch = self.epoch;
-            self.settling = Some(epoch);
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(REVIVE_SETTLE).await;
-                let _ = this.update(cx, |t, cx| {
-                    if t.settling != Some(epoch) {
-                        return;
-                    }
-                    t.settling = None;
-                    if t.epoch == epoch
-                        && t.phase == Phase::Open
-                        && let Some(bytes) = t.ahead.open(Instant::now())
-                    {
-                        t.send(bytes);
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+            // keys typed until then go in behind it. A file's path waits for that too, with nothing typed.
+            self.settle_in(cx);
             return;
         }
         // what was typed while the link was away, if that was a moment ago (typeahead.rs)
-        if let Some(bytes) = self.ahead.open(Instant::now()) {
-            self.send(bytes);
-        }
+        self.send_held(cx);
+    }
+
+    /// Waits until the chat that was just brought back is ready for input, then sends what waited for it.
+    fn settle_in(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.epoch;
+        self.settling = Some(epoch);
+        cx.spawn(async move |this, cx| {
+            let (mut waited, mut ready) = (Duration::ZERO, Duration::ZERO);
+            loop {
+                cx.background_executor().timer(REVIVE_LOOK).await;
+                waited += REVIVE_LOOK;
+                let on = this.update(cx, |t, cx| {
+                    if !t.settling() || t.settling != Some(epoch) {
+                        return false;
+                    }
+                    ready = if t.takes_input() { ready + REVIVE_LOOK } else { Duration::ZERO };
+                    if ready < REVIVE_SETTLE && waited < REVIVE_LIMIT {
+                        return true;
+                    }
+                    t.never_ready = ready.is_zero();
+                    t.settling = None;
+                    t.send_held(cx);
+                    cx.notify();
+                    false
+                });
+                if !matches!(on, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The program on this connection reads what is typed: it asked for bracketed pastes, as Claude Code and Codex do
+    /// when they start to, and its screen has come.
+    fn takes_input(&self) -> bool {
+        let grid = self.term.grid();
+        !self.fresh
+            && !self.in_snapshot
+            && self.term.mode().contains(TermMode::BRACKETED_PASTE)
+            && (0..grid.screen_lines() as i32).any(|l| (&grid[Line(l)]).into_iter().any(|c| c.c != ' '))
     }
 
     /// Redraw (Cmd+Shift+R, the Terminal menu): the hub sends the screen again, and this view draws it on a clean
@@ -1727,10 +1841,40 @@ impl TermTab {
         }
     }
 
+    /// The tab lets go of its link. What was typed or pasted just before still goes out.
     fn drop_conn(&mut self) {
+        self.end_conn(ToHub::Close);
+    }
+
+    /// A new link takes this one's place: nothing more goes out on the old one, or its text would mix with the new.
+    fn cut_conn(&mut self) {
+        self.end_conn(ToHub::Cut);
+    }
+
+    fn end_conn(&mut self, how: ToHub) {
+        self.pasting = 0;
         if let Some(tx) = self.conn.take() {
-            let _ = tx.try_send(ToHub::Close);
+            let _ = tx.try_send(how);
         }
+    }
+
+    /// The color picker goes away under the pointer: the scheme it rested on was only shown.
+    fn close_colors(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.colors_open) {
+            colors::set_preview(None, cx);
+        }
+    }
+
+    /// The tab, sheet or window that held this terminal is gone: detach, and a sign-in that was still open in it is
+    /// over, so Sign in works again right away.
+    pub fn closed(&mut self, cx: &mut Context<Self>) {
+        let unfinished = !matches!(self.phase, Phase::Ended { .. }) && !self.login_retry;
+        if let Some((account, attempt)) = self.login.clone().filter(|_| unfinished) {
+            let machine = self.machine.clone();
+            self.app.update(cx, |s, cx| s.login_closed(&machine, &account, attempt, cx));
+        }
+        self.close_colors(cx);
+        self.detach();
     }
 
     /// Detach: close the connection. The chat keeps running on its machine.
@@ -1839,9 +1983,14 @@ impl TermTab {
         .detach();
     }
 
-    /// Attached and ready to type into.
+    /// Attached.
     pub fn live(&self) -> bool {
         self.phase == Phase::Open
+    }
+
+    /// Attached and ready to type into: a chat that was just brought back has drawn its prompt.
+    pub(crate) fn ready(&self) -> bool {
+        self.live() && !self.settling()
     }
 
     /// Types slash commands into the chat one at a time, as if from the keyboard (the flags drawer's live changes).
@@ -1869,20 +2018,31 @@ impl TermTab {
         .detach();
     }
 
-    /// Pastes `text` (a bracketed paste, no Enter) once the tab is attached.
+    /// Pastes `text`, a path (a bracketed paste, no Enter), once the chat is ready for it. A tab that doesn't open in
+    /// a couple of minutes gets nothing, and a notice says so with the path.
     pub fn paste_when_open(&mut self, text: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            for _ in 0..OPEN_WAIT_TICKS {
-                match this.update(cx, |t, _| t.live()) {
-                    Ok(true) => break,
-                    Ok(false) => cx.background_executor().timer(Duration::from_millis(500)).await,
-                    Err(_) => return,
+            for ticks in 0.. {
+                let step = this.update(cx, |t, cx| {
+                    let step = upload::paste_step(t.ready(), ticks);
+                    match step {
+                        upload::ReplyStep::Type => {
+                            let bracketed = t.term.mode().contains(TermMode::BRACKETED_PASTE);
+                            t.pasted(&text, bracketed, cx);
+                        }
+                        upload::ReplyStep::GiveUp => {
+                            let (title, sub) = upload::not_pasted(&text);
+                            t.app.update(cx, |s, cx| s.toast(title, Some(sub), true, cx));
+                        }
+                        _ => {}
+                    }
+                    step
+                });
+                if !matches!(step, Ok(upload::ReplyStep::Wait)) {
+                    return;
                 }
+                cx.background_executor().timer(Duration::from_millis(500)).await;
             }
-            let _ = this.update(cx, |t, cx| {
-                let bracketed = t.term.mode().contains(TermMode::BRACKETED_PASTE);
-                t.typed(keys::paste(&text, bracketed), cx);
-            });
         })
         .detach();
     }
@@ -1892,7 +2052,7 @@ impl TermTab {
     pub fn type_when_open(&mut self, cmds: Vec<String>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             for _ in 0..OPEN_WAIT_TICKS {
-                match this.update(cx, |t, _| t.live()) {
+                match this.update(cx, |t, _| t.ready()) {
                     Ok(true) => break,
                     Ok(false) => cx.background_executor().timer(Duration::from_millis(500)).await,
                     Err(_) => return,
@@ -1906,6 +2066,11 @@ impl TermTab {
     }
 
     fn on_app(&mut self, ev: &AppEvent, cx: &mut Context<Self>) {
+        if let (true, AppEvent::OpenLogin { account, .. }) = (self.login_retry, ev)
+            && self.login.as_ref().is_some_and(|(a, _)| a == account)
+        {
+            return cx.emit(TermEvent::Close);
+        }
         let Phase::Job(id) = &self.phase else { return };
         match ev {
             AppEvent::JobDone { id: done, machine, sid, bg } if done == id => {
@@ -2120,8 +2285,31 @@ impl TermTab {
         }
     }
 
+    /// As `send`, and the hub says when it has all of it (a shell on this computer has no link to lose).
+    fn send_paste(&mut self, bytes: Vec<u8>) {
+        if self.local.is_some() {
+            return self.send(bytes);
+        }
+        self.last_key.set(AppState::now());
+        if let Some(tx) = &self.conn
+            && tx.try_send(ToHub::Paste(bytes)).is_ok()
+        {
+            self.pasting += 1;
+        }
+    }
+
     /// Typing: back to the bottom, selection gone, bytes out.
     pub(crate) fn typed(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.typing(cx);
+        self.send(bytes);
+    }
+
+    fn pasted(&mut self, text: &str, bracketed: bool, cx: &mut Context<Self>) {
+        self.typing(cx);
+        self.send_paste(keys::paste(text, bracketed));
+    }
+
+    fn typing(&mut self, cx: &mut Context<Self>) {
         // Typing shows the cursor at once, then the blink carries on.
         self.blink_on = true;
         self.settle.typed(Instant::now());
@@ -2129,7 +2317,6 @@ impl TermTab {
             self.term.scroll_display(Scroll::Bottom);
         }
         self.term.selection = None;
-        self.send(bytes);
         cx.notify();
     }
 
@@ -2139,24 +2326,59 @@ impl TermTab {
         self.local.is_none() && self.phase != Phase::Open && (self.reconnect.is_some() || self.coming_back())
     }
 
-    /// A resumed chat has just attached and the keys that waited for it have not gone in yet: the next ones wait
-    /// behind them.
+    /// A resumed chat has just attached and is not ready for input yet: what is typed or pasted waits.
     fn settling(&self) -> bool {
         self.phase == Phase::Open && self.settling == Some(self.epoch)
     }
 
+    /// Something typed or pasted waits for the chat already.
+    fn waits_behind(&self) -> bool {
+        self.ahead.state(Instant::now()) != typeahead::Held::Nothing
+    }
+
     /// Keeps a key typed while the link is away, and has the bar say what becomes of it.
     fn hold(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.hold_as(bytes, false, cx);
+    }
+
+    /// Keeps pasted text while the link is away, behind the keys that wait already, or says that it can't.
+    fn hold_paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        // A paste of several lines waits as a bracketed paste, which is how Claude Code takes one.
+        let lines = text.contains(['\n', '\r']);
+        if self.replies > 0 {
+            self.not_pasted_note("A reply is on its way into this chat. Paste again once it's in.", cx);
+            return;
+        }
+        let bytes = keys::paste(text, lines);
+        let fits = self.ahead.paste_fits(bytes.len());
+        if !self.hold_as(&bytes, true, cx) {
+            let why = if !fits {
+                "It's too long to keep until the terminal is back. Paste it again then."
+            } else {
+                "The terminal took too long to come back. Paste it again once it's back."
+            };
+            self.not_pasted_note(why, cx);
+        }
+    }
+
+    /// `hold` for a key or a paste. False when it is not kept.
+    fn hold_as(&mut self, bytes: &[u8], paste: bool, cx: &mut Context<Self>) -> bool {
         if self.replies > 0 {
             // a reply from the answer card is on its way into this chat: it goes in alone (revive.rs `flush`)
-            return;
+            return false;
         }
         let now = Instant::now();
         let first = self.ahead.state(now) == typeahead::Held::Nothing;
         // "exit" typed across a drop is not followed: it goes out as typed
         self.line.unknown();
         let keep = self.ahead.keep();
-        if self.ahead.key(bytes, now) && first {
+        let had_paste = self.ahead.has_paste();
+        let kept = if paste { self.ahead.paste(bytes, now) } else { self.ahead.key(bytes, now) };
+        if had_paste && !self.ahead.has_paste() {
+            // too much was typed after it, and everything that waited is gone
+            self.not_pasted_note("Too much was waiting for the terminal. Paste it again once it's back.", cx);
+        }
+        if kept && first {
             // when the wait is up the bar says the keys were not sent
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(keep + Duration::from_millis(50)).await;
@@ -2165,6 +2387,17 @@ impl TermTab {
             .detach();
         }
         cx.notify();
+        kept
+    }
+
+    /// The link is back: sends what waited for it, or says that a paste waited too long.
+    fn send_held(&mut self, cx: &mut Context<Self>) {
+        let paste = self.ahead.has_paste();
+        if let Some(bytes) = self.ahead.open(Instant::now()) {
+            if paste { self.send_paste(bytes) } else { self.send(bytes) }
+        } else if paste {
+            self.not_pasted_note("The terminal took too long to come back. Paste it again.", cx);
+        }
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2230,7 +2463,10 @@ impl TermTab {
             // just back from a resume: this key goes in behind the ones that waited for it
             let mods = Mods { ctrl: m.control, alt: m.alt, shift: m.shift, platform: false };
             let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
-            if let Some(bytes) = keys::encode(&k.key, mods, app_cursor) {
+            // (with nothing waiting, Escape, an arrow or Ctrl+C means something on the screen it is pressed at)
+            if let Some(bytes) = keys::encode(&k.key, mods, app_cursor)
+                && (self.waits_behind() || revive::is_held(&bytes, m.control, m.alt))
+            {
                 self.hold(&bytes, cx);
                 cx.stop_propagation();
                 return;
@@ -2239,9 +2475,11 @@ impl TermTab {
         // Native text-editing keys first (Cmd+Left to the line start, Option+Backspace a word, Cmd+Up to the top).
         let all = Mods { ctrl: m.control, alt: m.alt, shift: m.shift, platform: m.platform };
         let alt_screen = self.term.mode().contains(TermMode::ALT_SCREEN);
-        if let Some(e) = keys::edit_key(&k.key, all, MAC, alt_screen) {
+        let windows_shell = self.local.as_ref().is_some_and(Profile::is_windows_shell);
+        if let Some(e) = keys::edit_key(&k.key, all, MAC, alt_screen, windows_shell) {
             self.line.unknown();
             match e {
+                keys::Edit::Send(bytes) if self.settling() && self.waits_behind() => self.hold(&bytes, cx),
                 keys::Edit::Send(bytes) => self.typed(bytes, cx),
                 keys::Edit::ScrollTop => {
                     self.term.scroll_display(Scroll::Top);
@@ -2303,18 +2541,27 @@ impl TermTab {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if self.phase != Phase::Open {
-            // Text pasted at a chat that is not running brings it back and waits for it, as typed text does.
-            // A paste of several lines waits as a bracketed paste, which is how Claude Code takes one.
-            if (self.stopped() || self.coming_back())
-                && let Some(text) = clipboard_text(cx).filter(|t| !t.is_empty())
-            {
-                self.revive.acted();
-                if self.stopped() {
-                    self.resume(cx);
-                }
-                let lines = text.contains(['\n', '\r']);
-                self.hold(&keys::paste(&text, lines), cx);
+        let text = clipboard_text(cx).filter(|t| !t.is_empty());
+        #[cfg(not(feature = "shots"))]
+        let files = self.local.is_none()
+            && cx.read_from_clipboard().is_some_and(|c| {
+                let file = |e: &_| matches!(e, gpui::ClipboardEntry::Image(_) | gpui::ClipboardEntry::ExternalPaths(_));
+                c.entries().iter().any(file)
+            });
+        #[cfg(feature = "shots")]
+        let files = false;
+        if text.is_none() && !files {
+            return;
+        }
+        if self.stopped() {
+            // Anything pasted at a chat that is not running brings it back and waits for it, as typed text does.
+            self.revive.acted();
+            self.resume(cx);
+        }
+        let wait = self.link_away() || self.settling();
+        if self.phase != Phase::Open && !wait {
+            if self.local.is_none() {
+                self.not_pasted_note("The terminal isn't connected. Paste again once it is.", cx);
             }
             return;
         }
@@ -2335,10 +2582,13 @@ impl TermTab {
                 }
             }
         }
-        if let Some(text) = clipboard_text(cx).filter(|t| !t.is_empty()) {
+        if let Some(text) = text {
+            if wait {
+                return self.hold_paste(&text, cx);
+            }
             let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);
             self.line.unknown();
-            self.typed(keys::paste(&text, bracketed), cx);
+            self.pasted(&text, bracketed, cx);
         }
     }
 
@@ -2785,6 +3035,9 @@ impl TermTab {
                     format!("{}. The terminal opens as soon as it's running.", step.trim_end_matches('.'))
                 };
                 (title, body, None)
+            }
+            Phase::Ended { note, retry: true, .. } if self.login.is_some() => {
+                ("Couldn't finish".into(), ensure_stop(note), Some("Try again"))
             }
             Phase::Ended { note, retry, code: Some(_) } => {
                 ("Process exited".into(), note.clone(), retry.then_some("Restart"))
@@ -3943,7 +4196,10 @@ impl EntityInputHandler for TermTab {
 
     fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
-        if self.phase == Phase::Open && !text.is_empty() {
+        if self.settling() && !text.is_empty() {
+            // just back from a resume: behind what waited for it, as a key is
+            self.hold(text.as_bytes(), cx);
+        } else if self.phase == Phase::Open && !text.is_empty() {
             self.line.text(text);
             self.typed(text.as_bytes().to_vec(), cx);
         } else if self.stopped() && !text.is_empty() {
@@ -4227,5 +4483,367 @@ mod local_tests {
         assert_eq!(local_title(" npm run dev ", "PowerShell", pwsh), "npm run dev");
         // Another program's path is a title like any other.
         assert_eq!(local_title("C:\\Tools\\other.exe", "PowerShell", pwsh), "C:\\Tools\\other.exe");
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use crate::state::{SignIn, SignInState, init_for_test};
+    use gpui::TestAppContext;
+
+    /// Try 7 of signing "work" in waits, and its tab is open.
+    fn signing_in(cx: &mut TestAppContext) -> (Entity<AppState>, Entity<TermTab>) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, _| {
+            s.sign_in = Some(SignIn {
+                account: "work".into(),
+                machine: "studio".into(),
+                name: "Work".into(),
+                agent: sb_core::accounts::Agent::Claude,
+                method: None,
+                state: SignInState::Waiting,
+                attempt: 7,
+                over: false,
+            })
+        });
+        let tab = cx.update(|cx| {
+            cx.new(|cx| {
+                let start =
+                    Start::Job { id: "j".into(), machine: "studio".into(), label: "Studio".into(), title: "".into() };
+                let mut t = TermTab::new(start, cx);
+                t.login = Some(("work".into(), 7));
+                t.phase = Phase::Open;
+                t
+            })
+        });
+        (app, tab)
+    }
+
+    fn end(tab: &Entity<TermTab>, last: Vec<FromHub>, cx: &mut TestAppContext) -> Phase {
+        tab.update(cx, |t, cx| {
+            t.on_hub(t.epoch, last, cx);
+            t.phase.clone()
+        })
+    }
+
+    #[gpui::test]
+    fn closing_the_tab_ends_the_wait_at_once(cx: &mut TestAppContext) {
+        let (app, tab) = signing_in(cx);
+        assert!(app.read_with(cx, |s, _| s.sign_in_waiting("work")));
+        tab.update(cx, |t, cx| t.closed(cx));
+        assert!(!app.read_with(cx, |s, _| s.sign_in_waiting("work")), "Sign in works again right away");
+        cx.run_until_parked();
+        let state = app.read_with(cx, |s, _| s.sign_in.clone().unwrap().state);
+        assert!(matches!(state, SignInState::Failed(_)), "{state:?}");
+    }
+
+    #[gpui::test]
+    fn done_is_said_only_when_the_program_ended_by_itself(cx: &mut TestAppContext) {
+        let (_, tab) = signing_in(cx);
+        let exit = |code| FromHub::Exit { code, note: Some("The chat keeps running.".into()) };
+        let got = end(&tab, vec![exit(Some(0)), FromHub::Closed(Closed::Normal)], cx);
+        assert_eq!(got, Phase::Ended { note: "Done. You can close this tab.".into(), retry: false, code: None });
+
+        for (last, note) in [
+            (
+                vec![FromHub::Closed(Closed::Failed("Couldn't reach the terminal hub.".into()))],
+                "Couldn't reach the terminal hub.",
+            ),
+            (vec![exit(Some(255)), FromHub::Closed(Closed::Normal)], "The connection dropped before this was done."),
+            (vec![exit(None), FromHub::Closed(Closed::Normal)], "The connection dropped before this was done."),
+        ] {
+            let (_, tab) = signing_in(cx);
+            assert_eq!(end(&tab, last, cx), Phase::Ended { note: note.into(), retry: true, code: None });
+        }
+    }
+
+    #[gpui::test]
+    fn try_again_after_a_lost_link_starts_a_new_sign_in(cx: &mut TestAppContext) {
+        let (app, tab) = signing_in(cx);
+        end(&tab, vec![FromHub::Closed(Closed::Lost("The terminal hub stopped answering.".into()))], cx);
+        tab.update(cx, |t, cx| t.primary(cx));
+        assert!(app.read_with(cx, |s, _| s.sign_in_waiting("work") && s.sign_in.as_ref().unwrap().attempt != 7));
+        // there is no server in a test: the new try can't start, and the tab says so and offers another
+        cx.run_until_parked();
+        let phase = tab.read_with(cx, |t, _| t.phase.clone());
+        assert!(matches!(phase, Phase::Ended { retry: true, .. }), "{phase:?}");
+    }
+
+    #[gpui::test]
+    fn a_sign_in_tab_is_never_parked(cx: &mut TestAppContext) {
+        let (_, tab) = signing_in(cx);
+        tab.update(cx, |t, cx| {
+            t.hidden_since = Instant::now().checked_sub(park::PARK_AFTER * 2);
+            assert!(t.hidden_since.is_some());
+            assert!(t.park_look(cx));
+            assert_eq!(t.phase, Phase::Open);
+            // an ordinary chat's tab lets go here
+            t.login = None;
+            t.park_look(cx);
+            assert_eq!(t.phase, Phase::Parked);
+        });
+    }
+}
+
+#[cfg(test)]
+mod held_paste_tests {
+    use super::*;
+    use crate::state::init_for_test;
+    use gpui::{ClipboardItem, TestAppContext};
+
+    /// An attached chat's tab, and what it sends to the hub.
+    fn attached(cx: &mut TestAppContext) -> (Entity<TermTab>, Receiver<ToHub>) {
+        cx.update(init_for_test);
+        let (tx, rx) = smol::channel::unbounded();
+        let tab = cx.update(|cx| {
+            cx.new(|cx| {
+                let start =
+                    Start::Job { id: "j".into(), machine: "studio".into(), label: "Studio".into(), title: "".into() };
+                let mut t = TermTab::new(start, cx);
+                t.conn = Some(tx);
+                t.phase = Phase::Open;
+                t
+            })
+        });
+        (tab, rx)
+    }
+
+    fn sent(rx: &Receiver<ToHub>) -> String {
+        let mut out = vec![];
+        while let Ok(m) = rx.try_recv() {
+            if let ToHub::Input(b) | ToHub::Paste(b) = m {
+                out.extend(b);
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn paste(t: &mut TermTab, text: &str, cx: &mut Context<TermTab>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+        t.paste(cx);
+    }
+
+    /// Claude Code asks for bracketed pastes and draws its prompt.
+    fn prompt(t: &mut TermTab, cx: &mut Context<TermTab>) {
+        t.on_hub(t.epoch, vec![FromHub::Data(b"\x1b[?2004h> ".to_vec())], cx);
+    }
+
+    fn notes(t: &TermTab) -> usize {
+        t.uploads.iter().filter(|u| matches!(u.state, upload::UpState::Note(..))).count()
+    }
+
+    #[gpui::test]
+    fn a_paste_waits_for_a_dropped_link_in_order(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.phase = Phase::Dial;
+            t.reconnect = Some(Reconnect::default());
+            assert!(t.link_away());
+            t.hold(b"look at ", cx);
+            paste(t, "the error", cx);
+            t.hold(b" please", cx);
+            t.opened(cx);
+            assert_eq!(notes(t), 0);
+        });
+        assert_eq!(sent(&rx), "look at the error please");
+    }
+
+    #[gpui::test]
+    fn a_paste_cut_off_by_a_lost_link_is_said_once_it_is_back(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        let lost = || FromHub::Closed(Closed::Lost("The connection to the terminal hub dropped.".into()));
+        let back = |t: &mut TermTab, cx: &mut Context<TermTab>| {
+            let (tx, _rx) = smol::channel::unbounded();
+            t.conn = Some(tx);
+            t.opened(cx);
+        };
+        tab.update(cx, |t, cx| {
+            prompt(t, cx);
+            // all of the first one arrived
+            paste(t, "first", cx);
+            t.on_hub(t.epoch, vec![FromHub::Pasted, lost()], cx);
+            assert!(t.reconnect.is_some());
+            back(t, cx);
+            assert_eq!(notes(t), 0);
+        });
+        assert_eq!(sent(&rx), "\x1b[200~first\x1b[201~");
+        let (tx, _rx) = smol::channel::unbounded();
+        tab.update(cx, |t, cx| {
+            t.conn = Some(tx);
+            // one arrived, the second did not
+            paste(t, "second", cx);
+            paste(t, "third", cx);
+            t.on_hub(t.epoch, vec![FromHub::Pasted, lost()], cx);
+            assert_eq!(notes(t), 0, "it is said in the terminal that is back");
+            back(t, cx);
+            assert_eq!(notes(t), 1);
+            // and only once
+            t.on_hub(t.epoch, vec![lost()], cx);
+            t.uploads.clear();
+            back(t, cx);
+            assert_eq!(notes(t), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn a_reconnect_cuts_the_old_link_and_a_closed_tab_does_not(cx: &mut TestAppContext) {
+        let last = |rx: &Receiver<ToHub>| std::iter::from_fn(|| rx.try_recv().ok()).last();
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            paste(t, "a long one", cx);
+            t.reconnect_quiet(cx);
+            assert!(t.paste_cut, "it is said once the terminal is back");
+        });
+        assert_eq!(last(&rx), Some(ToHub::Cut));
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            paste(t, "a long one", cx);
+            t.closed(cx);
+        });
+        assert_eq!(last(&rx), Some(ToHub::Close));
+    }
+
+    #[gpui::test]
+    fn a_paste_waits_for_a_waking_tab(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.phase = Phase::Ticket;
+            t.waking = true;
+            t.reconnect = Some(Reconnect::default());
+            paste(t, "two\nlines", cx);
+            t.opened(cx);
+        });
+        assert_eq!(sent(&rx), "\x1b[200~two\rlines\x1b[201~");
+    }
+
+    #[gpui::test]
+    fn nothing_gets_ahead_of_keys_that_wait_after_a_resume(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.phase = Phase::Hub;
+            t.reviving = true;
+            t.hold(b"first ", cx);
+            t.opened(cx);
+            assert!(t.settling());
+            paste(t, "second ", cx);
+            prompt(t, cx);
+        });
+        let w = cx.add_window(|_, _| gpui::Empty);
+        w.update(cx, |_, window, cx| {
+            tab.update(cx, |t, cx| t.replace_text_in_range(None, "third", window, cx));
+        })
+        .unwrap();
+        assert_eq!(sent(&rx), "", "Claude Code has not drawn its prompt yet");
+        cx.executor().advance_clock(REVIVE_SETTLE * 2);
+        cx.run_until_parked();
+        assert_eq!(sent(&rx), "first second third");
+    }
+
+    #[gpui::test]
+    fn a_files_path_alone_waits_until_a_resumed_chat_is_ready(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        let wait = |by: Duration, cx: &mut TestAppContext| {
+            for _ in 0..by.as_millis() / REVIVE_LOOK.as_millis() {
+                cx.executor().advance_clock(REVIVE_LOOK);
+                cx.run_until_parked();
+            }
+            tab.read_with(cx, |t, _| t.path_step())
+        };
+        let back = |cx: &mut TestAppContext| {
+            tab.update(cx, |t, cx| {
+                // the last connection's screen, which says nothing about this one
+                prompt(t, cx);
+                (t.phase, t.reviving, t.fresh) = (Phase::Hub, true, true);
+                t.opened(cx);
+                assert!(!t.ready());
+                assert_eq!(t.path_step(), upload::ReplyStep::Wait);
+            })
+        };
+        back(cx);
+        assert_eq!(wait(REVIVE_SETTLE * 3, cx), upload::ReplyStep::Wait, "attached, and nothing drawn yet");
+        tab.update(cx, prompt);
+        assert_eq!(wait(REVIVE_LOOK, cx), upload::ReplyStep::Wait);
+        assert_eq!(wait(REVIVE_SETTLE, cx), upload::ReplyStep::Type);
+
+        // the link drops before the chat is ready: the wait starts over
+        back(cx);
+        tab.update(cx, |t, cx| {
+            t.epoch += 1;
+            (t.phase, t.fresh) = (Phase::Hub, true);
+            t.opened(cx);
+        });
+        assert_eq!(wait(REVIVE_SETTLE * 3, cx), upload::ReplyStep::Wait);
+
+        // it never takes input: the card says the path wasn't pasted
+        assert_eq!(wait(REVIVE_LIMIT, cx), upload::ReplyStep::GiveUp);
+        tab.update(cx, prompt);
+        assert_eq!(wait(REVIVE_LOOK, cx), upload::ReplyStep::Type, "it does after all");
+        assert_eq!(sent(&rx), "");
+    }
+
+    #[gpui::test]
+    fn two_pastes_too_long_together_say_so(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.phase = Phase::Dial;
+            t.reconnect = Some(Reconnect::default());
+            let part = "x".repeat(typeahead::PASTE_MAX / 2 - 1000);
+            for n in [0, 0, 1] {
+                paste(t, &part, cx);
+                assert_eq!(notes(t), n);
+            }
+            let Some(upload::UpState::Note(_, why)) = t.uploads.last().map(|u| &u.state) else { panic!() };
+            assert!(why.starts_with("It's too long"), "{why}");
+        });
+    }
+
+    #[gpui::test]
+    fn a_paste_that_cannot_wait_is_reported(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.phase = Phase::Dial;
+            t.reconnect = Some(Reconnect::default());
+            t.hold(b"kept", cx);
+            paste(t, &"x".repeat(typeahead::PASTE_MAX + 1), cx);
+            assert_eq!(notes(t), 1);
+            t.opened(cx);
+            // not connected, and nothing is bringing it back
+            t.uploads.clear();
+            t.phase = Phase::Failed("The hub is away.".into());
+            paste(t, "x", cx);
+            assert_eq!(notes(t), 1);
+        });
+        assert_eq!(sent(&rx), "kept");
+    }
+
+    #[gpui::test]
+    fn a_tab_closed_with_the_color_picker_open_puts_the_colors_back(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached(cx);
+        for close in [TermTab::closed, TermTab::hide] {
+            tab.update(cx, |t, cx| {
+                t.colors_open = true;
+                colors::set_preview(Some("light".into()), cx);
+                close(t, cx);
+                assert_eq!(cx.global::<colors::Preview>().0, None);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_files_path_waits_behind_what_waits_already(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached(cx);
+        tab.update(cx, |t, _| {
+            assert_eq!(t.path_step(), upload::ReplyStep::Type);
+            t.settling = Some(t.epoch);
+            assert_eq!(t.path_step(), upload::ReplyStep::Wait);
+            t.settling = None;
+            t.phase = Phase::Dial;
+            t.reconnect = Some(Reconnect::default());
+            assert_eq!(t.path_step(), upload::ReplyStep::Wait);
+            t.reconnect = None;
+            t.phase = Phase::Failed("The hub is away.".into());
+            assert_eq!(t.path_step(), upload::ReplyStep::GiveUp);
+        });
     }
 }

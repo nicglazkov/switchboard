@@ -94,6 +94,10 @@ class ModelServerTest(ServerBase):
 
 
 class ModelAgentTest(RpcBase):
+    def setUp(self):
+        super().setUp()
+        self.sb.trigger_launcher = lambda: None
+
     def test_help_aliases(self):
         self.assertEqual(self.sb.help_model_aliases(HELP), ['fable', 'opus', 'sonnet'])
         self.assertEqual(self.sb.help_model_aliases('--chrome only'), [])

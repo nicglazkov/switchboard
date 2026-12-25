@@ -35,6 +35,7 @@ The hard limit is a second, higher line, and this one blocks. When it's on and a
 
 - Switchboard blocks new messages in every chat, with a line in the chat that says why and how to lift it.
 - It stops background chats that are working, once that day. A stopped chat wakes up when you open it.
+  If a chat can't be stopped, the notification says so.
 - It leaves chats that are open in a terminal on their own computer running, and blocks their next message.
 - Your iPhone gets **Hard limit hit**, if notifications are set up.
 
@@ -94,6 +95,8 @@ In **Settings**, under **Budget**:
 - While the hard limit is reached, a prompt fired by a schedule is blocked like one you type. Reports from
   background tasks and subagents still go through, so work already under way can finish. The guard follows a
   different rule: see [The cold chat guard](cold-chat-guard.md).
+- If your plan is reset early, the day counts from the reset. Switchboard sees it at its next usage report, within
+  15 minutes while chats reply and an hour otherwise, or when you select **Refresh** in **Usage**.
 - A day follows the home computer's clock. See [Usage and budget](../usage.md#troubleshooting).
 
 ## Troubleshooting

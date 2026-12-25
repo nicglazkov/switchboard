@@ -8,6 +8,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 name=$1; state=$2; theme=${3:-light}; url=$4; drive=${5:-}
 size=${SB_SIZE:-1440x900}
+case "$name" in ""|.*|*/*) echo "linux-shot: '$name' is no name for a frame" >&2; exit 2 ;; esac
 O="$PWD/frames/$name"
 rm -rf "${O:?}"
 mkdir -p "$O"

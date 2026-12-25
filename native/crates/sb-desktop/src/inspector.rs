@@ -31,8 +31,6 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
             format!("Waiting {d} {}", if d == 1 { "day" } else { "days" })
         }
         LiveKind::Wait => format!("Needs you, waiting {}", fmt::mins((now - s.active).max(60.) as u64)),
-        // Its cache went cold while it waited: it asked, but it is no longer "Needs you" (sb_core Session::lamp).
-        LiveKind::Asked => format!("Asked, waiting {}", fmt::mins((now - s.active).max(60.) as u64)),
         LiveKind::Run => "Working".into(),
         LiveKind::Warm => format!("Warm, {} left", sb_core::live::clock(l.left)),
         LiveKind::Cold => format!("Cold, {} to re-read", s.ctx_label()),
@@ -40,7 +38,7 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
     };
     // Needing you (or on hold, parked, stalled) never hides the cache: "Needs you, waiting 14m · Warm 4:12".
     match (&l.cache, l.kind) {
-        (Some(c), LiveKind::Held | LiveKind::Wait | LiveKind::Asked | LiveKind::Parked | LiveKind::Stall) => {
+        (Some(c), LiveKind::Held | LiveKind::Wait | LiveKind::Parked | LiveKind::Stall) => {
             format!("{head} · {}", c.text())
         }
         _ => head,
@@ -70,21 +68,22 @@ fn state_sentence(s: &Session, l: &Live, now: f64, offline: bool) -> String {
     if offline {
         return format!("{} is offline, so you can't open this chat right now.", s.machine_label);
     }
+    // What the answer costs once the cache is cold.
+    let costs = if s.asked_cold(now) && s.ctx > 0 {
+        format!(" Its cache has gone cold, so your answer re-reads {}.", s.ctx_label())
+    } else {
+        String::new()
+    };
     let said = match l.kind {
         LiveKind::Held => format!(
             "Your message is on hold. The chat went cold at {}, so sending it now would re-read all of it.",
             s.ctx_label()
         ),
         LiveKind::Parked => format!(
-            "Waiting for your answer since {}. After a day it's parked: it stays here but stops counting toward the badge and notifications.",
+            "Waiting for your answer since {}. After a day it leaves Needs you, and you can still answer it.{costs}",
             fmt::when(s.active, now)
         ),
-        LiveKind::Wait => format!("Waiting for your answer since {}.", fmt::when(s.active, now)),
-        LiveKind::Asked => format!(
-            "Waiting for your answer since {}. Its cache has gone cold, so it no longer counts as needing you, and your answer re-reads {}.",
-            fmt::when(s.active, now),
-            s.ctx_label()
-        ),
+        LiveKind::Wait => format!("Waiting for your answer since {}.{costs}", fmt::when(s.active, now)),
         LiveKind::Run => "Working right now.".into(),
         LiveKind::Stall => format!(
             "It has been silent for {} and never finished its turn. It might be stuck on one step.",

@@ -3,7 +3,7 @@ widget pushes), and the session browser (index, search, summary, rename)."""
 import http.client, json, os, sys, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
-from tests.helpers import user, assistant, entry, write_transcript
+from tests.helpers import Waits, assistant, entry, hub_says, user, write_transcript
 from tests.test_rpc import RpcBase, NOW, SID_A, SID_B, _iso
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
@@ -41,6 +41,10 @@ class FlagsServerTest(unittest.TestCase):
 
 
 class FlagsAgentTest(RpcBase):
+    def setUp(self):
+        super().setUp()
+        self.sb.trigger_launcher = lambda: None
+
     def test_same_list_as_the_server(self):
         self.assertEqual(self.sb.START_FLAGS, flags_mod.START_FLAGS)
         self.assertEqual((self.sb.FLAG_REPEAT, self.sb.FLAGS_MAX), (flags_mod.FLAG_REPEAT, flags_mod.FLAGS_MAX))
@@ -113,12 +117,14 @@ class PingAgentTest(RpcBase):
         self.assertEqual([e['ctx'] for e in sent], [50_000, 60_000])
 
     def test_ping_server_returns_on_the_first_answer(self):
-        seen = []
-        t0 = time.time()
-        ok = self.sb.ping_server({'event': 'ping'}, wait=2, servers=['a', 'b'],
-                                 send=lambda base: (time.sleep(5) if base == 'b' else seen.append(base)))
+        go, late = threading.Event(), []
+        self.addCleanup(go.set)
+        with Waits(self.sb) as waits:
+            ok = self.sb.ping_server({'event': 'ping'}, wait=30, servers=['a', 'b'],
+                                     send=lambda base: base == 'b' and late.append(go.wait(60)))
         self.assertTrue(ok)
-        self.assertLess(time.time() - t0, 1)
+        self.assertTrue(waits[-1][1], ('the answer ended the wait, not the clock', waits))
+        self.assertEqual(late, [], 'the slow one has not answered yet')
         self.assertFalse(self.sb.ping_server({'event': 'ping'}, wait=0.2, servers=['x'], send=lambda b: 1 / 0))
 
 
@@ -160,7 +166,7 @@ class BrowseAgentTest(RpcBase):
         self.assertIn('"customTitle": "Better name"', Path(p).read_text().splitlines()[-1])
         os.utime(p, (NOW - 60, NOW - 60))
         self.assertEqual(self.sb.rpc({'verb': 'list'}, NOW, agents=[])['sessions'][0]['title'], 'Better name')
-        for bad in [' x', 'a/b', 'x' * 65, '$(id)', None]:
+        for bad in [' x', 'a\nb', 'x' * 65, 'a\u202eb', None]:
             self.assertFalse(self.sb.rpc({'verb': 'rename', 'sid': SID_A, 'name': bad}, NOW, agents=[])['ok'], bad)
         running = [{'sessionId': SID_A, 'id': 'aaaaaaaa', 'kind': 'background', 'status': 'idle', 'pid': 9}]
         before = Path(p).read_text()
@@ -271,7 +277,7 @@ class ServerBase(unittest.TestCase):
         self.app = server.App(fleet.Fleet(MACH, self.f, clock=lambda: self.now[0]), state_dir=self.state, web_dir=self.state,
                               clock=lambda: self.now[0], cfg_dir=self.cfg, retry_waits=(0, 0))
         self.app._refresh_soon = lambda *a, **k: None
-        self.app.feat.reaper.opened = lambda: set()
+        hub_says(self.app.feat.reaper)
 
 
 class NewWithFlagsTest(ServerBase):
@@ -321,7 +327,7 @@ class NewWithFlagsTest(ServerBase):
         self.assertEqual({k: v for k, v in self.app.sessions()['prefs'].items() if k != 'appearance'}, {'chrome_machine': 'tower', 'summary_model': 'opus', 'auto_stop_h': 0.5, 'cmd_stop_h': 24, 'show_claude_procs': False, 'show_all_chats': False,
                           'compact_at': 300_000, 'ai_ask_cards': False, 'ai_chat_names': False,
                           'ai_auto_machine': False, 'ai_stop_check': False, 'setup_subagent_rule': False, 'setup_explore_agent': False,
-                          'setup_compact_window': False, 'setup_shared_context': False})
+                          'setup_compact_window': False, 'setup_shared_context': False, 'setup_own_codex': False})
 
 
 class ChromeAutoTest(ServerBase):
@@ -405,12 +411,11 @@ class LiveTest(ServerBase):
             buf = b''
             while b'event: hello' not in buf:
                 buf += r.fp.readline()
-            t0 = time.time()
             threading.Timer(0.2, self.app.bump).start()
             buf = b''
-            while b'event: change' not in buf:
+            while b'event: change' not in buf:  # (a beat first would mean it was not sent at once)
                 buf += r.fp.readline()
-            self.assertLess(time.time() - t0, 1.5)
+            self.assertNotIn(b': beat', buf)
             c.close()
             c = http.client.HTTPConnection('127.0.0.1', srv.server_address[1], timeout=5)
             c.request('GET', '/api/stream', headers={'Host': 'evil.example'})
@@ -471,7 +476,7 @@ class BrowseServerTest(ServerBase):
         self.assertEqual(self.app.get('/api/browse', {'q': ['widget fix']})['rows'][0]['title'], 'The widget fix')
         self.assertIn(('desk', {'verb': 'rename', 'sid': sid(7), 'name': 'The widget fix'}), self.f.calls)
         with self.assertRaises(server.HttpError):
-            self.app.post('/api/action', {'machine': 'desk', 'verb': 'rename', 'sid': sid(7), 'name': 'a/b'})
+            self.app.post('/api/action', {'machine': 'desk', 'verb': 'rename', 'sid': sid(7), 'name': 'a\nb'})
         self.f.sessions['desk'] = [live(7)]
         self.app.fleet.poll()
         self.assertEqual(self.app.sessions()['machines'][0]['sessions'][0]['title'], 'The widget fix')

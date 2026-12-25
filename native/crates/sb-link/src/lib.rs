@@ -85,21 +85,43 @@ pub(crate) fn valid_machine(m: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../../testdir.rs"]
+mod testdir;
+
+#[cfg(test)]
 pub(crate) mod testing {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A new empty folder for one test.
     pub fn scratch(tag: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let d = std::env::temp_dir().join(format!(
-            "sb-link-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::testdir::path(&format!("sb-link-{tag}"));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_test_s_folder_goes_when_it_fails_and_after_its_tasks_have_stopped() {
+        let (say, said) = std::sync::mpsc::channel();
+        let test = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            rt.block_on(async {
+                let d = scratch("gone");
+                let again = d.join("again");
+                say.send(d).unwrap();
+                let (started, runs) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let _ = started.send(());
+                    loop {
+                        let _ = std::fs::create_dir_all(&again);
+                        tokio::task::yield_now().await;
+                    }
+                });
+                runs.await.unwrap();
+                std::panic::resume_unwind(Box::new("this test failed"));
+            })
+        });
+        assert!(test.join().is_err());
+        assert!(!said.recv().unwrap().exists());
     }
 
     /// The same "random" bytes on every run, so a failure can be repeated (xorshift64*).

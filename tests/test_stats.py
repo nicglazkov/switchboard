@@ -1,4 +1,5 @@
-import tempfile, unittest
+import io, tempfile, unittest
+from unittest import mock
 from tests.helpers import fresh_sb, user, assistant, entry, write_transcript
 
 class StatsTest(unittest.TestCase):
@@ -32,7 +33,7 @@ class StatsTest(unittest.TestCase):
 
     def test_missing_file_returns_zeros(self):
         s = self.sb.transcript_stats('/nonexistent/x.jsonl')
-        self.assertEqual(s, {'last_prompt': None, 'ctx_tokens': 0, 'last_assistant_ts': None, 'model': None, 'title': None, 'cwd': None,
+        self.assertEqual(s, {'last_prompt': None, 'ctx_tokens': 0, 'last_assistant_ts': None, 'model': None, 'title': None, 'cwd': None, 'branch': None,
                              'bridge': None, 'custom_title': None, 'entrypoint': None, 'effort': None, 'speed': None, 'perm': None,
                              'chrome_used': False, 'chrome_loaded': None, 'mcp_ts': None, 'ultra': None, 'compacted_ts': None, 'last_ts': None, 'archived_ts': None,
                              'cache_ts': None, 'cache_ttl': None, 'chrome_ver': None, 'signin': None})
@@ -41,6 +42,12 @@ class StatsTest(unittest.TestCase):
         rows = [user('2026-10-10T10:00:00Z', 'x' * 5000) for _ in range(6000)]  # ~30 MB
         rows.append(assistant('2026-10-10T11:00:00Z', 'end', usage={'input_tokens': 1, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 7, 'output_tokens': 1}))
         p = write_transcript(self.tmp, rows)
-        import time; t = time.time()
-        self.assertEqual(self.sb.transcript_stats(p)['ctx_tokens'], 8)
-        self.assertLess(time.time() - t, 0.5)
+        read = []
+
+        class Counted(io.FileIO):
+            def read(self, *n):
+                read.append(super().read(*n))
+                return read[-1]
+        with mock.patch.object(self.sb, 'open', Counted, create=True):
+            self.assertEqual(self.sb.transcript_stats(p)['ctx_tokens'], 8)
+        self.assertEqual([len(r) for r in read], [self.sb.TAIL_BYTES])

@@ -74,7 +74,15 @@ Download the file for your system from the
     chmod +x Switchboard-linux-x86_64
     ```
 
-    Nothing is installed outside the folder you unpacked.
+    Nothing is installed outside the folder you unpacked. The `.desktop` file starts the app as `switchboard-app`. To
+    use it, run these in that folder:
+
+    ```sh
+    mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons
+    ln -s "$PWD/Switchboard" ~/.local/bin/switchboard-app
+    cp switchboard.desktop ~/.local/share/applications/
+    cp switchboard.png ~/.local/share/icons/
+    ```
 
 ### Connect it to your home computer
 
@@ -86,12 +94,19 @@ is no account to sign in to. If it finds none, it offers two choices:
     `192.0.2.10` with your home computer's address.
 
 **Run the server on this computer**
-:   Makes this computer the home computer. See [Install Switchboard](install.md).
+:   Makes this computer the home computer. Setup then asks about the optional settings, your Claude and Codex
+    accounts, your phone and your other computers. You can skip any of them. See [Install Switchboard](install.md).
+
+To go through these questions later, open **Settings**, then **Server**, and choose **Run setup again**. What you
+already set up stays as it is.
+
+The picture in setup shows what's done so far. If your system is set to reduce motion, or the computer has no
+graphics chip that can draw it, you see still pictures instead.
 
 ## Update the app
 
 The app looks for a new version once a day, through your home computer, and shows **Update ready** at the top of
-the window. It installs nothing until you say so. See [Updates](updates.md).
+the window. If it can't look, it tries again after five minutes, then less often. It installs nothing until you say so. See [Updates](updates.md).
 
 ## Remove the app
 
@@ -106,7 +121,8 @@ the window. It installs nothing until you say so. See [Updates](updates.md).
 
 === "Linux"
 
-    Delete the files you unpacked.
+    Delete the files you unpacked, or `~/.local/bin/switchboard-app` if you used the download page's line. If you
+    added a menu entry, delete that too.
 
 Removing the app doesn't remove the home computer's software or the helper on your computers. See
 [Install Switchboard](install.md#uninstalling).

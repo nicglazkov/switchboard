@@ -1106,9 +1106,7 @@ impl BoardView {
         let on = self.sel.as_deref() == Some(s.key.as_str());
         let job = c.app.job_for(&s.key);
         let key = s.key.clone();
-        // Waiting more than a day: still in Needs you, but muted and not counted (model.rs PARKED).
-        let parked = col == Column::Need && s.parked(now);
-        let needs = col == Column::Need && !parked;
+        let needs = col == Column::Need;
         // A waiting chat: its kind's tag on the state line, then Claude's summary (two lines) and one button.
         let ask = if col == Column::Need && job.is_none() { s.ask_now(now) } else { None };
         // The one live mapping (sb_core::live): the pill, the cost badge, and the words for warm, cold and quiet.
@@ -1119,22 +1117,15 @@ impl BoardView {
         } else {
             match col {
                 Column::Need if s.held => ("Message on hold".into(), t.need),
-                Column::Need if ask.is_some() && parked => {
-                    let d = s.wait_days(now);
-                    (format!("Waiting {d} {}", if d == 1 { "day" } else { "days" }), t.dim)
-                }
                 Column::Need if ask.is_some() => {
                     (format!("Waiting {}", fmt::mins((now - s.active).max(60.) as u64)), t.need)
-                }
-                Column::Need if parked => {
-                    (s.wait_line(now, Some(sb_core::model::NEEDS_CARD)).unwrap_or_else(|| "Waiting".into()), t.dim)
                 }
                 Column::Need => match s.wait_line(now, Some(sb_core::model::NEEDS_CARD)) {
                     Some(line) => (line, t.need),
                     None => (format!("Waiting {}", fmt::mins((now - s.active).max(60.) as u64)), t.need),
                 },
-                // It asked something and went cold since: out of Needs you, and its line still says it asked.
-                Column::Cold | Column::Quiet if s.asked_cold(now) => (s.phrase(now), t.dim),
+                // Waiting more than a day: out of Needs you, and its line still says it waits (model.rs PARKED).
+                Column::Cold | Column::Quiet if s.parked(now) => (s.phrase(now), t.dim),
                 Column::Run if s.stalled => (live.text(), t.dim),
                 Column::Run => ("Working".into(), t.ink2),
                 Column::Warm => (cap(&live.detail), if live.urgent { t.cold } else { t.ink2 }),
@@ -1163,9 +1154,9 @@ impl BoardView {
         let pill: Option<(&str, gpui::Hsla)> =
             if job.is_some() { None } else { live.pill.map(|w| (w, crate::chrome::pill_color(&t, &live))) };
         // A big chat says so: "expensive", or what the next message re-reads once it is cold (the Cold column's line
-        // already gives the cost, so its cards skip it; one that asked and went cold says what it asked there
-        // instead, so it keeps the badge).
-        let costed = col == Column::Cold && !s.asked_cold(now);
+        // already gives the cost, so its cards skip it; a parked one says what it asked there instead, so it
+        // keeps the badge).
+        let costed = col == Column::Cold && !s.parked(now);
         let cost = live.expensive.clone().filter(|_| job.is_none() && !costed);
         // Started by Claude, while all chats show: a quiet tag on the state line, where the size was. The line is
         // 24 px with or without it, so the tag never makes a card taller: a state too long to sit beside it is
@@ -1201,7 +1192,7 @@ impl BoardView {
                 inset: true,
             });
         }
-        let quick = ask.as_ref().map(|a| self.card_quick(c, s, a, if parked { t.dim } else { t.ink2 }));
+        let quick = ask.as_ref().map(|a| self.card_quick(c, s, a, t.ink2));
         let state_len = state.to_string();
         // The size shows where the whole line fits: it never breaks the state in two ("Cache good for" over "22:59").
         let size = Some(s.ctx_label()).filter(|l| {
@@ -1364,7 +1355,7 @@ impl BoardView {
         let age = fmt::sago(s.active, c.now);
         let full = fmt::when(s.active, c.now);
         let check = s.check_line().map(check_text);
-        let said = s.asked_cold(c.now).then(|| s.phrase(c.now)).or_else(|| check.clone());
+        let said = s.parked(c.now).then(|| s.phrase(c.now)).or_else(|| check.clone());
         let tip = quiet_tip(said, &full);
         let live = c.app.live_of(s, c.now, None);
         let (pill, pill_c) = (live.pill, crate::chrome::pill_color(&t, &live));

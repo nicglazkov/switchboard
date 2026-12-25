@@ -67,6 +67,16 @@ pub fn at_launch() {
         }
         std::process::exit(0);
     }
+    // The Linux app had the name of the server's command (sb_core::linuxname). Not while an update is on trial: its
+    // record names the old place, for going back.
+    #[cfg(target_os = "linux")]
+    if up::load_state(&state).pending.is_none()
+        && let (Some(home), Ok(app), Ok(me)) =
+            (std::env::var_os("HOME"), this_app(), std::fs::metadata("/proc/self/exe"))
+        && let Some(new) = sb_core::linuxname::settle(Path::new(&home), &app, &me)
+    {
+        log::info!("the app moved from {} to {}", app.display(), new.display());
+    }
 }
 
 impl AppState {
@@ -98,11 +108,12 @@ impl AppState {
             }
         }
         cx.on_app_quit(|s, _| {
+            crate::save::finish();
             // A clean quit counts as a healthy run too.
             healthy();
             if let Upd::OnQuit(st) = &s.upd {
                 match swap(st) {
-                    Ok(()) => log::info!("update: {} installed on quit", st.offer.version),
+                    Ok(_) => log::info!("update: {} installed on quit", st.offer.version),
                     Err(e) => log::error!("update on quit: {e}"),
                 }
             }
@@ -111,10 +122,11 @@ impl AppState {
         .detach();
     }
 
-    /// Looks for a newer build when one is due (a little after launch, then daily), one look at a time.
+    /// Looks for a newer build when one is due (a little after launch, then daily, and sooner after one that
+    /// failed), one look at a time.
     pub fn check_update(&mut self, cx: &mut Context<Self>) {
         let now = AppState::now();
-        if up::check_due(now, self.update_started, self.update_at, self.update_busy) {
+        if up::check_due(now, self.update_started, self.update_at, self.update_fails, self.update_busy) {
             self.look_for_update(cx);
         }
     }
@@ -139,6 +151,7 @@ impl AppState {
             let _ = this.update(cx, |s, cx| {
                 s.update_busy = false;
                 s.update_err = res.as_ref().err().map(|e| e.to_string());
+                s.update_fails = if res.is_err() { s.update_fails.saturating_add(1) } else { 0 };
                 match res {
                     // A download or a queued install keeps the offer it is for.
                     Ok(o) if matches!(s.upd, Upd::Idle | Upd::Failed(_)) => s.update = o,
@@ -238,8 +251,10 @@ impl AppState {
                 return;
             }
         };
+        // The new version reads the settings as it opens, before this one has quit.
+        crate::save::finish();
         self.upd = match swap(&st) {
-            Ok(()) => match open_app(&st.target) {
+            Ok(app) => match open_app(&app) {
                 Ok(()) => {
                     cx.quit();
                     Upd::Idle
@@ -415,15 +430,18 @@ fn starts(bin: &Path, version: &str) -> Result<(), String> {
     Err(bad("it didn't answer"))
 }
 
-/// The swap: the new build in place, the old one kept, update.json noting it (sb_core::update::swap_in).
-fn swap(st: &Staged) -> Result<(), String> {
+/// The swap: the new build in place, the old one kept, update.json noting it (sb_core::update::swap_in). Answers where
+/// the app is, which may not be where it was when this was staged.
+fn swap(st: &Staged) -> Result<PathBuf, String> {
     let state = up::state_path().ok_or("There's no settings folder to note the update in.")?;
     let from = up::this_build().unwrap_or_default();
-    up::swap_in(up::kind(), &st.new, &st.target, &state, &st.offer, from)?;
+    let target =
+        if cfg!(target_os = "linux") { sb_core::linuxname::update_target(&st.target)? } else { st.target.clone() };
+    up::swap_in(up::kind(), &st.new, &target, &state, &st.offer, from)?;
     for d in &st.scratch {
         up::remove_any(d);
     }
-    Ok(())
+    Ok(target)
 }
 
 /// Windows' own bsdtar (Windows 10 1803 and later), which unpacks zips. A bare "tar" could find Git's GNU tar first on
@@ -731,7 +749,7 @@ mod tests {
 
     #[test]
     fn an_app_in_a_folder_it_cannot_write_to_says_so_before_downloading() {
-        let dir = std::env::temp_dir().join(format!("sb-upd-probe-{}", std::process::id()));
+        let dir = crate::testdir::path("sb-upd-probe");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(can_replace(&dir.join("Switchboard.app")), Ok(()));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the probe file is gone");

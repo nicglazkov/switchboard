@@ -10,41 +10,52 @@ use tokio::net::{TcpListener, TcpStream};
 const LONG: Duration = Duration::from_secs(45);
 
 fn scratch(tag: &str) -> PathBuf {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "sb-node-keys-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = crate::testdir::path(&format!("sb-node-keys-{tag}"));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
 
-/// A port nothing listens on, for a test to open later. Each one is handed out once in this process, and they
-/// come from below the range the system gives to a socket that asks for "any port": every listener and every
-/// outgoing connection of the other tests asks for one of those, so a port taken from that range and let go
-/// could be somebody else's by the time this test listens on it (the control port then answered for another
-/// test's server, or not at all). It is tried without listening on it: a program that some test starts at this
-/// moment gets a copy of every open socket until it runs, and a copy of one that listens would keep the port
-/// for those milliseconds.
+/// A port nothing listens on, for a test to open later, or to give back and take again. What it is given to opens
+/// it itself, so it can't be held open until then. These come from below the range the system gives to a socket that
+/// asks for "any port": every listener and every outgoing connection of the other tests asks for one of those, so a
+/// port from that range could be somebody else's by the time this test listens on it.
+///
+/// Other runs of these tests at the same time take theirs here too. So a run takes a block of ports and keeps the
+/// first one of it bound until it ends, and no other run hands out a port of that block. Within a run each port is
+/// handed out once.
 async fn free_port() -> SocketAddr {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    const FIRST: u64 = 20_000;
-    const PORTS: u64 = 10_000;
-    // (another test program running at the same time starts somewhere else in the range)
-    let start = u64::from(std::process::id()) * 257;
-    for _ in 0..PORTS {
-        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % PORTS;
-        let at = SocketAddr::from(([127, 0, 0, 1], port as u16));
-        let probe = tokio::net::TcpSocket::new_v4().unwrap();
-        #[cfg(unix)]
-        probe.set_reuseaddr(true).unwrap();
-        if probe.bind(at).is_ok() {
-            return at;
+    use tokio::net::TcpSocket;
+    static MINE: tokio::sync::Mutex<(Vec<TcpSocket>, Vec<SocketAddr>)> =
+        tokio::sync::Mutex::const_new((Vec::new(), Vec::new()));
+    const FIRST: u32 = 20_000;
+    const BLOCKS: u32 = 100;
+    const SIZE: u32 = 100;
+    let at = |port: u32| SocketAddr::from(([127, 0, 0, 1], port as u16));
+    let mut mine = MINE.lock().await;
+    for i in 0..=BLOCKS {
+        while let Some(port) = mine.1.pop() {
+            // It is tried without listening on it: a program that some test starts at this moment gets a copy of
+            // every open socket until it runs, and a copy of one that listens would keep the port for those
+            // milliseconds.
+            let probe = TcpSocket::new_v4().unwrap();
+            #[cfg(unix)]
+            probe.set_reuseaddr(true).unwrap();
+            if probe.bind(port).is_ok() {
+                return port;
+            }
         }
+        let block = FIRST + (std::process::id() + i) % BLOCKS * SIZE;
+        let held = TcpSocket::new_v4().unwrap();
+        if held.bind(at(block)).is_err() {
+            continue; // another run has this one
+        }
+        mine.0.push(held);
+        // (an endpoint takes a UDP port, which can be taken or kept by the system while the TCP one is free)
+        mine.1 = (block + 1..block + SIZE).map(at).filter(|a| std::net::UdpSocket::bind(a).is_ok()).collect();
+        // (and copies of these are gone too before one is used)
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("no port is free between {FIRST} and {}", FIRST + PORTS);
+    panic!("no port is free between {FIRST} and {}", FIRST + BLOCKS * SIZE);
 }
 
 async fn until(what: &str, mut f: impl FnMut() -> bool) {
@@ -67,6 +78,8 @@ struct FakeHub {
     asked: Mutex<Vec<String>>,
     linked: Mutex<Vec<String>>,
     codes: AtomicU64,
+    /// The hub cannot forget a computer: it is restarting, or its disk is full.
+    cannot_forget: std::sync::atomic::AtomicBool,
 }
 
 async fn fake_hub() -> (Arc<FakeHub>, SocketAddr) {
@@ -114,9 +127,12 @@ async fn fake_hub() -> (Arc<FakeHub>, SocketAddr) {
         .route(
             "/internal/unpair/{machine}",
             post(|State(h): State<Arc<FakeHub>>, UrlPath(m): UrlPath<String>| async move {
+                if h.cannot_forget.load(Ordering::SeqCst) {
+                    return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false})));
+                }
                 h.machines.lock().unwrap().retain(|x| *x != m);
                 h.unpaired.lock().unwrap().push(m);
-                Json(json!({"ok": true}))
+                (axum::http::StatusCode::OK, Json(json!({"ok": true})))
             }),
         )
         .route(
@@ -192,6 +208,7 @@ async fn computer_at(dir: &Path, hub: SocketAddr, server: SocketAddr, bind: Sock
         config: dir.join("node.json"),
         key: dir.join("device.key"),
         lock: dir.join("keys.lock"),
+        next: dir.join("keys-next.lock"),
         paired: dir.join("paired.json"),
         server_json: dir.join("server.json"),
         roster: dir.join("roster.json"),
@@ -398,6 +415,27 @@ async fn nothing_happens_until_keys_are_turned_on() {
     );
     let text = std::fs::read_to_string(d.join("node.json")).unwrap();
     assert!(!text.contains("home") && !text.contains("relay"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_cannot_be_read_is_an_error_and_never_an_empty_list() {
+    let (_hub, hub_addr) = fake_hub().await;
+    let d = scratch("unread-list");
+    let list =
+        |v: u32| json!({"v": v, "devices": [{"id": "ab".repeat(32), "name": "Phone", "kind": "phone", "via": "code"}]});
+    std::fs::write(d.join("paired.json"), list(2).to_string()).unwrap(); // written by a newer version
+    let home = computer(&d, hub_addr, fake_server("x").await).await;
+    keys_on(&d);
+    home.tick().await;
+    let (status, v) = control(&home, "GET", "/devices", None).await;
+    assert_eq!((status, v["ok"].as_bool()), (409, Some(false)), "{v}");
+    assert!(v.get("devices").is_none() && v["error"].as_str().unwrap().contains("can't be read"), "{v}");
+    let (_, v) = control(&home, "GET", "/status", None).await;
+    assert!(v["problems"].to_string().contains("can't be read"), "the status still answers: {v}");
+
+    std::fs::write(d.join("paired.json"), list(1).to_string()).unwrap();
+    let (status, v) = control(&home, "GET", "/devices", None).await;
+    assert_eq!((status, v["devices"][0]["name"].as_str()), (200, Some("Phone")), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -807,6 +845,64 @@ async fn computers_the_hub_already_lists_are_asked_once_to_switch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_computer_removed_while_the_hub_is_down_stays_out_until_it_has_a_new_code() {
+    let (hub, hub_addr) = fake_hub().await;
+    let server = fake_server("home").await;
+    let (hd, md) = (scratch("home"), scratch("member"));
+    keys_on(&hd);
+    let home = computer(&hd, hub_addr, server).await;
+    home.tick().await;
+    let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
+    let member = computer(&md, hub_addr, server).await;
+    member.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    let (_, v) = control(&home, "GET", "/devices", None).await;
+    let id = v["devices"][0]["id"].as_str().unwrap().to_string();
+
+    // removed, and the hub does not hear it: the answer says that part of it waits
+    hub.cannot_forget.store(true, Ordering::SeqCst);
+    let (status, v) = control(&home, "POST", "/devices/remove", Some(json!({"id": id}))).await;
+    assert_eq!((status, v["ok"].as_bool(), v["waiting"].as_bool()), (200, Some(true), Some(true)), "{v}");
+    let (_, v) = control(&home, "GET", "/devices", None).await;
+    assert_eq!((&v["devices"], &v["removing"]), (&json!([]), &json!(["Laptop"])), "{v}");
+    let s = home.status().unwrap();
+    assert!(s.problems.iter().any(|p| p.starts_with("Laptop is removed")), "{:?}", s.problems);
+    home.shutdown().await;
+
+    // everything starts again. The hub still knows the computer's token, so it is linked, and its helper would
+    // switch to keys at once if it were asked
+    let (answers, asked) = (id.clone(), Arc::new(AtomicU64::new(0)));
+    let count = asked.clone();
+    *hub.rpc.lock().unwrap() = Some(Box::new(move |_, req| {
+        // (it may be sent the list of devices too, which it is not on)
+        count.fetch_add((req["verb"] == "node.keys") as u64, Ordering::SeqCst);
+        (200, json!({"ok": true, "id": answers}))
+    }));
+    *hub.nodes.lock().unwrap() = json!([{"name": "laptop", "label": "Laptop", "online": true, "version": "1"}]);
+    let home = computer(&hd, hub_addr, server).await;
+    home.tick().await;
+    home.walk_now().await;
+    assert!(home.devices().unwrap().is_empty(), "nobody asked for it back");
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "and it is not asked");
+
+    // the hub can again: it is told without anybody asking, and nothing waits any more
+    hub.cannot_forget.store(false, Ordering::SeqCst);
+    until("the hub has forgotten it", || *hub.unpaired.lock().unwrap() == ["laptop"]).await;
+    until("nothing waits", || home.removing().is_empty()).await;
+    assert!(!std::fs::read_to_string(hd.join("paired.json")).unwrap().contains("laptop"));
+
+    // a new code lets it in under its name, and the removal does not come after it
+    let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
+    let w = member.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    assert_eq!(w.machine.as_deref(), Some("laptop"));
+    let rt = home.runtime().unwrap();
+    assert!(home.finish_removals(&rt).await.is_empty());
+    assert_eq!(*hub.unpaired.lock().unwrap(), ["laptop"], "told once");
+    assert_eq!(home.devices().unwrap().len(), 1);
+    member.shutdown().await;
+    home.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_port_that_is_taken_is_said_and_everything_else_runs() {
     let (_hub, hub_addr) = fake_hub().await;
     let d = scratch("taken");
@@ -861,6 +957,280 @@ async fn a_port_that_is_taken_is_said_and_everything_else_runs() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     twin.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_that_was_taken_leads_home_once_it_is_free() {
+    let (_hub, hub_addr) = fake_hub().await;
+    let server = fake_server("hello from home").await;
+    let (hd, nd) = (scratch("home"), scratch("late"));
+    let home = computer(&hd, hub_addr, server).await;
+    keys_on(&hd);
+    home.tick().await;
+    let late = computer(&nd, hub_addr, server).await;
+    linked(&nd, "late");
+    let port = late.ports.api_forward.unwrap();
+    let holder = TcpListener::bind(port).await.unwrap();
+    *_hub.nodes.lock().unwrap() = json!([{"name": "late", "label": "Late", "online": true, "version": crate::VERSION}]);
+    let answering = late.clone();
+    *_hub.rpc.lock().unwrap() = Some(Box::new(move |_, req| (200, answering.node_keys(req))));
+    home.walk_now().await;
+    late.tick().await;
+    until("the tunnel is up", || late.tunnel().is_some_and(|t| t.status().connected)).await;
+    let taken = |k: &Shared| k.status().unwrap().problems.iter().any(|p| p.contains("in use by another program"));
+    assert!(taken(&late));
+    drop(holder);
+    until("the port is taken up", || !taken(&late)).await;
+    assert!(late.status().unwrap().forwarders.iter().all(|f| f.ok && f.error.is_none()));
+    assert!(get_through(port).await.unwrap().ends_with("hello from home"));
+    late.shutdown().await;
+    home.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_to_keys_is_told_apart_from_a_helper_that_is_too_old() {
+    let (hub, hub_addr) = fake_hub().await;
+    let hd = scratch("home");
+    let home = computer(&hd, hub_addr, hub_addr).await;
+    keys_on(&hd);
+    home.tick().await;
+    let names = ["busy", "full", "moved", "odd", "old"];
+    *hub.nodes.lock().unwrap() = names
+        .iter()
+        .map(|n| json!({"name": n, "label": n, "online": true, "version": crate::VERSION}))
+        .collect::<Vec<_>>()
+        .into();
+    *hub.rpc.lock().unwrap() = Some(Box::new(|machine, _| {
+        let no = |kind: &str, why: &str| (200, json!({"ok": false, "kind": kind, "error": why}));
+        match machine {
+            "busy" => no("key_in_use", "Another switchboard-node on this computer is using its key."),
+            "full" => no("files", "Its settings couldn't be saved (No space left on device)."),
+            "moved" => no("other_home", "This computer is paired with another home computer."),
+            "odd" => no("bad_request", "The relay address isn't one."),
+            _ => (200, json!({"ok": false, "error": "unknown verb: node.keys"})),
+        }
+    }));
+    home.walk_now().await;
+    let said = |name: &str| {
+        let s = home.status().unwrap();
+        s.problems.iter().find(|p| p.starts_with(name)).cloned().unwrap_or_default()
+    };
+    assert_eq!(said("old"), "old needs an update before it can use keys.");
+    for (name, part) in [
+        ("busy", "another switchboard-node there is using its key"),
+        ("full", "No space left on device"),
+        ("moved", "paired with another home computer"),
+        ("odd", "The relay address isn't one."),
+    ] {
+        assert!(said(name).contains(part) && !said(name).contains("update"), "{name}: {}", said(name));
+    }
+    // what can pass is asked again after a while, the rest only when its version changes
+    let rt = home.runtime().unwrap();
+    let later: Vec<String> = {
+        let mut asked = rt.home.as_ref().unwrap().asked.lock().unwrap();
+        asked.values_mut().for_each(|a| a.again = a.again.map(|_| std::time::Instant::now()));
+        asked.iter().filter(|(_, a)| a.again.is_some()).map(|(n, _)| n.clone()).collect()
+    };
+    assert_eq!(later.len(), 3, "{later:?}");
+    hub.asked.lock().unwrap().clear();
+    let nd = scratch("full");
+    let full = computer(&nd, hub_addr, hub_addr).await;
+    linked(&nd, "full");
+    let answering = full.clone();
+    *hub.rpc.lock().unwrap() = Some(Box::new(move |machine, req| match machine {
+        "full" => (200, answering.node_keys(req)), // there is room on its disk again
+        _ => (503, json!({"ok": false})),
+    }));
+    home.walk_now().await;
+    let mut again = hub.asked.lock().unwrap().clone();
+    again.sort();
+    assert_eq!(again, ["busy", "full", "moved"]);
+    assert_eq!(said("full"), "", "the note is gone: it is paired");
+    // removing a computer clears what was noted of it
+    let id = home.devices().unwrap()[0].id;
+    home.remove(&id).await.unwrap();
+    assert!(!home.status().unwrap().updates.iter().any(|u| u.machine == "full"));
+    home.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_no_to_keys_says_its_kind() {
+    let (_hub, hub_addr) = fake_hub().await;
+    let d = scratch("asked");
+    let k = computer(&d, hub_addr, hub_addr).await;
+    let ask = |id: String, relay: &str| json!({"verb": "node.keys", "home": {"id": id, "name": "x", "relay": relay}});
+    let id = DeviceKey::generate().id().to_string();
+    let kind = |v: Value| v["kind"].as_str().unwrap_or("").to_string();
+    assert_eq!(kind(k.node_keys(&ask(id.clone(), ""))), "files", "no settings file");
+    linked(&d, "asked");
+    assert_eq!(kind(k.node_keys(&json!({"verb": "node.keys"}))), "bad_request");
+    assert_eq!(kind(k.node_keys(&ask(id.clone(), "ftp://x"))), "bad_request");
+    let holder =
+        std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(d.join("keys.lock")).unwrap();
+    holder.try_lock().unwrap();
+    assert_eq!(kind(k.node_keys(&ask(id.clone(), ""))), "key_in_use");
+    // (a program another test starts just now holds a copy of the open file: only this frees the lock at once)
+    holder.unlock().unwrap();
+    let v = k.node_keys(&ask(id.clone(), ""));
+    assert_eq!(v["ok"], true, "{v}");
+    let other = DeviceKey::generate().id().to_string();
+    assert_eq!(kind(k.node_keys(&ask(other, ""))), "other_home");
+    // a key that can't be read or made
+    let d = scratch("nokey");
+    let k = computer(&d, hub_addr, hub_addr).await;
+    linked(&d, "nokey");
+    std::fs::create_dir(d.join("device.key")).unwrap();
+    assert_eq!(kind(k.node_keys(&ask(id, ""))), "files");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_key_is_free_as_soon_as_its_helper_lets_go_of_it() {
+    // A program that is being started holds a copy of every open file for a moment, and with it the lock.
+    let (_hub, hub_addr) = fake_hub().await;
+    let d = scratch("unlock");
+    let k = computer(&d, hub_addr, hub_addr).await;
+    keys_on(&d);
+    k.tick().await;
+    let copy = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap();
+    assert!(copy(&k.places.lock).try_lock().is_err(), "it has the key");
+    let started = k.lock.lock().unwrap().as_ref().unwrap().0.try_clone().unwrap();
+    k.shutdown().await;
+    assert!(copy(&k.places.lock).try_lock().is_ok());
+    drop(started);
+}
+
+/// A home computer, and a computer linked to it only by key whose helper an update replaces once the flag is set,
+/// as on Windows, where the old program keeps running.
+async fn with_an_update() -> (Arc<Shared>, Arc<Shared>, Arc<std::sync::atomic::AtomicBool>) {
+    let (_hub, hub_addr) = fake_hub().await;
+    let (hd, md) = (scratch("home"), scratch("update"));
+    let home = computer_at(&hd, hub_addr, hub_addr, free_port().await).await;
+    keys_on(&hd);
+    home.tick().await;
+    let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
+    let old = computer(&md, hub_addr, hub_addr).await;
+    old.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    let updated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let u = updated.clone();
+    old.hand_over_when(move || u.load(Ordering::SeqCst));
+    looking_at(&[&old], || connected(&old)).await;
+    (home, old, updated)
+}
+
+fn connected(k: &Shared) -> bool {
+    k.status().is_ok_and(|s| s.home.is_some_and(|h| h.connected))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_helper_stays_when_the_new_one_cannot_start_keys() {
+    let (home, old, updated) = with_an_update().await;
+    updated.store(true, Ordering::SeqCst);
+    let mut places = old.places.clone();
+    places.key = old.places.config.with_file_name("unreadable");
+    std::fs::create_dir(&places.key).unwrap();
+    let new = Shared::new(places, old.ports.clone(), None, "");
+    let o = old.clone();
+    let gone = tokio::spawn(async move { o.replaced().await });
+    looking_at(&[&new, &old], || !connected(&old)).await;
+    looking_at(&[&new, &old], || connected(&old)).await;
+    for _ in 0..40 {
+        new.tick().await;
+        old.tick().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    looking_at(&[&new, &old], || connected(&old)).await;
+    assert!(!gone.is_finished() && new.status().is_err());
+    for k in [&new, &old, &home] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_helper_leaves_only_once_the_new_one_has_reached_home() {
+    let (home, old, updated) = with_an_update().await;
+    let (hub, bind, hd) =
+        (home.ports.hub, home.ports.bind.unwrap(), home.places.config.parent().unwrap().to_path_buf());
+    home.shutdown().await;
+    updated.store(true, Ordering::SeqCst);
+    let new = Shared::new(old.places.clone(), old.ports.clone(), None, "").with_clocks(quick());
+    let o = old.clone();
+    let gone = tokio::spawn(async move { o.replaced().await });
+    // home is away: the new one runs, reaches nobody, and gives the key back
+    looking_at(&[&new, &old], || new.status().is_ok()).await;
+    looking_at(&[&new, &old], || old.status().is_ok()).await;
+    assert!(!gone.is_finished());
+    // home is there again: the next try goes through
+    let home = computer_at(&hd, hub, hub, bind).await;
+    home.tick().await;
+    looking_at(&[&new, &old], || gone.is_finished()).await;
+    looking_at(&[&new], || connected(&new)).await;
+    for k in [&new, &old, &home] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_helper_gives_its_key_to_the_new_one_and_leaves() {
+    let (home, old, updated) = with_an_update().await;
+    let beside = || Shared::new(old.places.clone(), old.ports.clone(), None, "");
+    let leaves = |k: Arc<Shared>| tokio::spawn(async move { k.replaced().await });
+
+    // a second helper alone, with no update: the first keeps the key
+    let twin = beside();
+    twin.tick().await;
+    old.tick().await;
+    assert!(old.status().is_ok() && twin.status().is_err());
+    twin.shutdown().await;
+
+    // an update, and the new one does not start: nothing changes
+    updated.store(true, Ordering::SeqCst);
+    old.tick().await;
+    assert!(old.status().is_ok(), "nobody waits for the key");
+
+    // it starts, waits for the key, and ends before it has taken it, or right after: the old one goes on
+    let gone = leaves(old.clone());
+    for takes in [false, true] {
+        let new = beside();
+        new.tick().await;
+        looking_at(&[&old], || old.status().is_err()).await;
+        assert!(!old.held_elsewhere(), "it let go");
+        if takes {
+            looking_at(&[&new], || new.status().is_ok()).await;
+            old.tick().await;
+        }
+        new.shutdown().await;
+        looking_at(&[&old], || old.status().is_ok()).await;
+        assert!(!gone.is_finished());
+    }
+
+    // it starts and stays: it has the key and the ports, and the old one leaves
+    let new = beside();
+    looking_at(&[&new, &old], || gone.is_finished()).await;
+    assert!(connected(&new) && old.status().is_err());
+    assert!(TcpStream::connect(new.ports.control).await.is_ok());
+    old.shutdown().await;
+    assert!(new.status().is_ok());
+
+    // and the next update goes the same way
+    new.hand_over_when(|| true);
+    let (gone, newer) = (leaves(new.clone()), beside());
+    looking_at(&[&newer, &new], || gone.is_finished()).await;
+    new.shutdown().await;
+    assert!(connected(&newer));
+    newer.shutdown().await;
+    home.shutdown().await;
+}
+
+/// Looks at the files with each of `who`, as `supervise` does, until `f`.
+async fn looking_at(who: &[&Arc<Shared>], mut f: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + LONG;
+    while !f() {
+        assert!(std::time::Instant::now() < end, "never happened");
+        for k in who {
+            k.tick().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1155,7 +1525,17 @@ async fn a_member_calls_the_home_computer_what_its_newest_list_does() {
 
 fn sb_link_clean(name: &str) -> String {
     let key = DeviceKey::generate();
-    let body = Body { home: key.id(), home_name: name.into(), epoch: 1, seq: 1, at: 1, relay: None, devices: vec![] };
+    let body = Body {
+        home: key.id(),
+        home_name: name.into(),
+        restore: None,
+        epoch: 1,
+        turn: 0,
+        seq: 1,
+        at: 1,
+        relay: None,
+        devices: vec![],
+    };
     roster::sign(&key, body).unwrap().body.home_name
 }
 
@@ -1171,7 +1551,9 @@ async fn a_list_sent_while_keys_are_not_running_is_kept_for_when_they_are() {
     let body = Body {
         home: home_key.id(),
         home_name: "Home".into(),
+        restore: None,
         epoch: 1,
+        turn: 0,
         seq: 7,
         at: unix_now(),
         relay: None,
@@ -1470,7 +1852,13 @@ async fn with_home_away_a_computer_shows_its_own_chats_and_the_other_computers_a
 
     // ---- home is back ----
     let home = computer_at(&hd, hub_addr, server, home_at).await;
-    home.tick().await;
+    // (looked at until it's up: a port just let go of is not always there to take again at once)
+    let end = std::time::Instant::now() + LONG;
+    while home.status().is_err() {
+        assert!(std::time::Instant::now() < end, "never came back: {:?}", home.status().err());
+        home.tick().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     until("the laptop reaches home again", || {
         laptop.status().is_ok_and(|s| s.away.is_none() && s.home.is_some_and(|h| h.connected))
     })

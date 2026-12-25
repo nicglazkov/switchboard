@@ -1,44 +1,64 @@
 """Opt-in settings: features that send chat text to Claude, and changes to each machine's own Claude setup.
-All are off for a new server. A server that already had state when this list arrived turns them on once
+All are off for a new server. A server whose prefs.json is from before this list turns them on once
 (migrate), so an install that had them keeps them. They travel to the agents with every poll (fleet._list_req)."""
+import datetime, re, sys
 
-# (key, kind, label, what it does when on, what happens when off). Shown in Settings as written.
+# One description of each, for Settings, the setup screens and the terminal installer: (key, kind, label, what it does,
+# what it sends or changes, what it uses of a plan or '' for nothing, what happens when it's off). Shown as written.
+# People agree to these words, so they name everything a request holds: tests/test_options_sends.py builds each one.
+PLAN = 'Uses your Claude plan.'
 OPTIONS = (
     ('ai_ask_cards', 'ai', 'Summarize waiting chats',
-     "Uses your Claude plan to sum up what a waiting chat is asking. Its last message goes to Claude.",
+     'Sums up what a waiting chat is asking.',
+     "The chat's last message goes to Claude, with the command it's waiting to run and what the chat says it needs.", PLAN,
      "When off, the card shows the chat's own words."),
     ('ai_chat_names', 'ai', 'Name new chats',
-     "Uses your Claude plan to name a new chat from its first message, which goes to Claude.",
+     'Names a new chat from its first message.',
+     'That message goes to Claude.', PLAN,
      'When off, a new chat is named from its first few words.'),
     ('ai_auto_machine', 'ai', 'Let Claude pick for Auto',
-     'Uses your Claude plan to pick a computer for tasks sent to Auto. The task and each computer\'s tools, '
-     'free memory and repo names go to Claude.',
+     'Picks a computer for tasks you send to Auto.',
+     "The task and the folder you picked go to Claude, with what it can choose from: each computer's name, system, "
+     'processor, graphics card, total and free memory, tools, connected phones, repo folders, how many chats are working '
+     'on it, and what you wrote that it can do.', PLAN,
      'When off, Auto goes by the tools the task needs, then a repo it names, then free memory.'),
     ('ai_stop_check', 'ai', 'Check before putting a chat to sleep',
-     "Uses your Claude plan to have a small model check before Switchboard puts a chat to sleep: whether the leftover command "
-     "holding it is still in use, and whether a chat with a scheduled task needs you. Command lines, the last lines of their "
-     "output and the chat's last messages go to Claude, at most once a day for each chat.",
+     "Has a small model check if a leftover command is still in use, or if a chat with a scheduled task needs you, "
+     'before Switchboard puts the chat to sleep.',
+     'This goes to Claude, at most once a day for each chat. For a leftover command: how long the chat has been idle, '
+     "and each running program's number, command line, running time, processor use and open ports, with the names and last "
+     "lines of the output files. For a scheduled task: its text, schedule and past runs, when the chat started, the chat's "
+     'last messages and its recent tool errors.', PLAN,
      'When off, a chat held by a leftover command or a scheduled task is left running, and nothing is checked.'),
     ('setup_subagent_rule', 'setup', 'Subagent model rule',
-     'Adds a short rule to ~/.claude/CLAUDE.md on each computer: Haiku for single lookups, Sonnet for search and '
-     'reading, and the default model for design and code.',
+     'Tells Claude which model to give its subagents: Haiku for single lookups, Sonnet for search and reading, and the '
+     'default model for design and code.',
+     'Adds a short rule to ~/.claude/CLAUDE.md on each computer.', '',
      'When off, Switchboard removes only the rule it added. Anything you wrote stays.'),
     ('setup_explore_agent', 'setup', 'Explore agent on Sonnet',
-     'Writes ~/.claude/agents/Explore.md on each computer, so the Explore agent runs on Sonnet and only reads. '
-     "If you wrote your own Explore.md, it's left alone.",
+     'Runs the Explore agent on Sonnet, and only lets it read.',
+     "Writes ~/.claude/agents/Explore.md on each computer. If you wrote your own, it's left alone.", '',
      'When off, Switchboard deletes the file only if it wrote it.'),
-    # {k} and {n} are the value picked in Settings (compact_at), as "300k" and "300000": view() fills them in
+    # {k} and {n} are the value picked in Settings (compact_at), as "300k" and "300000": filled() puts them in
     ('setup_compact_window', 'setup', 'Compact long chats at {k} tokens',
-     'Sets CLAUDE_CODE_AUTO_COMPACT_WINDOW={n} in ~/.claude/settings.json on each computer, so long chats '
-     'compact at about {k} tokens. A computer where you set a compact window yourself is left alone.',
+     'Long chats compact at about {k} tokens.',
+     'Sets CLAUDE_CODE_AUTO_COMPACT_WINDOW={n} in ~/.claude/settings.json on each computer. A computer where you set a '
+     'compact window yourself is left alone.', '',
      "When off, Switchboard removes the setting only if it's still the value Switchboard set, and Claude Code "
      'compacts where it does by default.'),
     ('setup_shared_context', 'setup', 'Share context between Claude and Codex',
      "A Codex chat starts with what a Claude chat in the same folder would know: CLAUDE.md files, "
      "~/.claude/CLAUDE.md, Claude's memory for the folder and your Claude skills. A Claude chat starts with Codex's: "
-     "AGENTS.md files, ~/.codex/AGENTS.md and your Codex skills. They go to that chat's model the way its own "
-     'instructions do. Nothing is copied or changed, and MCP servers are not shared.',
+     'AGENTS.md files, ~/.codex/AGENTS.md and your Codex skills.',
+     "They go to that chat's model the way its own instructions do. Nothing is copied or changed, and MCP servers "
+     'are not shared.', 'Each chat uses a bit more of its plan.',
      'When off, each agent reads only its own files.'),
+    ('setup_own_codex', 'setup', 'Show chats from your own Codex',
+     'Lists the Codex chats you started outside Switchboard (~/.codex on each computer) in History, where you can read '
+     'them.',
+     'Reads ~/.codex and never changes it. The text and details of those chats go to your home computer and the apps '
+     'connected to it.', '',
+     "When off, Switchboard doesn't read the chats in ~/.codex. Chats from your Codex accounts in Switchboard are always listed."),
 )
 KEYS = tuple(o[0] for o in OPTIONS)
 MIGRATION = 'opt-in-2026-10'  # recorded in prefs.json "migrations" once it has run, so it never runs again
@@ -48,8 +68,29 @@ MIGRATION = 'opt-in-2026-10'  # recorded in prefs.json "migrations" once it has 
 LATER = (('stop-check-2026-12', ('ai_stop_check',)),)
 LATER_KEYS = tuple(k for _, keys in LATER for k in keys)
 # Options that start off on every server, new or not: an install only has one once the user turns it on.
-OFF_KEYS = ('setup_shared_context',)
+OFF_KEYS = ('setup_shared_context', 'setup_own_codex')
 MIGRATIONS = (MIGRATION,) + tuple(name for name, _ in LATER)
+# In prefs.json: true where whatever is on was chosen, because the settings started off or the person was asked. Installs
+# from before #276 was fixed don't have it, and are asked once whether to keep what that bug turned on (asked).
+ANSWERED = 'opt_in_answered'
+ASK_KEYS = tuple(k for k in KEYS if k not in OFF_KEYS)  # what the bug turned on
+ANSWERS = ('keep', 'off')
+
+# Setup asks about notifications too, as one switch over all the kinds in NOTIFY (each has its own in Settings).
+NOTIFY_ALL = ('notifications', 'notify', 'Phone notifications',
+              'Tells your phone about a held message, a finished task and the other kinds listed in Settings.',
+              "Chat names, computer names and a short line about each go through Apple's push service. It also needs a "
+              'push key on this computer.', '',
+              'When off, nothing is sent to your phone.')
+SETUP = OPTIONS + (NOTIFY_ALL,)  # what setup asks about, in this order
+SETUP_KEYS = tuple(o[0] for o in SETUP)
+# The settings there were when setup began to ask. prefs.json "options_seen" lists the ones a person has been told
+# about; a server from before it was kept knew these. One added later is off everywhere and is mentioned once.
+SEEN_FIRST = ('ai_ask_cards', 'ai_chat_names', 'ai_auto_machine', 'ai_stop_check', 'setup_subagent_rule',
+              'setup_explore_agent', 'setup_compact_window', 'setup_shared_context', 'notifications')
+WHERE = {'ai': 'Settings, AI and your Claude setup', 'setup': 'Settings, AI and your Claude setup',
+         'notify': 'Settings, Notifications'}
+WHERE_KEY = {'setup_compact_window': 'Settings, Context window'}
 
 # Compact long chats at (setup_compact_window is its switch): the tokens a chat may reach before Claude Code
 # compacts it. Claude Code takes 100k to 1M and holds a bigger value to the model's own window. A server that had
@@ -88,6 +129,8 @@ def _k(n):
 
 # Notifications, one setting for each kind: (key, label, what it sends). All on unless turned off.
 NOTIFY = (
+    ('ask', 'Questions', 'When a chat asks you something or needs a permission. One per question.'),
+    ('finished', 'Finished chats', 'When a chat finishes working after five minutes or more. Not for chats that other chats sent.'),
     ('held', 'Held messages', 'When a message you typed into a big, cold chat gets held. One per message.'),
     ('jobs', 'Finished tasks', "When something you started from the app finishes or fails while you're not looking at it."),
     ('cleanup', 'Chats not in use', 'At most once a day, when idle chats are using memory.'),
@@ -97,15 +140,61 @@ NOTIFY_KEYS = tuple(n[0] for n in NOTIFY)
 
 
 def notify_clean(d):
-    """{kind: bool} for every kind of notification; only an explicit false turns one off."""
+    """{kind: bool} for every kind of notification; only an explicit false turns one off. A kind the file doesn't know
+    yet is on, or off where every kind it does know is off (as on a new server)."""
     d = d if isinstance(d, dict) else {}
-    return {k: d.get(k) is not False for k in NOTIFY_KEYS}
+    known = [d[k] for k in NOTIFY_KEYS if isinstance(d.get(k), bool)]
+    missing = any(known) or not known
+    return {k: d.get(k, missing) is not False for k in NOTIFY_KEYS}
 
 
-PUSH_ON = ('Notifications go through Apple. The server sends each one (chat names, computer names and short '
-           'status lines) to Apple\'s push service, which delivers it to your iPhone.')
+# What a phone shows instead of the names and words while "Hide text in alerts" is on. The server can't know whether a
+# phone is locked, so the words are left out of everything it sends.
+HIDDEN = {'ask': 'A chat needs your answer.', 'finished': 'A chat finished working.', 'held': 'A message is held.',
+          'jobs': 'A task finished or failed.', 'cleanup': "Some chats aren't in use.", 'budget': 'New chats are stopped by your budget.'}
+QUIET_DEFAULT = {'on': False, 'from': '22:00', 'to': '07:00'}
+
+
+def _minutes(v):
+    """'22:30' -> 1350, or None."""
+    m = re.fullmatch(r'([01]\d|2[0-3]):([0-5]\d)', v) if isinstance(v, str) else None
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def quiet_clean(d):
+    """The stored quiet hours, whole and usable: {on, from, to}. Off unless turned on."""
+    d = d if isinstance(d, dict) else {}
+    out = {k: d[k] if _minutes(d.get(k)) is not None else QUIET_DEFAULT[k] for k in ('from', 'to')}
+    return dict(out, on=d.get('on') is True and out['from'] != out['to'])
+
+
+def quiet_check(d, was):
+    """Quiet hours as POSTed, any of {on, from, to}, on top of the ones before. ValueError says what is wrong."""
+    if not isinstance(d, dict) or any(k not in QUIET_DEFAULT for k in d) or not isinstance(d.get('on', False), bool) \
+            or any(k in d and _minutes(d[k]) is None for k in ('from', 'to')):
+        raise ValueError('quiet_hours is {"on": true or false, "from": "22:00", "to": "07:00"}')
+    out = dict(was, **d)
+    if out['on'] and out['from'] == out['to']:
+        raise ValueError('Quiet hours need a start and an end that differ.')
+    return out
+
+
+def quiet_now(q, now, tz=None):
+    """Whether `now` is in the quiet hours, by the clock of the time zone the week's days are counted in."""
+    if not q.get('on'):
+        return False
+    if tz is None:
+        import fleet
+        tz = fleet._zone(fleet.DAY_TZ)
+    t = datetime.datetime.fromtimestamp(now, tz)
+    at, a, b = t.hour * 60 + t.minute, _minutes(q['from']), _minutes(q['to'])
+    return a <= at < b if a < b else at >= a or at < b
+
+
+PUSH_ON = ('Notifications go through Apple. The server sends each one (chat names, computer names, short '
+           'status lines and what a chat asks you) to Apple\'s push service, which delivers it to your iPhone.')
 PUSH_OFF = ('This home computer is not set up to send notifications yet. It needs an APNs key and '
-            '~/.config/switchboard/apns.json. After that, each one (chat names, computer names and short status lines) '
+            '~/.config/switchboard/apns.json. After that, each one (chat names, computer names, short status lines and what a chat asks you) '
             'goes through Apple\'s push service.')
 PUSH_BROKEN = ('Notifications are not being sent. {why} Fix it on the home computer; Switchboard there picks the '
                'change up within a minute.')
@@ -132,15 +221,21 @@ def clean(d):
     return {k: d.get(k) is True for k in KEYS}
 
 
+def fresh():
+    """prefs.json for a new server: everything optional off, notifications too, and nothing left to migrate or mention."""
+    return dict(clean({}), notify={k: False for k in NOTIFY_KEYS}, migrations=list(MIGRATIONS), options_seen=list(SETUP_KEYS),
+                **{ANSWERED: True})
+
+
 def migrate(stored, existing):
     """The options after the one-time migrations: (options, migrations, ran). `stored` is prefs.json as read; an
-    install that had state before the first one gets every option of that time on, once. Each later option has a
+    install that had one before the first step gets every option of that time on, once. Each later option has a
     step of its own (LATER)."""
     done = [m for m in stored.get('migrations') or [] if isinstance(m, str)]
     opts, ran = clean(stored), False
     if MIGRATION not in done:
         if existing:
-            opts.update({k: True for k in KEYS if k not in LATER_KEYS and k not in OFF_KEYS})
+            opts.update({k: True for k in KEYS if k in SEEN_FIRST and k not in LATER_KEYS and k not in OFF_KEYS})
         done, ran = done + [MIGRATION], True
     for name, keys in LATER:
         if name not in done:
@@ -150,13 +245,96 @@ def migrate(stored, existing):
     return opts, done, ran
 
 
+def filled(option, compact=None):
+    """One of OPTIONS as a dict of its words, with the compact window's value put in."""
+    at = compact_at(compact)
+    key, kind, *words = option
+    label, does, sends, usage, off = (w.replace('{k}', _k(at)).replace('{n}', str(at)) for w in words)
+    return {'key': key, 'kind': kind, 'label': label, 'does': does, 'sends': sends, 'usage': usage, 'off': off,
+            'explain': ' '.join(w for w in (does, sends, usage) if w)}
+
+
+def listed(rows, compact=None):
+    """`rows` of OPTIONS as filled() gives them. One that isn't written like the others is left out and logged, so it
+    can't take the whole list down, and nobody is asked about a setting that doesn't say what it sends."""
+    out = []
+    for o in rows:
+        try:
+            out.append(filled(o, compact))
+        except (ValueError, TypeError, AttributeError) as e:
+            print(f'options.py: {str(o[0])[:40] if o else "a setting"} is left out of the list, because it is not written '
+                  f'like the others: {e}', file=sys.stderr, flush=True)
+    return out
+
+
+def asked(raw):
+    """The settings to ask an earlier install about, from prefs.json as read: the ones that are on without anyone having
+    said so. Empty once answered."""
+    opts = clean(raw)
+    return [] if raw.get(ANSWERED) is True else [k for k in ASK_KEYS if opts[k]]
+
+
+def unseen(raw):
+    """The settings nobody has been told about yet, on a server that ran before they came."""
+    seen = raw.get('options_seen')
+    seen = seen if isinstance(seen, list) else SEEN_FIRST
+    return [k for k in SETUP_KEYS if k not in seen]
+
+
+def pending(raw):
+    """"optional" in the live state: what the apps have to bring up, or None. One thing at a time, the question first."""
+    ask = asked(raw)
+    new = [] if ask else unseen(raw)
+    return {'ask': ask, 'new': new} if ask or new else None
+
+
+def words(raw, options):
+    """The question ("ask") and the note about new settings ("news") in words, or None. `options`: setup_view's."""
+    p, by_key = pending(raw) or {'ask': [], 'new': []}, {o['key']: o for o in options}
+    new, ask = [by_key[k] for k in p['new'] if k in by_key], [k for k in p['ask'] if k in by_key]
+    return {'ask': {'keys': ask, 'title': 'Do you want to keep these settings on?',
+                    'text': "They're on now. An earlier version may have turned them on without asking you, by mistake. "
+                            'Nothing changes until you answer.',
+                    'keep': 'Keep them on', 'off': 'Turn them off'} if ask else None,
+            'news': {'keys': [o['key'] for o in new], 'title': 'New optional setting' + ('s' if len(new) > 1 else ''),
+                     'text': '\n'.join(f"{o['label']}. It's {'on' if o['on'] else 'off'}. You can change it in {o['where']}."
+                                       for o in new),
+                     'done': 'OK'} if new else None}
+
+
+def setup_view(raw):
+    """GET /api/setup/options, from prefs.json as read: every optional setting with its words, if it's on and where to
+    change it later, the keys nobody has been told about yet ("new"), and what the apps bring up ("ask", "news")."""
+    opts = clean(raw)
+    opts['notifications'] = any(notify_clean(raw.get('notify')).values())
+    rows = [dict(o, on=opts.get(o['key'], False), where=WHERE_KEY.get(o['key']) or WHERE.get(o['kind'], 'Settings'))
+            for o in listed(SETUP, raw.get('compact_at'))]
+    keys = {o['key'] for o in rows}
+    return dict(words(raw, rows), options=rows, new=[k for k in unseen(raw) if k in keys])
+
+
+def setup_changes(raw, body):
+    """The POST /api/prefs body for {key: true or false} as setup sends it. Phone notifications turn every kind on, and
+    leave them as they are when some already are. ValueError when a key or a value isn't one."""
+    if not isinstance(body, dict):
+        raise ValueError('send {setting: true or false}')
+    for k, v in body.items():
+        if k not in SETUP_KEYS:
+            raise ValueError(f'{str(k)[:40]} is not a setting. The settings are ' + ', '.join(SETUP_KEYS))
+        if not isinstance(v, bool):
+            raise ValueError(f'{k} is true or false')
+    out = dict(body)
+    on = out.pop('notifications', None)
+    if on is not None and on != any(notify_clean(raw.get('notify')).values()):
+        out['notify'] = {k: on for k in NOTIFY_KEYS}
+    return out
+
+
 def view(opts, push_ready, notify=None, compact=None, push=None):
     """GET /api/prefs: each option with its words, the compact window with its range and stops, and whether
     notifications are set up."""
     at = compact_at(compact)
-    fill = lambda words: words.replace('{k}', _k(at)).replace('{n}', str(at))  # noqa: E731
-    return {'options': [{'key': k, 'kind': kind, 'label': fill(label), 'on': bool(opts.get(k)), 'explain': fill(on), 'off': off}
-                        for k, kind, label, on, off in OPTIONS],
+    return {'options': [dict(o, on=bool(opts.get(o['key']))) for o in listed(OPTIONS, at)],
             'compact': {'at': at, 'on': bool(opts.get('setup_compact_window')), 'min': COMPACT_MIN, 'max': COMPACT_MAX,
                         'recommended': COMPACT_DEFAULT, 'stops': list(COMPACT_STOPS)},
             'notify_kinds': [{'key': k, 'label': label, 'explain': what, 'on': notify_clean(notify)[k]} for k, label, what in NOTIFY],

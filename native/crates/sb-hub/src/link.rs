@@ -5,7 +5,7 @@ use crate::link_proto::{self, FromNode, ToNode};
 use crate::pty::TermIo;
 use axum::extract::ws::Message;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,10 +16,12 @@ const CHAN_BACKLOG: usize = 1024;
 /// ... and the most bytes: a node sends chunks of some tens of KB, but a message on a link may be 4 MiB, and 1024
 /// of those from a node gone wrong would be 4 GiB held for one terminal.
 const CHAN_BYTES: usize = 16 << 20;
-/// Messages waiting to go out on a link (terminal input up to 1 MiB each) before the hub stops adding to it.
-pub const LINK_BACKLOG: usize = 256;
-/// How long a hang-up waits for room on a full link before it is given up.
-const CLOSE_PATIENCE: Duration = Duration::from_secs(30);
+/// Bytes one terminal may have waiting to go out on a link: a paste waits for room past this.
+const LANE_BYTES: usize = 1 << 20;
+/// ... and all the terminals of one computer together.
+const INPUT_BYTES: usize = 32 << 20;
+/// Requests waiting to go out on a link, in bytes: more of them wait for room, for as long as they may take.
+const REQUEST_BYTES: usize = 16 << 20;
 
 #[derive(Debug, Clone, Default)]
 pub struct Info {
@@ -60,12 +62,124 @@ impl Chan {
     }
 }
 
+/// What one terminal has waiting to go out.
+#[derive(Default)]
+struct Lane {
+    open: Option<Message>,
+    /// The last size asked for. Older ones that had not gone out yet are of no use to anybody.
+    size: Option<(u16, u16)>,
+    input: VecDeque<Message>,
+    bytes: usize,
+    close: bool,
+}
+
+/// What waits to go out on a link. Requests and each terminal wait in lines of their own that take turns, so a
+/// paste in one terminal holds up neither the others nor the requests.
+#[derive(Default)]
+struct Waiting {
+    requests: VecDeque<Message>,
+    request_bytes: usize,
+    lanes: HashMap<u32, Lane>,
+    /// The terminals with something waiting, next one first.
+    turns: VecDeque<u32>,
+    input_bytes: usize,
+    /// The last message sent was a request: a terminal is next, if one waits.
+    request_was_last: bool,
+    shut: bool,
+}
+
+/// A message's size on the link.
+fn size_of(m: &Message) -> usize {
+    match m {
+        Message::Text(t) => t.len(),
+        Message::Binary(b) => b.len(),
+        _ => 0,
+    }
+}
+
+impl Waiting {
+    /// Terminal `ch`'s line, with its turn taken.
+    fn lane(&mut self, ch: u32) -> &mut Lane {
+        if !self.turns.contains(&ch) {
+            self.turns.push_back(ch);
+        }
+        self.lanes.entry(ch).or_default()
+    }
+
+    /// Queues a piece of input unless there is no room for it. (One piece always fits in an empty line.)
+    fn input(&mut self, ch: u32, m: Message) -> Result<(), Message> {
+        let (n, has) = (size_of(&m), self.lanes.get(&ch).map_or(0, |l| l.bytes));
+        if (has > 0 && has + n > LANE_BYTES) || (self.input_bytes > 0 && self.input_bytes + n > INPUT_BYTES) {
+            return Err(m);
+        }
+        self.input_bytes += n;
+        let lane = self.lane(ch);
+        lane.bytes += n;
+        lane.input.push_back(m);
+        Ok(())
+    }
+
+    fn request(&mut self, m: Message) -> Result<(), Message> {
+        if self.request_bytes > 0 && self.request_bytes + size_of(&m) > REQUEST_BYTES {
+            return Err(m);
+        }
+        self.request_bytes += size_of(&m);
+        self.requests.push_back(m);
+        Ok(())
+    }
+
+    /// Terminal `ch` is over: nothing more goes out for it.
+    fn forget(&mut self, ch: u32) {
+        if let Some(l) = self.lanes.remove(&ch) {
+            self.input_bytes -= l.bytes;
+            self.turns.retain(|c| *c != ch);
+        }
+    }
+
+    /// The next message to send.
+    fn next(&mut self) -> Option<Message> {
+        if (!self.request_was_last || self.turns.is_empty())
+            && let Some(m) = self.requests.pop_front()
+        {
+            self.request_bytes -= size_of(&m);
+            self.request_was_last = true;
+            return Some(m);
+        }
+        self.request_was_last = false;
+        let ch = self.turns.pop_front()?;
+        let lane = self.lanes.get_mut(&ch)?;
+        let text = |m: &ToNode| Message::Text(link_proto::encode(m).into());
+        let m = if let Some(m) = lane.open.take() {
+            m
+        } else if let Some((cols, rows)) = lane.size.take() {
+            text(&ToNode::TermResize { ch, cols, rows })
+        } else if let Some(m) = lane.input.pop_front() {
+            lane.bytes -= size_of(&m);
+            self.input_bytes -= size_of(&m);
+            m
+        } else {
+            lane.close = false;
+            text(&ToNode::TermClose { ch })
+        };
+        if lane.size.is_some() || !lane.input.is_empty() || lane.close {
+            self.turns.push_back(ch);
+        } else {
+            self.lanes.remove(&ch);
+        }
+        Some(m)
+    }
+}
+
 pub struct Link {
     pub name: String,
     pub since: u64,
     era: u64,
     info: Mutex<Info>,
-    tx: mpsc::Sender<Message>,
+    waiting: Mutex<Waiting>,
+    /// Told when something waits to go out.
+    ready: Notify,
+    /// Told when something went out, so there is room again.
+    room: Notify,
     rpcs: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     chans: Mutex<HashMap<u32, Chan>>,
     next: AtomicU64,
@@ -86,13 +200,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Link {
-    pub fn new(name: &str, era: u64, since: u64, tx: mpsc::Sender<Message>) -> Link {
+    pub fn new(name: &str, era: u64, since: u64) -> Link {
         Link {
             name: name.into(),
             since,
             era,
             info: Mutex::new(Info::default()),
-            tx,
+            waiting: Mutex::new(Waiting::default()),
+            ready: Notify::new(),
+            room: Notify::new(),
             rpcs: Mutex::new(HashMap::new()),
             chans: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
@@ -115,21 +231,65 @@ impl Link {
         lock(&self.info).clone()
     }
 
-    fn send(&self, m: &ToNode) -> bool {
-        self.tx.try_send(Message::Text(link_proto::encode(m).into())).is_ok()
+    /// The next message to send on this link, once there is one. None when the link is over.
+    pub async fn next_out(&self) -> Option<Message> {
+        loop {
+            {
+                let mut w = lock(&self.waiting);
+                if w.shut {
+                    return None;
+                }
+                if let Some(m) = w.next() {
+                    self.room.notify_waiters();
+                    return Some(m);
+                }
+            }
+            // (one task sends, and a notice given while it is not waiting is kept for it)
+            self.ready.notified().await;
+        }
     }
 
-    /// Tells the node to hang up terminal `ch`. A terminal ends here mostly because the link is full, so this one
-    /// waits for room instead of being dropped too: else the PTY there keeps `claude attach` running for nobody.
-    fn send_close(&self, ch: u32) {
-        let m = Message::Text(link_proto::encode(&ToNode::TermClose { ch }).into());
-        if let Err(mpsc::error::TrySendError::Full(m)) = self.tx.try_send(m)
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            let tx = self.tx.clone();
-            rt.spawn(async move {
-                let _ = tokio::time::timeout(CLOSE_PATIENCE, tx.send(m)).await;
-            });
+    #[cfg(test)]
+    pub fn try_next_out(&self) -> Option<Message> {
+        lock(&self.waiting).next()
+    }
+
+    /// Changes what is waiting. False when the link is over, and nothing is queued then.
+    fn queue(&self, f: impl FnOnce(&mut Waiting)) -> bool {
+        let mut w = lock(&self.waiting);
+        if w.shut {
+            return false;
+        }
+        f(&mut w);
+        drop(w);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Queues `m` with `put`, waiting for as long as there is no room. False when the link, or what `m` is for, is
+    /// over.
+    async fn queue_when_room(
+        &self,
+        mut m: Message,
+        put: impl Fn(&mut Waiting, Message) -> Result<(), Message>,
+        wanted: impl Fn() -> bool,
+    ) -> bool {
+        loop {
+            let room = self.room.notified();
+            tokio::pin!(room);
+            room.as_mut().enable(); // (before the look, so room made right after it is not missed)
+            if !wanted() {
+                return false;
+            }
+            let mut full = None;
+            if !self.queue(|w| full = put(w, m).err()) {
+                return false;
+            }
+            match full {
+                None => return true,
+                Some(back) => m = back,
+            }
+            room.await;
         }
     }
 
@@ -138,14 +298,18 @@ impl Link {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.rpcs).insert(id, tx);
-        if !self.send(&ToNode::Rpc { id, req, timeout: timeout.as_secs().max(1) }) {
-            lock(&self.rpcs).remove(&id);
-            return Err(RpcError::Gone);
-        }
+        let m = Message::Text(link_proto::encode(&ToNode::Rpc { id, req, timeout: timeout.as_secs().max(1) }).into());
+        let answer = async {
+            if !self.queue_when_room(m, Waiting::request, || true).await {
+                lock(&self.rpcs).remove(&id);
+                return None;
+            }
+            rx.await.ok()
+        };
         // the node enforces the timeout on sb.py; a little more here covers the trip
-        match tokio::time::timeout(timeout + Duration::from_secs(3), rx).await {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(_)) => Err(RpcError::Gone),
+        match tokio::time::timeout(timeout + Duration::from_secs(3), answer).await {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Err(RpcError::Gone),
             Err(_) => {
                 lock(&self.rpcs).remove(&id);
                 Err(RpcError::Timeout)
@@ -161,7 +325,8 @@ impl Link {
         let (exit_tx, exit_rx) = oneshot::channel();
         let chan = Chan { out: out_tx, exit: Some(exit_tx), sizes: Default::default(), waiting: 0 };
         lock(&self.chans).insert(ch, chan);
-        if !self.send(&ToNode::TermOpen { ch, bg: bg.into(), cols, rows }) {
+        let open = Message::Text(link_proto::encode(&ToNode::TermOpen { ch, bg: bg.into(), cols, rows }).into());
+        if !self.queue(|w| w.lane(ch).open = Some(open)) {
             self.end_chan(ch, Some(255));
         }
         (NodeTerm { link: self.clone(), ch, cut: AtomicBool::new(false) }, TermIo { output: out_rx, exited: exit_rx })
@@ -188,6 +353,8 @@ impl Link {
             }
             Ok(FromNode::TermExit { ch, code }) => {
                 self.end_chan(ch, code);
+                self.queue(|w| w.forget(ch));
+                self.room.notify_waiters();
             }
             Err(_) => {} // a newer node's message
         }
@@ -200,17 +367,21 @@ impl Link {
             // the viewer stopped reading; never stall the whole link (and every other terminal) for one of them
             crate::server::log(format!("node {}: terminal {ch} fell behind, closing it", self.name));
             self.end_chan(ch, None);
-            self.send_close(ch);
+            self.queue(|w| w.lane(ch).close = true);
+            self.room.notify_waiters();
         }
     }
 
     /// The link is gone: every waiting RPC fails and every terminal on it ends.
     pub fn shut(&self) {
+        *lock(&self.waiting) = Waiting { shut: true, ..Waiting::default() };
         lock(&self.rpcs).clear();
         let chans: Vec<u32> = lock(&self.chans).keys().copied().collect();
         for ch in chans {
             self.end_chan(ch, Some(255));
         }
+        self.ready.notify_one();
+        self.room.notify_waiters();
     }
 
     pub fn terminals(&self) -> usize {
@@ -227,18 +398,17 @@ pub struct NodeTerm {
 }
 
 impl NodeTerm {
-    /// Writes, waiting while the link is full (a big paste) instead of ending the terminal: each piece goes out
-    /// once the link has room. False if the terminal ended, or the link took nothing for `INPUT_PATIENCE` (then
-    /// the terminal is ended so it does not hold the link up).
+    /// Writes, waiting while this terminal has enough waiting already (a big paste): each piece is queued once
+    /// there is room. False if the terminal ended, or there was no room for `INPUT_PATIENCE` (then the terminal is
+    /// ended).
     pub async fn write_all(&self, bytes: &[u8]) -> bool {
         for piece in bytes.chunks(crate::pty::INPUT_PIECE) {
-            if !lock(&self.link.chans).contains_key(&self.ch) {
-                return false;
-            }
             let m = Message::Binary(link_proto::frame(self.ch, piece).into());
-            match tokio::time::timeout(crate::pty::INPUT_PATIENCE, self.link.tx.send(m)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return false,
+            let open = || lock(&self.link.chans).contains_key(&self.ch);
+            let sent = self.link.queue_when_room(m, |w, m| w.input(self.ch, m), open);
+            match tokio::time::timeout(crate::pty::INPUT_PATIENCE, sent).await {
+                Ok(true) => {}
+                Ok(false) => return false,
                 Err(_) => {
                     crate::server::log(format!(
                         "node {}: terminal {} input stuck, closing it",
@@ -252,24 +422,17 @@ impl NodeTerm {
         true
     }
 
-    pub fn write(&self, bytes: Vec<u8>) {
-        if let Err(mpsc::error::TrySendError::Full(_)) =
-            self.link.tx.try_send(Message::Binary(link_proto::frame(self.ch, &bytes).into()))
-        {
-            // typed faster than the machine takes it: end this terminal rather than grow the link's queue without limit
-            crate::server::log(format!("node {}: terminal {} input fell behind, closing it", self.link.name, self.ch));
-            self.cut();
-        }
-    }
-
     fn cut(&self) {
         if self.link.end_chan(self.ch, None) {
             self.cut.store(true, Ordering::Relaxed);
+            self.link.queue(|w| w.forget(self.ch)); // it took no more: what still waits is not sent either
         }
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
-        self.link.send(&ToNode::TermResize { ch: self.ch, cols, rows });
+        if lock(&self.link.chans).contains_key(&self.ch) {
+            self.link.queue(|w| w.lane(self.ch).size = Some((cols, rows)));
+        }
     }
 }
 
@@ -278,7 +441,7 @@ impl Drop for NodeTerm {
         // Tell the node unless it ended the terminal itself. That includes a terminal the hub already ended
         // (input fell behind or got stuck): otherwise the PTY there keeps `claude attach` running for nobody.
         if self.link.end_chan(self.ch, None) || self.cut.load(Ordering::Relaxed) {
-            self.link.send_close(self.ch);
+            self.link.queue(|w| w.lane(self.ch).close = true);
         }
     }
 }
@@ -327,41 +490,124 @@ impl Links {
 mod tests {
     use super::*;
 
-    #[test]
-    fn input_the_machine_does_not_take_ends_that_terminal() {
-        // security M7: a viewer typing faster than the node reads grew the link's queue without limit
-        let (tx, _rx) = mpsc::channel(2);
-        let link = Arc::new(Link::new("lab", 1, 0, tx));
-        let (term, _io) = link.open_term("c03ef0d9", 80, 24); // term.open takes one place
-        term.write(b"a".to_vec());
-        assert_eq!(link.terminals(), 1);
-        term.write(b"b".to_vec());
-        assert_eq!(link.terminals(), 0, "full: the terminal ended, the link did not grow");
-        assert!(!link.send(&ToNode::TermClose { ch: 1 }), "nothing is queued past the limit");
+    fn text(m: Message) -> ToNode {
+        let Message::Text(t) = m else { panic!("not a message: {m:?}") };
+        serde_json::from_str(t.as_str()).unwrap()
+    }
+
+    /// Everything that waits, in the order it goes out.
+    async fn drain(link: &Link) -> Vec<Message> {
+        let mut out = vec![];
+        while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(50), link.next_out()).await {
+            out.push(m);
+        }
+        out
     }
 
     #[tokio::test]
-    async fn a_terminal_the_hub_ended_still_hangs_up_on_the_node() {
-        let (tx, mut rx) = mpsc::channel(2);
-        let link = Arc::new(Link::new("lab", 1, 0, tx));
+    async fn a_paste_holds_up_neither_sizes_nor_requests_nor_new_terminals() {
+        let link = Arc::new(Link::new("lab", 1, 0));
         let (term, _io) = link.open_term("c03ef0d9", 80, 24);
-        term.write(b"a".to_vec());
-        term.write(b"b".to_vec()); // full: the hub ends the channel
-        assert_eq!(link.terminals(), 0);
-        drop(term); // the link is still full
-        let mut closed = false;
-        while let Ok(Some(m)) = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
-            if let Message::Text(t) = m {
-                closed |= serde_json::from_str::<ToNode>(t.as_str()).unwrap() == ToNode::TermClose { ch: 1 };
+        let term = Arc::new(term);
+        assert!(matches!(text(link.next_out().await.unwrap()), ToNode::TermOpen { ch: 1, .. }));
+        // the machine takes nothing while 5 MB are pasted: one terminal's share waits here, and no more
+        let paste = tokio::spawn({
+            let term = term.clone();
+            async move { term.write_all(&vec![b'x'; 5_000_000]).await }
+        });
+        while lock(&link.waiting).input_bytes + crate::pty::INPUT_PIECE < LANE_BYTES {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(lock(&link.waiting).input_bytes <= LANE_BYTES);
+        term.resize(100, 30);
+        term.resize(120, 40);
+        let ask = tokio::spawn({
+            let link = link.clone();
+            async move { link.rpc(serde_json::json!({"verb": "list"}), Duration::from_secs(5)).await }
+        });
+        while lock(&link.waiting).requests.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (_other, _io2) = link.open_term("c03ef0da", 80, 24);
+        assert_eq!(link.terminals(), 2, "the new one is open");
+        let mut first = vec![];
+        for _ in 0..4 {
+            if let m @ Message::Text(_) = link.next_out().await.unwrap() {
+                first.push(text(m));
             }
         }
-        assert!(closed, "term.close went out once the link had room");
+        assert!(matches!(first[0], ToNode::Rpc { .. }), "{first:?}");
+        assert_eq!(first[1], ToNode::TermResize { ch: 1, cols: 120, rows: 40 }, "only the last size");
+        assert!(matches!(first[2], ToNode::TermOpen { .. }), "{first:?}");
+        let ToNode::Rpc { id, .. } = first[0] else { unreachable!() };
+        link.on_text(&link_proto::encode(&FromNode::RpcResult { id, res: serde_json::json!({"ok": true}) }));
+        assert!(ask.await.unwrap().is_ok());
+        // and the paste arrives whole
+        let mut bytes = 0;
+        while bytes < 5_000_000 - 2 * crate::pty::INPUT_PIECE {
+            if let Message::Binary(b) = link.next_out().await.unwrap() {
+                bytes += b.len() - 4;
+            }
+        }
+        assert!(paste.await.unwrap());
+        assert_eq!(link.terminals(), 2);
+    }
+
+    #[tokio::test]
+    async fn what_waits_for_one_computer_has_a_limit() {
+        let mut w = Waiting::default();
+        let piece = || Message::Binary(vec![0u8; crate::pty::INPUT_PIECE].into());
+        for ch in 0..100 {
+            while w.input(ch, piece()).is_ok() {}
+            assert!(w.lanes.get(&ch).is_none_or(|l| l.bytes <= LANE_BYTES));
+        }
+        assert!(w.input_bytes <= INPUT_BYTES && w.input_bytes + crate::pty::INPUT_PIECE > INPUT_BYTES);
+        let big = || Message::Text("x".repeat(3 << 20).into());
+        while w.request(big()).is_ok() {}
+        assert!(w.request_bytes <= REQUEST_BYTES);
+        // it is all counted out again
+        while w.next().is_some() {}
+        assert_eq!((w.input_bytes, w.request_bytes, w.lanes.len(), w.turns.len()), (0, 0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_terminal_that_ends_leaves_nothing_waiting_but_its_hang_up() {
+        let link = Arc::new(Link::new("lab", 1, 0));
+        // closed by its viewer: what was typed before that still goes out, then the hang-up
+        let (term, _io) = link.open_term("c03ef0d9", 80, 24);
+        assert!(term.write_all(b"typed").await);
+        drop(term);
+        let out = drain(&link).await;
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(matches!(&out[1], Message::Binary(_)));
+        assert_eq!(text(out[2].clone()), ToNode::TermClose { ch: 1 });
+        // cut by the hub because it was stuck: only the hang-up
+        let (term, _io) = link.open_term("c03ef0d9", 80, 24);
+        assert!(term.write_all(b"typed").await);
+        term.cut();
+        assert_eq!(link.terminals(), 0);
+        drop(term);
+        let out = drain(&link).await;
+        assert_eq!(out.into_iter().map(text).collect::<Vec<_>>(), [ToNode::TermClose { ch: 2 }]);
+        // ended there: nothing at all, and a paste that waits stops waiting
+        let (term, _io) = link.open_term("c03ef0d9", 80, 24);
+        let paste = tokio::spawn(async move { term.write_all(&vec![b'x'; 3 << 20]).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        link.on_text(&link_proto::encode(&FromNode::TermExit { ch: 3, code: Some(0) }));
+        assert!(!paste.await.unwrap());
+        assert!(drain(&link).await.is_empty());
+        // the link is over: so is everything on it
+        let (term, _io) = link.open_term("c03ef0d9", 80, 24);
+        link.shut();
+        assert!(!term.write_all(b"x").await && link.next_out().await.is_none());
+        let gone = link.rpc(serde_json::json!({}), Duration::from_secs(5)).await;
+        assert_eq!(gone, Err(RpcError::Gone));
     }
 
     #[tokio::test]
     async fn output_waiting_for_a_viewer_is_limited_in_bytes_too() {
-        let (tx, _rx) = mpsc::channel(8);
-        let link = Arc::new(Link::new("lab", 1, 0, tx));
+        let link = Arc::new(Link::new("lab", 1, 0));
         let (_term, mut io) = link.open_term("c03ef0d9", 80, 24);
         let ch = 1;
         // a node gone wrong: messages as large as a link takes, to a viewer that reads nothing
@@ -384,28 +630,5 @@ mod tests {
             assert_eq!(io.output.recv().await.map(|b| b.len()), Some(32 << 10));
         }
         assert_eq!(link.terminals(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_big_paste_waits_for_room_instead_of_ending_the_terminal() {
-        let (tx, mut rx) = mpsc::channel(4);
-        let link = Arc::new(Link::new("lab", 1, 0, tx));
-        let (term, _io) = link.open_term("c03ef0d9", 80, 24);
-        let reader = tokio::spawn(async move {
-            let mut bytes = 0usize;
-            while let Some(m) = rx.recv().await {
-                tokio::time::sleep(Duration::from_millis(1)).await; // a slow link
-                if let Message::Binary(b) = m {
-                    bytes += link_proto::unframe(&b).map(|(_, d)| d.len()).unwrap_or(0);
-                }
-                if bytes >= 200_000 {
-                    break;
-                }
-            }
-            bytes
-        });
-        assert!(term.write_all(&vec![b'x'; 200_000]).await);
-        assert_eq!(link.terminals(), 1, "still open");
-        assert_eq!(reader.await.unwrap(), 200_000);
     }
 }

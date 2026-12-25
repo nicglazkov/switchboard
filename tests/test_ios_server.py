@@ -4,7 +4,7 @@ import base64, json, os, sys, tempfile, threading, time, unittest, urllib.error,
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
-from tests.helpers import fresh_sb, user, assistant, entry, write_transcript
+from tests.helpers import curl_sent, fresh_sb, until, user, assistant, entry, write_transcript
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import apns, bonjour, fleet, server  # noqa: E402
@@ -194,8 +194,7 @@ class PhoneServerTest(unittest.TestCase):
         self.busy = {'live': True, 'subagents': ['Audit'], 'commands': [], 'replying': False, 'pending': [],
                      'summary': '1 subagent is still running.'}
         r = self.relaunch({'effort': ['low'], 'remove': []})
-        time.sleep(0.1)
-        self.assertEqual(self.app.jobs[r['job']]['step'], 'waiting')
+        until(lambda: self.app.jobs[r['job']]['step'] == 'waiting', 'it waits')
         self.assertEqual(self.verbs('resume'), [])
         self.busy = {'live': False}
         self.assertEqual(self.wait(r['job'])['state'], 'done')
@@ -209,14 +208,12 @@ class PhoneServerTest(unittest.TestCase):
         self.busy = {'live': True, 'subagents': ['Audit'], 'commands': [], 'replying': False, 'pending': [],
                      'summary': '1 subagent is still running.'}
         r = self.relaunch({'effort': ['low'], 'remove': []})
-        time.sleep(0.05)
+        until(lambda: self.app.jobs[r['job']]['step'] == 'waiting', 'it waits')
         self.assertEqual(self.app.post('/api/live', {'job': r['job'], 'token': TOK}), {'ok': True, 'done': False})
+        until(lambda: sent, 'the first push')  # before the job goes on, or it would never say what it waited for
         self.busy = {'live': False}
         self.wait(r['job'])
-        for _ in range(100):
-            if sent and sent[-1][2]:
-                break
-            time.sleep(0.01)
+        until(lambda: sent and sent[-1][2], 'the last push')
         self.assertTrue(all(t == TOK for t, _, _ in sent))
         last = sent[-1]
         self.assertTrue(last[2])
@@ -224,7 +221,7 @@ class PhoneServerTest(unittest.TestCase):
                                    'link': f'switchboard://session/studio/{NEW}'})
         steps = [s['step'] for _, s, end in sent if not end]
         self.assertIn('1 subagent is still running. It waits up to 4 hours.', steps)
-        self.assertNotIn('live', self.app.jobs[r['job']])  # nothing more goes to an ended activity
+        until(lambda: 'live' not in self.app.jobs[r['job']], 'nothing more goes to an ended activity')  # let go after that push
 
     def test_the_push_that_ends_an_activity_is_tried_again_when_apple_is_not_reached(self):
         # Audit, iOS 15: one failed push, and the Lock Screen said "Starting..." until the system gave up on it.
@@ -268,15 +265,15 @@ class PhoneServerTest(unittest.TestCase):
         a = apns.Apns.__new__(apns.Apns)
         a.topic, a.sandbox, a.clock = 'com.example.sb', True, lambda: NOW
         a.jwt = lambda: 'JWT'
-        a.runner = lambda args, **k: runs.append(args) or R()
+        a.runner = lambda args, **k: runs.append(curl_sent(k['input'])) or R()
         self.assertEqual(a.push_activity(TOK, {'step': 'x', 'progress': 0.5, 'done': False, 'failed': False, 'link': None})[0], 200)
-        args = runs[0]
-        self.assertIn('apns-topic: com.example.sb.push-type.liveactivity', args)
-        self.assertIn('apns-push-type: liveactivity', args)
-        body = json.loads(args[args.index('-d') + 1])['aps']
+        heads, body, _ = runs[0]
+        self.assertIn('apns-topic: com.example.sb.push-type.liveactivity', heads)
+        self.assertIn('apns-push-type: liveactivity', heads)
+        body = body['aps']
         self.assertEqual((body['event'], body['timestamp'], body['content-state']['progress']), ('update', NOW, 0.5))
         a.push_activity(TOK, {}, end=True, dismiss_after=60)
-        body = json.loads(runs[1][runs[1].index('-d') + 1])['aps']
+        body = runs[1][1]['aps']
         self.assertEqual((body['event'], body['dismissal-date']), ('end', NOW + 60))
         with self.assertRaises(ValueError):
             a.push_activity('zz', {})

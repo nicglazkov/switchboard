@@ -35,6 +35,11 @@ cp native/scripts/build-hosts.example.env ~/.config/switchboard/build-hosts.env
 A script only asks for the hosts it uses, and says which one is missing. Set `SB_REMOTE` to give each working copy
 its own build folder on the remote host, so two builds don't overwrite each other.
 
+The scripts empty that folder on every run, so they only take one called `src/<name>`, `switchboard-<name>` or
+`sb-<name>` in the home folder there, and only when it's new, empty, or has the `.switchboard-build` file they put in
+it. A build folder from before this check doesn't have that file. The script says so and changes nothing. If the folder
+holds nothing but the build, add the file by hand once: `touch ~/src/switchboard-native/.switchboard-build`.
+
 | Script | Builds | Needs |
 |---|---|---|
 | `native/scripts/build-mac.sh` | `dist/Switchboard-mac.zip`, universal (Apple silicon and Intel) | a Mac with Rust and the Xcode command line tools |
@@ -210,7 +215,7 @@ variables (or `~/.config/switchboard/build-hosts.env`), never from the repositor
 
 | Variable | Used by | What |
 |---|---|---|
-| `SB_UPDATE_PUBKEY` | the build scripts, through `sb-core/build.rs` | The public key, base64. Compiled into the app. Without it the build has updates off. |
+| `SB_UPDATE_PUBKEY` | the build scripts, through `sb-core/build.rs`, and `pack-server-kit.sh` | The public key, base64. Compiled into the app, and put in the server kit as `server/update.pub`. Without it the build has updates off, and a server from that kit can't be updated from the app. |
 | `SB_UPDATE_KEY_FILE` | `publish.sh` | The private key file. It never leaves the computer that publishes. |
 | `SB_UPDATE_FEED` | the build scripts (optional) | An `http://` folder with `latest.json`. Without it the app asks its server, which reads `SB_PUBLISH_BASE` from `downloads.json`. |
 | `SB_OPENSSL` | `update-key.sh`, `publish.sh` (optional) | An OpenSSL 3 to use. The macOS `/usr/bin/openssl` is LibreSSL and can't sign. |
@@ -228,8 +233,8 @@ For each release:
 1. Build with `build-mac.sh`, `build-windows.sh` and `build-linux.sh`. They pass `SB_UPDATE_PUBKEY` and
    `SB_UPDATE_FEED` to cargo and say when the key is missing. A key that is set but malformed stops the build.
 2. Run `native/scripts/publish.sh`. It writes `latest.json` from `dist/` (sizes, SHA-256 and each build's id from
-   its `.build` file), signs it with `SB_UPDATE_KEY_FILE`, refuses a key that doesn't match `SB_UPDATE_PUBKEY`,
-   and uploads both. The publish host checks the list against the uploaded files and serves it unchanged.
+   its `.build` file), signs it with `SB_UPDATE_KEY_FILE`, refuses a key that doesn't match `SB_UPDATE_PUBKEY` or
+   a server kit that doesn't carry it, and uploads both. The publish host checks the list against the uploaded files and serves it unchanged.
    `--unsigned` publishes without a signature, and then no app offers that release as an update.
 
 `native/scripts/update-key.sh --public <key file>` prints the public key of an existing private key.

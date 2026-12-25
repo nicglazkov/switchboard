@@ -5,7 +5,7 @@
 use gpui::{AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Window, div};
 
 use crate::browser::BrowserView;
-use crate::view::{BoardView, Ctx, Main};
+use crate::view::{BoardView, Ctx, Go, Main};
 
 #[derive(Default)]
 pub struct Hist {
@@ -24,9 +24,12 @@ impl BoardView {
         if self.app.update(cx, |s, cx| s.needs_home(cx)) {
             return;
         }
+        self.add_open = false;
+        if !self.leave_setup(Go::History, cx) {
+            return;
+        }
         self.main = Main::History;
         self.tab = 0;
-        self.add_open = false;
         // Shown again after a while: read the list again.
         if let Some(v) = &self.hist.view {
             v.update(cx, |b, cx| b.shown_again(cx));

@@ -20,6 +20,9 @@ chat only knows what its last reply saw, so Switchboard takes the highest number
 current window, because use only goes up until a window resets. After a reset, a limit shows **--** until the
 next reply brings a number.
 
+If your plan is reset early, the next usage report replaces the higher numbers seen before it. Today, the days and
+the pace then count from the reset.
+
 **From Claude Code's usage report.** The limits for one model, extra usage, the week by product and your
 plan's name come from Claude Code's own usage report. One of your computers asks its Claude Code for it:
 

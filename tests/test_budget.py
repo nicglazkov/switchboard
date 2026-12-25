@@ -1,8 +1,8 @@
 """The usage budget (spec 2026-10-13-usage-budget): settings, status, the snapshot field, what chats see, the hard limit."""
-import json, os, sys, tempfile, time, unittest
+import json, os, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
-from tests.helpers import fresh_sb, user, assistant, write_transcript
+from tests.helpers import Waits, fresh_sb, user, assistant, write_transcript
 from tests.test_week_history import LA, MIN, HOUR, DAY, at
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import budget, fleet, server  # noqa: E402
@@ -120,8 +120,8 @@ class StatusMathTest(Base):
         self.assertEqual(st['projected'], fleet._projected(40, RESET, NOW))
         self.assertEqual(st['five_hour'], 4.0)
         self.assertEqual(st['summary'], 'Today used 18% of the weekly limit (daily budget 14%, over). '
-                                        f'Week: 40% used, on pace for {st["projected"]}%, resets Mon 9am. '
-                                        '5 hours: 4% used, resets 5pm. Hard limit: off.')
+                                        f'Week: 40% used, on pace for {st["projected"]}%, resets Mon 9am PDT. '
+                                        '5 hours: 4% used, resets 5pm PDT. Hard limit: off.')
         self.assertIn('over their daily usage budget (today used 18% of the weekly limit, daily budget 14%; week on pace for',
                       st['notice'])
         self.assertTrue(st['notice'].endswith('Mention this to them once, briefly, then carry on.'))
@@ -204,7 +204,7 @@ class StatusMathTest(Base):
         self.assertFalse(st['over_daily'])
         self.assertIn('over their 5-hour usage cap (5-hour window at 4%, cap 3%', st['notice'])
         self.assertTrue(st['summary'].startswith('Today: not known yet.'), 'one sample: the day start cannot be told')
-        self.assertIn('5 hours: 4% used (cap 3%, over), resets 5pm.', st['summary'])
+        self.assertIn('5 hours: 4% used (cap 3%, over), resets 5pm PDT.', st['summary'])
 
     def test_a_five_hour_number_from_a_window_that_reset_trips_nothing(self):
         # 85% when the last reply came, and the window closed three hours ago. A blocked prompt brings no reply, so
@@ -218,7 +218,7 @@ class StatusMathTest(Base):
         open_ = budget.compute(self.b.settings(), 40.0, RESET, 85.0, NOW + 30 * MIN, 5.0, NOW, LA)
         self.assertTrue(open_['over_five_hour'] and open_['blocking'])
         self.assertEqual(open_['block'], 'Switchboard hard limit: your 5-hour window is at 85% (limit 80%). Lift it for today '
-                                         'in Switchboard Settings, or wait for the window to reset at 3:30pm.')
+                                         'in Switchboard Settings, or wait for the window to reset at 3:30pm PDT.')
         # The same through the fleet: the machines' last 5-hour number is from a window that is over.
         self.m.five, self.m.five_reset = 85.0, NOW - 3 * HOUR
         self.sample(NOW, 40)
@@ -237,8 +237,8 @@ class StatusMathTest(Base):
     def test_the_summary_says_how_old_the_numbers_are_and_when_they_reset(self):
         st = budget.compute(self.b.settings(), 40.0, RESET, 4.0, NOW + 70 * MIN, 5.0, NOW, LA, updated=NOW - 5 * MIN)
         self.assertIn('Week: 40% used, on pace for', st['summary'])
-        self.assertIn('resets Mon 9am.', st['summary'])
-        self.assertIn('5 hours: 4% used, resets 4:10pm.', st['summary'])
+        self.assertIn('resets Mon 9am PDT.', st['summary'])
+        self.assertIn('5 hours: 4% used, resets 4:10pm PDT.', st['summary'])
         self.assertNotIn('These numbers are from', st['summary'])
         st = budget.compute(self.b.settings(), 40.0, RESET, 4.0, NOW + 70 * MIN, 5.0, NOW, LA, updated=NOW - 40 * MIN)
         self.assertTrue(st['summary'].endswith('These numbers are from 40 min ago; they update when a chat replies.'))
@@ -289,6 +289,16 @@ class HardLimitTest(Base):
         self.sample(at(2026, 10, 14, 12), 70)
         self.assertTrue(self.b.after_poll())
         self.assertEqual(len(self.pushes), 2)
+
+    def test_a_chat_that_did_not_stop_is_named_and_told(self):
+        self.over()
+        call = self.app._call
+        self.app._call = lambda name, req, timeout=None: (
+            {'ok': True, 'stopped': [], 'failed': [{'sid': SID1, 'bg_id': 'abcd1234', 'error': 'no'}]}
+            if req['verb'] == 'budget_stop' and name == 'desk' else call(name, req, timeout=timeout))
+        r = self.b.after_poll()
+        self.assertEqual(r, {'stopped': [], 'failed': [{'machine': 'desk', 'sid': SID1, 'title': 'Build it', 'error': 'no'}]})
+        self.assertEqual(self.pushes[0][1], "Couldn't stop 1 chat, which may still be running. You've used 22% of your weekly limit today.")
 
     def test_a_lift_stops_nothing_that_day_even_after_unlift(self):
         self.over()
@@ -366,6 +376,7 @@ class AgentBudgetTest(unittest.TestCase):
     def test_injected_prompts_and_seeds_never_get_it(self):
         self.keep(dict(STATUS, blocking=True, block='Switchboard hard limit: ...'))
         self.assertIsNone(self.hook(self.ups('<task-notification>done</task-notification>')))
+        self.assertEqual(self.hook(self.ups('<div> is broken'))['decision'], 'block')  # typed: it meets the limit
 
     def test_notice_joins_other_context(self):
         out = self.sb.budget_merge(self.sb._ctx_out('UserPromptSubmit', 'GO'), 'S1', self.sb.budget_clean(STATUS))
@@ -397,15 +408,17 @@ class AgentBudgetTest(unittest.TestCase):
         self.assertEqual(asked, [1], 'kept for a minute')
 
     def test_missing_cache_and_no_server_adds_nothing_fast(self):
-        t = time.time()
-        self.assertIsNone(self.sb.budget_status(self.now))
-        self.assertLess(time.time() - t, 0.2)
+        with Waits(self.sb) as waits:
+            self.assertIsNone(self.sb.budget_status(self.now))
+        self.assertEqual(waits, [], 'nobody to ask: nothing to wait for')
         self.assertIsNone(self.hook(self.ups()))
-        slow = lambda base: time.sleep(2)
-        t = time.time()
-        self.assertIsNone(self.sb.budget_fetch(servers=['http://a', 'http://b'], get=slow))
-        self.assertLess(time.time() - t, 0.6, 'never holds the hook past ~300 ms')
-        self.assertEqual(self.sb.budget_fetch(servers=['http://a'], get=lambda b: {'status': STATUS})['day'], '2026-10-13')
+        go = threading.Event()
+        self.addCleanup(go.set)
+        with Waits(self.sb) as waits:  # neither answers before this is over
+            self.assertIsNone(self.sb.budget_fetch(servers=['http://a', 'http://b'], get=lambda base: go.wait(30)))
+        self.assertEqual(waits, [(self.sb.BUDGET_WAIT, False)], 'one wait for both')
+        self.assertLessEqual(self.sb.BUDGET_WAIT, 0.3, 'never holds the hook longer')
+        self.assertEqual(self.sb.budget_fetch(wait=30, servers=['http://a'], get=lambda b: {'status': STATUS})['day'], '2026-10-13')
 
     def test_budget_stop_stops_busy_background_chats_only(self):
         ran = []
@@ -413,7 +426,8 @@ class AgentBudgetTest(unittest.TestCase):
                {'kind': 'background', 'status': 'idle', 'id': 'bbbb1234', 'sessionId': SID1},
                {'kind': 'interactive', 'status': 'busy', 'id': 'cccc1234'},
                {'kind': 'background', 'status': 'busy', 'id': '../x'}]
-        r = self.sb.budget_stop(ags, run=ran.append)
+        self.sb.run_claude_cmd = lambda args, **kw: ran.append(args) or f'stopped {args[1]}'
+        r = self.sb.budget_stop(ags)
         self.assertEqual(ran, [['stop', 'abcd1234']])
         self.assertEqual(r, {'ok': True, 'stopped': [{'sid': SID1, 'bg_id': 'abcd1234'}], 'failed': []})
         calls = []

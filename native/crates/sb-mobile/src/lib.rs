@@ -650,6 +650,8 @@ fn tell(inner: &Arc<Mutex<Inner>>, listener: &Arc<Mutex<Option<Arc<dyn LinkListe
 
 /// How often the home computer is asked for its list of devices while it is reached.
 const LIST_EVERY: Duration = Duration::from_secs(60);
+/// ... and how soon again while the home computer has not confirmed a list it may not know (`Others::unshown`).
+const LIST_AGAIN: Duration = Duration::from_secs(5);
 
 /// While running: tells the listener when the connection changes, remembers where home was reached, and keeps
 /// the list of devices fresh.
@@ -687,7 +689,7 @@ async fn watch(
             });
         }
         if let (true, Some((home, others))) = (up, link)
-            && (!was_up || asked.is_none_or(|t| t.elapsed() >= LIST_EVERY))
+            && (!was_up || asked.is_none_or(|t| t.elapsed() >= if others.unshown() { LIST_AGAIN } else { LIST_EVERY }))
         {
             asked = Some(std::time::Instant::now());
             // (on its own task: a home computer that is slow to answer must not hold up what the app is told)
@@ -705,6 +707,10 @@ async fn watch(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../testdir.rs"]
+mod testdir;
 
 #[cfg(test)]
 mod tests;

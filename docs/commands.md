@@ -42,20 +42,25 @@ the same commands. See [Pair a computer](features/pair-a-computer.md), [Get help
 
 ### switchboard setup
 
-Runs first-run setup again. With no flags it asks for three things in turn: the home computer's address, your
-computers, and each computer's Claude folder.
+Runs first-run setup again. With no flags it asks for four things in turn: the home computer's address, your
+computers, each computer's Claude folder, and the optional settings.
 
 ```sh
-switchboard setup [--address ADDR] [--code [--json]] [--ssh ID=USER@HOST] [--root ID=FOLDER] [--ssh-key] [--yes]
+switchboard setup [--address ADDR] [--code [--json]] [--ssh ID=USER@HOST] [--root ID=FOLDER] [--ssh-key] [--options] [--set SETTING=on|off] [--yes]
 ```
 
-- `--address ADDR`: the address your devices use for the home computer. Skips the first question.
+- `--address ADDR`: the address your devices use for the home computer. Skips the first question. Every other
+  setting in `server.json` stays as it is, so keys only stays on.
 - `--code`: prints a one-time code and the lines to paste on a new computer, then stops. A code works once, for
   10 minutes. Add `--json` to print the same as JSON.
 - `--ssh ID=USER@HOST`: adds a computer that is reached over ssh. Repeat it for more computers.
 - `--root ID=FOLDER`: sets a computer's Claude folder. Repeat it for more computers.
 - `--ssh-key`: prints the home computer's ssh public key, and makes the key the first time.
-- `--yes`, `-y`: takes the suggested answer everywhere and asks nothing. The default is to ask.
+- `--options`: lists the optional settings by name, and which are on.
+- `--set SETTING=on|off`: turns an optional setting on or off, then stops. Repeat it for more settings. See
+  [the names](install.md#optional-settings).
+- `--yes`, `-y`: takes the suggested answer everywhere and asks nothing. The optional settings stay as they are. The
+  default is to ask.
 
 Setting `NO_COLOR` or `SWITCHBOARD_PLAIN` in the environment turns colors off. See
 [Install Switchboard](install.md) and [Add your computers](machines.md).
@@ -92,15 +97,16 @@ port**. See [Connections](concepts/connections.md#the-three-modes).
 
 Removes everything Switchboard put on this computer: the helper from Claude Code, `switchboard-node`, the home
 computer's software and services, and Switchboard's own Python. It asks first, then lists what it removed and
-what it left. It names the desktop app but doesn't remove it.
+what it left. On a Mac and on Linux it names the desktop app but doesn't remove it.
 
 ```sh
 switchboard uninstall [--purge] [--yes]
 ```
 
-- `--purge`: also deletes settings, history and logs, and this computer's device key and list of paired devices.
-  The default is to keep them.
-- `--yes`, `-y`: asks nothing.
+- `--purge`: also deletes settings, history, logs and caches, this computer's device key and list of paired devices,
+  and the copies Switchboard made of Claude Code's files. It asks again before it removes saved keys. The default
+  is to keep all of them. Backups of the home computer always stay.
+- `--yes`, `-y`: asks nothing. With `--purge`, saved keys go too.
 
 See [Install Switchboard](install.md#uninstalling).
 
@@ -134,24 +140,31 @@ Installs or removes the home computer's software on a Mac or Linux computer, fro
 the server kit. It doesn't use `sudo`.
 
 ```sh
-scripts/install/install-server.sh [--no-hub] [--no-service] [--no-start] [--no-setup] [--yes] [--plain] [--uninstall]
+scripts/install/install-server.sh [--no-hub] [--no-service] [--no-start] [--no-setup] [--set SETTING=on|off] [--yes] [--plain] [--uninstall]
 ```
 
 - `--hub-binary PATH`: uses this `switchboard-hub`. The default is the ready-made one in the kit, or one built on
   the computer.
 - `--node-dir DIR`: a folder with `switchboard-node-mac`, `switchboard-node-linux` and `switchboard-node.exe` to
   hand to computers you add.
-- `--no-hub`: skips the hub. Without it there are no chat terminals and no adding a computer with a code.
-- `--no-service`: doesn't register services, and starts plain background processes.
+- `--no-hub`: skips the hub. Without it there are no chat terminals and no adding a computer with a code. A hub from
+  an earlier install is stopped and removed. To have one again, run the installer without this flag.
+- `--no-service`: doesn't start the server when you log in. It runs as plain background processes, and services from an
+  earlier install are turned off. Later updates keep it that way.
+- `--service`: starts the server at login again.
 - `--no-start`: installs only.
 - `--no-setup`: doesn't run first-run setup at the end.
 - `--no-link`: doesn't link the home computer to its own server.
 - `--keys`: turns keys on after installing, and prints a code and a link for the next computer.
+- `--set SETTING=on|off`: turns an optional setting on or off. Repeat it for more settings. They're all off on a new
+  install, and an update leaves them as they are. It doesn't work with `--no-start` or `--standby`.
 - `--standby`: installs the parts a home computer needs and starts nothing, so that the home computer can move
-  here.
+  here. On a computer that already had a server, that server stops and no longer starts with the computer. Run the
+  installer again without the flag to bring it back.
 - `--yes`, `-y`: asks nothing. Setup is skipped.
 - `--plain`: prints plain lines with no colors or spinner. This is also what you get when the output is piped.
-- `--uninstall`: stops and removes what the installer put in place. Your settings and history are kept.
+- `--uninstall`: stops and removes what the installer put in place. Your settings and history are kept, and it lists
+  everything else that stays.
 
 See [Install Switchboard](install.md#installer-options) and
 [Install Switchboard, with device keys](install.md#with-device-keys).
@@ -162,19 +175,21 @@ Installs or removes the home computer's software on a Windows PC, from a copy of
 kit. It needs no administrator rights.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install\install-server.ps1 [-NoStart] [-NoSetup] [-Uninstall]
+powershell -ExecutionPolicy Bypass -File scripts\install\install-server.ps1 [-NoStart] [-NoSetup] [-Set "SETTING=on"] [-Uninstall]
 ```
 
 - `-HubBinary PATH`: uses this `switchboard-hub.exe` in place of the one in `native\dist`.
 - `-NodeDir DIR`: takes the `switchboard-node` builds for the downloads from this folder first.
-- `-NoHub`: skips the hub: no terminals, and computers are added over ssh.
+- `-NoHub`: skips the hub: no terminals, and computers are added over ssh. A hub from an earlier install is removed.
 - `-NoLink`: doesn't link the PC to its own server.
 - `-Keys`: turns keys on after installing, and prints a code for the next computer.
 - `-Standby`: installs the parts a home computer needs and starts nothing, so that the home computer can move
-  here.
+  here. On a computer that already had a server, that server stops and no longer starts with the computer. Run the
+  installer again without the flag to bring it back.
 - `-NoStart`: installs only.
 - `-NoSetup`: doesn't run first-run setup at the end.
-- `-NoTasks`: registers no logon tasks, so nothing starts when you sign in.
+- `-Set "SETTING=on"`: turns optional settings on or off, with commas between them. It works with or without the quotes.
+- `-NoTasks`: registers no logon tasks and removes this install's own, so the server doesn't start when you sign in.
 - `-Uninstall`: stops and removes what the installer put in place. Your settings and history are kept.
 
 See [Install Switchboard](install.md#a-windows-server).
@@ -216,6 +231,7 @@ a PowerShell form.
   used with `--code`.
 - `--relay URL` (`-Relay`): the relay to use with `--pair`.
 - `--ssh-key "KEY"` (`-SshKey`): lets the home computer in over ssh with this public key, limited to the helper.
+  It's refused when the path of the helper or its Python has a `$`, a `%`, a backtick or a curly quote in it. Use `--code` there.
 - `--name ID` (`-Name`): the computer's id, in lowercase letters and digits. The default comes from the
   computer's own name.
 - `--label NAME` (`-Label`): the name the board shows. The default is the computer's own name.
@@ -265,10 +281,12 @@ switchboard-node home status
 Other forms:
 
 - `home move COMPUTER`: moves the home computer to that paired computer. Add `--retire` to have the old one
-  keep no key and leave the list.
+  keep no key and leave the list. The move goes on if you close the command, and `home status` says how far it
+  is.
 - `home move --resume`: finishes a move that stopped.
 - `home move --undo`: calls off a move that stopped, while that is still possible.
-- `home backup`: writes a backup file. The first one prints the recovery code, once. `--to FILE` names the
+- `home backup`: writes a backup file. The first one prints the recovery code, once. If that command was closed
+  before it ended, the next backup prints the code. `--to FILE` names the
   file. The default is a new file in `home-backup` in the state folder.
 - `home restore FILE`: makes this computer the home computer from a backup. It reads the recovery code from
   standard input.
@@ -279,13 +297,13 @@ See [Move or replace the home computer](features/move-or-replace-home.md).
 
 | Command | What it does |
 |---|---|
-| `switchboard-node install` | Copies the program into place, sets it to run when you sign in and starts it. Pair the computer first. |
+| `switchboard-node install` | Copies the program into place, sets it to run when you sign in and starts it. Pair the computer first. Installing a newer version over it doesn't end running chats. When the Linux service has a setting of your own that would end them, it isn't restarted, and the message names the file. |
 | `switchboard-node run` | Keeps the link to the home computer open. This is what runs when you sign in. |
 | `switchboard-node status` | Says which computer this is linked as and to which home computer. |
 | `switchboard-node code`, `devices`, `forget NAME` | The same as `switchboard code`, `switchboard devices` and `switchboard forget`, on any computer that has `switchboard-node`. |
 | `switchboard-node block NAME`, `unblock NAME` | On a paired computer, stops that computer answering one device, such as `example-laptop`, or lets it answer again. It applies to that computer only, until the home computer's list of devices changes. See [When the home computer is away](features/when-home-is-away.md#block-a-device-on-one-computer). |
 | `switchboard-node relay URL` | Sets the relay this computer meets other computers through. `URL` is your relay's address, such as `https://relay.example.com`, or `none`. See [Run your own relay](features/run-your-own-relay.md). |
-| `switchboard-node uninstall` | Stops the program, keeps it from starting when you sign in, and removes the program and `node.json`. It prints what it removed, and keeps this computer's device key and its list of paired devices unless you add `--purge`. The computer stays in **Settings**, **Computers** until you remove it there. |
+| `switchboard-node uninstall` | Stops the program, keeps it from starting when you sign in, and removes the program and `node.json`. Running chats keep running. It prints what it removed, and keeps this computer's device key, its list of paired devices and its log unless you add `--purge`. It names what it leaves, and that includes the helper in Claude Code. The computer stays in **Settings**, **Computers** until you remove it there. |
 | `switchboard-node --version` | Prints the program's version. |
 
 See [Add your computers](machines.md).
@@ -309,8 +327,10 @@ python3 ~/.claude/switchboard/sb.py install [--dry-run]
 
 ### sb.py uninstall
 
-Takes out only what `install` added, and puts back the status line you had. The `~/.claude/switchboard` folder
-stays.
+Takes out only what `install` added, and puts back the status line you had. If you've chosen another status line
+since, that one stays. It makes a dated copy of `settings.json` and of `CLAUDE.md` before it changes them. The
+`~/.claude/switchboard` folder stays, without the search index. Anything it couldn't change or delete is named, and
+then it ends with 1.
 
 ```sh
 python3 ~/.claude/switchboard/sb.py uninstall

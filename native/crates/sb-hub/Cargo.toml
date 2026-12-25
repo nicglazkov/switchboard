@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 # Exact pins, like the rest of the workspace. hmac, sha2, base64 and getrandom match what Cargo.lock already had.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "ws", "query", "json"] }
-tokio = { version = "=1.53.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 portable-pty = "=0.9.0"
 hmac = "=0.12.1"
 sha2 = "=0.10.9"

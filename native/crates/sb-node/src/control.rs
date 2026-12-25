@@ -11,8 +11,11 @@
 //!   POST /pair/new {}                  home: {"ok", "code", "link", "expires"} for one new device
 //!   POST /pair/join {"input", "name"?, "addrs"?, "replace"?}   any other computer: pair with a home computer
 //!                                      ("replace": true moves a computer that is paired with another home)
-//!   GET  /devices                      home: {"ok", "devices": [...]}
-//!   POST /devices/remove {"id"}        home: forget a device and cut it off
+//!   GET  /devices                      home: {"ok", "devices": [...], "removing": [<name>]} ("removing": computers
+//!                                      that were removed and that the hub has not forgotten yet), or 409 while the
+//!                                      list can't be read
+//!   POST /devices/remove {"id"}        home: forget a device and cut it off: {"ok", "waiting"?}. "waiting": true
+//!                                      says the hub still has to forget it, which is tried until it has
 //!   (GET /devices also carries "ver" and "answers_away" on a computer's row once it has been sent the list of
 //!   devices, and "roster": {epoch, seq, at, expires} | null beside "devices")
 //!   POST /relay {"url"}                set the relay ("" or null: none)
@@ -25,7 +28,11 @@
 //!
 //!   GET  /home/status                  {"ok", "role": home | member | off, "can_host", "epoch", "stood_down":
 //!                                      {why, at, line} | null, "move": {state, to, started, retire} | null,
-//!                                      "arriving", "backup": {"code_made"}}
+//!                                      "arriving", "backup": {"code_made", "code_waits"}, "running": {"what":
+//!                                      move | backup | restore, "since"} | null, "failed": {"what", "error"} |
+//!                                      null (the last one ended badly with nobody watching)}
+//!   A move, a backup and a restore run on their own in the helper: the request only watches. When it goes away
+//!   the work goes on, and the same request again while it runs watches the same one.
 //!   POST /home/move {"to": <id>, "retire"?} | {"resume": true} | {"undo": true}   home: move the home computer
 //!                                      to a paired computer; answers when it is done: {"ok", "state": done |
 //!                                      undone, "home": {id, name}, "retired", "gap_ms", "epoch"}
@@ -38,11 +45,12 @@
 //! A refusal is `{"ok": false, "error": "...", "kind": "..."}` with a status that is not 200. "error" is a sentence
 //! for the person and may change; "kind" is one word for the program that asked, where there is one to give:
 //!   /status     off, not_running
-//!   /pair/new   off, not_running, not_home, moving (the home computer is being moved)
+//!   /pair/new   off, not_running, not_home, moving (the home computer is being moved),
+//!               stood_down, unsure (another computer may be the home computer)
 //!   /home/move  busy, unfinished, nothing, not_home, not_found, unreachable, version, refused, no_parts, held,
 //!               save, failed, key, endpoint, no_answer, committed, unsure, stood_down
 //!   /home/backup   not_home, busy, no_parts, key, failed, save, held
-//!   /home/restore  bad_code, busy, no_parts, not_backup, newer, wrong_code, damaged, failed, is_home,
+//!   /home/restore  bad_code, busy, unfinished, no_parts, not_backup, newer, wrong_code, damaged, failed, is_home,
 //!               other_home, held, key_in_use, save
 //!   /pair/join  bad_input (400), is_home, key_in_use, key, no_relay, link_no_relay, endpoint, local_network,
 //!               unreachable, wrong_code, expired (also used already, or stopped after too many wrong tries),
@@ -53,7 +61,7 @@
 //! makes sense does the work itself when no helper is running with keys on.
 
 use crate::keys::home::MoveAsk;
-use crate::keys::{Refusal, Shared};
+use crate::keys::{Refusal, Removed, Shared};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -154,7 +162,9 @@ async fn pair_join(State(k): State<Arc<Shared>>, bytes: axum::body::Bytes) -> Re
 async fn devices(State(k): State<Arc<Shared>>) -> Response {
     match k.devices() {
         // ("roster": the list of devices as home last signed it, for the server's own pages)
-        Ok(d) => answer(json!({"ok": true, "devices": d, "roster": k.status().ok().and_then(|s| s.roster)})),
+        // ("removing": computers that were removed and that the hub has not forgotten yet)
+        Ok(d) => answer(json!({"ok": true, "devices": d, "removing": k.removing(),
+                               "roster": k.status().ok().and_then(|s| s.roster)})),
         Err(e) => refuse(StatusCode::CONFLICT, e),
     }
 }
@@ -168,8 +178,9 @@ async fn devices_remove(State(k): State<Arc<Shared>>, bytes: axum::body::Bytes) 
         return refuse(StatusCode::BAD_REQUEST, "that isn't a device id");
     };
     match k.remove(&id).await {
-        Ok(true) => answer(json!({"ok": true})),
-        Ok(false) => refuse(StatusCode::NOT_FOUND, "no such device is paired"),
+        Ok(Some(Removed::Done)) => answer(json!({"ok": true})),
+        Ok(Some(Removed::Waiting)) => answer(json!({"ok": true, "waiting": true})),
+        Ok(None) => refuse(StatusCode::NOT_FOUND, "no such device is paired"),
         Err(e) => refuse(StatusCode::CONFLICT, e),
     }
 }
@@ -548,6 +559,13 @@ pub fn pick(rows: &[DeviceRow], name: &str) -> Result<DeviceId, String> {
 const OLD_COPIES: &str = "Copies of this computer's disk made before the move (system backups, disk images) still \
                           hold the home computer's key. Wipe them, or keep them as safe as the home computer itself.";
 
+/// A standby has nothing that starts it with the computer, and taking over doesn't change that.
+fn standby_note(there: &str) -> String {
+    format!(
+        "If {there} was set up as a standby, Switchboard doesn't start there after a restart yet. Run the installer there once more, without --standby (-Standby on Windows)."
+    )
+}
+
 /// `home status | move | backup | restore`: where the home computer is, moving it, a copy of it, and bringing it
 /// back from one.
 pub async fn home_cmd(args: &[String]) -> i32 {
@@ -571,10 +589,8 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                 if let Some(line) = v["stood_down"]["line"].as_str() {
                     say!("{line}");
                 }
-                if let Some(to) = v["move"]["to"].as_str() {
-                    say!(
-                        "A move to {to} was started and isn't finished. Finish it: switchboard-node home move --resume"
-                    );
+                for line in under_way(&v) {
+                    say!("{line}");
                 }
                 say!(
                     "{}",
@@ -587,7 +603,9 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                 if v["role"] == "home" {
                     say!(
                         "{}",
-                        if v["backup"]["code_made"] == true {
+                        if v["backup"]["code_waits"] == true {
+                            "A recovery code was made and hasn't been shown yet. Make a backup to see it: switchboard-node home backup"
+                        } else if v["backup"]["code_made"] == true {
                             "A recovery code was made. Make a backup: switchboard-node home backup"
                         } else {
                             "No backup was ever made. Make the first one: switchboard-node home backup"
@@ -621,6 +639,7 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                 say!(
                     "Moving the home computer. The server here stops now, and nothing answers as home until the other computer takes over."
                 );
+                say!("If this command is closed, the move goes on. See how far it is: switchboard-node home status");
             }
             match ask(&k, "POST", "/home/move", Some(ask_body), 3700).await {
                 Asked::Yes(v) if v["state"] == "undone" => {
@@ -630,6 +649,7 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                 Asked::Yes(v) => {
                     let name = v["home"]["name"].as_str().unwrap_or("the other computer");
                     say!("The home computer is now {name}.");
+                    say!("{}", standby_note(name));
                     if let Some(ms) = v["gap_ms"].as_u64().filter(|m| *m > 0) {
                         say!("Nothing answered as the home computer for {}.{} seconds.", ms / 1000, (ms % 1000) / 100);
                     }
@@ -719,6 +739,7 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                     say!(
                         "If the old home computer still exists, don't start it. If it does start, it stands down on its own when it hears about this one."
                     );
+                    say!("{}", standby_note("this computer"));
                     0
                 }
                 Err(why) => crate::fail(&why, 1),
@@ -726,6 +747,36 @@ pub async fn home_cmd(args: &[String]) -> i32 {
         }
         _ => crate::usage(),
     }
+}
+
+/// What `home status` says about a move, a backup or a restore: how far the one that runs is, or what is left of
+/// the one that stopped.
+fn under_way(v: &Value) -> Vec<String> {
+    let mut out = vec![];
+    let moving = v["move"]["to"].as_str();
+    match (v["running"]["what"].as_str(), moving) {
+        (Some("move"), Some(to)) => {
+            let step = match v["move"]["state"].as_str() {
+                Some("packing") => "stopping the server here and packing its state",
+                Some("packed") => "sending the state",
+                Some("sent" | "stepped_down" | "committing") => "handing over",
+                Some("undone") => "calling it off",
+                _ => "finishing on this computer",
+            };
+            out.push(format!("The home computer is moving to {to} right now: {step}."));
+        }
+        (Some("move"), None) => out.push("A move of the home computer is starting or ending right now.".into()),
+        (Some("backup"), _) => out.push("A backup is being made right now.".into()),
+        (Some(_), _) => out.push("A backup is being restored right now.".into()),
+        (None, Some(to)) => out.push(format!(
+            "A move to {to} was started and isn't finished. Finish it: switchboard-node home move --resume"
+        )),
+        (None, None) => {}
+    }
+    if let (Some(what), Some(why)) = (v["failed"]["what"].as_str(), v["failed"]["error"].as_str()) {
+        out.push(format!("The last {what} didn't work: {why}"));
+    }
+    out
 }
 
 /// `forget <name>`: remove a paired device.
@@ -743,8 +794,11 @@ pub async fn forget(name: &str) -> i32 {
         Err(why) => return crate::fail(&why, 1),
     };
     match ask(&k, "POST", "/devices/remove", Some(json!({"id": id.to_string()})), 30).await {
-        Asked::Yes(_) => {
+        Asked::Yes(v) => {
             say!("Removed {name}. Its key no longer works here.");
+            if v["waiting"] == true {
+                say!("The hub hasn't forgotten it yet. This finishes by itself when the hub answers.");
+            }
             0
         }
         Asked::No(why) => crate::fail(&why, 1),
@@ -845,6 +899,12 @@ mod tests {
     use sb_link::paired::{Device, Kind, Via};
 
     #[test]
+    fn a_new_home_computer_is_told_to_start_after_a_restart() {
+        let said = standby_note("Studio");
+        assert!(said.starts_with("If Studio was set up as a standby") && said.contains("without --standby"), "{said}");
+    }
+
+    #[test]
     fn only_a_program_on_this_computer_gets_past_the_headers() {
         let h = |pairs: &[(&str, &str)]| {
             let mut m = HeaderMap::new();
@@ -885,6 +945,19 @@ mod tests {
         assert!(pick(&rows, "Desk").unwrap_err().contains("More than one"));
         assert!(pick(&rows, "phone").unwrap_err().contains("No paired device"));
         assert!(pick(&rows, "11").is_err(), "two characters of an id are not enough");
+    }
+
+    #[test]
+    fn home_status_says_how_far_a_move_is() {
+        let say = |v: Value| under_way(&v).join("\n");
+        assert_eq!(say(json!({"move": null, "running": null, "failed": null})), "");
+        let half = json!({"state": "packed", "to": "Tower"});
+        assert!(say(json!({"move": half})).contains("isn't finished"));
+        let now = say(json!({"move": half, "running": {"what": "move", "since": 1}}));
+        assert_eq!(now, "The home computer is moving to Tower right now: sending the state.");
+        assert!(say(json!({"running": {"what": "backup"}})).contains("being made"));
+        let failed = say(json!({"failed": {"what": "move", "error": "Tower didn't answer."}}));
+        assert_eq!(failed, "The last move didn't work: Tower didn't answer.");
     }
 
     #[test]

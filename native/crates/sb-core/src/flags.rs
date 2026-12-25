@@ -68,14 +68,6 @@ pub fn is_word(v: &str, max: usize) -> bool {
         && c.all(|x| x.is_ascii_alphanumeric() || "_.-".contains(x))
 }
 
-/// A chat's name: letters, digits, spaces and . , : ' + # ( ) - _ (64 at most).
-pub fn name_ok(v: &str) -> bool {
-    let v = v.trim();
-    !v.is_empty()
-        && v.chars().count() <= 64
-        && v.chars().all(|x| x.is_ascii_alphanumeric() || " ._,:'+#()-".contains(x))
-}
-
 /// Extra instructions as they go out: one line, the spaces between words kept single.
 pub fn one_line(v: &str) -> String {
     v.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -612,7 +604,6 @@ mod tests {
         assert!(bad(Opts { agent: "../x".into(), ..Default::default() }));
         assert!(bad(Opts { append: "a & calc".into(), ..Default::default() }));
         assert!(bad(Opts { allowed: "Bash(rm -rf ~)".into(), ..Default::default() }));
-        assert!(name_ok("Fix the login page") && !name_ok("") && !name_ok("a;b"));
         let (t, a) = takes();
         let o = Opts { agent: "reviewer".into(), other: "--agent other".into(), ..Default::default() };
         assert_eq!(check_other(&o, "", "normal", &t, &a).unwrap(), "--agent is already set in More options.");

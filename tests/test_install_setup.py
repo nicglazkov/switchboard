@@ -1,12 +1,14 @@
 """scripts/install/setup.py: the addresses it offers, the server.json it writes, folders, and the pasted lines."""
-import importlib.util, os, sys, unittest
-from pathlib import Path
+import contextlib, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, unittest
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('sb_setup', ROOT / 'scripts' / 'install' / 'setup.py')
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
+sys.path.insert(0, str(ROOT / 'server'))
+import options  # noqa: E402
 
 
 class Candidates(unittest.TestCase):
@@ -21,6 +23,32 @@ class Candidates(unittest.TestCase):
 
     def test_nothing_found(self):
         self.assertEqual(setup.candidates(lan=lambda: None, ts=lambda: ([], None), hostname=lambda: 'localhost'), [])
+
+
+class Lookup(unittest.TestCase):
+    """The addresses come from the server's own lookup (server/addresses.py), here and in an installed copy."""
+
+    def test_the_servers_lookup_is_used(self):
+        class Fake:
+            def home_ip(self):
+                return '192.0.2.10'
+
+            def tailscale_status(self):
+                return '{"Self": {"DNSName": "studio.vpn.example.", "TailscaleIPs": ["100.64.0.12", "fd7a::1"]}}'
+        with mock.patch.object(setup, '_lookup', Fake):
+            self.assertEqual(setup.lan_ip(), '192.0.2.10')
+            self.assertEqual(setup.tailscale(), (['100.64.0.12'], 'studio.vpn.example'))
+
+    def test_it_is_found_in_the_repo_and_in_an_installed_copy(self):
+        self.assertTrue(hasattr(setup._lookup(), 'home_ip'))
+        with tempfile.TemporaryDirectory() as tmp:
+            for d in ('server', 'install'):
+                Path(tmp, d).mkdir()
+            shutil.copy(ROOT / 'server' / 'addresses.py', Path(tmp, 'server'))
+            shutil.copy(ROOT / 'scripts' / 'install' / 'setup.py', Path(tmp, 'install'))
+            r = subprocess.run([sys.executable, '-c', 'import setup; print(setup._lookup().__class__.__module__)'],
+                               cwd=Path(tmp, 'install'), capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip(), 'addresses', r.stderr)
 
 
 class ServerJson(unittest.TestCase):
@@ -55,6 +83,105 @@ class ServerJson(unittest.TestCase):
             self.assertEqual(cfg.origins[0], 'http://studio.local:8130')
 
 
+# server.json with every setting the server reads, none of them at its default, and one it does not know.
+EVERY = {'bind': ['192.0.2.7'], 'hosts': ['nas'], 'origins': ['http://nas:9000'], 'allow': [], 'peers': ['203.0.113.0/24'],
+         'keys': 'only', 'keys_ready_days': 30, 'made_by_hand': {'a': [1, 2]}}
+
+
+class SetupAgain(unittest.TestCase):
+    """Setup on a server that was set up before changes its address and nothing else (#321)."""
+
+    def setUp(self):
+        self.cfg = Path(tempfile.mkdtemp(prefix='sb-setup-'))
+        self.addCleanup(shutil.rmtree, self.cfg, True)
+        self.path = self.cfg / 'server.json'
+        self.said, self.restarts = [], 0
+        sys.path.insert(0, str(ROOT / 'server'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'server'))
+
+    def run_setup(self, address='192.0.2.9', yes=True, answer=''):
+        def restart():
+            self.restarts += 1
+        ask = setup.Ask(yes=yes, inp=lambda p: answer, out=lambda t='': self.said.append(t))
+        with mock.patch.object(setup, 'CFG', self.cfg), mock.patch.object(setup, 'restart_server', restart), \
+                mock.patch.object(setup, 'candidates', lambda: [('studio.local', 'its name')]):
+            setup.step_address(mock.Mock(), ask, address)
+        return json.loads(self.path.read_text())
+
+    def test_every_setting_is_kept(self):
+        self.path.write_text(json.dumps(EVERY))
+        d = self.run_setup()
+        for k in set(EVERY) - {'hosts', 'origins'}:
+            self.assertEqual(d.get(k), EVERY[k], k)
+        self.assertEqual(d['hosts'], ['192.0.2.9', 'studio.local', 'nas'])
+        self.assertIn('http://nas:9000', d['origins'])
+        self.assertEqual(self.restarts, 1)
+        import server
+        self.assertEqual(server.ServerConfig(self.cfg, self.cfg).keys, 'only')
+
+    def test_the_list_above_has_every_setting_the_server_reads(self):
+        import keys, server
+        read = set()
+
+        class Seen(dict):
+            def get(self, k, default=None):
+                read.add(k)
+                return super().get(k, default)
+
+            def __contains__(self, k):
+                read.add(k)
+                return super().__contains__(k)
+        d = Seen(EVERY)
+        server.ServerConfig._clean(d)
+        keys.mode_of(d)
+        keys.days_of(d)
+        self.assertGreaterEqual(len(read), 7)
+        self.assertLessEqual(read, set(EVERY), 'add the new setting to EVERY')
+
+    def test_it_says_that_keys_only_stays_on(self):
+        self.path.write_text(json.dumps(EVERY))
+        self.run_setup()
+        self.assertIn('Keys only is still on', '\n'.join(self.said))
+        self.assertNotIn('Open Switchboard at http://192.0.2.9:8130', '\n'.join(self.said))
+
+    def test_a_damaged_file_goes_back_to_its_copy(self):
+        self.path.write_text('{"keys": "on')
+        (self.cfg / 'server.json.bak').write_text(json.dumps(EVERY))
+        self.assertEqual(self.run_setup()['keys'], 'only')
+
+    def test_a_damaged_file_with_no_copy_is_not_replaced_by_an_open_one(self):
+        for left in ('server.json', 'server.json.bad-20261122-101500'):  # (the server puts it aside when it starts)
+            with self.subTest(left=left):
+                (self.cfg / left).write_text('{"keys": "on')
+                with self.assertRaises(SystemExit) as e:
+                    self.run_setup()
+                self.assertIn('server.json could not be read', str(e.exception))
+                self.assertFalse(self.path.exists() and 'bind' in self.path.read_text())
+        # and with a person there it is theirs to say
+        self.assertEqual(self.run_setup(yes=False, answer='y')['bind'], ['0.0.0.0'])
+
+    def test_the_copy_beside_it_is_the_new_file(self):
+        self.path.write_text(json.dumps(dict(EVERY, keys='off')))
+        self.run_setup()
+        self.assertEqual(json.loads((self.cfg / 'server.json.bak').read_text()), json.loads(self.path.read_text()))
+
+    def test_the_same_address_again_restarts_nothing(self):
+        self.path.write_text(json.dumps(EVERY))
+        first = self.run_setup()
+        self.assertEqual((self.run_setup(), self.restarts), (first, 1))
+
+
+class OtherPorts(unittest.TestCase):
+    def test_a_server_on_other_ports_and_folders_is_the_one_set_up(self):
+        env = dict(SWITCHBOARD_PORT='9130', SWITCHBOARD_HUB_PORT='9132', SWITCHBOARD_DOWNLOADS_PORT='9131', SWITCHBOARD_CONFIG_DIR='/t/cfg')
+        with mock.patch.dict(os.environ, env):
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+        self.assertEqual((m.LOCAL, m.HUB_PORT, m.CFG), ('http://127.0.0.1:9130', 9132, Path('/t/cfg')))
+        self.assertEqual(m.server_json('studio', [])['origins'], ['http://studio:9130'])
+        self.assertIn('http://studio:9131/install-agent.sh', m.link_lines('studio', 'ABC')['linux'])
+
+
 class Addresses(unittest.TestCase):
     def test_valid(self):
         for a in ('10.0.0.5', 'studio.local', 'studio', 'fd7a::1', 'studio.tail1234.ts.net'):
@@ -65,7 +192,8 @@ class Addresses(unittest.TestCase):
 
 class Folders(unittest.TestCase):
     def test_full_folder(self):
-        with mock.patch.object(setup.Path, 'home', return_value=Path('/home/you')):
+        home = PurePosixPath('/home/you')  # (Windows would turn it into \home\you)
+        with mock.patch.object(setup.Path, 'home', return_value=home):
             cases = {'Code': '~/Code', './Code': '~/Code', '~/Code': '~/Code', '~': '~', '': '~', '/srv/work': '/srv/work',
                      'C:\\Users\\you': 'C:\\Users\\you', 'D:/work': 'D:/work', '/home/you/Code': '~/Code', '/home/you': '~',
                      '/home/yourname/x': '/home/yourname/x'}
@@ -106,6 +234,180 @@ class Asking(unittest.TestCase):
         ask = setup.Ask(yes=True, inp=lambda p: self.fail('asked'), out=lambda *a: None)
         self.assertEqual(ask.line('Folder', '~'), '~')
         self.assertTrue(ask.yes_no('Go on?'))
+
+
+class FakeApi:
+    """The server's setup route over a prefs dict: what is saved, and how often. No test reaches a real server."""
+    def __init__(self, raw=None, broken=False):
+        self.raw, self.broken, self.posts = options.fresh() if raw is None else raw, broken, []
+
+    def call(self, method, path, body=None, timeout=15):
+        assert path == '/api/setup/options', path
+        if self.broken:
+            raise RuntimeError('unknown path')
+        if method == 'POST':
+            self.posts.append(body)
+            body = dict(body)
+            if body.pop('answered', False):
+                self.raw[options.ANSWERED] = True
+            try:
+                self.raw.update(options.setup_changes(self.raw, body), options_seen=list(options.SETUP_KEYS))
+            except ValueError as e:
+                raise RuntimeError(str(e))
+        return options.setup_view(self.raw)
+
+    def wait_up(self, seconds=30):
+        return {}
+
+    def on(self):
+        return [o['key'] for o in options.setup_view(self.raw)['options'] if o['on']]
+
+
+class Choosing(unittest.TestCase):
+    """The optional settings step. Answers that run out are the end of the input."""
+    N = len(options.SETUP)
+
+    def run_step(self, api, *answers, yes=False):
+        out, left = [], list(answers)
+
+        def inp(prompt):
+            if not left:
+                raise EOFError
+            v = left.pop(0)
+            if v is KeyboardInterrupt:
+                raise v
+            return v
+        setup.step_options(api, setup.Ask(yes=yes, inp=inp, out=lambda t='': out.append(t)))
+        self.assertEqual(left, [], 'every answer was asked for')
+        return '\n'.join(out)
+
+    def test_one_enter_leaves_everything_off(self):
+        api = FakeApi()
+        said = self.run_step(api, '')
+        self.assertEqual((api.on(), api.posts), ([], [{}]))
+        self.assertIn('All the optional settings are off.', said)
+        for o in options.setup_view(api.raw)['options']:
+            self.assertIn(o['label'], said)
+
+    def test_enter_all_the_way_through_leaves_everything_off(self):
+        api = FakeApi()
+        said = self.run_step(api, 'c', *[''] * self.N, '')
+        self.assertEqual(api.on(), [])
+        for o in options.setup_view(api.raw)['options']:
+            self.assertTrue(o['does'] in said and o['sends'] in said, o['key'])
+        self.assertEqual(said.count(options.PLAN), 4)
+
+    def test_picking_two_says_what_is_on_and_where(self):
+        api = FakeApi()
+        said = self.run_step(api, 'c', 'n', 'y', *['n'] * (self.N - 3), 'yes', '')
+        self.assertEqual(api.on(), ['ai_chat_names', 'notifications'])
+        self.assertEqual(api.posts, [{'ai_chat_names': True, 'notifications': True}])
+        self.assertIn('Name new chats  (Settings, AI and your Claude setup)', said)
+        self.assertIn('Phone notifications  (Settings, Notifications)', said)
+
+    def test_going_back_changes_an_answer(self):
+        api = FakeApi()
+        # yes to the first, back from the second, no. Then back from the end, and yes to the last
+        self.run_step(api, 'c', 'y', 'b', 'n', *[''] * (self.N - 1), 'b', 'y', '')
+        self.assertEqual(api.on(), ['notifications'])
+        api = FakeApi()
+        self.run_step(api, 'c', 'b', '')  # back from the first is the list again
+        self.assertEqual((api.on(), api.posts), ([], [{}]))
+
+    def test_quitting_halfway_saves_nothing(self):
+        for stop in ((), (KeyboardInterrupt,)):
+            api = FakeApi()
+            said = self.run_step(api, 'c', 'y', 'y', *stop)
+            self.assertEqual((api.on(), api.posts), ([], []))
+            self.assertIn('none of these changed', said)
+
+    def test_running_it_again_keeps_or_clears_what_was_picked(self):
+        api = FakeApi(dict(options.fresh(), ai_ask_cards=True))
+        self.run_step(api, '')
+        self.run_step(api, 'c', *[''] * self.N, '')
+        self.assertEqual(api.on(), ['ai_ask_cards'])
+        self.run_step(api, 'o')
+        self.assertEqual(api.on(), [])
+
+    def test_choosing_here_answers_the_question_in_the_app(self):
+        earlier = {k: True for k in options.ASK_KEYS}  # an install from before #276 was fixed
+        some = ['y'] * 2 + ['n'] * (self.N - 2)
+        for answers, on in ((['']), list(options.ASK_KEYS)), (['c', *some, ''], ['ai_ask_cards', 'ai_chat_names']), (['o'], []):
+            api = FakeApi(dict(earlier, notify={}))
+            self.assertTrue(options.asked(api.raw))
+            said = self.run_step(api, *answers)
+            self.assertNotIn("They're off unless", said)
+            self.assertIs(api.posts[-1]['answered'], True)
+            self.assertEqual(([k for k in api.on() if k != 'notifications'], options.asked(api.raw)), (on, []))
+        for args in (('--set', 'ai_chat_names=off'), ('--new-options',)):
+            api = FakeApi(dict(earlier))
+            self.main(api, *args)
+            self.assertTrue(options.asked(api.raw), 'one setting, or the note, is not an answer about the rest')
+        api = FakeApi(dict(earlier))
+        self.run_step(api, 'c', 'n')  # stopped halfway
+        self.assertTrue(options.asked(api.raw))
+
+    def test_a_new_setting_is_mentioned_once(self):
+        api = FakeApi(dict(options.fresh(), options_seen=[k for k in options.SETUP_KEYS if k != 'ai_ask_cards']))
+        self.assertIn("New since you last looked: Summarize waiting chats. It's off.", self.run_step(api, ''))
+        self.assertNotIn('New since', self.run_step(api, ''))
+
+    def test_nobody_there_and_an_old_server_change_nothing(self):
+        api = FakeApi()
+        self.assertIn('All the optional settings are off.', self.run_step(api, yes=True))
+        self.assertEqual(api.posts, [])
+        self.assertIn('Could not read them', self.run_step(FakeApi(broken=True)))
+
+    def main(self, api, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(setup, 'Api', lambda base: api), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = setup.main(list(argv))
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_flags(self):
+        api = FakeApi()
+        rc, said = self.main(api, '--set', 'ai_chat_names=on,ai_ask_cards=on', '--set', 'notifications=ON')
+        self.assertEqual((rc, api.on()), (0, ['ai_ask_cards', 'ai_chat_names', 'notifications']), said)
+        self.assertEqual(self.main(api, '--set', 'ai_ask_cards=off')[0], 0)
+        self.assertEqual(api.on(), ['ai_chat_names', 'notifications'])
+        for bad in ('ai_ask_cards', 'ai_ask_cards=yes', '=on'):
+            self.assertEqual(self.main(api, '--set', bad)[0], 2, bad)
+        rc, said = self.main(api, '--set', 'ai_ask_cards=on,nope=on')
+        self.assertEqual((rc, api.on()), (1, ['ai_chat_names', 'notifications']))
+        self.assertIn('nope is not a setting', said)
+        said = self.main(api, '--options')[1]
+        self.assertRegex(said, r'ai_chat_names +on ')
+        self.assertRegex(said, r'ai_ask_cards +off ')
+
+    def test_an_address_with_set_is_used_too(self):
+        api, used = FakeApi(), []
+        with mock.patch.object(setup, 'step_address', lambda api, ask, given=None: used.append(given)):
+            self.assertEqual(self.main(api, '--set', 'ai_chat_names=on', '--address', '192.0.2.7')[0], 0)
+            self.assertEqual(self.main(api, '--options', '--address', '192.0.2.8')[0], 0)
+            rc, said = self.main(api, '--set', 'ai_ask_cards=on', '--address', 'not an address')
+        self.assertEqual((rc, api.on(), used), (2, ['ai_chat_names'], ['192.0.2.7', '192.0.2.8']))
+        self.assertIn('is not an address', said)
+
+    def test_stopping_while_it_saves_does_not_say_nothing_changed(self):
+        api = FakeApi()
+        real = api.call
+        api.call = lambda method, *a, **k: real(method, *a, **k) if method == 'GET' else (_ for _ in ()).throw(KeyboardInterrupt)
+        said = self.run_step(api, 'c', 'y', *[''] * (self.N - 1), '')
+        self.assertIn('may have changed', said)
+        self.assertNotIn('none of these changed', said)
+
+    def test_the_windows_script_takes_a_list_or_a_text(self):
+        ps = (Path(setup.__file__).parent / 'install-server.ps1').read_text(encoding='utf-8')
+        self.assertIn('[string[]]$Set', ps)
+        self.assertIn("$SetText = $Set -join ','", ps)
+        self.assertIn('--set $SetText', ps)
+        self.assertEqual(setup.parse_set(['a=on, b=off']), {'a': True, 'b': False})
+
+    def test_the_installer_mentions_a_new_one_once(self):
+        api = FakeApi(dict(options.fresh(), options_seen=[k for k in options.SETUP_KEYS if k != 'ai_chat_names']))
+        self.assertIn('Name new chats', self.main(api, '--new-options')[1])
+        self.assertEqual(self.main(api, '--new-options'), (0, ''))
+        self.assertEqual(api.on(), [])
 
 
 if __name__ == '__main__':

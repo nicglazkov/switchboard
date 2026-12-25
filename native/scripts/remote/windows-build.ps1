@@ -16,9 +16,34 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 
 function Fail([string]$msg) { Write-Output "windows: FAILED: $msg"; exit 1 }
 
-# Fresh sources every time; keep target\ (incremental cache) and dist\.
+# Fresh sources every time; keep target\ (incremental cache) and dist\. The folder is emptied for that, so first make
+# sure it is a build folder: the same rules as scripts/remote-dir.sh.
+$mark = '.switchboard-build'
+function Test-BuildFolder([string]$path, [string]$homeDir) {
+    # Says what is wrong with the folder, or nothing when it may be emptied.
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $h = $homeDir.TrimEnd('\', '/') + $sep
+    if (-not $homeDir -or -not $path) { return 'no folder was given' }
+    if (($path -split '[\\/]') -contains '..' -or ($path -split '[\\/]') -contains '.') { return "$path has . or .. in it" }
+    $full = [IO.Path]::GetFullPath($path)
+    if (-not $full.StartsWith($h, [StringComparison]::OrdinalIgnoreCase)) { return "$path is not under the home folder" }
+    if ($full.Substring($h.Length) -notmatch '^(src[\\/]|switchboard-|sb-)[A-Za-z0-9._][A-Za-z0-9._\\/-]*$') {
+        return "$path is not src\<name>, switchboard-<name> or sb-<name>"
+    }
+    if (-not (Test-Path -LiteralPath $full)) { return }
+    $item = Get-Item -LiteralPath $full -Force
+    if (-not $item.PSIsContainer) { return "$path is a file" }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$path is a link to another folder" }
+    if (Test-Path -LiteralPath (Join-Path $full $mark) -PathType Leaf) { return }
+    if (@(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop).Count) {
+        return "$path has files in it and no $mark file, so this script may not have made it. If it is an old build folder with nothing else in it, make an empty file with that name there first"
+    }
+}
+$wrong = Test-BuildFolder $root $env:USERPROFILE
+if ($wrong) { Fail "$wrong. Nothing was changed." }
 New-Item -ItemType Directory -Force -Path $root | Out-Null
-Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -ne 'target' -and $_.Name -ne 'dist' } |
+Set-Content -LiteralPath (Join-Path $root $mark) -Value "Switchboard's build scripts made this folder and empty it on every run."
+Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -notin 'target', 'dist', $mark } |
     Remove-Item -Recurse -Force
 tar -xzf $Tarball -C $root
 if ($LASTEXITCODE -ne 0) { Fail 'tar -xzf' }
@@ -31,8 +56,11 @@ $ver = (Select-String -LiteralPath (Join-Path $root 'Cargo.toml') -Pattern '^ver
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 # Any strip on MSVC also drops the .pdb; the exe holds no debug info anyway (Cargo.toml's release profile).
 $env:CARGO_PROFILE_RELEASE_STRIP = 'none'
-cargo build --release --locked -q -p sb-desktop -p sb-install
-if ($LASTEXITCODE -ne 0) { Fail 'cargo build' }
+# In two calls: in one, cargo would build setup's renderer (sb-scene's gpu feature) into the installer too.
+cargo build --release --locked -q -p sb-desktop
+if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-desktop' }
+cargo build --release --locked -q -p sb-install
+if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-install' }
 $secs = [int]$sw.Elapsed.TotalSeconds
 
 $exe = Join-Path $root 'target\release\Switchboard.exe'
@@ -91,18 +119,33 @@ $instCheck = Check $inst 7
 
 # ---- Signing: runs only when SB_WIN_SIGN_CERT is set ----------------------------------------------------------
 # SB_WIN_SIGN_CERT      a .pfx file on this build host
-# SB_WIN_SIGN_PASSWORD  its password (optional)
+# SB_WIN_SIGN_PASSWORD  its password (optional). signtool only takes one on its command line, where other programs can
+#                       read it, so with a password the certificate goes into this account's store while a file is
+#                       signed and signtool is told which one to use.
 # SB_WIN_SIGN_TIMESTAMP an RFC 3161 timestamp server URL (optional; without one the signature ends with the cert)
 # SB_WIN_SIGNTOOL       signtool.exe's path (optional; else the one on the PATH)
 # The app and the plain installer are signed before Setup is made from them, then Setup itself.
 function Sign([string]$path) {
     if (-not $env:SB_WIN_SIGN_CERT) { return }
     $tool = if ($env:SB_WIN_SIGNTOOL) { $env:SB_WIN_SIGNTOOL } else { 'signtool.exe' }
-    $a = @('sign', '/fd', 'sha256', '/f', $env:SB_WIN_SIGN_CERT)
-    if ($env:SB_WIN_SIGN_PASSWORD) { $a += @('/p', $env:SB_WIN_SIGN_PASSWORD) }
+    $a = @('sign', '/fd', 'sha256')
+    $added = $null
+    if ($env:SB_WIN_SIGN_PASSWORD) {
+        $pw = ConvertTo-SecureString $env:SB_WIN_SIGN_PASSWORD -AsPlainText -Force
+        $had = @(Get-ChildItem Cert:\CurrentUser\My | ForEach-Object { $_.Thumbprint })
+        try {
+            $certs = @(Import-PfxCertificate -FilePath $env:SB_WIN_SIGN_CERT -Password $pw -CertStoreLocation Cert:\CurrentUser\My -ErrorAction Stop)
+        } catch { Fail "the signing certificate could not be opened: $($_.Exception.Message)" }
+        $added = @($certs | Where-Object { $had -notcontains $_.Thumbprint })
+        $own = @($certs | Where-Object { $_.HasPrivateKey })[0]
+        if (-not $own) { $added | ForEach-Object { Remove-Item "Cert:\CurrentUser\My\$($_.Thumbprint)" }; Fail 'the signing certificate has no private key' }
+        $a += @('/s', 'My', '/sha1', $own.Thumbprint)
+    } else { $a += @('/f', $env:SB_WIN_SIGN_CERT) }
     if ($env:SB_WIN_SIGN_TIMESTAMP) { $a += @('/tr', $env:SB_WIN_SIGN_TIMESTAMP, '/td', 'sha256') }
-    & $tool @a $path | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail "signtool could not sign $path" }
+    $code = 1
+    try { & $tool @a $path | Out-Null; $code = $LASTEXITCODE } catch { Write-Output "signtool: $($_.Exception.Message)" }
+    finally { foreach ($c in $added) { Remove-Item "Cert:\CurrentUser\My\$($c.Thumbprint)" -DeleteKey } }
+    if ($code -ne 0) { Fail "signtool could not sign $path" }
     Write-Output "signed: $(Split-Path -Leaf $path)"
 }
 Sign $exe

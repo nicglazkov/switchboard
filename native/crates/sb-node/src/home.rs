@@ -16,14 +16,34 @@
 //!    home while it is there) and the endpoint that answered as home is closed. Nobody is home now.
 //! 4. `committing`: only now is the key sent (`home/commit`), with the home key itself as the caller: the
 //!    other computer answers its pinned home only, and checks that the key it is handed is that home's.
-//! 5. `committed`: it answered. This computer takes a new key of its own, notes the other computer as its home
-//!    and goes on as an ordinary computer (or, with `--retire`, as none).
+//! 5. `committed`: it says that it took over. This computer asks it until it has proven that it is home (below).
+//!    Only then does it say "done", take a new key of its own, note the other computer as its home and go on as an
+//!    ordinary computer. It keeps the home key aside (`device.key.kept`) until it has heard the proof once more
+//!    as one. With `--retire` it leaves the new home's list instead (`leaving`) and keeps no key.
+//!
+//! `undone` instead, once the move is called off: written before anything is put back, so a helper that is stopped
+//! while it puts things back finishes that and nothing else.
+//!
+//! # Who says that the other computer took over
+//!
+//! Every move has an id of its own. The computer that is to take over writes down what became of it
+//! (`home-taking.json`: `started`, `committed` or `undone`) and reads that before it acts: a move that is undone
+//! there can't be committed any more, however late the key arrives, and one that is committed can't be undone. It
+//! tells everybody who asks it as the home computer which moves made it home (`home/holds`). Only that is proof: the
+//! home's id alone could be this very computer answering itself, and a refusal could come from anywhere. **The home
+//! key is never wiped without that proof.**
+//!
+//! The move runs on its own in the helper (`watched`): the command that asked for it only watches, so closing it
+//! changes nothing, and asking again watches the same move. Whatever fails up to 4 puts this computer back as it
+//! was (`call_off`). A helper that was itself stopped half way goes on by itself when it starts (`recover`):
+//! before 3 it calls the move off, at 3 it finishes it or calls it off, and from 4 on it finishes it, asking the
+//! other computer until that answers. The same by hand:
 //!
 //! Stopped anywhere before 3, nothing has changed: `--resume` starts again, `--undo` tidies up. Stopped at 3,
 //! the key never left: `--undo` puts this computer back. Stopped at 4, the other computer may or may not have
-//! taken over, and only it knows: `--resume` asks it (as the home, if it still answers as the computer it was;
-//! as this computer's next key, if it answers as home already) and finishes either way; `--undo` is refused
-//! unless the other computer says it has not taken over, and has thrown the state away.
+//! taken over, and only it knows: `--resume` asks it (as this computer's next key, if it answers as home already;
+//! as the home, if it still answers as the computer it was) and finishes either way; `--undo` is refused
+//! unless the other computer says it has not taken over, and has written down that the move is undone.
 //!
 //! # The same move, on the computer that takes over
 //!
@@ -37,13 +57,32 @@
 //! `backup` packs the state while everything runs and seals it with the key (sb-link backup.rs) under a key
 //! worked out from a recovery code. The code is made at the first backup, returned once, and kept nowhere:
 //! `backup.key` holds what seals the next backup and cannot be turned back into the code. `restore` is the
-//! second half of a move with nobody on the other side: the epoch rises by one, and for seven days this home
-//! takes what the other devices show it of the list as it was after the backup was made (`adopt`).
+//! second half of a move with nobody on the other side: the claim gets a restore of its own, which outranks every
+//! move, and for seven days this home takes what the other devices show it of the list as it was after the backup
+//! was made (`adopt`).
 //!
 //! # A home computer that was replaced
 //!
-//! A home computer that is shown a list its own key signed with a higher epoch than it ever used has been
-//! moved or restored somewhere else. It writes `home-stepdown.json`, says why, and stops answering as home.
+//! Two computers can hold the home's key: one was brought back from a backup or an old disk, or an answer got lost
+//! in a move. Each has a claim (sb-link roster.rs `Claim`): the restore it comes from, its epoch, and a number picked
+//! at random when it became home. The claim is in every list it signs. Of two claims one is always higher, and both
+//! computers find the same one, whoever asks: the lower one writes `home-stepdown.json`, says why, and stops
+//! answering as home (`weigh`). The later restore wins, and any restore wins over none, so what a person brought back
+//! stays, whatever was moved without its knowledge. A move takes the restore along and raises the epoch.
+//!
+//! A clock only matters when two backups were restored on computers that know nothing of each other: the one with the
+//! later time stays, which may be the wrong one, but it is one. Restoring again on the computer that stepped back
+//! goes above what it stepped back for.
+//!
+//! Versions before claims compare the epoch only. The computer with the higher claim goes above the other's epoch as
+//! soon as it sees a list of the other's, and then they step back too.
+//!
+//! A home computer doesn't wait to be told: at the start, and before it takes a new device, it asks its computers,
+//! and looks for another home at the places they and the last home computer were seen (`look_around`). A computer that
+//! took over takes no new device until the one before it has come back with its next key (`in_doubt`).
+//!
+//! Everything here that changes files is done by one helper or command at a time, across processes
+//! (`Kit::changing`); homestate.py has a lock of its own, for one whose helper was killed.
 //!
 //! No key and no recovery code is ever logged or printed by this file, except the code once, in the answer to
 //! the backup that made it.
@@ -63,6 +102,16 @@ use tokio::io::AsyncWriteExt;
 pub const MARKER: &str = "home-stepdown.json";
 const MOVE_JOURNAL: &str = "home-move.json";
 const ARRIVE_JOURNAL: &str = "home-arrive.json";
+/// What became of the last move to this computer.
+const TAKING: &str = "home-taking.json";
+/// There from before this computer stands down until its server was stopped.
+const STOPPING: &str = "home-stopping.json";
+/// Where another computer may hold this home's key, and whether that one still has to step back (`Other`).
+const OTHER: &str = "home-other.json";
+/// Held by the one helper or command on this computer that is changing what makes a computer the home computer.
+const CHANGING: &str = "home-change.lock";
+/// The home key on the computer that was home, until the new one has proven that it is.
+pub const KEPT_KEY: &str = "device.key.kept";
 /// The key the old home computer goes on with, made before it steps down.
 const NEXT_KEY: &str = "device.key.next";
 /// The home key on the computer that takes over, from the moment it arrives until it is this computer's own.
@@ -70,6 +119,7 @@ const ARRIVING_KEY: &str = "device.key.home";
 const BACKUP_KEY: &str = "backup.key";
 /// A list of devices a computer that was not home held when it became home from a backup: looked at once.
 const WITNESS: &str = "home-witness.json";
+const WITNESSES_MAX: usize = 16;
 const INCOMING: &str = "home-incoming";
 const OUTGOING: &str = "home-outgoing";
 const BACKUPS: &str = "home-backup";
@@ -79,8 +129,11 @@ pub const MOVING: &str = "The home computer is moving to another computer. Try a
 const NO_PARTS: &str = "That computer doesn't have the parts a home computer needs. Install them there first: \
                         install-server.sh --standby";
 const NOBODY_HOME: &str = "This computer has stepped down and the other computer hasn't confirmed that it took \
-                           over, so there's no home computer right now. When the other computer can be reached, \
-                           run: switchboard-node home move --resume";
+                           over, so this computer keeps asking it. To ask now, run: switchboard-node home move \
+                           --resume. If the other computer is broken for good, restore a backup here: \
+                           switchboard-node home restore <file>";
+pub const UNSURE: &str = "This computer took over as the home computer, and the one before it hasn't confirmed that \
+                          it stepped back. Turn that computer on, or remove it from your devices, then try again.";
 
 /// The two folders the server keeps its settings and its state in.
 #[derive(Debug, Clone)]
@@ -155,13 +208,17 @@ impl PyMover {
         for (k, v) in more {
             cmd.arg(k).arg(v);
         }
-        cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
-        let out = cmd.output().await.map_err(|e| {
+        let pipe = std::process::Stdio::piped;
+        cmd.stdin(std::process::Stdio::null()).stdout(pipe()).stderr(pipe()).kill_on_drop(true);
+        let failed = |e: std::io::Error| {
             Refusal::new(
                 "failed",
                 format!("The home computer's state couldn't be handled: {python} didn't start ({e})."),
             )
-        })?;
+        };
+        let child = cmd.spawn().map_err(failed)?;
+        let _step = crate::unit::Step::new(self.config.parent().unwrap_or(Path::new(".")), child.id());
+        let out = child.wait_with_output().await.map_err(failed)?;
         let text = String::from_utf8_lossy(&out.stdout);
         let v = text.lines().rev().find(|l| !l.trim().is_empty()).and_then(|l| serde_json::from_str::<Value>(l).ok());
         match v {
@@ -231,11 +288,14 @@ pub struct CmdParts {
     argv: Vec<String>,
     /// The file that has to be there for the parts to count as installed.
     file: PathBuf,
+    /// Where a run of it is written down (unit.rs, `Step`).
+    dir: PathBuf,
 }
 
 impl Parts for CmdParts {
     fn present(&self) -> bool {
-        self.file.is_file()
+        // (the Linux app had this name once: it is not the server's command)
+        self.file.is_file() && !sb_core::linuxname::is_program(&self.file)
     }
 
     fn run<'a>(&'a self, verb: &'a str) -> Fut<'a, Result<(), String>> {
@@ -244,10 +304,13 @@ impl Parts for CmdParts {
             // (nothing of what it prints is read: a part it starts must not keep this waiting on an open pipe)
             let null = std::process::Stdio::null;
             cmd.args(&self.argv[1..]).arg(verb).stdin(null()).stdout(null()).stderr(null()).kill_on_drop(true);
-            let ran = tokio::time::timeout(Duration::from_secs(180), cmd.status()).await;
+            let failed = |e: std::io::Error| format!("{} didn't start ({e})", self.argv[0]);
+            let mut child = cmd.spawn().map_err(failed)?;
+            let _step = crate::unit::Step::new(&self.dir, child.id());
+            let ran = tokio::time::timeout(Duration::from_secs(180), child.wait()).await;
             match ran {
                 Err(_) => Err(format!("{} {verb} didn't finish", self.argv[0])),
-                Ok(Err(e)) => Err(format!("{} didn't start ({e})", self.argv[0])),
+                Ok(Err(e)) => Err(failed(e)),
                 Ok(Ok(st)) if st.success() => Ok(()),
                 Ok(Ok(st)) => Err(format!("{} {verb} ended with {st}", self.argv[0])),
             }
@@ -262,6 +325,25 @@ pub struct Kit {
     pub parts: Arc<dyn Parts>,
     /// Held by the one move, backup or restore that is under way.
     one: tokio::sync::Mutex<()>,
+    /// The move, backup or restore somebody here asked for, while it runs.
+    job: Mutex<Option<Job>>,
+    /// What came of the last one when nobody was watching any more and it failed: (what, why).
+    unseen: Mutex<Option<(&'static str, String)>>,
+    /// A recovery code that was made and has not reached anybody yet: the next backup's answer carries it. In
+    /// memory only.
+    new_code: Mutex<Option<RecoveryCode>>,
+    /// The first look at the files has been taken, and what a stopped helper left was seen to.
+    looked: AtomicBool,
+    /// `recover` is at work.
+    recovering: AtomicBool,
+    /// Held while this home computer's claim is looked at to change it or to step back.
+    pub(super) claiming: Mutex<()>,
+    /// Another computer is home now, and the note that says so could not be saved: that home, and its claim.
+    down: Mutex<Option<(DeviceId, Claim)>>,
+    /// This computer just took over from a home computer that had stepped down.
+    arrived: AtomicBool,
+    /// `finish_stop` is at work.
+    stopping: AtomicBool,
     /// While the home computer is moving, nobody is paired or removed.
     frozen: AtomicBool,
     /// Until then the files are not looked at: an answer is on its way to the computer that asked.
@@ -269,6 +351,50 @@ pub struct Kit {
     /// Where a test stops a move, as a power cut would.
     #[cfg(test)]
     pub stop_at: Mutex<Option<&'static str>>,
+    /// Where a test holds a move until it says go on.
+    #[cfg(test)]
+    pub hold_at: Mutex<Option<&'static str>>,
+    /// Which save a test makes fail, as a full disk would.
+    #[cfg(test)]
+    pub full_at: Mutex<Option<&'static str>>,
+}
+
+/// How long one process waits for another that changes the same files.
+const TURN: Duration = Duration::from_secs(10);
+
+pub(super) struct Changing(Option<std::fs::File>);
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        if let Some(f) = &self.0 {
+            let _ = f.unlock();
+        }
+    }
+}
+
+/// One move, backup or restore. It runs in a task of its own; whoever asked, or asks again, watches it.
+struct Job {
+    /// "move", "backup" or "restore".
+    what: &'static str,
+    /// Exactly what was asked, to know the same question when it is asked again.
+    same: String,
+    since: u64,
+    done: tokio::sync::watch::Receiver<Option<Result<Value, Refusal>>>,
+}
+
+impl Job {
+    fn running(&self) -> bool {
+        self.done.has_changed().is_ok() && self.done.borrow().is_none()
+    }
+
+    fn busy(&self) -> Refusal {
+        let doing = match self.what {
+            "move" => "The home computer is being moved right now.",
+            "backup" => "A backup is being made right now.",
+            _ => "A backup is being restored right now.",
+        };
+        Refusal::new("busy", format!("{doing} See how far it is: switchboard-node home status"))
+    }
 }
 
 impl Kit {
@@ -288,18 +414,19 @@ impl Kit {
             .map(PathBuf::from)
             .unwrap_or_else(|| app.join("app").join("server").join("homestate.py"));
         let parts = match env("SWITCHBOARD_HOME_PARTS") {
-            Some(p) => CmdParts { argv: vec![p.clone()], file: PathBuf::from(p) },
+            Some(p) => CmdParts { argv: vec![p.clone()], file: PathBuf::from(p), dir: dir(&places.config) },
             None if cfg!(windows) => {
                 let script = app.join("switchboard.ps1");
                 let argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"];
                 CmdParts {
                     argv: argv.iter().map(|s| s.to_string()).chain([script.display().to_string()]).collect(),
                     file: script,
+                    dir: dir(&places.config),
                 }
             }
             None => {
                 let script = home.join(".local/bin/switchboard");
-                CmdParts { argv: vec![script.display().to_string()], file: script }
+                CmdParts { argv: vec![script.display().to_string()], file: script, dir: dir(&places.config) }
             }
         };
         Kit::with(folders, Arc::new(PyMover { tool, config: places.config.clone() }), Arc::new(parts))
@@ -353,10 +480,23 @@ impl Kit {
             mover,
             parts,
             one: tokio::sync::Mutex::new(()),
+            job: Mutex::new(None),
+            unseen: Mutex::new(None),
+            new_code: Mutex::new(None),
+            looked: AtomicBool::new(false),
+            recovering: AtomicBool::new(false),
+            claiming: Mutex::new(()),
+            down: Mutex::new(None),
+            arrived: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
             hold: Mutex::new(None),
             #[cfg(test)]
             stop_at: Mutex::new(None),
+            #[cfg(test)]
+            hold_at: Mutex::new(None),
+            #[cfg(test)]
+            full_at: Mutex::new(None),
         }
     }
 
@@ -382,7 +522,118 @@ impl Kit {
     pub(super) fn look(&self) {
         if self.unfinished() {
             self.frozen.store(true, Ordering::SeqCst);
+        } else if self.one.try_lock().is_ok() {
+            self.frozen.store(false, Ordering::SeqCst); // (ended by a restore in a process of its own)
         }
+    }
+
+    /// The note that this computer is not home any more, also when it could not be saved.
+    pub(super) fn stood_down(&self) -> Option<StoodDown> {
+        let note = stood_down(&self.folders.config).map(|mut n| {
+            if n.why == "moving" && !self.unfinished() {
+                n.why = "moved".into(); // (the move was ended by hand: there is nothing to resume)
+            }
+            n
+        });
+        note.or_else(|| {
+            let (home, Claim { restore, epoch, .. }) = (*self.down.lock().unwrap_or_else(|e| e.into_inner()))?;
+            let (home, why) = (home.to_string(), "superseded".into());
+            Some(StoodDown { v: 1, why, at: 0, home, epoch, restore, move_id: String::new() })
+        })
+    }
+
+    /// Saves a note that could not be saved when this computer stood down.
+    pub(super) fn note_again(&self) {
+        let mut down = self.down.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((home, claim)) = *down
+            && write_marker(&self.folders.config, "superseded", &home, claim, "").is_ok()
+        {
+            *down = None;
+        }
+    }
+
+    pub(super) fn arriving(&self) -> bool {
+        self.file(ARRIVE_JOURNAL).exists()
+    }
+
+    /// Whether this computer took over a moment ago, asked once.
+    pub(super) fn just_arrived(&self) -> bool {
+        self.arrived.swap(false, Ordering::SeqCst)
+    }
+
+    /// Whether this computer took over and has not started as the home computer since.
+    pub(super) fn takes_over_now(&self) -> bool {
+        self.arrived.load(Ordering::SeqCst)
+    }
+
+    /// The right to change what makes this computer the home computer: one helper or command at a time, whichever
+    /// process it is. (Where no lock can be made, this process's own locks have to do.)
+    pub(super) async fn changing(&self, most: Duration) -> Result<Changing, Refusal> {
+        let end = Instant::now() + most;
+        loop {
+            let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(self.file(CHANGING));
+            let Ok(f) = file else { return Ok(Changing(None)) };
+            if !matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+                return Ok(Changing(Some(f)));
+            }
+            if Instant::now() >= end {
+                return Err(Refusal::new("busy", "A move, a backup or a restore is under way here."));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn other(&self) -> Other {
+        load(&self.file(OTHER)).unwrap_or_default()
+    }
+
+    /// At the first look of this process: copies of the state that a stopped helper was packing or unpacking are
+    /// removed. (`home restore` can unpack one in a process of its own, so a fresh one there is left alone.)
+    pub(super) fn tidy(&self) {
+        if !self.unfinished() {
+            let _ = std::fs::remove_dir_all(self.folders.state.join(OUTGOING));
+        }
+        let incoming = self.folders.state.join(INCOMING);
+        let fresh = std::fs::metadata(incoming.join("restore.tar"))
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|d| d < Duration::from_secs(600)));
+        if !fresh {
+            let _ = std::fs::remove_dir_all(incoming);
+        }
+    }
+
+    pub(super) fn first_look(&self) -> bool {
+        !self.looked.swap(true, Ordering::SeqCst)
+    }
+
+    /// Writes down how far a move is.
+    async fn note(&self, j: &MoveJournal) -> Result<(), Refusal> {
+        self.test_full(&j.state)?;
+        save(&self.file(MOVE_JOURNAL), j)?;
+        #[cfg(test)]
+        while *self.hold_at.lock().unwrap() == Some(j.state.as_str()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn test_full(&self, step: &str) -> Result<(), Refusal> {
+        match *self.full_at.lock().unwrap() == Some(step) {
+            true => {
+                Err(Refusal::new("save", format!("{step} couldn't be saved (the disk is full). Nothing was changed.")))
+            }
+            false => Ok(()),
+        }
+    }
+    #[cfg(not(test))]
+    fn test_full(&self, _: &str) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// `test_full` for a save whose refusal is the system's own.
+    fn test_save(&self, what: &str) -> std::io::Result<()> {
+        self.test_full(what).map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     fn hold_for(&self, d: Duration) {
@@ -426,11 +677,25 @@ pub struct StoodDown {
     pub home: String,
     #[serde(default)]
     pub epoch: u64,
+    /// The restore this computer stepped back for, if it was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Restore>,
+    /// The move that took it away.
+    #[serde(default)]
+    pub move_id: String,
 }
 
 /// The note in `config`, if there is one. A note that is there and cannot be read still counts.
 pub fn stood_down(config: &Path) -> Option<StoodDown> {
-    let unreadable = || StoodDown { v: 1, why: "unreadable".into(), at: 0, home: String::new(), epoch: 0 };
+    let unreadable = || StoodDown {
+        v: 1,
+        why: "unreadable".into(),
+        at: 0,
+        home: String::new(),
+        epoch: 0,
+        restore: None,
+        move_id: String::new(),
+    };
     match std::fs::read(config.join(MARKER)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => Some(unreadable()),
@@ -438,8 +703,10 @@ pub fn stood_down(config: &Path) -> Option<StoodDown> {
     }
 }
 
-fn write_marker(config: &Path, why: &str, home: &DeviceId, epoch: u64) -> std::io::Result<()> {
-    let note = StoodDown { v: 1, why: why.into(), at: unix_now(), home: home.to_string(), epoch };
+fn write_marker(config: &Path, why: &str, home: &DeviceId, claim: Claim, move_id: &str) -> std::io::Result<()> {
+    let Claim { restore, epoch, .. } = claim;
+    let (home, move_id) = (home.to_string(), move_id.to_string());
+    let note = StoodDown { v: 1, why: why.into(), at: unix_now(), home, epoch, restore, move_id };
     // (forced to the disk before the name exists: this is the step everything after it relies on)
     Store::new(config.join(MARKER)).private().put_json(&note, true)
 }
@@ -488,7 +755,7 @@ fn unhex32(text: &str) -> Option<Zeroizing<[u8; 32]>> {
 
 /// Writes zeros over one of the key files this file makes, then removes it. Only those names, only in `dir`.
 fn scrub(dir: &Path, name: &str) {
-    const MINE: [&str; 5] = ["device.key", "device.key.bak", NEXT_KEY, ARRIVING_KEY, BACKUP_KEY];
+    const MINE: [&str; 6] = ["device.key", "device.key.bak", NEXT_KEY, ARRIVING_KEY, KEPT_KEY, BACKUP_KEY];
     if !MINE.contains(&name) {
         return;
     }
@@ -542,6 +809,21 @@ fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     Store::new(path).private().load_json::<T>().0
 }
 
+/// The lists in `WITNESS`. Versions before 0.9.24 kept one.
+pub(super) fn witnesses(path: &Path) -> Vec<Envelope> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum File {
+        Many(Vec<Envelope>),
+        One(Envelope),
+    }
+    match load(path) {
+        Some(File::Many(l)) => l,
+        Some(File::One(e)) => vec![e],
+        None => vec![],
+    }
+}
+
 fn save<T: Serialize>(path: &Path, v: &T) -> Result<(), Refusal> {
     Store::new(path)
         .private()
@@ -593,6 +875,30 @@ async fn own_send(tunnel: &Tunnel, path: &str, file: &Path, bytes: u64) -> Resul
         .await
         .map_err(|_| "it took too long".to_string())?
         .map_err(|e| e.to_string())
+}
+
+/// Whether the computer that answers as `home` says that the move `move_id` made it home.
+async fn says_it_holds(tunnel: &Tunnel, home: &DeviceId, move_id: &str) -> bool {
+    let said = own_ask(tunnel, "GET", "/own/v1/home/holds", None, 15).await;
+    !move_id.is_empty()
+        && said.is_ok_and(|(status, v)| {
+            status == 200
+                && v["home"] == home.to_string()
+                && v["moves"].as_array().is_some_and(|m| m.iter().any(|m| m == move_id))
+        })
+}
+
+/// The new home took over and has not shown it yet.
+fn unheard(j: &MoveJournal) -> Refusal {
+    Refusal::new(
+        "unsure",
+        format!(
+            "{} was given the key, but it hasn't answered as the home computer yet. This computer keeps the key until \
+             it has, and keeps asking. If {0} is broken for good, restore a backup here: switchboard-node home \
+             restore <file>",
+            j.target.name
+        ),
+    )
 }
 
 /// Waits for a tunnel to connect. Err(true): the other side refused this computer; Err(false): not reached.
@@ -685,6 +991,9 @@ impl TargetRow {
 struct MoveJournal {
     v: u32,
     state: String,
+    /// This move's own id, which the other computer writes down with what became of it.
+    #[serde(default)]
+    move_id: String,
     home: DeviceId,
     target: TargetRow,
     retire: bool,
@@ -724,6 +1033,52 @@ struct ArriveJournal {
     /// From a backup, and when.
     #[serde(default)]
     restored: Option<u64>,
+    /// What makes the claim from here on (sb-link roster.rs `Claim`). A move brings the restore with the files.
+    #[serde(default)]
+    restore: Option<Restore>,
+    #[serde(default)]
+    turn: u64,
+    #[serde(default)]
+    move_id: String,
+    /// The moves that made the computer before this one home.
+    #[serde(default)]
+    moves: Vec<String>,
+}
+
+/// What became of the last move to this computer (`home-taking.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Taking {
+    v: u32,
+    move_id: String,
+    /// `started`, `committed` or `undone`.
+    state: String,
+    /// The moves that made this home computer home, wherever it was then: the newest is last.
+    #[serde(default)]
+    moves: Vec<String>,
+    /// The computer that was home, when it is to leave the list for good.
+    #[serde(default)]
+    leaves: Option<DeviceId>,
+}
+
+/// Another computer that may hold this home's key (`home-other.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Other {
+    v: u32,
+    /// The key the computer that was home goes on with, until it has been here with it: before that it may still
+    /// not know that it isn't home, or may be brought back as home.
+    #[serde(default)]
+    old: Option<DeviceId>,
+    /// Where it answered as home.
+    #[serde(default)]
+    addrs: Vec<SocketAddr>,
+}
+
+/// How many moves are remembered.
+const MOVES_KEPT: usize = 50;
+
+/// A move's id: nothing in it means anything.
+fn new_move_id() -> String {
+    DeviceKey::generate().id().to_string()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -761,6 +1116,15 @@ fn conflict(r: Refusal) -> own::MoveNo {
     (axum::http::StatusCode::CONFLICT, r.kind, r.text)
 }
 
+/// Runs what the home computer asked for to its end, also when the connection it asked over is lost.
+async fn on_its_own(
+    work: impl Future<Output = Result<Value, own::MoveNo>> + Send + 'static,
+) -> Result<Value, own::MoveNo> {
+    tokio::spawn(work).await.unwrap_or_else(|e| {
+        Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "failed", format!("It stopped unexpectedly ({e}).")))
+    })
+}
+
 impl own::Moves for Taker {
     fn home(&self) -> Option<DeviceId> {
         Some(self.home)
@@ -775,16 +1139,20 @@ impl own::Moves for Taker {
             let s = self.shared.upgrade().ok_or_else(gone)?;
             let can = s.kit.can_host();
             let st = if can { s.kit.mover.status(&s.kit.folders).await.unwrap_or_default() } else { Staged::default() };
-            let state = if st.staged.is_some() { "staged" } else { "idle" };
+            let state = match st.staged.is_some() {
+                _ if s.has_taken_over(&self.home, "") => "committed",
+                true => "staged",
+                false => "idle",
+            };
             Ok(json!({"ok": true, "state": state, "staged": st.staged, "held": st.held, "can_host": can,
-                      "version": crate::VERSION}))
+                      "keeps_moves": true, "version": crate::VERSION}))
         })
     }
 
-    fn receive(&self, sha256: String, body: axum::body::Body) -> own::MoveFut<'_> {
+    fn receive(&self, sha256: String, move_id: String, body: axum::body::Body) -> own::MoveFut<'_> {
         Box::pin(async move {
             let s = self.shared.upgrade().ok_or_else(gone)?;
-            s.take_state(&sha256, body).await.map_err(conflict)
+            on_its_own(async move { s.take_state(&sha256, &move_id, body).await.map_err(conflict) }).await
         })
     }
 
@@ -816,40 +1184,116 @@ impl own::Moves for Taker {
                 old_machine: old["machine"].as_str().filter(|m| sb_hub::ticket::valid_machine(m)).map(str::to_string),
                 retire: ask["retire"] == true,
                 restored: None,
+                restore: None,
+                turn: roster::random_id(),
+                move_id: ask["move"].as_str().unwrap_or("").to_string(),
+                moves: ask["moves"].as_array().map_or(vec![], |a| {
+                    a.iter().filter_map(|m| m.as_str()).take(MOVES_KEPT).map(str::to_string).collect()
+                }),
             };
-            s.arrive(staged, journal, key).await.map_err(conflict)
+            let staged = staged.to_string();
+            on_its_own(async move { s.arrive(&staged, journal, key).await.map_err(conflict) }).await
         })
     }
 
-    fn discard(&self) -> own::MoveFut<'_> {
+    fn discard(&self, move_id: String) -> own::MoveFut<'_> {
         Box::pin(async move {
             let s = self.shared.upgrade().ok_or_else(gone)?;
-            let _one =
-                s.kit.one.try_lock().map_err(|_| conflict(Refusal::new("busy", "This computer is busy with it.")))?;
-            if s.kit.file(ARRIVE_JOURNAL).exists() {
-                return Err(conflict(Refusal::new("committed", "This computer has taken over already.")));
-            }
-            if s.kit.mover.present() {
-                s.kit.mover.discard(&s.kit.folders).await.map_err(conflict)?;
-            }
-            log("keys: the home computer called its move off: what it had sent was thrown away");
-            Ok(json!({"ok": true}))
+            let home = self.home;
+            on_its_own(async move {
+                let _one = s
+                    .kit
+                    .one
+                    .try_lock()
+                    .map_err(|_| conflict(Refusal::new("busy", "This computer is busy with it.")))?;
+                let _files = s.kit.changing(TURN).await.map_err(conflict)?;
+                // (also when it has the key and only still answers as the computer it was)
+                if s.has_taken_over(&home, &move_id) {
+                    return Err(conflict(Refusal::new("committed", "This computer has taken over already.")));
+                }
+                // On the disk before the answer: the key may still be on its way here, and it comes too late now.
+                let before = s.kit.taking();
+                if before.state == "started" && !move_id.is_empty() && before.move_id != move_id {
+                    return Ok(json!({"ok": true})); // (nothing of that move is here: what is staged is a newer one's)
+                }
+                let undone = Taking { v: 1, move_id, state: "undone".into(), moves: before.moves, leaves: None };
+                save(&s.kit.file(TAKING), &undone).map_err(conflict)?;
+                if s.kit.mover.present() {
+                    s.kit.mover.discard(&s.kit.folders).await.map_err(conflict)?;
+                }
+                log("keys: the home computer called its move off: what it had sent was thrown away");
+                Ok(json!({"ok": true}))
+            })
+            .await
         })
     }
 }
 
+/// Answers the computers on this home computer's list about the moves that made it home (own.rs).
+pub(super) struct Holder(pub Weak<Shared>);
+
+impl own::Holds for Holder {
+    fn holds(&self) -> Result<Value, own::MoveNo> {
+        let s = self.0.upgrade().ok_or_else(gone)?;
+        // (this is the proof the old home computer wipes its key on: the key and the files have to be on the disk)
+        let kept = |id: &DeviceId| !s.kit.arriving() && read_key(&s.places.key).is_some_and(|k| k.id() == *id);
+        let id = s.runtime().filter(|r| r.home.is_some() && kept(&r.id)).map(|r| r.id.to_string());
+        Ok(json!({"ok": true, "home": id, "moves": s.kit.taking().moves}))
+    }
+
+    fn left(&self, caller: DeviceId) -> Result<Value, own::MoveNo> {
+        let s = self.0.upgrade().ok_or_else(gone)?;
+        let not = |why: &str| conflict(Refusal::new("nothing", why));
+        if s.kit.taking().leaves != Some(caller) {
+            return Err(not("This computer isn't leaving."));
+        }
+        let rt = s.runtime().ok_or_else(gone)?;
+        let home = rt.home.as_ref().ok_or_else(|| not("This isn't the home computer."))?;
+        home.paired.remove(&caller).map_err(|e| {
+            conflict(Refusal::new("save", format!("The list of paired devices couldn't be saved ({e}).")))
+        })?;
+        log(format!("keys: the computer that was home before ({}) has left the list", caller.short()));
+        let (s, rt) = (s.clone(), rt.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await; // (the answer goes out first)
+            rt.ep.cut(&caller);
+            s.publish(&rt).await;
+        });
+        Ok(json!({"ok": true}))
+    }
+}
+
+impl Kit {
+    fn stop_is_due(&self) -> bool {
+        self.down.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || (self.file(STOPPING).exists() && stood_down(&self.folders.config).is_some_and(|n| n.why == "superseded"))
+    }
+
+    fn taking(&self) -> Taking {
+        load(&self.file(TAKING)).unwrap_or_default()
+    }
+}
+
 impl Shared {
+    /// Whether this computer has the home's key as its own, or is on its way there: a move can't be undone here then.
+    fn has_taken_over(&self, home: &DeviceId, move_id: &str) -> bool {
+        let t = self.kit.taking();
+        self.kit.file(ARRIVE_JOURNAL).exists()
+            || (t.state == "committed" && !move_id.is_empty() && t.move_id == move_id)
+            || read_key(&self.places.key).is_some_and(|k| k.id() == *home)
+    }
+
     /// "keys" in the server's settings, as this helper acts on it: a computer that stood down, or that is half
     /// way through taking over, is not home whatever the settings say.
     pub fn mode(&self) -> Mode {
-        if stood_down(&self.kit.folders.config).is_some() || self.kit.file(ARRIVE_JOURNAL).exists() {
+        if self.kit.stood_down().is_some() || self.kit.arriving() {
             return Mode::Off;
         }
         read_mode(&self.places.server_json)
     }
 
     /// The home computer's state arrives: written to a file of this computer's own, then staged and checked.
-    async fn take_state(&self, sha256: &str, body: axum::body::Body) -> Result<Value, Refusal> {
+    async fn take_state(&self, sha256: &str, move_id: &str, body: axum::body::Body) -> Result<Value, Refusal> {
         use futures_util::StreamExt;
         if !self.kit.can_host() {
             return Err(Refusal::new(
@@ -858,9 +1302,17 @@ impl Shared {
             ));
         }
         let _one = self.kit.one.try_lock().map_err(|_| Refusal::new("busy", "This computer is busy with it."))?;
+        let _files = self.kit.changing(TURN).await?;
         if self.kit.file(ARRIVE_JOURNAL).exists() {
             return Err(Refusal::new("committed", "This computer has taken over already."));
         }
+        let before = self.kit.taking();
+        if !move_id.is_empty() && before.move_id == move_id && before.state != "started" {
+            return Err(Refusal::new("nothing", "That move was called off."));
+        }
+        let taking =
+            Taking { v: 1, move_id: move_id.into(), state: "started".into(), moves: before.moves, leaves: None };
+        save(&self.kit.file(TAKING), &taking)?;
         let failed = |e: std::io::Error| Refusal::new("failed", format!("The state couldn't be written here ({e})."));
         let dir = private_dir(&self.kit.folders.state, INCOMING).map_err(failed)?;
         let file = dir.join("state.tar");
@@ -899,7 +1351,15 @@ impl Shared {
         key: DeviceKey,
     ) -> Result<Value, Refusal> {
         let _one = self.kit.one.try_lock().map_err(|_| Refusal::new("busy", "This computer is busy with it."))?;
+        let _files = self.kit.changing(TURN).await?;
         let _busy = self.busy.lock().await;
+        let taking = self.kit.taking();
+        if taking.move_id != journal.move_id || taking.state == "undone" {
+            return Err(Refusal::new("nothing", "That move was called off, so this computer doesn't take over."));
+        }
+        if self.has_taken_over(&journal.home, &journal.move_id) {
+            return Err(Refusal::new("committed", "This computer has taken over already."));
+        }
         let st = self.kit.mover.status(&self.kit.folders).await?;
         if st.staged.as_deref() != Some(staged) {
             return Err(Refusal::new("nothing", "What the home computer sent isn't staged on this computer any more."));
@@ -918,7 +1378,11 @@ impl Shared {
             return Err(Refusal::new("save", format!("The key couldn't be saved here ({e}). Nothing was changed.")));
         }
         drop(key);
-        self.settle_locked().await?;
+        if !self.settle_locked().await? || read_key(&self.places.key).is_none_or(|k| k.id() != journal.home) {
+            scrub(&self.kit.folders.config, ARRIVING_KEY);
+            return Err(Refusal::new("failed", "This computer couldn't finish taking over."));
+        }
+        self.kit.arrived.store(true, Ordering::SeqCst);
         // The answer first; then this helper starts again as the home computer, and the server and the hub with it.
         self.kit.hold_for(Duration::from_millis(400));
         let me = self.clone();
@@ -927,6 +1391,9 @@ impl Shared {
             // (the port this computer answered on as an ordinary computer can take a moment to come free)
             for _ in 0..20 {
                 me.tick().await;
+                if me.over.load(Ordering::SeqCst) {
+                    return;
+                }
                 if me.runtime().is_some_and(|rt| rt.home.is_some()) {
                     break;
                 }
@@ -937,14 +1404,14 @@ impl Shared {
         Ok(json!({"ok": true, "epoch": epoch, "id": journal.home.to_string()}))
     }
 
-    async fn start_parts(&self) {
+    pub(super) async fn start_parts(&self) {
         match self.kit.parts.run("start").await {
             Ok(()) => log("keys: started the server and the hub on this computer"),
             Err(e) => log(format!("keys: the server and the hub did not start ({e}). Start them: switchboard start")),
         }
     }
 
-    /// Finishes taking over, if this computer was stopped half way through it. Called with `busy` held.
+    /// Finishes taking over, if this computer was stopped half way through it. Called with `busy` and `changing` held.
     pub(super) async fn settle_locked(&self) -> Result<bool, Refusal> {
         let path = self.kit.file(ARRIVE_JOURNAL);
         let Some(mut j) = load::<ArriveJournal>(&path) else { return Ok(false) };
@@ -962,6 +1429,18 @@ impl Shared {
                 return Ok(false);
             }
             if self.kit.mover.status(&self.kit.folders).await?.staged.is_some() {
+                // the lists held here are shown to the home computer that comes in their place (`ask_witnesses`)
+                let witness = self.kit.file(WITNESS);
+                let mut lists: Vec<Envelope> =
+                    RosterCache::load(&self.places.roster, j.home).all().iter().map(|r| r.envelope.clone()).collect();
+                for e in witnesses(&witness) {
+                    if !lists.contains(&e) && lists.len() < WITNESSES_MAX {
+                        lists.push(e);
+                    }
+                }
+                if !lists.is_empty() {
+                    save(&witness, &lists)?;
+                }
                 self.kit.mover.swap(&self.kit.folders).await?;
             }
             let no = |e: std::io::Error| Refusal::new("save", format!("The key couldn't be saved here ({e})."));
@@ -970,8 +1449,23 @@ impl Shared {
             save(&path, &j)?;
         }
         scrub(config, ARRIVING_KEY);
+        scrub(config, KEPT_KEY); // (this computer was home before, and is again)
+        if j.restored.is_none() {
+            let mut moves = std::mem::take(&mut j.moves);
+            moves.push(j.move_id.clone());
+            moves.drain(..moves.len().saturating_sub(MOVES_KEPT));
+            let leaves = j.old_id.filter(|_| j.retire);
+            let taking = Taking { v: 1, move_id: j.move_id.clone(), state: "committed".into(), moves, leaves };
+            save(&self.kit.file(TAKING), &taking)?;
+        }
         // this computer is the hub's own machine now, and its link goes to the hub here
         let mut cfg = self.config().unwrap_or_default();
+        // (where the home computer was until now: another one may still answer there, `ask_other_homes`)
+        let mut addrs = cfg.home.take().map(|h| h.addrs).unwrap_or_else(|| self.kit.other().addrs);
+        if j.restored.is_some() {
+            addrs.extend(load::<MoveJournal>(&self.kit.file(MOVE_JOURNAL)).map(|m| m.target.addrs).unwrap_or_default());
+        }
+        save(&self.kit.file(OTHER), &Other { v: 1, old: j.old_id.filter(|_| j.restored.is_none()), addrs })?;
         cfg.home = None;
         cfg.hub = self.ports.hub.to_string();
         crate::save_to(&self.places.config, &cfg)
@@ -983,7 +1477,8 @@ impl Shared {
             paired.remove(was).map_err(listed)?;
         }
         paired.remove(&j.home).map_err(listed)?;
-        if let (Some(id), false) = (j.old_id, j.retire) {
+        // (one that retires is on the list until it has heard that this computer is home, and says so)
+        if let Some(id) = j.old_id {
             let name = if j.old_name.trim().is_empty() {
                 "the computer that was home".to_string()
             } else {
@@ -1003,15 +1498,41 @@ impl Shared {
         let store = Store::new(&self.places.roster_state).private().bak(Bak::Fresh);
         let mut c = store.load_json::<Counters>().0.unwrap_or_default();
         let held = RosterCache::load(&self.places.roster, j.home).stamp();
-        (c.v, c.epoch) = (1, c.epoch.max(j.epoch).max(held.map_or(0, |s| s.epoch + 1)));
-        (c.restored, c.restored_epoch, c.adopted) = match j.restored {
-            Some(at) => (Some(at), Some(c.epoch), held),
-            None => (None, None, None),
-        };
+        c.upgrade(&paired);
+        c.restore = c.claim().restore;
+        if let Some(at) = j.restored {
+            // what is taken from the others from now on (`adopt`): what happened to that home after the backup
+            let Claim { restore, epoch, turn } = c.claim();
+            let seen = held.unwrap_or(roster::Stamp { restore, epoch, turn, seq: c.seq, at: 0 });
+            let known = paired.list().iter().map(|d| (d.id, d.paired)).collect();
+            c.lines.retain(|l| l.seen.restore != seen.restore);
+            c.lines.push(Lineage { seen, known });
+            let over = c.lines.len().saturating_sub(LINES_MAX);
+            c.lines.drain(..over);
+            c.restored = Some(at);
+        }
+        if let Some(at) = j.restored {
+            // (above the restore the backup itself comes from, whatever this computer's clock says)
+            let r = j.restore.unwrap_or(Restore { at, id: 0 });
+            if c.restore.is_none_or(|was| was.id != r.id) {
+                let at = c.restore.map_or(r.at, |was| r.at.max(was.at.saturating_add(1)));
+                c.restore = Some(Restore { at, id: r.id });
+            }
+        }
+        (c.v, c.turn) = (1, j.turn);
+        c.epoch = c.epoch.max(j.epoch).max(held.map_or(0, |s| s.epoch + 1));
+        c.above = None;
         store
             .put_json(&c, true)
             .map_err(|e| Refusal::new("save", format!("The list's numbers couldn't be saved ({e}).")))?;
+        if j.restored.is_some() {
+            // a move that was under way here ended with the restore
+            let _ = std::fs::remove_file(self.kit.file(MOVE_JOURNAL));
+            scrub(config, NEXT_KEY);
+            let _ = std::fs::remove_dir_all(self.kit.folders.state.join(OUTGOING));
+        }
         clear_marker(config);
+        *self.kit.down.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = std::fs::remove_file(&path);
         log(match (&j.restored, j.old_name.is_empty()) {
             (Some(_), _) => {
@@ -1036,70 +1557,145 @@ impl Shared {
 
     // ---- the computer that is home: what it is shown ---------------------------------------------------------
 
-    /// A list of devices signed with this home computer's own key, shown to it by another device. A higher epoch
-    /// than this computer ever used means another computer answers as this home: this one stands down. For
-    /// seven days after it was brought back from a backup it takes what such a list says instead (`adopt`).
+    /// A list of devices signed with this home computer's own key, shown to it by another device: whose it is
+    /// decides who is home (`weigh`).
     pub(super) fn home_sees(self: &Arc<Shared>, envelope: &Envelope) -> Result<bool, RosterError> {
-        let Some(rt) = self.runtime() else { return Ok(false) };
-        let Some(home) = &rt.home else { return Ok(false) };
-        let theirs = roster::verify(envelope, &rt.id, Some(unix_now()))?;
+        // (stopping, or not started yet: nobody has looked at the list)
+        let Some(rt) = self.runtime() else { return Err(RosterError::NotSaved) };
+        // (a list from a computer whose clock is ahead says who is home as well as any other. Nothing else it says
+        // is taken.)
+        let theirs = roster::verify(envelope, &rt.id, None)?;
+        let dated = roster::verify(envelope, &rt.id, Some(unix_now()));
+        self.weigh(&rt, theirs.stamp().claim(), dated.as_ref().ok())?;
+        dated.map(|_| false)
+    }
+
+    /// Another computer answered as this home, or did once, with this claim. Of two claims the higher one is home
+    /// (sb-link roster.rs `Claim`), whoever asked: this computer steps back, or it goes above the other's epoch, which
+    /// is all that versions before claims look at. One that was brought back from a backup also takes what the other's
+    /// list says (`adopt`), if that comes from the home the backup was made on. Err(NotSaved): it could not, and has to
+    /// be shown the list again. Err(NotUsed): the list comes from another restore, and nothing was taken from it.
+    ///
+    /// Two can't both step back: a claim only ever rises, is on the disk before anybody is told, and stays as it is
+    /// from the moment its computer steps back. All of that happens under `claiming`.
+    fn weigh(self: &Arc<Shared>, rt: &Arc<Runtime>, theirs: Claim, list: Option<&Roster>) -> Result<(), RosterError> {
+        let Some(home) = &rt.home else { return Ok(()) };
+        let _one = self.kit.claiming.lock().unwrap_or_else(|e| e.into_inner());
+        if self.kit.stood_down().is_some() {
+            return Ok(());
+        }
+        if rt.stopped.load(Ordering::SeqCst) {
+            return Err(RosterError::NotSaved); // (the files are another one's by now)
+        }
         let store = Store::new(&self.places.roster_state).private().bak(Bak::Fresh);
-        let mut c = store.load_json::<Counters>().0.unwrap_or_default();
-        let mine = home.held.get().map(|r| r.stamp());
-        let my_epoch = c.epoch.max(mine.map_or(0, |s| s.epoch));
-        let now = unix_now();
-        if c.restored.is_some_and(|t| now < t.saturating_add(roster::HONOURED)) {
-            let before = theirs.body.epoch < c.restored_epoch.unwrap_or(0);
-            let newer = if before {
-                c.adopted.is_none_or(|a| theirs.stamp() > a)
-            } else {
-                mine.is_none_or(|m| theirs.stamp() > m) && c.adopted.is_none_or(|a| theirs.stamp() > a)
-            };
-            if !newer {
-                return Ok(false);
-            }
-            self.adopt(&rt, home, &theirs, c.restored);
-            c.adopted = Some(theirs.stamp());
-            (c.v, c.epoch) = (1, my_epoch.max(theirs.body.epoch.saturating_add(1)));
-            if let Err(e) = store.put_json(&c, true) {
-                log(format!("keys: {} could not be saved ({e})", self.places.roster_state.display()));
-            }
-            let (me, r) = (self.clone(), rt.clone());
-            tokio::spawn(async move { me.publish(&r).await });
-            return Ok(false);
+        let (c, how) = store.load_json::<Counters>();
+        if how == sb_core::durable::Status::Broken && store.kept().is_none() {
+            return Err(RosterError::NotSaved); // (there, and it will not open just now)
         }
-        if theirs.body.epoch > my_epoch {
-            self.stand_down(&rt.id, theirs.body.epoch);
+        let mut c = c.unwrap_or_default();
+        let mine = self.claim_now(rt);
+        if theirs > mine {
+            self.stand_down(&rt.id, theirs);
+            return Ok(());
         }
-        Ok(false)
+        if theirs.same_home(&mine) {
+            return Ok(()); // (a list this home signed itself)
+        }
+        c.upgrade(&home.paired);
+        // (a restore that is still to come was noted with a wrong clock: then nobody is added)
+        let days = |t: u64| t.saturating_sub(3600)..t.saturating_add(roster::HONOURED);
+        let recent = c.restored.is_some_and(|t| days(t).contains(&unix_now()));
+        let line = list.and_then(|l| c.lines.iter().position(|line| line.signed(&l.stamp())));
+        let mut done = Ok(());
+        if line.is_none() && list.is_some() && theirs.restore != mine.restore {
+            done = Err(RosterError::NotUsed);
+        }
+        let newer = list.zip(line).filter(|(l, i)| l.stamp() > c.lines[*i].seen);
+        // (a device that follows another restore is told in the first days that this one is home: `home_shown`)
+        let tell = done.is_err() && recent && list.map(|l| l.stamp()) != c.above;
+        if newer.is_none() && !tell && theirs.epoch < mine.epoch {
+            return done;
+        }
+        if let Some((l, i)) = newer {
+            match self.adopt(rt, home, l, &mut c.lines[i], recent) {
+                Ok(()) => c.lines[i].seen = l.stamp(),
+                Err(e) => {
+                    log(format!(
+                        "keys: what it says could not all be saved ({e}): it is taken again when it is shown again"
+                    ));
+                    done = Err(RosterError::NotSaved);
+                }
+            }
+        }
+        c.above = list.map(|l| l.stamp()).or(c.above);
+        (c.v, c.restore, c.turn) = (1, mine.restore, mine.turn);
+        c.epoch = mine.epoch.max(theirs.epoch.saturating_add(1));
+        if let Err(e) = store.put_json(&c, true) {
+            log(format!("keys: {} could not be saved ({e})", self.places.roster_state.display()));
+            done = Err(RosterError::NotSaved);
+        }
+        let (me, r) = (self.clone(), rt.clone());
+        tokio::spawn(async move { me.publish(&r).await });
+        done
     }
 
     /// A list shown by a device this home computer refuses (sb-link endpoint.rs `show`): the only way a list
     /// gets here from the devices of a home computer that replaced this one, since this one knows none of them.
     /// It is looked at as any list shown to this home is, which believes only what this home's own key signed.
-    /// The caller gets an answer in one case: this home took its changes from that very list, so the caller is
-    /// a device of the other home and can carry the list signed here back to it. Anybody else, a device that
-    /// was removed among them, is told nothing.
+    /// The caller gets an answer in one case: this home took its changes from that very list or went above it, so
+    /// the caller is a device of the other home and can carry the list signed here back to it. Anybody else, a
+    /// device that was removed among them, is told nothing.
+    ///
+    /// Another computer that answers as this home (`ask_other_homes`) is told the claim here, signed: that names no
+    /// device. One that would have to step back for it isn't told by a computer that is stepping back itself.
     pub(super) fn home_shown(self: &Arc<Shared>, bytes: &[u8]) -> Option<Vec<u8>> {
-        let envelope: Envelope = serde_json::from_slice(bytes).ok()?;
-        self.home_sees(&envelope).ok()?;
+        #[derive(Deserialize)]
+        struct Shown {
+            #[serde(flatten)]
+            list: Envelope,
+            #[serde(default)]
+            as_home: bool,
+        }
+        let shown: Shown = serde_json::from_slice(bytes).ok()?;
+        let seen = self.home_sees(&shown.list);
         let rt = self.runtime()?;
-        let theirs = roster::verify(&envelope, &rt.id, None).ok()?;
-        let c = Store::new(&self.places.roster_state).private().bak(Bak::Fresh).load_json::<Counters>().0?;
-        if c.adopted != Some(theirs.stamp()) {
+        let home = rt.home.as_ref()?;
+        let theirs = roster::verify(&shown.list, &rt.id, None).ok()?.stamp();
+        let mine = self.claim_now(&rt);
+        if shown.as_home {
+            let tell = if mine > theirs.claim() { self.kit.stood_down().is_none() } else { mine != theirs.claim() };
+            return tell
+                .then(|| roster::sign_claim(&home.key, mine).ok())
+                .flatten()
+                .and_then(|e| serde_json::to_vec(&e).ok());
+        }
+        if !matches!(seen, Ok(_) | Err(RosterError::NotUsed)) {
             return None;
         }
-        let held = rt.home.as_ref()?.held.get()?;
-        if held.stamp() <= theirs.stamp() {
+        let c = Store::new(&self.places.roster_state).private().bak(Bak::Fresh).load_json::<Counters>().0?;
+        if c.above != Some(theirs) || self.kit.stood_down().is_some() {
+            return None;
+        }
+        let held = home.held.get()?;
+        if held.stamp() <= theirs || held.stamp().claim() != mine {
             return None; // (the list that says what was taken is not signed yet: the device asks again)
         }
         serde_json::to_vec(&held.envelope).ok()
     }
 
-    /// Takes what a list made after the backup says: devices it no longer names are removed, phones it names
-    /// and this home does not know are added. A computer paired after the backup has no link at the hub here,
-    /// so it is named in the log and has to be paired again.
-    fn adopt(self: &Arc<Shared>, rt: &Arc<Runtime>, home: &HomeSide, theirs: &Roster, restored_at: Option<u64>) {
+    /// Takes what a list made after the backup says: devices from the backup that it no longer names are removed, at
+    /// any time. Phones it names and that were never removed here are added, if it is `recent`. A computer paired
+    /// after the backup has no link at the hub here, so it is named in the log and has to be paired again.
+    /// Err: a change could not be saved. The others were made, and it can be called again.
+    fn adopt(
+        self: &Arc<Shared>,
+        rt: &Arc<Runtime>,
+        home: &HomeSide,
+        theirs: &Roster,
+        line: &mut Lineage,
+        recent: bool,
+    ) -> std::io::Result<()> {
+        let mut done = Ok(());
         log(format!(
             "keys: another device holds a list of devices made after the backup (number {}), so this home computer \
              takes what it says",
@@ -1109,24 +1705,24 @@ impl Shared {
             if theirs.device(&d.id).is_some() {
                 continue;
             }
-            if restored_at.is_some_and(|t| d.paired > t) {
-                continue; // paired here after this home computer was brought back: no older list knows it
+            // paired here after this home computer was brought back: no older list knows it
+            if !line.known.contains(&(d.id, d.paired)) {
+                continue;
             }
-            if home.paired.remove(&d.id).is_ok() {
-                rt.ep.cut(&d.id);
-                log(format!("{} (it was removed after the backup was made)", removed_line(Some(&d), &d.id)));
-                if let Some(m) = d.machine.clone() {
-                    home.removed.lock().unwrap_or_else(|e| e.into_inner()).insert(m.clone());
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        let _ = me.hub("POST", &format!("/internal/unpair/{m}"), Some(&json!({})), 20).await;
-                    });
+            match self.kit.test_save("removal").and_then(|()| home.paired.expel(&d.id)) {
+                Ok(_) => {
+                    rt.ep.cut(&d.id);
+                    log(format!("{} (it was removed after the backup was made)", removed_line(Some(&d), &d.id)));
                 }
+                Err(e) => done = Err(e),
             }
         }
+        // (and the hub forgets the computers among them)
+        let (me, r) = (self.clone(), rt.clone());
+        tokio::spawn(async move { me.finish_removals(&r).await });
         rt.ep.sweep();
         for d in theirs.body.devices.iter().filter(|d| d.id != rt.id) {
-            if home.paired.get(&d.id).is_some() {
+            if !recent || home.paired.get(&d.id).is_some() || home.paired.gone(&d.id) {
                 continue;
             }
             if d.kind == Kind::Phone {
@@ -1138,12 +1734,17 @@ impl Shared {
                     paired: unix_now(),
                     via: Via::Link,
                 };
-                if home.paired.add(device).is_ok() {
-                    log(format!(
-                        "keys: {} ({}) was paired after the backup was made, and is paired again",
-                        d.name,
-                        d.id.short()
-                    ));
+                let entry = (device.id, device.paired);
+                match home.paired.add(device) {
+                    Ok(()) => {
+                        line.known.push(entry);
+                        log(format!(
+                            "keys: {} ({}) was paired after the backup was made, and is paired again",
+                            d.name,
+                            d.id.short()
+                        ));
+                    }
+                    Err(e) => done = Err(e),
                 }
             } else {
                 log(format!(
@@ -1154,78 +1755,305 @@ impl Shared {
                 ));
             }
         }
+        let now = home.paired.list();
+        line.known.retain(|k| now.iter().any(|d| (d.id, d.paired) == *k));
+        done
     }
 
-    fn stand_down(self: &Arc<Shared>, id: &DeviceId, epoch: u64) {
+    /// Called with `claiming` held, once.
+    fn stand_down(self: &Arc<Shared>, id: &DeviceId, theirs: Claim) {
         let config = &self.kit.folders.config;
-        if stood_down(config).is_some() {
-            return;
+        // Before the note, so that a helper that stops in between knows that the server is still to be stopped.
+        if let Err(e) = save(&self.kit.file(STOPPING), &json!({"v": 1, "at": unix_now()})) {
+            log(format!("keys: {}", e.text));
         }
-        match write_marker(config, "superseded", id, epoch) {
+        match write_marker(config, "superseded", id, theirs, "") {
             Ok(()) => log(format!(
-                "keys: {STOOD_DOWN} Another device showed a list of devices signed with this computer's key and a \
-                 higher epoch ({epoch}): the home computer was moved, or brought back from a backup, somewhere else."
+                "keys: {STOOD_DOWN} Another computer has proven with the home computer's key that it is home now (epoch \
+                 {}): the home computer was moved, or brought back from a backup, somewhere else.",
+                theirs.epoch
             )),
-            Err(e) => log(format!(
-                "keys: this computer should stand down as the home computer, and the note could not be saved ({e})"
-            )),
+            Err(e) => {
+                log(format!("keys: {STOOD_DOWN} The note that says so could not be saved yet ({e})."));
+                *self.kit.down.lock().unwrap_or_else(|e| e.into_inner()) = Some((*id, theirs));
+            }
         }
         self.reload.notify_one();
-        let me = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = me.kit.parts.run("stop").await {
-                log(format!(
-                    "keys: the server and the hub here could not be stopped ({e}). They do not answer as home while the note is there."
-                ));
+        tokio::spawn(self.clone().stop_server());
+    }
+
+    /// Stops the server of a computer that stood down, and tries again until that worked.
+    async fn stop_server(self: Arc<Shared>) {
+        if self.kit.stopping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut wait = Duration::from_secs(5);
+        while let Err(e) = self.kit.parts.run("stop").await {
+            log(format!(
+                "keys: the server and the hub here could not be stopped ({e}). They do not answer as home while the note is there."
+            ));
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(Duration::from_secs(300));
+            if !self.kit.stop_is_due() {
+                break; // (home again)
             }
-        });
+        }
+        let _ = std::fs::remove_file(self.kit.file(STOPPING));
+        self.kit.stopping.store(false, Ordering::SeqCst);
+    }
+
+    /// At the start: a helper before this one stood down and was stopped before the server was.
+    pub(super) fn finish_stop(self: &Arc<Shared>) {
+        if self.kit.stop_is_due() {
+            tokio::spawn(self.clone().stop_server());
+        } else {
+            let _ = std::fs::remove_file(self.kit.file(STOPPING));
+        }
     }
 
     /// The home computer asks the computers on its list which list they hold, and so hears of a newer one made
     /// by another holder of its key. Run at the start, and now and then.
     /// True when one of them answered.
     pub(super) async fn ask_witnesses(self: &Arc<Shared>, rt: &Arc<Runtime>) -> bool {
-        // a list this computer held as an ordinary computer, kept when it was brought back from a backup
+        // the lists this computer held before it became the home computer
         let witness = self.kit.file(WITNESS);
-        if let Some(e) = load::<Envelope>(&witness) {
+        let lists = witnesses(&witness);
+        // (those that were not used are kept: what they say couldn't be saved just now, or this computer's clock is
+        // behind, or they are for another restore here)
+        let left: Vec<_> = lists.iter().filter(|e| self.home_sees(e).is_err_and(|e| e.keeps())).collect();
+        if left.is_empty() {
             let _ = std::fs::remove_file(&witness);
-            let _ = self.home_sees(&e);
+        } else if left.len() < lists.len() {
+            let _ = save(&witness, &left);
         }
         let Some(home) = &rt.home else { return true };
         let Some(held) = home.held.get() else { return false };
-        let mut heard = false;
-        let mut others = 0;
-        for d in held.body.devices.iter().filter(|d| d.id != rt.id && d.kind == Kind::Computer) {
-            others += 1;
-            // (opening it compares the two lists, which is the whole point; the stream itself is not used)
-            heard |= matches!(tokio::time::timeout(Duration::from_secs(8), home.witness.open(d)).await, Ok(Ok(_)));
-        }
+        let others: Vec<_> = held.body.devices.iter().filter(|d| d.id != rt.id && d.kind == Kind::Computer).collect();
+        // (opening it compares the two lists, which is the whole point; the stream itself is not used)
+        let asked = others.iter().map(|d| tokio::time::timeout(Duration::from_secs(8), home.witness.open(d)));
+        let heard = futures_util::future::join_all(asked).await.iter().any(|r| matches!(r, Ok(Ok(_))));
         home.witness.drop_all();
-        heard || others == 0
+        heard || others.is_empty()
+    }
+
+    /// Asks for another computer that answers as this home, wherever one of this home's computers or the home itself
+    /// was last seen: it is shown the list this one holds, and answers with its claim. Both look at the two claims
+    /// the same way (`weigh`).
+    async fn ask_other_homes(self: &Arc<Shared>, rt: &Arc<Runtime>) {
+        let Some(held) = rt.home.as_ref().and_then(|h| h.held.get()) else { return };
+        let mine = rt.ep.addrs();
+        let mut places: Vec<(Option<String>, Vec<SocketAddr>)> = vec![];
+        let listed = held.body.devices.iter().filter(|d| d.kind == Kind::Computer).map(|d| d.addrs.clone());
+        for mut addrs in std::iter::once(self.kit.other().addrs).chain(listed) {
+            addrs.retain(|a| !mine.contains(a) && !places.iter().any(|(_, p)| p.contains(a)));
+            if !addrs.is_empty() && places.len() < 12 {
+                places.push((None, addrs));
+            }
+        }
+        if rt.relay.0.is_some() {
+            places.push((rt.relay.0.clone(), vec![])); // (whichever of the two the relay knows by this id)
+        }
+        // (an older version sees a list like any other: it steps back for a higher epoch, and says nothing)
+        let e = &held.envelope;
+        let Ok(body) = serde_json::to_vec(&json!({"v": e.v, "body": e.body, "sig": e.sig, "as_home": true})) else {
+            return;
+        };
+        // (each on an endpoint of its own, with a key made for it: a computer can't call its own id)
+        let ask = |(relay, addrs): (Option<String>, Vec<SocketAddr>)| {
+            let body = &body;
+            async move {
+                let peer = Peer { id: rt.id, relay, addrs };
+                let line = Line::open(self, &DeviceKey::generate(), peer.clone()).await.ok()?;
+                let said = tokio::time::timeout(Duration::from_secs(5), line.ep.show(&peer, body)).await;
+                line.close().await;
+                serde_json::from_slice::<Envelope>(&said.ok()?.ok()?).ok()
+            }
+        };
+        for e in futures_util::future::join_all(places.into_iter().map(ask)).await.into_iter().flatten() {
+            match roster::verify_claim(&e, &rt.id) {
+                Ok(theirs) => drop(self.weigh(rt, theirs, None)),
+                Err(_) => drop(self.home_sees(&e)), // (an older version that took this one's changes sends its list)
+            }
+        }
+    }
+
+    /// Looks for a home computer that replaced this one, unless that was done less than `fresh` ago. True when one
+    /// of this home's computers answered.
+    pub(super) async fn look_around(self: &Arc<Shared>, rt: &Arc<Runtime>, fresh: Duration) -> bool {
+        let Some(home) = &rt.home else { return true };
+        let mut looked = home.looked.lock().await;
+        if looked.is_some_and(|t| t.elapsed() < fresh) {
+            return true;
+        }
+        let (heard, ()) = tokio::join!(self.ask_witnesses(rt), self.ask_other_homes(rt));
+        *looked = Some(Instant::now());
+        heard
+    }
+
+    /// Whether the computer that was home before this one may still come back as home: it has not been here with its
+    /// new key, and is still on the list.
+    pub(super) fn in_doubt(&self, rt: &Runtime) -> bool {
+        let mut other = self.kit.other();
+        let (Some(home), Some(old)) = (&rt.home, other.old) else { return false };
+        if home.paired.get(&old).is_some() && rt.ep.last_seen(&old).is_none() {
+            return true;
+        }
+        other.old = None;
+        let _ = save(&self.kit.file(OTHER), &other);
+        false
     }
 
     // ---- the computer that is home: moving ---------------------------------------------------------------------
 
-    fn epoch_now(&self, rt: &Runtime) -> u64 {
+    pub(super) fn epoch_now(&self, rt: &Runtime) -> u64 {
+        self.claim_now(rt).epoch
+    }
+
+    /// What this computer bases on that it is home.
+    pub(super) fn claim_now(&self, rt: &Runtime) -> Claim {
         let c = Store::new(&self.places.roster_state)
             .private()
             .bak(Bak::Fresh)
             .load_json::<Counters>()
             .0
             .unwrap_or_default();
-        let held = rt.home.as_ref().and_then(|h| h.held.get()).map_or(0, |r| r.body.epoch);
-        c.epoch.max(held).max(1)
+        let held = rt.home.as_ref().and_then(|h| h.held.get()).map(|r| r.stamp().claim());
+        let claim = c.claim().max(held.unwrap_or_default());
+        Claim { epoch: claim.epoch.max(1), ..claim }
+    }
+
+    /// Runs a move, a backup or a restore in a task of its own and watches it. Whoever asked can go away: the work
+    /// goes on. While it runs, the same question (`same`; "" fits any of its kind) watches the running one, and
+    /// any other is told what is under way.
+    async fn watched(
+        self: &Arc<Shared>,
+        what: &'static str,
+        same: String,
+        work: impl Future<Output = Result<Value, Refusal>> + Send + 'static,
+    ) -> Result<Value, Refusal> {
+        let mut done = {
+            let mut job = self.kit.job.lock().unwrap_or_else(|e| e.into_inner());
+            match job.as_ref().filter(|j| j.running()) {
+                Some(j) if j.what == what && (same.is_empty() || j.same == same) => j.done.clone(),
+                Some(j) => return Err(j.busy()),
+                None => {
+                    let (tell, done) = tokio::sync::watch::channel(None);
+                    *job = Some(Job { what, same, since: unix_now(), done: done.clone() });
+                    *self.kit.unseen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let r = work.await;
+                        *me.kit.job.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        if tell.receiver_count() == 0 {
+                            me.nobody_saw(what, &r);
+                        }
+                        tell.send_replace(Some(r));
+                    });
+                    done
+                }
+            }
+        };
+        let r = done.wait_for(Option::is_some).await.ok().and_then(|r| r.clone());
+        r.unwrap_or_else(|| Err(Refusal::new("internal", "It stopped unexpectedly. The helper's log says more.")))
+    }
+
+    /// It ended and whoever asked had gone: why it failed waits for `home status`, and a recovery code for the next
+    /// backup.
+    fn nobody_saw(&self, what: &'static str, r: &Result<Value, Refusal>) {
+        match r {
+            Ok(v) => {
+                if let Some(code) = v["code"].as_str().and_then(RecoveryCode::parse) {
+                    *self.kit.new_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+                }
+            }
+            Err(e) => {
+                log(format!("keys: the {what} ended with nobody watching: {}", e.text));
+                *self.kit.unseen.lock().unwrap_or_else(|e| e.into_inner()) = Some((what, e.text.clone()));
+            }
+        }
+    }
+
+    /// Goes on with a move that this helper, or the one before it, left half done. Before the key went out the move is
+    /// finished or called off, so there is a home computer again. After that only the other computer knows
+    /// whether it took over: it is asked until it answers.
+    /// (A boxed future: this ends in `tick`, which starts it.)
+    pub(super) fn recover(self: Arc<Shared>) -> Fut<'static, ()> {
+        Box::pin(async move {
+            if self.kit.recovering.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let mut wait = Duration::from_secs(5);
+            loop {
+                drop(self.busy.lock().await); // (the look at the files that started this ends first)
+                if !self.has_key() {
+                    break; // the helper that has it now does this, or this one when it gets it again
+                }
+                let Some(j) = load::<MoveJournal>(&self.kit.file(MOVE_JOURNAL)) else { break };
+                let early = matches!(j.state.as_str(), "packing" | "packed" | "sent" | "undone");
+                log(format!(
+                    "keys: a move of the home computer to {} stopped half way ({}): {}",
+                    j.target.name,
+                    j.state,
+                    if early { "calling it off" } else { "going on with it" }
+                ));
+                let ask = if early { MoveAsk::Undo } else { MoveAsk::Resume };
+                let mut r = self.home_move(ask).await;
+                if let Err(e) = &r
+                    && matches!(e.kind, "nothing" | "refused")
+                    && self.kit.unfinished()
+                {
+                    // It answers and will not take over. (Refused unless it says that it has not.)
+                    r = self.home_move(MoveAsk::Undo).await;
+                }
+                match r {
+                    Err(e) if self.kit.unfinished() && e.kind != "key" => {
+                        log(format!("keys: the move is not finished yet: {}", e.text))
+                    }
+                    // Nobody asked for this, so what came of it waits for `home status`.
+                    Err(e) => {
+                        self.nobody_saw("move", &Err(e));
+                        break;
+                    }
+                    Ok(_) => {
+                        if early {
+                            let why = "The helper stopped before anything was handed over, so the move was called off.";
+                            self.nobody_saw("move", &Err(Refusal::new("called_off", why)));
+                        }
+                        break;
+                    }
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(300));
+            }
+            self.kit.recovering.store(false, Ordering::SeqCst);
+        })
     }
 
     /// Moves the home computer, finishes a move that stopped, or calls one off. Ok: what happened, in a line.
     pub async fn home_move(self: &Arc<Shared>, ask: MoveAsk) -> Result<Value, Refusal> {
+        let same = match &ask {
+            MoveAsk::To { id, retire } => format!("to {id} {retire}"),
+            MoveAsk::Resume => String::new(),
+            MoveAsk::Undo => "undo".into(),
+        };
+        let me = self.clone();
+        self.watched("move", same, async move { me.home_move_now(ask).await }).await
+    }
+
+    async fn home_move_now(self: Arc<Shared>, ask: MoveAsk) -> Result<Value, Refusal> {
         let _one = self
             .kit
             .one
             .try_lock()
             .map_err(|_| Refusal::new("busy", "A move, a backup or a restore is under way here."))?;
+        let _files = self.kit.changing(TURN).await?;
+        if self.kit.arriving() {
+            return Err(Refusal::new("busy", "This computer is becoming the home computer."));
+        }
         let path = self.kit.file(MOVE_JOURNAL);
         let journal = load::<MoveJournal>(&path);
+        let undo = matches!(ask, MoveAsk::Undo);
+        let had = journal.is_some();
         let r = match (ask, journal) {
             (MoveAsk::To { .. }, Some(j)) => Err(Refusal::new(
                 "unfinished",
@@ -1242,11 +2070,76 @@ impl Shared {
             (MoveAsk::Resume, Some(j)) => self.move_resume(j).await,
             (MoveAsk::Undo, Some(j)) => self.move_undo(j).await,
         };
+        let r = match r {
+            // ("stopped" is a test's power cut, "unfinished" is about the move before this one)
+            Err(why) if !undo && !matches!(why.kind, "stopped" | "unfinished") => self.call_off(why).await,
+            r => r,
+        };
+        if !had && r.as_ref().is_err_and(|e| e.kind != "stopped") && self.kit.unfinished() {
+            // The key may be out and the other computer did not say so: it is asked until it does.
+            let me = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                me.recover().await;
+            });
+        }
         if !self.kit.file(MOVE_JOURNAL).exists() {
             self.kit.frozen.store(false, Ordering::SeqCst);
         }
         self.reload.notify_one();
         r
+    }
+
+    /// A move failed. While the key has not left this computer it is put back as it was, whatever failed.
+    async fn call_off(&self, why: Refusal) -> Result<Value, Refusal> {
+        let Some(j) = load::<MoveJournal>(&self.kit.file(MOVE_JOURNAL)) else { return Err(why) };
+        // ("unsure": the other computer may be home already, whatever is written down here)
+        if !matches!(j.state.as_str(), "packing" | "packed" | "sent" | "stepped_down") || why.kind == "unsure" {
+            return Err(why);
+        }
+        self.put_back().await?;
+        let said = if why.text.starts_with(NOBODY_HOME) {
+            format!("{} couldn't be reached to take over.", j.target.name)
+        } else {
+            why.text.trim_end_matches("Nothing was changed.").trim_end().to_string()
+        };
+        Err(Refusal::new(why.kind, format!("{said} The move was called off, and nothing was changed.")))
+    }
+
+    /// This computer is the home computer again, as before the move: only while its key has not left it.
+    async fn put_back(&self) -> Result<(), Refusal> {
+        let config = &self.kit.folders.config;
+        // Written down first: from here on the move is undone, wherever this is cut off. (A full disk doesn't keep
+        // nobody home, except when the key may have gone out: then the note is what says that it came back.)
+        if let Some(mut j) = load::<MoveJournal>(&self.kit.file(MOVE_JOURNAL))
+            && j.state != "undone"
+        {
+            let sent = j.state == "committing";
+            j.state = "undone".into();
+            if let Err(e) = self.kit.note(&j).await
+                && sent
+            {
+                return Err(e);
+            }
+        }
+        clear_marker(config);
+        if stood_down(config).is_some() {
+            return Err(Refusal::new(
+                "failed",
+                format!(
+                    "The note that this computer stepped down couldn't be removed ({}). Remove that file, then run: \
+                     switchboard-node home move --undo",
+                    config.join(MARKER).display()
+                ),
+            ));
+        }
+        scrub(config, NEXT_KEY);
+        let _ = std::fs::remove_dir_all(self.kit.folders.state.join(OUTGOING));
+        // (the note of the move goes last: a helper that is stopped before that does this again when it starts)
+        self.start_parts().await;
+        let _ = std::fs::remove_file(self.kit.file(MOVE_JOURNAL));
+        self.kit.frozen.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn move_to(self: &Arc<Shared>, id: DeviceId, retire: bool) -> Result<Value, Refusal> {
@@ -1276,6 +2169,7 @@ impl Shared {
         let journal = MoveJournal {
             v: 1,
             state: "packing".into(),
+            move_id: new_move_id(),
             home: rt.id,
             target,
             retire,
@@ -1291,7 +2185,6 @@ impl Shared {
 
     /// Steps 1 to 3 with the endpoint that is running as home, then the rest.
     async fn move_run(self: &Arc<Shared>, rt: Arc<Runtime>, mut j: MoveJournal) -> Result<Value, Refusal> {
-        let path = self.kit.file(MOVE_JOURNAL);
         let name = j.target.name.clone();
         let line = Borrowed::open(&rt.ep, j.target.peer());
         if wait_up(&line.tunnel, Duration::from_secs(15)).await.is_err() {
@@ -1318,6 +2211,12 @@ impl Shared {
                 ),
             ));
         }
+        if v["keeps_moves"] != true {
+            return Err(Refusal::new(
+                "version",
+                format!("{name} needs an update before it can become the home computer. Nothing was changed."),
+            ));
+        }
         if v["can_host"] != true {
             return Err(Refusal::new("no_parts", format!("{NO_PARTS} Nothing was changed.")));
         }
@@ -1329,8 +2228,8 @@ impl Shared {
                 ),
             ));
         }
-        save(&path, &j)?;
         self.kit.frozen.store(true, Ordering::SeqCst);
+        self.kit.note(&j).await?;
         log(format!(
             "keys: moving the home computer to {name} ({}). Pairing and removing wait until it is done.",
             j.target.id.short()
@@ -1338,17 +2237,7 @@ impl Shared {
 
         // From here to the commit nothing is the home computer's server: this is where the gap starts.
         j.stopped_ms = now_ms();
-        let back = |me: Arc<Shared>, why: Refusal| async move {
-            // nothing irreversible has happened: put this computer back as it was
-            let _ = std::fs::remove_file(me.kit.file(MOVE_JOURNAL));
-            let _ = std::fs::remove_dir_all(me.kit.folders.state.join(OUTGOING));
-            me.kit.frozen.store(false, Ordering::SeqCst);
-            me.start_parts().await;
-            Err::<Value, Refusal>(Refusal::new(
-                why.kind,
-                format!("{} The move was called off, and nothing was changed.", why.text),
-            ))
-        };
+        // Whatever fails before the key goes out is called off by `home_move_now`.
         if let Err(e) = self.kit.parts.run("stop").await {
             log(format!("keys: stopping the server and the hub said: {e}"));
         }
@@ -1360,70 +2249,67 @@ impl Shared {
                     break;
                 }
                 Ok(_) => tokio::time::sleep(Duration::from_millis(200)).await,
-                Err(e) => return back(self.clone(), e).await,
+                Err(e) => return Err(e),
             }
         }
         if !quiet {
-            return back(self.clone(), Refusal::new("held", "The server on this computer didn't stop.")).await;
+            return Err(Refusal::new("held", "The server on this computer didn't stop."));
         }
         let out = match private_dir(&self.kit.folders.state, OUTGOING) {
             Ok(d) => d.join("state.tar"),
             Err(e) => {
-                return back(self.clone(), Refusal::new("failed", format!("The state couldn't be packed ({e}).")))
-                    .await;
+                return Err(Refusal::new("failed", format!("The state couldn't be packed ({e}).")));
             }
         };
         let packed = match self.kit.mover.pack(&self.kit.folders, &out).await {
             Ok(p) => p,
-            Err(e) => return back(self.clone(), e).await,
+            Err(e) => return Err(e),
         };
         (j.state, j.sha256, j.bytes) = ("packed".into(), packed.sha256.clone(), packed.bytes);
-        save(&path, &j)?;
+        self.kit.note(&j).await?;
         if self.kit.stops_at("packed") {
             return Err(Refusal::new("stopped", "stopped by the test after packing"));
         }
-        let sent = own_send(&line.tunnel, &format!("/own/v1/home/receive?sha256={}", j.sha256), &out, j.bytes).await;
+        let sent = own_send(
+            &line.tunnel,
+            &format!("/own/v1/home/receive?sha256={}&move={}", j.sha256, j.move_id),
+            &out,
+            j.bytes,
+        )
+        .await;
         let _ = std::fs::remove_dir_all(self.kit.folders.state.join(OUTGOING));
         match sent {
             Ok((200, v)) if v["ok"] == true && v["staged"] == j.sha256.as_str() => {}
             Ok((_, v)) => {
                 let why = v["error"].as_str().unwrap_or("it gave no reason").to_string();
-                return back(self.clone(), Refusal::new("refused", format!("{name} didn't take the state ({why}).")))
-                    .await;
+                return Err(Refusal::new("refused", format!("{name} didn't take the state ({why}).")));
             }
             Err(e) => {
-                return back(
-                    self.clone(),
-                    Refusal::new("unreachable", format!("The state didn't reach {name} ({e}).")),
-                )
-                .await;
+                return Err(Refusal::new("unreachable", format!("The state didn't reach {name} ({e}).")));
             }
         }
         j.state = "sent".into();
-        save(&path, &j)?;
+        self.kit.note(&j).await?;
         drop(line);
 
         // Step down, durably, before the key goes anywhere.
-        if !j.retire {
-            let next = DeviceKey::generate();
-            put_key(&self.kit.file(NEXT_KEY), &next).map_err(|e| {
-                Refusal::new(
-                    "save",
-                    format!("This computer's next key couldn't be saved ({e}). Run: switchboard-node home move --undo"),
-                )
-            })?;
-            j.next = Some(next.id());
-        }
-        write_marker(&self.kit.folders.config, "moving", &j.home, j.epoch)
-            .map_err(|e| Refusal::new("save", format!("The note that this computer stepped down couldn't be saved ({e}). Run: switchboard-node home move --undo")))?;
+        // (one that retires uses its next key only to ask the new home whether it is home)
+        let next = DeviceKey::generate();
+        self.kit.test_full(NEXT_KEY)?;
+        put_key(&self.kit.file(NEXT_KEY), &next)
+            .map_err(|e| Refusal::new("save", format!("This computer's next key couldn't be saved ({e}).")))?;
+        j.next = Some(next.id());
+        self.kit.test_full(MARKER)?;
+        write_marker(&self.kit.folders.config, "moving", &j.home, self.claim_now(&rt), &j.move_id).map_err(|e| {
+            Refusal::new("save", format!("The note that this computer stepped down couldn't be saved ({e})."))
+        })?;
+        // (it may have risen since the move began, and from here on it doesn't)
+        j.epoch = self.epoch_now(&rt);
         j.state = "stepped_down".into();
-        save(&path, &j)?;
+        self.kit.note(&j).await?;
         self.tick().await; // the note is there, so this stops the endpoint that answered as home
         if self.runtime().is_some_and(|r| r.home.is_some()) {
-            return Err(Refusal::new(
-                "failed",
-                "This computer couldn't stop answering as home. Run: switchboard-node home move --undo",
-            ));
+            return Err(Refusal::new("failed", "This computer couldn't stop answering as home."));
         }
         log(format!("keys: {STOOD_DOWN} The key goes to {name} now."));
         if self.kit.stops_at("stepped_down") {
@@ -1434,7 +2320,10 @@ impl Shared {
 
     /// Step 4: the key, sent with the key itself as the caller.
     async fn move_commit(self: &Arc<Shared>, mut j: MoveJournal) -> Result<Value, Refusal> {
-        let path = self.kit.file(MOVE_JOURNAL);
+        if stood_down(&self.kit.folders.config).is_none() || self.runtime().is_some_and(|r| r.home.is_some()) {
+            // (a helper that was stopped while it put this computer back: the key stays)
+            return Err(Refusal::new("failed", "This computer answers as home, so its key can't go anywhere."));
+        }
         let key = read_key(&self.places.key).filter(|k| k.id() == j.home).ok_or_else(|| {
             Refusal::new(
                 "key",
@@ -1452,12 +2341,13 @@ impl Shared {
             let old = json!({"id": j.next.map(|n| n.to_string()), "name": crate::hostname_label(),
                              "machine": Some(cfg.machine).filter(|m| !m.is_empty())});
             let body = Zeroizing::new(
-                json!({"staged": j.sha256, "epoch": j.epoch, "key": hex(key.secret_bytes()).as_str(), "old": old, "retire": j.retire})
+                json!({"staged": j.sha256, "epoch": j.epoch, "key": hex(key.secret_bytes()).as_str(), "old": old, "retire": j.retire,
+                       "move": j.move_id, "moves": self.kit.taking().moves})
                     .to_string()
                     .into_bytes(),
             );
             j.state = "committing".into();
-            save(&path, &j).map_err(|_| "save")?;
+            self.kit.note(&j).await.map_err(|_| "save")?;
             if self.kit.stops_at("committing") {
                 return Err("stopped");
             }
@@ -1480,6 +2370,7 @@ impl Shared {
                 }
                 self.move_finish(j).await
             }
+            Err("save") => Err(Refusal::new("save", "How far the move is couldn't be saved, so the key wasn't sent.")),
             Err(kind) => Err(Refusal::new(kind, NOBODY_HOME)),
         }
     }
@@ -1488,8 +2379,18 @@ impl Shared {
     async fn move_finish(self: &Arc<Shared>, mut j: MoveJournal) -> Result<Value, Refusal> {
         let path = self.kit.file(MOVE_JOURNAL);
         let config = self.kit.folders.config.clone();
-        j.state = "committed".into();
-        save(&path, &j)?;
+        if j.state != "leaving" {
+            j.state = "committed".into();
+            self.kit.note(&j).await?;
+        }
+        // Only the other computer can say that it is home, with the files on its disk: its answer to the key alone is
+        // not enough.
+        if j.state != "leaving" && !self.proven(&j, Duration::from_secs(60)).await {
+            return Err(self.unproven(&j));
+        }
+        if j.retire {
+            self.leave_list(&mut j).await?;
+        }
         let gap_ms = if j.stopped_ms > 0 { now_ms().saturating_sub(j.stopped_ms) } else { 0 };
         {
             let _busy = self.busy.lock().await;
@@ -1498,6 +2399,14 @@ impl Shared {
             let mut cfg = self.config().unwrap_or_default();
             match (j.retire, read_key(&self.kit.file(NEXT_KEY))) {
                 (false, Some(next)) => {
+                    // (kept until the new home has proven that it is home: `drop_kept`)
+                    if !j.move_id.is_empty()
+                        && let Some(home) = read_key(&self.places.key).filter(|k| k.id() == j.home)
+                    {
+                        put_key(&self.kit.file(KEPT_KEY), &home).map_err(|e| {
+                            Refusal::new("save", format!("The home computer's key couldn't be kept aside ({e})."))
+                        })?;
+                    }
                     DeviceKey::install(&self.places.key, &next)
                         .map_err(|e| Refusal::new("save", format!("This computer's new key couldn't be saved ({e}). Run: switchboard-node home move --resume")))?;
                     cfg.home = Some(HomeConfig {
@@ -1518,8 +2427,14 @@ impl Shared {
                     });
                     cfg.hub = String::new();
                 }
-                _ => {
-                    // retired, or no next key to go on with: this computer holds no key at all
+                (false, None) => {
+                    return Err(Refusal::new(
+                        "unsure",
+                        "The key this computer was to go on with is missing, so the home computer's key stays here.",
+                    ));
+                }
+                (true, _) => {
+                    // retired, and the new home has proven that it is home: this computer holds no key at all
                     for name in ["device.key", "device.key.bak"] {
                         if self.places.key.file_name().is_some_and(|n| n == "device.key") {
                             scrub(&key_dir, name);
@@ -1539,7 +2454,7 @@ impl Shared {
                     format!("The settings couldn't be saved ({e}). Run: switchboard-node home move --resume"),
                 )
             })?;
-            let _ = write_marker(&config, "moved", &j.home, j.epoch);
+            let _ = write_marker(&config, "moved", &j.home, Claim { epoch: j.epoch, ..Claim::default() }, &j.move_id);
             let _ = std::fs::remove_dir_all(self.kit.folders.state.join(OUTGOING));
             let _ = std::fs::remove_file(&path);
         }
@@ -1561,14 +2476,14 @@ impl Shared {
         self.kit.frozen.store(true, Ordering::SeqCst);
         match j.state.as_str() {
             "packing" | "packed" | "sent" => {
-                // nothing irreversible happened: tidy up and go again from the top
-                let _ = std::fs::remove_file(self.kit.file(MOVE_JOURNAL));
-                let _ = std::fs::remove_dir_all(self.kit.folders.state.join(OUTGOING));
-                self.start_parts().await;
+                // nothing irreversible happened: tidy up and go again from the top, as a move of its own
+                self.put_back().await?;
+                self.kit.frozen.store(true, Ordering::SeqCst);
                 self.tick().await;
                 let rt = self.runtime().ok_or_else(|| self.idle())?;
                 let fresh = MoveJournal {
                     state: "packing".into(),
+                    move_id: new_move_id(),
                     epoch: self.epoch_now(&rt),
                     sha256: String::new(),
                     bytes: 0,
@@ -1578,13 +2493,19 @@ impl Shared {
                 };
                 self.move_run(rt, fresh).await
             }
-            "committed" => self.move_finish(j).await,
-            _ => {
-                // Stepped down. Did the other computer take over? If somebody answers as home, it did. (Asked
-                // first, and with a key that is not the home's: if it did, the home's key is never used from
-                // here again.) Else it answers as the computer it was, and is asked to take over now.
-                if self.took_over(&j).await {
-                    return self.move_finish(j).await;
+            "committed" | "leaving" => self.move_finish(j).await,
+            // (undone, or cut off while this computer was put back: there is nobody to ask about that)
+            state
+                if state == "undone" || (state == "stepped_down" && stood_down(&self.kit.folders.config).is_none()) =>
+            {
+                self.move_undone(&j, false).await
+            }
+            state => {
+                // Stepped down. Once the key may have gone out: did the other computer take over? (Asked first, and
+                // with a key that is not the home's: if it did, the home's key is never used from here again.) Else
+                // it answers as the computer it was, and is asked to take over now.
+                if state == "committing" && self.proven(&j, Duration::ZERO).await {
+                    return self.move_finish(j).await.map_err(|e| Refusal::new("unsure", e.text));
                 }
                 if let Some(key) = read_key(&self.places.key).filter(|k| k.id() == j.home)
                     && let Ok(line) = Line::open(self, &key, j.target.peer()).await
@@ -1596,49 +2517,143 @@ impl Shared {
                     };
                     line.close().await;
                     drop(key);
-                    if let Some((200, v)) = st {
+                    // (one that has taken over and still answers as the computer it was is asked again later)
+                    if let Some((200, v)) = st.filter(|(_, v)| v["state"] != "committed") {
                         if v["staged"] == j.sha256.as_str() {
                             return self.move_commit(j).await;
                         }
                         return Err(Refusal::new(
                             "nothing",
                             format!(
-                                "{} no longer holds the state this computer sent, so it can't take over. Call the \
-                                 move off, then start again: switchboard-node home move --undo",
-                                j.target.name
+                                "{} no longer holds the state this computer sent, so it can't take over.{}",
+                                j.target.name,
+                                match j.state.as_str() {
+                                    "stepped_down" => "", // (called off right after this)
+                                    _ => " Call the move off, then start again: switchboard-node home move --undo",
+                                }
                             ),
                         ));
                     }
+                }
+                if j.state == "committing" && self.next_key(&j).is_none() {
+                    return Err(self.unproven(&j));
                 }
                 Err(Refusal::new("unreachable", NOBODY_HOME))
             }
         }
     }
 
-    /// Whether somebody else answers as this home now. Asked with a key that is not the home's: an answer, or a
-    /// refusal, from the home's id can only come from the computer the key was sent to.
-    async fn took_over(&self, j: &MoveJournal) -> bool {
-        let key = read_key(&self.kit.file(NEXT_KEY)).unwrap_or_else(DeviceKey::generate);
-        if key.id() == j.home {
-            return false;
+    /// The key this computer goes on with after the move, before or after it took it.
+    fn next_key(&self, j: &MoveJournal) -> Option<DeviceKey> {
+        read_key(&self.kit.file(NEXT_KEY)).or_else(|| read_key(&self.places.key)).filter(|k| k.id() != j.home)
+    }
+
+    /// The new home has not proven that it is home.
+    fn unproven(&self, j: &MoveJournal) -> Refusal {
+        if self.next_key(j).is_some() {
+            return unheard(j);
         }
+        Refusal::new(
+            "unsure",
+            format!(
+                "An older version of Switchboard started this move, so this computer can't ask {0} whether it took \
+                 over. If {0} works as the home computer, stop Switchboard here, delete {1} and start it again. If it \
+                 doesn't, restore a backup here: switchboard-node home restore <file>",
+                j.target.name,
+                self.kit.file(MOVE_JOURNAL).display()
+            ),
+        )
+    }
+
+    /// Whether the other computer is home now: it answers as the home and says that this very move made it so. Asked
+    /// for at least `most`, with a key that is not the home's.
+    async fn proven(&self, j: &MoveJournal, most: Duration) -> bool {
+        let Some(key) = self.next_key(j) else { return false };
+        let end = Instant::now() + most;
+        loop {
+            let peer = Peer { id: j.home, relay: j.target.relay.clone(), addrs: j.target.addrs.clone() };
+            if let Ok(line) = Line::open(self, &key, peer).await {
+                let up = wait_up(&line.tunnel, Duration::from_secs(10)).await.is_ok();
+                // (A move from an older version has no id. Then this has to do: whoever has the home's key let this
+                // computer in with the key it goes on with, which only the commit told anybody about.)
+                let yes = up && (j.move_id.is_empty() || says_it_holds(&line.tunnel, &j.home, &j.move_id).await);
+                line.close().await;
+                if yes {
+                    return true;
+                }
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// With `--retire`, once the new home has proven that it is home: leaves its list. Only after that is this
+    /// computer's last key gone.
+    async fn leave_list(&self, j: &mut MoveJournal) -> Result<(), Refusal> {
+        if j.state != "leaving" {
+            let mut now = j.clone();
+            now.state = "leaving".into();
+            self.kit.note(&now).await?;
+            *j = now;
+        }
+        let Some(key) = self.next_key(j) else { return Ok(()) };
         let peer = Peer { id: j.home, relay: j.target.relay.clone(), addrs: j.target.addrs.clone() };
-        let Ok(line) = Line::open(self, &key, peer).await else { return false };
-        let up = wait_up(&line.tunnel, Duration::from_secs(10)).await;
+        let line = Line::open(self, &key, peer).await.map_err(|_| unheard(j))?;
+        let left = match wait_up(&line.tunnel, Duration::from_secs(10)).await {
+            Err(refused) => refused, // (off the list already: the answer to an earlier try was lost)
+            Ok(()) => {
+                matches!(own_ask(&line.tunnel, "POST", "/own/v1/home/left", Some(b"{}"), 20).await, Ok((200, _)))
+            }
+        };
         line.close().await;
-        matches!(up, Ok(()) | Err(true))
+        if left { Ok(()) } else { Err(unheard(j)) }
+    }
+
+    /// Wipes the home key this computer kept after a move, once the new home has proven that it is home.
+    pub(super) async fn drop_kept(&self, tunnel: &Tunnel, home: &DeviceId) {
+        let kept = self.kit.file(KEPT_KEY);
+        if !kept.exists() {
+            return;
+        }
+        let Some(note) = stood_down(&self.kit.folders.config) else { return };
+        if note.why == "moved" && note.home == home.to_string() && says_it_holds(tunnel, home, &note.move_id).await {
+            scrub(&self.kit.folders.config, KEPT_KEY);
+            log("keys: the new home computer answers as home, so the home computer's key was wiped here");
+        }
+    }
+
+    /// The end of an undo: this computer is home again. `told`: the other computer said that it wrote that down.
+    async fn move_undone(self: &Arc<Shared>, j: &MoveJournal, told: bool) -> Result<Value, Refusal> {
+        self.put_back().await?;
+        self.tick().await;
+        log(format!(
+            "keys: the move to {} was called off. This computer is the home computer, as before.",
+            j.target.name
+        ));
+        Ok(json!({"ok": true, "state": "undone", "told": told}))
     }
 
     async fn move_undo(self: &Arc<Shared>, j: MoveJournal) -> Result<Value, Refusal> {
         let name = j.target.name.clone();
         let stepped = !matches!(j.state.as_str(), "packing" | "packed" | "sent");
-        if j.state == "committed" {
+        if matches!(j.state.as_str(), "committed" | "leaving") {
             return Err(Refusal::new(
                 "committed",
                 format!(
                     "{name} is the home computer now, so there's nothing to call off. Finish here: switchboard-node home move --resume"
                 ),
             ));
+        }
+        if j.state == "undone" {
+            return self.move_undone(&j, false).await;
+        }
+        let throw_away = json!({"move": j.move_id}).to_string().into_bytes();
+        if !stepped {
+            // Nothing left this computer but the state: it is home again first, and the other one hears of it then.
+            self.put_back().await?;
+            self.tick().await;
         }
         // The other computer is told to throw the state away. Once the key may have been sent, its answer is
         // the only thing that says the move can be called off.
@@ -1650,7 +2665,7 @@ impl Shared {
                     let b = Borrowed::open(&rt.ep, j.target.peer());
                     if wait_up(&b.tunnel, Duration::from_secs(8)).await.is_ok() {
                         discarded = matches!(
-                            own_ask(&b.tunnel, "POST", "/own/v1/home/discard", Some(b"{}"), 20).await,
+                            own_ask(&b.tunnel, "POST", "/own/v1/home/discard", Some(&throw_away), 20).await,
                             Ok((200, _))
                         );
                     }
@@ -1661,12 +2676,20 @@ impl Shared {
             if let Some(line) = line {
                 if wait_up(&line.tunnel, Duration::from_secs(8)).await.is_ok() {
                     discarded = matches!(
-                        own_ask(&line.tunnel, "POST", "/own/v1/home/discard", Some(b"{}"), 20).await,
+                        own_ask(&line.tunnel, "POST", "/own/v1/home/discard", Some(&throw_away), 20).await,
                         Ok((200, _))
                     );
                 }
                 line.close().await;
             }
+        }
+        if j.state == "committing" && !discarded && self.proven(&j, Duration::ZERO).await {
+            return Err(Refusal::new(
+                "committed",
+                format!(
+                    "{name} is the home computer now, so there's nothing to call off. Finish here: switchboard-node home move --resume"
+                ),
+            ));
         }
         if j.state == "committing" && !discarded {
             return Err(Refusal::new(
@@ -1674,22 +2697,20 @@ impl Shared {
                 format!(
                     "The key was on its way to {name} when the move stopped, and {name} doesn't say that it hasn't \
                      taken over. Calling the move off now could leave two home computers, so nothing was changed. \
-                     When {name} can be reached, run: switchboard-node home move --resume"
+                     When {name} can be reached, run: switchboard-node home move --resume. If it is broken for \
+                     good, restore a backup here: switchboard-node home restore <file>"
                 ),
             ));
         }
-        if key.is_none() {
+        if key.is_none() && stepped {
             return Err(Refusal::new(
                 "key",
                 "The home computer's key isn't on this computer any more, so the move can't be called off from here.",
             ));
         }
-        scrub(&self.kit.folders.config, NEXT_KEY);
-        let _ = std::fs::remove_dir_all(self.kit.folders.state.join(OUTGOING));
-        clear_marker(&self.kit.folders.config);
-        let _ = std::fs::remove_file(self.kit.file(MOVE_JOURNAL));
-        self.kit.frozen.store(false, Ordering::SeqCst);
-        self.start_parts().await;
+        if stepped {
+            return self.move_undone(&j, discarded).await;
+        }
         log(format!("keys: the move to {name} was called off. This computer is the home computer, as before."));
         Ok(json!({"ok": true, "state": "undone", "told": discarded}))
     }
@@ -1702,7 +2723,9 @@ impl Shared {
         if let Some(f) = load::<BackupKeyFile>(&path)
             && let Some(s) = Sealer::from_stored(&f.salt, &f.key)
         {
-            return Ok((s, None));
+            // (a code an earlier backup made and nobody was there to read)
+            let code = self.kit.new_code.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            return Ok((s, code));
         }
         let code = RecoveryCode::generate();
         let c = code.clone();
@@ -1711,12 +2734,19 @@ impl Shared {
             .map_err(|e| Refusal::new("internal", e.to_string()))?;
         let (salt, key) = sealer.to_stored();
         save(&path, &BackupKeyFile { v: 1, salt, key: key.to_string() })?;
+        *self.kit.new_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code.clone());
         Ok((sealer, Some(code)))
     }
 
     /// Writes a sealed copy of this home computer to `to`, or to its backup folder. The answer carries the
     /// recovery code only when this call made it: it is shown once and kept nowhere.
     pub async fn home_backup(self: &Arc<Shared>, to: Option<PathBuf>) -> Result<Value, Refusal> {
+        let same = to.as_ref().map_or("here".into(), |p| format!("to {}", p.display()));
+        let me = self.clone();
+        self.watched("backup", same, async move { me.home_backup_now(to).await }).await
+    }
+
+    async fn home_backup_now(self: Arc<Shared>, to: Option<PathBuf>) -> Result<Value, Refusal> {
         let rt = self.runtime().ok_or_else(|| self.idle())?;
         Shared::home_of(&rt).map_err(|e| Refusal::new("not_home", e))?;
         let _one = self
@@ -1724,6 +2754,7 @@ impl Shared {
             .one
             .try_lock()
             .map_err(|_| Refusal::new("busy", "A move, a backup or a restore is under way here."))?;
+        let _files = self.kit.changing(TURN).await?;
         if !self.kit.mover.present() {
             return Err(Refusal::new(
                 "no_parts",
@@ -1780,6 +2811,7 @@ impl Shared {
         };
         let _ = std::fs::remove_dir_all(self.kit.folders.state.join(OUTGOING));
         let bytes = sealed?;
+        *self.kit.new_code.lock().unwrap_or_else(|e| e.into_inner()) = None; // (it goes out with this answer)
         log(format!("keys: a backup of this home computer was written to {}", out.display()));
         Ok(json!({"ok": true, "file": out.display().to_string(), "bytes": bytes, "epoch": epoch,
                   "code": code.map(|c| c.to_string())}))
@@ -1787,6 +2819,28 @@ impl Shared {
 
     /// Makes this computer the home computer from a backup and its recovery code.
     pub async fn home_restore(self: &Arc<Shared>, file: &Path, code: &str) -> Result<Value, Refusal> {
+        let (me, file, code) = (self.clone(), file.to_path_buf(), Zeroizing::new(code.to_string()));
+        let same = format!("from {}", file.display());
+        // A move that waits for a computer that is broken for good is asked about again and again: the restore takes
+        // its turn between two of those.
+        let end = Instant::now() + Duration::from_secs(300);
+        loop {
+            let (me, file, code) = (me.clone(), file.clone(), code.clone());
+            match self.watched("restore", same.clone(), async move { me.home_restore_now(&file, &code).await }).await {
+                Err(e) if e.kind == "busy" && self.waits_for_other() && Instant::now() < end => {
+                    tokio::time::sleep(Duration::from_millis(200)).await
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// A move is left half done here and `recover` is asking the other computer about it.
+    fn waits_for_other(&self) -> bool {
+        self.kit.recovering.load(Ordering::SeqCst) && self.kit.unfinished()
+    }
+
+    async fn home_restore_now(self: Arc<Shared>, file: &Path, code: &str) -> Result<Value, Refusal> {
         let code = RecoveryCode::parse(code).ok_or_else(|| {
             Refusal::new(
                 "bad_code",
@@ -1798,6 +2852,7 @@ impl Shared {
             .one
             .try_lock()
             .map_err(|_| Refusal::new("busy", "A move, a backup or a restore is under way here."))?;
+        let _files = self.kit.changing(TURN).await?;
         if !self.kit.can_host() {
             return Err(Refusal::new(
                 "no_parts",
@@ -1821,7 +2876,8 @@ impl Shared {
         let home: DeviceId =
             header.home.parse().ok().filter(DeviceId::is_key).ok_or_else(|| of(BackupError::Damaged))?;
         let _busy = self.busy.lock().await;
-        if read_mode(&self.places.server_json) != Mode::Off && stood_down(&self.kit.folders.config).is_none() {
+        let note = self.kit.stood_down();
+        if read_mode(&self.places.server_json) != Mode::Off && note.is_none() {
             return Err(Refusal::new(
                 "is_home",
                 "This computer is a home computer already. A backup is restored on a computer that isn't one.",
@@ -1831,14 +2887,36 @@ impl Shared {
         if let Some(h) = cfg.home.as_ref().filter(|h| h.id != home) {
             return Err(other_home(h));
         }
+        // A move that was left here ends with the restore. The other computer may have taken over with the epoch after
+        // the move's: this one goes above that, so the other steps back if it comes back.
+        let left = load::<MoveJournal>(&self.kit.file(MOVE_JOURNAL));
+        if left.as_ref().is_some_and(|j| j.home != home) {
+            return Err(Refusal::new(
+                "unfinished",
+                "A move of another home computer isn't finished here. Finish it first: switchboard-node home move \
+                 --resume",
+            ));
+        }
+        let above = [
+            left.as_ref().map_or(0, |j| j.epoch.saturating_add(1)),
+            note.as_ref().filter(|n| n.home == home.to_string()).map_or(0, |n| n.epoch.saturating_add(1)),
+            load::<ArriveJournal>(&self.kit.file(ARRIVE_JOURNAL)).filter(|a| a.home == home).map_or(0, |a| a.epoch),
+        ];
+        let above = above.into_iter().max().unwrap_or(0);
         if self.kit.mover.status(&self.kit.folders).await?.held {
             return Err(Refusal::new(
                 "held",
                 "A Switchboard server is running on this computer. Stop it first: switchboard stop",
             ));
         }
-        // what this computer held of the home's list, as one of its computers: usually newer than the backup
-        let witness = cfg.home.as_ref().and_then(|_| RosterCache::load(&self.places.roster, home).get());
+        // what this computer held of the home's list, as one of its computers or as the home computer until it stepped
+        // back: usually newer than the backup
+        let witness = RosterCache::load(&self.places.roster, home).get();
+        // The restore outranks every other one this computer knows of, also when its clock is behind.
+        let was = Store::new(&self.places.roster_state).private().bak(Bak::Fresh).load_json::<Counters>().0;
+        let was = was.map(|c| [c.claim().restore, c.adopted.and_then(|s| s.restore), c.above.and_then(|s| s.restore)]);
+        let known = [note.as_ref().and_then(|n| n.restore), witness.as_ref().and_then(|w| w.body.restore)];
+        let known = was.into_iter().flatten().chain(known).flatten().map(|r| r.at).max().unwrap_or(0);
         let failed = |e: std::io::Error| Refusal::new("failed", format!("The backup couldn't be unpacked here ({e})."));
         let tar = private_dir(&self.kit.folders.state, INCOMING).map_err(failed)?.join("restore.tar");
         let (from, to) = (file.to_path_buf(), tar.clone());
@@ -1875,17 +2953,23 @@ impl Shared {
                 "Another switchboard-node on this computer is using its key. Stop it and try again.",
             ));
         }
+        let now = unix_now();
+        let restore = Restore { at: now.max(known.max(header.made).saturating_add(1)), id: roster::random_id() };
         let journal = ArriveJournal {
             v: 1,
             state: "committing".into(),
             home,
-            epoch: header.epoch.max(witness.as_ref().map_or(0, |w| w.body.epoch)).saturating_add(1),
+            epoch: header.epoch.max(witness.as_ref().map_or(0, |w| w.body.epoch)).max(above).saturating_add(1),
             was: read_key(&self.places.key).map(|k| k.id()),
             old_id: None,
             old_name: String::new(),
             old_machine: None,
             retire: false,
-            restored: Some(unix_now()),
+            restored: Some(now),
+            restore: Some(restore),
+            turn: roster::random_id(),
+            move_id: String::new(),
+            moves: vec![],
         };
         let epoch = journal.epoch;
         save(&self.kit.file(ARRIVE_JOURNAL), &journal)?;
@@ -1895,10 +2979,10 @@ impl Shared {
             return Err(Refusal::new("save", format!("The key couldn't be saved here ({e}). Nothing was changed.")));
         }
         drop(key);
-        if let Some(w) = &witness {
-            let _ = save(&self.kit.file(WITNESS), &w.envelope);
+        if !self.settle_locked().await? {
+            return Err(Refusal::new("failed", "This computer couldn't finish becoming the home computer."));
         }
-        self.settle_locked().await?;
+        self.kit.frozen.store(false, Ordering::SeqCst);
         let devices = Paired::load(&self.places.paired).list();
         drop(_busy);
         self.start_parts().await;
@@ -1911,7 +2995,7 @@ impl Shared {
 
     /// Where this computer stands: home or not, a move under way, a note that it stood down.
     pub fn home_status(&self) -> Value {
-        let note = stood_down(&self.kit.folders.config);
+        let note = self.kit.stood_down();
         let journal = load::<MoveJournal>(&self.kit.file(MOVE_JOURNAL));
         let rt = self.runtime();
         let role = match (&rt, self.role()) {
@@ -1920,13 +3004,21 @@ impl Shared {
             (_, Role::Home) => "home",
             _ => "off",
         };
+        let running = self.kit.job.lock().unwrap_or_else(|e| e.into_inner());
+        let running = running.as_ref().filter(|j| j.running()).map(|j| json!({"what": j.what, "since": j.since}));
+        let failed = self.kit.unseen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         json!({
-            "ok": true, "role": role, "can_host": self.kit.can_host(),
+            "ok": true, "running": running,
+            "failed": failed.map(|(what, why)| json!({"what": what, "error": why})),
+            "role": role, "can_host": self.kit.can_host(),
             "epoch": rt.as_ref().filter(|r| r.home.is_some()).map(|r| self.epoch_now(r)),
             "stood_down": note.as_ref().map(|n| json!({"why": n.why, "at": n.at, "line": stood_down_line(n)})),
             "move": journal.map(|j| json!({"state": j.state, "to": j.target.name, "started": j.started, "retire": j.retire})),
             "arriving": self.kit.file(ARRIVE_JOURNAL).exists(),
-            "backup": {"code_made": self.kit.file(BACKUP_KEY).exists()},
+            "backup": {
+                "code_made": self.kit.file(BACKUP_KEY).exists(),
+                "code_waits": self.kit.new_code.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            },
         })
     }
 

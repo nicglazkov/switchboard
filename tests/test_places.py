@@ -143,6 +143,10 @@ class BrowseTest(PlacesBase):
 
 
 class TrustTest(PlacesBase):
+    def setUp(self):
+        super().setUp()
+        self.sb.trigger_launcher = lambda: None
+
     def start(self, folder, **kw):
         return self.rpc(verb='start', folder=folder, prompt='hello', **kw)
 

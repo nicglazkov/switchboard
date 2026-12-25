@@ -8,12 +8,14 @@ import http.server, json, os, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 from tests import test_install_server as scripts
+from tests.helpers import until
 
 ROOT, INSTALL = scripts.ROOT, scripts.INSTALL
 CTL = INSTALL / 'switchboard'
 
 # The server: every start leaves a line with the mode it found, and GET /api/keys/readiness is a file's contents.
-SERVER = '''import http.server, json, os
+SERVER = '''import http.server, json, os, socket
+socket.getfqdn = lambda *a: ""  # (as in test_install_server)
 from pathlib import Path
 home = Path(os.environ['HOME'])
 conf = home / '.config/switchboard/server.json'
@@ -319,8 +321,7 @@ class Downloads(scripts.Scripts):
         self.addCleanup(old.kill)
         pidfile = self.share / 'run' / 'downloads.pid'
         pidfile.write_text(f'{old.pid}\n')
-        time.sleep(0.3)
-        self.assertIn('http.server 8131', self.command_of(old.pid))
+        until(lambda: 'http.server 8131' in self.command_of(old.pid), 'it runs')
         code, out = self.run_script(CTL, 'stop')
         self.assertEqual(code, 0, out)
         self.assertIsNotNone(old.wait(timeout=10), 'the old downloads process was not stopped')
@@ -354,6 +355,7 @@ class Uninstall(scripts.Scripts):
         cfg = self.home / '.config' / 'switchboard'
         for d in (self.share / 'app' / 'server', self.bin, cfg):
             d.mkdir(parents=True, exist_ok=True)
+        shutil.copy(scripts.ROOT / 'server' / 'leftovers.py', self.share / 'app' / 'server')
         (cfg / 'device.key').write_text('k')
         (cfg / 'node.json').write_text('{}')
         (self.share / 'paired.json').write_text('{}')
@@ -537,7 +539,7 @@ class WindowsScripts(unittest.TestCase):
         return (INSTALL / name).read_text(encoding='utf-8')
 
     def test_the_downloads_task_runs_downloads_py_and_an_older_one_is_still_found(self):
-        task = [l for l in self.text('install-server.ps1').splitlines() if l.startswith("Task 'SwitchboardDownloads'")]
+        task = [l.strip() for l in self.text('install-server.ps1').splitlines() if l.strip().startswith("Task 'SwitchboardDownloads'")]
         self.assertEqual(task, ['Task \'SwitchboardDownloads\' """$pyw"" ""$App\\server\\downloads.py"" --port $DlPort '
                                 '--directory ""$Dl""" (Join-Path $Logs \'downloads.log\')'])
         self.assertIn("$DlPort = if ($env:SWITCHBOARD_DOWNLOADS_PORT) { $env:SWITCHBOARD_DOWNLOADS_PORT } else { '8131' }",
@@ -589,9 +591,9 @@ class WindowsScripts(unittest.TestCase):
         self.assertIn('if ($HubBinary) {', inst)
         self.assertIn('if (-not $NoHub) {', inst)
         # it listens for the computers linked to it, as on a Mac or Linux
-        self.assertIn('$listen = if ($env:SWITCHBOARD_HUB_LISTEN) { $env:SWITCHBOARD_HUB_LISTEN } else { "0.0.0.0:$HubPort" }', inst)
+        self.assertIn('if (-not $listen) { $listen = "0.0.0.0:$HubPort" }', inst)
         self.assertIn('Task \'SwitchboardHub\' """$HubExe""" (Join-Path $Logs \'hub.log\') "set ""SWITCHBOARD_HUB_LISTEN=$listen"" && "', inst)
-        self.assertIn('Environment=SWITCHBOARD_HUB_LISTEN=0.0.0.0:8132', (INSTALL / 'install-server.sh').read_text())
+        self.assertIn('listen=${listen:-0.0.0.0:8132}', (INSTALL / 'install-server.sh').read_text())
         # stopped by where its program is, so another hub on this PC is left alone; a node it did not start too
         self.assertIn("Where-Object { $_.ExecutablePath -and ($exes -contains $_.ExecutablePath) }", ctl)
         self.assertIn('$exes = @($HubExe); if ($ByHand) { $exes += $NodeExe }', ctl)
@@ -600,6 +602,15 @@ class WindowsScripts(unittest.TestCase):
         self.assertIn('echo "  hub        not installed (terminals and linked computers are off)"', (INSTALL / 'switchboard').read_text())
         # the firewall line names the hub's port when there is a hub
         self.assertIn('$fw = if ($HasHub) { "$Port,$DlPort,$HubPort" } else { "$Port,$DlPort" }', inst)
+
+    def test_running_it_again_keeps_the_ports_where_the_hub_listens_and_keys_only(self):
+        inst = self.text('install-server.ps1')
+        # env.txt (what -NoTasks was run with) is read before the ports are worked out and before it is written again
+        self.assertLess(inst.index('foreach ($l in Get-Content $EnvFile)'), inst.index('$Port = if'))
+        self.assertLess(inst.index("(Join-Path $Base 'SwitchboardHub.vbs') -ErrorAction SilentlyContinue)\" -match"), inst.index("Task 'SwitchboardHub'"))
+        self.assertIn("if (-not $only) { $said = @(Ctl-Out @('keys', 'on')) }", inst)
+        for text in (inst, (INSTALL / 'install-server.sh').read_text()):
+            self.assertIn('Keys only is on here and stays on.', text)
 
     def test_the_node_builds_go_in_the_downloads_and_this_pc_links_itself(self):
         inst, ctl = self.text('install-server.ps1'), self.text('switchboard.ps1')
@@ -638,7 +649,7 @@ class WindowsScripts(unittest.TestCase):
         self.assertLess(task.index('if ($NoTasks) { return }'), task.index('schtasks /Create'))
         self.assertEqual(inst.count('schtasks /Create'), 1)
         self.assertIn("$Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } else { Join-Path $env:LOCALAPPDATA 'Switchboard' }", inst)
-        self.assertIn("$Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } else { Join-Path $env:LOCALAPPDATA 'Switchboard' }", ctl)
+        self.assertIn('$Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } elseif', ctl)
         self.assertIn("$ByHand = Test-Path (Join-Path $Base 'by-hand.txt')", ctl)
         start = ctl[ctl.index('function Start-Parts {'):ctl.index('function Stop-Parts')]
         self.assertLess(start.index('if (-not $ByHand) {'), start.index('schtasks /Run'))
@@ -687,6 +698,7 @@ class WindowsScripts(unittest.TestCase):
                 self.assertNotIn(bad, text)
 
 
+@unittest.skipIf(os.name == 'nt' or not shutil.which('bash'), 'needs bash')
 class RelayAtBuildTime(unittest.TestCase):
     """SB_RELAY_DEFAULT: the relay built into switchboard-node. Empty unless whoever builds names one."""
 

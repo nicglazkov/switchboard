@@ -1,6 +1,5 @@
 use super::*;
 use crate::keys::home::{Folders, Fut, Kit, Packed, Parts, Staged, StateMover};
-use std::sync::atomic::AtomicBool;
 
 /// What travels with the home computer in these tests: the files of a home computer that are in its folder.
 const STATE: [&str; 6] = ["server.json", "paired.json", "roster.json", "roster-state.json", "backup.key", "data.txt"];
@@ -277,6 +276,7 @@ async fn the_home_computer_moves_to_another_computer_and_back_and_the_others_fol
     looking("the laptop follows", &[&t.laptop, &t.home], || reaches_home(&t.laptop) && epoch_of(&t.laptop) == 2).await;
     looking("the old home computer is one of its computers", &[&t.home], || reaches_home(&t.home)).await;
     assert_eq!(t.home.status().unwrap().role, "member");
+    until("the old home computer wipes the key it kept", || !t.hd.join("device.key.kept").exists()).await;
     until("home sees both", || t.tower.devices().unwrap().iter().all(|d| d.path.is_some())).await;
 
     // and back again
@@ -317,9 +317,8 @@ async fn a_move_that_stops_after_stepping_down_leaves_nobody_home_and_resume_fin
     assert_eq!(t.tower.status().unwrap().role, "member");
     assert!(t.tower_parts.said.lock().unwrap().is_empty());
 
-    // the helper starts again (a power cut): still nobody, pairing is held back, and no second move starts
-    t.home.shutdown().await;
-    let (home, _parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;
+    // still nobody at the next looks, pairing is held back, and no second move starts
+    let home = t.home;
     home.tick().await;
     home.tick().await;
     assert!(home.status().is_err() && home.role() == Role::Off);
@@ -389,9 +388,10 @@ async fn when_the_answer_to_the_commit_is_lost_undo_is_refused_and_resume_finds_
     assert!(t.home.status().is_err(), "but it stepped down before it sent the key, so there is one home computer");
     *t.home.kit.stop_at.lock().unwrap() = None;
 
-    // calling it off now would make two home computers: refused, nothing changed
+    // calling it off now would make two home computers: refused, nothing changed. (The tower
+    // proves that it is home: it answers as the home and names this very move. Without that it is "unsure".)
     let (status, v) = ask_long(&t.home, "/home/move", json!({"undo": true})).await;
-    assert_eq!((status, v["kind"].as_str()), (409, Some("unsure")), "{v}");
+    assert_eq!((status, v["kind"].as_str()), (409, Some("committed")), "{v}");
     assert_eq!(note_why(&t.hd).as_deref(), Some("moving"));
     t.home.tick().await;
     assert!(t.home.status().is_err());
@@ -462,6 +462,366 @@ async fn only_its_home_computer_can_ask_a_computer_to_take_over_and_only_with_th
     }
 }
 
+/// Asks for a move and hangs up as soon as the move has got to `step`, as a closed terminal does.
+async fn ask_and_hang_up(k: &Arc<Shared>, dir: &Path, body: Value, step: &'static str) {
+    *k.kit.hold_at.lock().unwrap() = Some(step);
+    let at = k.ports.control.to_string();
+    let asking =
+        tokio::spawn(
+            async move { crate::http_json(&at, "POST", "/home/move", Some(&body), Duration::from_secs(90)).await },
+        );
+    let written = |step: &str| {
+        let text = std::fs::read(dir.join("home-move.json")).unwrap_or_default();
+        serde_json::from_slice::<Value>(&text).is_ok_and(|v| v["state"] == step)
+    };
+    until(step, || written(step)).await;
+    asking.abort();
+    let _ = asking.await;
+    tokio::time::sleep(Duration::from_millis(200)).await; // (the helper sees the closed connection)
+    let (_, v) = control(k, "GET", "/home/status", None).await;
+    assert_eq!((v["running"]["what"].as_str(), v["move"]["state"].as_str()), (Some("move"), Some(step)), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_goes_on_when_the_command_that_asked_for_it_is_closed_at_any_step() {
+    // there and back again, three times: once for each step
+    let t = three().await;
+    let (a, b) = ((&t.home, &t.hd), (&t.tower, &t.td));
+    let steps = ["packing", "packed", "sent", "stepped_down", "committing", "committed"];
+    for (i, step) in steps.into_iter().enumerate() {
+        let ((from, dir), (to, to_dir)) = if i % 2 == 0 { (a, b) } else { (b, a) };
+        let body = json!({"to": key_id(to_dir).unwrap().to_string()});
+        ask_and_hang_up(from, dir, body.clone(), step).await;
+        // another move is not started over it, and asking the same thing again watches the running one
+        let other = json!({"to": DeviceKey::generate().id().to_string()});
+        let (status, v) = ask_long(from, "/home/move", other).await;
+        assert_eq!((status, v["kind"].as_str()), (409, Some("busy")), "{step}: {v}");
+        let (k, again) = (from.clone(), body);
+        let again = tokio::spawn(async move { ask_long(&k, "/home/move", again).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        *from.kit.hold_at.lock().unwrap() = None;
+        let (status, v) = again.await.unwrap();
+        assert_eq!((status, v["state"].as_str()), (200, Some("done")), "{step}: {v}");
+        assert_eq!(key_id(to_dir), Some(t.id), "{step}");
+        assert_ne!(key_id(dir), Some(t.id), "{step}: never two");
+        looking("the other one answers as home", &[to, from], || is_home(to) && reaches_home(from)).await;
+        until("home sees it", || to.devices().unwrap().iter().any(|d| Some(d.id) == key_id(dir) && d.path.is_some()))
+            .await;
+        to.publish_now().await;
+    }
+    for k in [&t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_that_fails_before_the_key_goes_out_puts_the_home_computer_back() {
+    let t = three().await;
+    let body = json!({"to": t.tower_id.to_string()});
+    for (i, step) in ["packed", "sent", "device.key.next", "home-stepdown.json", "stepped_down", "committing"]
+        .into_iter()
+        .enumerate()
+    {
+        *t.home.kit.full_at.lock().unwrap() = Some(step);
+        let (status, v) = ask_long(&t.home, "/home/move", body.clone()).await;
+        assert_eq!(status, 409, "{step}: {v}");
+        assert!(v["error"].as_str().unwrap().ends_with("The move was called off, and nothing was changed."), "{v}");
+        let said = t.home_parts.said.lock().unwrap().clone();
+        assert_eq!(said, ["stop", "start"].repeat(i + 1), "{step}: the server and the hub run again");
+        assert!(!t.hd.join("home-move.json").exists() && !t.hd.join("device.key.next").exists(), "{step}");
+        assert!(!t.hd.join("home-outgoing").exists(), "{step}");
+        assert_eq!((note_why(&t.hd), key_id(&t.hd)), (None, Some(t.id)), "{step}");
+        assert_eq!(key_id(&t.td), Some(t.tower_id), "{step}: the key never left");
+        looking("it answers as home", &[&t.home, &t.tower], || is_home(&t.home) && reaches_home(&t.tower)).await;
+        until("home sees the tower", || {
+            t.home.devices().unwrap().iter().any(|d| d.id == t.tower_id && d.path.is_some())
+        })
+        .await;
+        let (status, v) = control(&t.home, "POST", "/pair/new", Some(json!({}))).await;
+        assert_eq!(status, 200, "{step}: pairing works again: {v}");
+    }
+    // the first of all: nothing was stopped for it
+    *t.home.kit.full_at.lock().unwrap() = Some("packing");
+    let (status, v) = ask_long(&t.home, "/home/move", body.clone()).await;
+    assert_eq!((status, v["kind"].as_str()), (409, Some("save")), "{v}");
+    assert_eq!(t.home_parts.said.lock().unwrap().len(), 12);
+    // and with room on the disk it moves
+    *t.home.kit.full_at.lock().unwrap() = None;
+    let (status, v) = ask_long(&t.home, "/home/move", body).await;
+    assert_eq!((status, v["state"].as_str()), (200, Some("done")), "{v}");
+    for k in [&t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_that_was_stopped_in_a_move_finishes_it_or_calls_it_off_when_it_starts() {
+    for (step, moved) in [("packed", false), ("stepped_down", true), ("committing", true), ("committed", true)] {
+        let t = three().await;
+        *t.home.kit.stop_at.lock().unwrap() = Some(step);
+        let (status, v) = ask_long(&t.home, "/home/move", json!({"to": t.tower_id.to_string()})).await;
+        assert_eq!((status, v["ok"].as_bool()), (409, Some(false)), "{step}: {v}");
+        t.home.shutdown().await;
+        // (nobody types anything from here on)
+        let (home, parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;
+        if moved {
+            looking("the move is finished", &[&home, &t.tower], || {
+                is_home(&t.tower) && reaches_home(&home) && !t.hd.join("home-move.json").exists()
+            })
+            .await;
+            assert_eq!(key_id(&t.td), Some(t.id), "{step}");
+            assert_ne!(key_id(&t.hd), Some(t.id), "{step}: never two");
+            assert!(parts.said.lock().unwrap().is_empty(), "{step}: the server here stays stopped");
+        } else {
+            looking("the move is called off", &[&home, &t.tower], || {
+                is_home(&home) && reaches_home(&t.tower) && !t.hd.join("home-move.json").exists()
+            })
+            .await;
+            assert_eq!(*parts.said.lock().unwrap(), ["start"], "{step}: the server runs again");
+            until("it says so", || {
+                home.home_status()["failed"]["error"].as_str().is_some_and(|w| w.contains("called off"))
+            })
+            .await;
+            assert_eq!((key_id(&t.hd), key_id(&t.td)), (Some(t.id), Some(t.tower_id)), "{step}");
+        }
+        for k in [&home, &t.tower, &t.laptop] {
+            k.shutdown().await;
+        }
+    }
+}
+
+/// Never finishes starting, or stopping, the server: for a helper that is stopped while it waits for that.
+struct Never(&'static str);
+
+impl Parts for Never {
+    fn present(&self) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, verb: &'a str) -> Fut<'a, Result<(), String>> {
+        Box::pin(async move {
+            if verb == self.0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undo_that_is_cut_off_while_the_server_starts_is_finished_and_the_key_stays() {
+    let t = three().await;
+    t.home.shutdown().await;
+    let folders = Folders { config: t.hd.clone(), state: t.hd.clone() };
+    let kit = Kit::with(folders, Arc::new(FakeMover::default()), Arc::new(Never("start")));
+    let one = computer_at(&t.hd, t.hub, t.server, t.binds.0).await.with_kit(kit);
+    looking("home", &[&one, &t.tower], || is_home(&one) && reaches_home(&t.tower)).await;
+    *one.kit.stop_at.lock().unwrap() = Some("stepped_down");
+    let r = one.home_move(home::MoveAsk::To { id: t.tower_id, retire: false }).await;
+    assert_eq!(r.unwrap_err().kind, "stopped");
+    let k = one.clone();
+    let undo = tokio::spawn(async move { k.home_move(home::MoveAsk::Undo).await });
+    until("the note is gone", || note_why(&t.hd).is_none()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    undo.abort();
+    one.shutdown().await;
+    // (the lock of a process that ended is gone with it)
+    std::fs::remove_file(t.hd.join("home-change.lock")).unwrap();
+    // (stands in for a relay, through which this computer can reach itself by the home's id)
+    let path = t.hd.join("home-move.json");
+    let mut j: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    j["target"]["addrs"].as_array_mut().unwrap().push(json!(t.binds.0.to_string()));
+    std::fs::write(&path, serde_json::to_vec(&j).unwrap()).unwrap();
+    let (home, parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;
+    looking("the undo is finished", &[&home, &t.tower], || is_home(&home) && reaches_home(&t.tower) && !path.exists())
+        .await;
+    assert_eq!((key_id(&t.hd), key_id(&t.td)), (Some(t.id), Some(t.tower_id)));
+    assert_eq!((note_why(&t.hd), parts.said.lock().unwrap().join(" ").as_str()), (None, "start"));
+    for k in [&home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undo_right_after_a_lost_answer_never_makes_two_home_computers() {
+    let t = three().await;
+    *t.home.kit.stop_at.lock().unwrap() = Some("committed");
+    let r = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire: false }).await;
+    assert_eq!(r.unwrap_err().kind, "stopped");
+    *t.home.kit.stop_at.lock().unwrap() = None;
+    let r = t.home.home_move(home::MoveAsk::Undo).await;
+    assert!(r.is_err(), "the tower has taken over: {r:?}");
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    while t.home.home_move(home::MoveAsk::Resume).await.is_err() {
+        assert!(!(is_home(&t.home) && is_home(&t.tower)), "two home computers");
+        assert!(std::time::Instant::now() < end, "never finished");
+        t.home.tick().await;
+        t.tower.tick().await;
+    }
+    looking("the old home computer is one of its computers", &[&t.home], || reaches_home(&t.home)).await;
+    assert!(is_home(&t.tower) && key_id(&t.td) == Some(t.id) && key_id(&t.hd) != Some(t.id));
+    for k in [&t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_that_arrives_after_the_move_was_undone_is_not_taken() {
+    let t = three().await;
+    *t.home.kit.stop_at.lock().unwrap() = Some("committing");
+    let r = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire: false }).await;
+    assert_eq!(r.unwrap_err().kind, "stopped");
+    let j: Value = serde_json::from_slice(&std::fs::read(t.hd.join("home-move.json")).unwrap()).unwrap();
+    let r = t.home.home_move(home::MoveAsk::Undo).await.unwrap();
+    assert_eq!((r["state"].as_str(), r["told"].as_bool()), (Some("undone"), Some(true)));
+    looking("home again", &[&t.home, &t.tower], || is_home(&t.home) && reaches_home(&t.tower)).await;
+    let key = hex_of(DeviceKey::load(&t.hd.join("device.key")).unwrap().unwrap().0.secret_bytes());
+    let late = json!({"staged": j["sha256"], "epoch": 1, "key": key, "old": {"id": null}, "move": j["move_id"]});
+    let tower = Peer { id: t.tower_id, relay: None, addrs: vec![t.binds.1] };
+    let (status, v) = own_call(&t.home, tower, "POST", "/own/v1/home/commit", Some(late.to_string().as_bytes())).await;
+    assert_eq!((status, v["kind"].as_str()), (409, Some("nothing")), "{v}");
+    assert_eq!(key_id(&t.td), Some(t.tower_id));
+    for k in [&t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_is_kept_until_the_new_home_computer_answers_as_home() {
+    for retire in [false, true] {
+        let t = three().await;
+        *t.home.kit.stop_at.lock().unwrap() = Some("committed");
+        let r = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire }).await;
+        assert_eq!(r.unwrap_err().kind, "stopped");
+        *t.home.kit.stop_at.lock().unwrap() = None;
+        // the new home computer took over and is gone: nothing says that it works, so the key stays
+        looking("the tower answers as home", &[&t.tower], || is_home(&t.tower)).await;
+        t.tower.shutdown().await;
+        let r = t.home.home_move(home::MoveAsk::Undo).await;
+        assert_eq!(r.unwrap_err().kind, "unsure", "nobody proved anything");
+        assert!(t.home.home_move(home::MoveAsk::Resume).await.is_err());
+        assert_eq!(key_id(&t.hd), Some(t.id), "{retire}");
+        // it is back
+        let (tower, _parts) = able(&t.td, t.hub, t.server, t.binds.1).await;
+        looking("it is home again", &[&tower], || is_home(&tower)).await;
+        t.home.home_move(home::MoveAsk::Resume).await.unwrap();
+        if retire {
+            assert_eq!(key_id(&t.hd), None, "a retired computer keeps no key");
+            let old = ["device.key.bak", "device.key.next", "device.key.kept", "home-move.json"];
+            assert!(old.iter().all(|f| !t.hd.join(f).exists()));
+            assert_eq!(tower.devices().unwrap().len(), 1, "only the laptop is on the list");
+        } else {
+            looking("it follows and wipes the key", &[&t.home], || {
+                reaches_home(&t.home) && !t.hd.join("device.key.kept").exists()
+            })
+            .await;
+            assert_ne!(key_id(&t.hd), Some(t.id));
+        }
+        for k in [&t.home, &tower, &t.laptop] {
+            k.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_that_waited_for_another_one_looks_after_the_move_when_that_one_leaves() {
+    let t = three().await;
+    *t.home.kit.stop_at.lock().unwrap() = Some("packed");
+    let r = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire: false }).await;
+    assert_eq!(r.unwrap_err().kind, "stopped");
+    let (new, parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;
+    new.tick().await;
+    assert!(new.held_elsewhere() && t.hd.join("home-move.json").exists());
+    t.home.shutdown().await;
+    looking("the move is called off", &[&new], || is_home(&new) && !t.hd.join("home-move.json").exists()).await;
+    assert_eq!(*parts.said.lock().unwrap(), ["start"]);
+    for k in [&new, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_that_waits_for_the_key_looks_after_a_move_once_it_has_it() {
+    // As after an update on Windows: the new helper starts while the old one still runs.
+    for (step, moved) in [("packed", false), ("stepped_down", true)] {
+        let t = three().await;
+        *t.home.kit.stop_at.lock().unwrap() = Some(step);
+        let (status, _) = ask_long(&t.home, "/home/move", json!({"to": t.tower_id.to_string()})).await;
+        assert_eq!(status, 409);
+        let (home, _parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;
+        for _ in 0..10 {
+            t.home.tick().await;
+            home.tick().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(t.hd.join("home-move.json").exists(), "{step}: the move is the other helper's");
+        t.home.shutdown().await;
+        looking("the move is finished or called off", &[&home, &t.tower], || {
+            !t.hd.join("home-move.json").exists() && is_home(if moved { &t.tower } else { &home })
+        })
+        .await;
+        assert_eq!(key_id(if moved { &t.td } else { &t.hd }), Some(t.id), "{step}");
+        for k in [&home, &t.tower, &t.laptop] {
+            k.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_that_starts_with_the_other_computer_gone_is_the_home_computer_again_if_its_key_never_left() {
+    let t = three().await;
+    *t.home.kit.stop_at.lock().unwrap() = Some("stepped_down");
+    let (status, _) = ask_long(&t.home, "/home/move", json!({"to": t.tower_id.to_string()})).await;
+    assert_eq!(status, 409);
+    t.home.shutdown().await;
+    t.tower.shutdown().await;
+    let (home, parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;
+    looking("it is home again", &[&home], || is_home(&home) && !t.hd.join("home-move.json").exists()).await;
+    assert_eq!(*parts.said.lock().unwrap(), ["start"]);
+    assert_eq!((note_why(&t.hd), key_id(&t.hd)), (None, Some(t.id)));
+    // `home status` says what became of the move, since nobody was watching
+    let (_, v) = control(&home, "GET", "/home/status", None).await;
+    assert!(v["failed"]["error"].as_str().unwrap().contains("called off"), "{v}");
+    for k in [&home, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_goes_on_without_its_command_and_its_recovery_code_is_not_lost() {
+    let (_hub, hub) = fake_hub().await;
+    let server = fake_server("home").await;
+    let hd = scratch("home");
+    linked(&hd, "homebox");
+    keys_on(&hd);
+    let (home, _parts) = able(&hd, hub, server, free_port().await).await;
+    home.tick().await;
+    let (to, at) = (hd.join("first.sbk"), home.ports.control.to_string());
+    let body = json!({"to": to});
+    let asking = tokio::spawn(async move {
+        crate::http_json(&at, "POST", "/home/backup", Some(&body), Duration::from_secs(90)).await
+    });
+    // (making the code is slow on purpose, so there is time to hang up)
+    until("it runs", || home.home_status()["running"]["what"] == "backup").await;
+    asking.abort();
+    let _ = asking.await;
+    until("it ends", || home.home_status()["running"].is_null()).await;
+    assert!(to.exists() && !hd.join("home-outgoing").exists());
+    assert_eq!(home.home_status()["backup"]["code_waits"], true);
+    let (status, v) = ask_long(&home, "/home/backup", json!({"to": hd.join("second.sbk")})).await;
+    let code = v["code"].as_str().unwrap().to_string();
+    assert_eq!((status, home.home_status()["backup"]["code_waits"].as_bool()), (200, Some(false)), "{v}");
+    let (_, v) = ask_long(&home, "/home/backup", json!({"to": hd.join("third.sbk")})).await;
+    assert!(v["code"].is_null(), "shown once");
+    // it opens the first one, on another computer
+    let nd = scratch("new");
+    let (new, _parts) = able(&nd, hub, server, free_port().await).await;
+    new.tick().await;
+    new.home_restore(&to, &code).await.unwrap();
+    assert_eq!(key_id(&nd), key_id(&hd));
+    home.shutdown().await;
+    new.shutdown().await;
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -501,6 +861,58 @@ async fn a_home_computer_that_was_replaced_stands_down_when_a_computer_shows_it_
     let (status, v) = control(&home, "POST", "/pair/join", Some(json!({"input": "sb1:nonsense"}))).await;
     assert_eq!(status, 400, "{v}");
     for k in [&home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_devices_that_show_the_newer_list_at_once_stop_the_server_once() {
+    let t = three().await;
+    let newer = a_newer_list(&t.home, &t.hd);
+    let together = Arc::new(std::sync::Barrier::new(2));
+    let shown: Vec<_> = (0..2)
+        .map(|_| {
+            let (home, newer, together) = (t.home.clone(), newer.clone(), together.clone());
+            tokio::task::spawn_blocking(move || {
+                together.wait();
+                home.home_sees(&newer).map_err(|_| "refused")
+            })
+        })
+        .collect();
+    for s in shown {
+        s.await.unwrap().unwrap();
+    }
+    assert_eq!(note_why(&t.hd).as_deref(), Some("superseded"));
+    until("its server was stopped", || !t.home_parts.said.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(*t.home_parts.said.lock().unwrap(), ["stop"]);
+    for k in [&t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_was_still_to_be_stopped_is_stopped_after_a_restart() {
+    let t = three().await;
+    let newer = a_newer_list(&t.home, &t.hd);
+    t.home.shutdown().await;
+    let folders = Folders { config: t.hd.clone(), state: t.hd.clone() };
+    let kit = Kit::with(folders, Arc::new(FakeMover::default()), Arc::new(Never("stop")));
+    let one = computer_at(&t.hd, t.hub, t.server, t.binds.0).await.with_kit(kit);
+    looking("home", &[&one], || is_home(&one)).await;
+    one.home_sees(&newer).map_err(|_| "refused").unwrap();
+    assert_eq!(note_why(&t.hd).as_deref(), Some("superseded"));
+    one.shutdown().await;
+    // the next one stops it, and the one after that has nothing to stop
+    for said in [vec!["stop"], vec![]] {
+        let (home, parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;
+        home.tick().await;
+        until("the server is stopped", || *parts.said.lock().unwrap() == said).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(*parts.said.lock().unwrap(), said);
+        home.shutdown().await;
+    }
+    for k in [&t.tower, &t.laptop] {
         k.shutdown().await;
     }
 }
@@ -644,7 +1056,8 @@ async fn a_backup_opens_with_its_code_only_and_the_restored_home_takes_removals_
     // list from the laptop, and stands down
     let (old, old_parts) = able(&t.hd, t.hub, t.server, free_port().await).await;
     old.tick().await;
-    looking("the old home computer stands down", &[&t.laptop], || note_why(&t.hd).is_some()).await;
+    // (it is looked at too: a port just let go of is not always there to take again at once, on Windows)
+    looking("the old home computer stands down", &[&old, &t.laptop], || note_why(&t.hd).is_some()).await;
     assert_eq!(note_why(&t.hd).as_deref(), Some("superseded"));
     old.tick().await;
     assert!(old.status().is_err());
@@ -665,4 +1078,730 @@ fn a_note_that_cannot_be_read_still_means_this_computer_is_not_home() {
     let note = home::stood_down(&d).unwrap();
     assert_eq!((note.why.as_str(), note.at), ("moved", 5));
     assert!(home::stood_down_line(&note).starts_with(home::STOOD_DOWN));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_helper_that_looks_all_the_time_does_not_lose_the_home_computer_on_its_way() {
+    let t = three().await;
+    // (as after an update on Windows: the old helper has the key, the new one waits for it)
+    let (second, _parts) = able(&t.td, t.hub, t.server, free_port().await).await;
+    let looks = {
+        let second = second.clone();
+        tokio::spawn(async move {
+            loop {
+                second.tick().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let done = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire: false }).await;
+    if done.is_ok() {
+        assert_eq!(key_id(&t.td), Some(t.id), "done is said only once the tower has the key");
+        assert_eq!(std::fs::read_to_string(t.td.join("data.txt")).unwrap(), "everything the home computer knows");
+    }
+    looking("the tower is home, and the old one is one of its computers", &[&t.home, &t.tower], || {
+        (is_home(&t.tower) || is_home(&second)) && reaches_home(&t.home) && !t.hd.join("home-move.json").exists()
+    })
+    .await;
+    assert!(!is_home(&t.home) && key_id(&t.hd) != Some(t.id));
+    let left = ["home-arrive.json", "device.key.home", ".home-staging"];
+    assert!(left.iter().all(|f| !t.td.join(f).exists()));
+    looks.abort();
+    for k in [&t.home, &t.tower, &second, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_that_takes_over_keeps_the_key_while_its_port_is_not_free_yet() {
+    // (the port has to be taken in the moment between two uses of it, which can be missed on a busy computer)
+    for _ in 0..10 {
+        if takes_over_while_its_port_is_taken().await {
+            return;
+        }
+    }
+    panic!("the port was never taken in between");
+}
+
+/// False: the port was not taken in time.
+async fn takes_over_while_its_port_is_taken() -> bool {
+    let t = three().await;
+    let (second, _parts) = able(&t.td, t.hub, t.server, free_port().await).await;
+    second.tick().await;
+    // the port the tower answers on is taken the moment it lets go of it, and comes free a little later
+    let port = t.binds.1;
+    let held = Arc::new(AtomicBool::new(false));
+    let over = Arc::new(AtomicBool::new(false));
+    let (has, stop) = (held.clone(), over.clone());
+    let taker = std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            if let Ok(_mine) = std::net::UdpSocket::bind(port) {
+                has.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(3));
+                return;
+            }
+            std::thread::yield_now();
+        }
+    });
+    let looks = {
+        let second = second.clone();
+        tokio::spawn(async move {
+            loop {
+                second.tick().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let _ = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire: false }).await;
+    // (the old home computer knows the address of the tower's own helper only)
+    looking("the tower is home, and the old one reaches it", &[&t.home, &t.tower], || {
+        is_home(&t.tower) && reaches_home(&t.home) && !t.hd.join("home-move.json").exists()
+    })
+    .await;
+    over.store(true, Ordering::SeqCst);
+    assert!(!is_home(&second) && !is_home(&t.home));
+    looks.abort();
+    taker.join().unwrap();
+    for k in [&t.home, &t.tower, &second, &t.laptop] {
+        k.shutdown().await;
+    }
+    held.load(Ordering::SeqCst)
+}
+
+/// The commit was answered and the answer was lost: the tower has taken over, and the old home does not know.
+async fn answer_lost(t: &Three) {
+    *t.home.kit.stop_at.lock().unwrap() = Some("committed");
+    let r = t.home.home_move(home::MoveAsk::To { id: t.tower_id, retire: false }).await;
+    assert_eq!(r.unwrap_err().kind, "stopped");
+    *t.home.kit.stop_at.lock().unwrap() = None;
+    looking("the tower answers as home", &[&t.tower], || is_home(&t.tower)).await;
+    until("its list is signed", || epoch_of(&t.tower) == 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_that_was_shut_down_does_not_start_again() {
+    // (the computer that takes over looks again and again until its port is free; one of those looks came after the
+    // end, and the helper after it found its key in use)
+    let t = three().await;
+    t.tower.shutdown().await;
+    t.tower.tick().await;
+    assert!(t.tower.runtime().is_none());
+    let (next, _parts) = able(&t.td, t.hub, t.server, t.binds.1).await;
+    looking("the next one reaches home", &[&next], || reaches_home(&next)).await;
+    for k in [&t.home, &next, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_ends_the_move_that_was_left_and_the_other_computer_steps_back_when_it_returns() {
+    let t = three().await;
+    let backup = t.home.home_backup(None).await.unwrap();
+    answer_lost(&t).await;
+    // the tower breaks, and the home computer is brought back from its backup, on the computer it was on
+    t.tower.shutdown().await;
+    let (file, code) = (PathBuf::from(backup["file"].as_str().unwrap()), backup["code"].as_str().unwrap());
+    let r = t.home.home_restore(&file, code).await.unwrap();
+    assert_eq!(r["epoch"], 3, "above what the tower took over with");
+    let left = ["home-move.json", "home-stepdown.json", "device.key.next", "device.key.kept", "home-arrive.json"];
+    assert!(left.iter().all(|f| !t.hd.join(f).exists()));
+    looking("it is home", &[&t.home], || is_home(&t.home) && epoch_of(&t.home) == 3).await;
+    // devices are paired again, and there is no move left to finish or call off
+    let (status, v) = control(&t.home, "POST", "/pair/new", Some(json!({}))).await;
+    assert_eq!(status, 200, "{v}");
+    for ask in [home::MoveAsk::Resume, home::MoveAsk::Undo] {
+        assert_eq!(t.home.home_move(ask).await.unwrap_err().kind, "nothing");
+    }
+
+    // the tower works again after all, and no other computer is on to tell it: it takes no new device and steps back
+    t.laptop.shutdown().await;
+    let (tower, parts) = able(&t.td, t.hub, t.server, t.binds.1).await;
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    while note_why(&t.td).is_none() {
+        assert!(std::time::Instant::now() < end, "it never stepped back");
+        tower.tick().await;
+        assert!(tower.pair_new().await.is_err(), "it may not be the home computer any more");
+    }
+    assert_eq!(note_why(&t.td).as_deref(), Some("superseded"));
+    until("its server was stopped", || *parts.said.lock().unwrap() == ["stop"]).await;
+    t.home.tick().await;
+    tower.tick().await;
+    assert!(is_home(&t.home) && !is_home(&tower) && note_why(&t.hd).is_none());
+    for k in [&t.home, &tower] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_home_computer_pairs_nobody_until_the_old_one_has_stepped_back_or_is_taken_off_the_list() {
+    for comes_back in [true, false] {
+        let t = three().await;
+        answer_lost(&t).await;
+        t.home.shutdown().await;
+        assert_eq!(t.tower.pair_new().await.err().map(|e| e.kind), Some("unsure"));
+        if comes_back {
+            let (home, _parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;
+            looking("the old one follows", &[&home, &t.tower], || reaches_home(&home)).await;
+            t.tower.pair_new().await.unwrap();
+            home.shutdown().await;
+        } else {
+            let old = t.tower.devices().unwrap().into_iter().find(|d| d.machine.as_deref() == Some("homebox"));
+            t.tower.remove(&old.unwrap().id).await.unwrap();
+            t.tower.pair_new().await.unwrap();
+        }
+        for k in [&t.tower, &t.laptop] {
+            k.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_from_an_older_version_is_finished_once_the_other_computer_answers_as_home() {
+    let t = three().await;
+    answer_lost(&t).await;
+    let path = t.hd.join("home-move.json");
+    let mut j: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    j.as_object_mut().unwrap().remove("move_id");
+    std::fs::write(&path, serde_json::to_vec(&j).unwrap()).unwrap();
+    let r = t.home.home_move(home::MoveAsk::Resume).await.unwrap();
+    assert_eq!(r["state"], "done");
+    assert!(!t.hd.join("device.key.kept").exists() && key_id(&t.hd) != Some(t.id));
+    looking("it follows", &[&t.home], || reaches_home(&t.home)).await;
+    for k in [&t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_computer_that_cannot_save_that_it_stood_down_stops_once_and_does_not_answer_as_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = three().await;
+    let newer = a_newer_list(&t.home, &t.hd);
+    let may = |mode| std::fs::set_permissions(&t.hd, std::fs::Permissions::from_mode(mode)).unwrap();
+    may(0o555);
+    for _ in 0..4 {
+        let _ = t.home.home_sees(&newer);
+        t.home.tick().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (note, home) = (note_why(&t.hd), is_home(&t.home));
+    may(0o755);
+    assert_eq!((note, home), (None, false));
+    assert_eq!(*t.home_parts.said.lock().unwrap(), ["stop"]);
+    // the note is written as soon as it can be
+    t.home.tick().await;
+    assert_eq!(note_why(&t.hd).as_deref(), Some("superseded"));
+    for k in [&t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+// ---- two computers that hold the home's key ----------------------------------------------------------------------
+
+/// A copy of what a computer keeps, as its disk is, in a folder of its own. It holds no list and knows no other
+/// computer, so it has nobody to ask but whoever answers as home at `knows`.
+fn disk(from: &Path, tag: &str, knows: &[SocketAddr]) -> PathBuf {
+    let to = scratch(tag);
+    for f in std::fs::read_dir(from).unwrap().map(|f| f.unwrap()) {
+        let held = f.file_name().to_string_lossy().starts_with("roster.json");
+        if f.file_type().unwrap().is_file() && !held {
+            std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+        }
+    }
+    let paired = Paired::load(&to.join("paired.json"));
+    for d in paired.list() {
+        paired.remove(&d.id).unwrap();
+    }
+    std::fs::write(to.join("home-other.json"), json!({"v": 1, "addrs": knows}).to_string()).unwrap();
+    to
+}
+
+/// Changes one number of the claim in `dir`.
+fn bend(dir: &Path, f: impl Fn(&mut Value)) {
+    let path = dir.join("roster-state.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    f(&mut v);
+    std::fs::write(&path, v.to_string()).unwrap();
+    let _ = std::fs::remove_file(dir.join("roster-state.json.bak"));
+}
+
+async fn look(k: &Arc<Shared>) {
+    k.tick().await;
+    if let Some(rt) = k.runtime().filter(|rt| rt.home.is_some()) {
+        k.look_around(&rt, Duration::ZERO).await;
+    }
+}
+
+/// Starts each of `disks` as home and lets them find each other in every way: exactly the first one is home at the end.
+async fn one_stays(what: &str, disks: &[&Path], hub: SocketAddr, server: SocketAddr) {
+    let hows = ["the higher asks", "a lower asks", "all ask at once", "the higher comes later", "the lower come later"];
+    futures_util::future::join_all(hows.map(|how| they_meet(what, how, disks, hub, server))).await;
+}
+
+async fn they_meet(what: &str, how: &str, disks: &[&Path], hub: SocketAddr, server: SocketAddr) {
+    let mut binds = vec![];
+    for _ in disks {
+        binds.push(free_port().await);
+    }
+    let asks = |i: usize| match how {
+        "the higher asks" => i == 0,
+        "a lower asks" => i > 0,
+        _ => true,
+    };
+    let mut dirs = vec![];
+    for (i, d) in disks.iter().enumerate() {
+        let others: Vec<_> = binds.iter().copied().filter(|b| *b != binds[i] && asks(i)).collect();
+        dirs.push(disk(d, "one-of-two", &others));
+    }
+    let late = |i: usize| (how == "the higher comes later" && i == 0) || (how == "the lower come later" && i > 0);
+    let mut ks: Vec<Option<Arc<Shared>>> = vec![None; disks.len()];
+    for second in [false, true] {
+        for i in (0..disks.len()).filter(|i| late(*i) == second) {
+            ks[i] = Some(able(&dirs[i], hub, server, binds[i]).await.0);
+        }
+        // (those that are on look for the others, who may not be there yet)
+        futures_util::future::join_all(ks.iter().flatten().map(look)).await;
+    }
+    let ks: Vec<_> = ks.into_iter().flatten().collect();
+    let end = std::time::Instant::now() + Duration::from_secs(120);
+    let settled = || is_home(&ks[0]) && (1..ks.len()).all(|i| !is_home(&ks[i]) && note_why(&dirs[i]).is_some());
+    while !settled() {
+        assert!(
+            std::time::Instant::now() < end,
+            "{what}, {how}: {:?}",
+            ks.iter().zip(&dirs).map(|(k, d)| (is_home(k), epoch_of(k), note_why(d))).collect::<Vec<_>>()
+        );
+        assert_eq!(note_why(&dirs[0]), None, "{what}, {how}: the higher one stepped back");
+        futures_util::future::join_all(ks.iter().map(look)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // and it stays that way
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(settled() && note_why(&dirs[0]).is_none(), "{what}, {how}: it did not last");
+    for k in &ks {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_computers_that_answer_as_one_home_exactly_one_stays_whoever_asks_and_whenever() {
+    let t = three().await;
+    let backup = t.home.home_backup(None).await.unwrap();
+    let (file, code) = (PathBuf::from(backup["file"].as_str().unwrap()), backup["code"].as_str().unwrap());
+    let before = disk(&t.hd, "before", &[]);
+    answer_lost(&t).await;
+    t.tower.shutdown().await;
+    let moved = t.td.clone();
+    let claim = |d: &Path| {
+        let v: Value = serde_json::from_slice(&std::fs::read(d.join("roster-state.json")).unwrap()).unwrap();
+        (v["epoch"].as_u64().unwrap(), v["restore"]["at"].as_u64())
+    };
+
+    // on a third computer, which knows nothing of the move
+    let cd = scratch("third");
+    let (third, _) = able(&cd, t.hub, t.server, free_port().await).await;
+    third.home_restore(&file, code).await.unwrap();
+    third.shutdown().await;
+    assert_eq!((claim(&cd).0, claim(&moved).0), (2, 2), "the epoch alone can't tell them apart");
+    // and on the computer it was on, which knows nothing of the third
+    t.home.home_restore(&file, code).await.unwrap();
+    t.home.shutdown().await;
+    let (old, third) = (t.hd.clone(), cd);
+    for (d, at) in [(&third, 1000), (&old, 2000)] {
+        bend(d, |v| v["restore"]["at"] = at.into());
+    }
+
+    let (hub, server) = (t.hub, t.server);
+    one_stays("moved", &[&moved, &before], hub, server).await;
+    one_stays("restored on the old computer", &[&old, &moved], hub, server).await;
+    one_stays("restored on a third one", &[&third, &moved], hub, server).await;
+    one_stays("restored twice", &[&old, &third, &moved], hub, server).await;
+    // the second restore was made by a clock that was behind: the other one stays, and only that one
+    bend(&old, |v| v["restore"]["at"] = 400.into());
+    one_stays("restored twice, a clock behind", &[&third, &old, &moved], hub, server).await;
+    // in the same second
+    bend(&old, |v| v["restore"] = json!({"at": 1000, "id": 7}));
+    bend(&third, |v| v["restore"]["id"] = 8.into());
+    one_stays("restored twice at once", &[&third, &old], hub, server).await;
+    // an old disk was started and moved as well: the same epoch, and no restore on either
+    let twin = disk(&moved, "twin", &[]);
+    bend(&moved, |v| v["turn"] = 5.into());
+    bend(&twin, |v| v["turn"] = 4.into());
+    one_stays("moved twice", &[&moved, &twin], hub, server).await;
+    t.laptop.shutdown().await;
+}
+
+/// Another restore of the same home, long before the others here.
+const TRIAL: roster::Restore = roster::Restore { at: 1_700_000_000, id: 7 };
+
+fn listed(id: DeviceId, kind: Kind) -> RosterDevice {
+    RosterDevice { id, name: "Another".into(), kind, machine: None, ver: None, own: None, addrs: vec![] }
+}
+
+fn a_phone(id: DeviceId, paired: u64) -> Device {
+    Device { id, name: "Phone".into(), kind: Kind::Phone, machine: None, paired, via: Via::Link }
+}
+
+/// A backup, then the tower is removed, and every computer is off. The list with the removal, and a new computer the
+/// backup was restored on, which has not started yet.
+async fn removed_after_the_backup(t: &Three) -> (PathBuf, Arc<Shared>, Arc<Roster>) {
+    let (file, code, removal) = backup_and_removal(t).await;
+    let nd = scratch("new");
+    let (new, _) = able(&nd, t.hub, t.server, t.binds.0).await;
+    new.home_restore(&file, &code).await.unwrap();
+    (nd, new, removal)
+}
+
+/// The first half of it: the backup, its code, and the list without the tower, which the laptop holds.
+async fn backup_and_removal(t: &Three) -> (PathBuf, String, Arc<Roster>) {
+    let backup = t.home.home_backup(None).await.unwrap();
+    let (file, code) = (PathBuf::from(backup["file"].as_str().unwrap()), backup["code"].as_str().unwrap());
+    t.home.remove(&t.tower_id).await.unwrap();
+    until("the list is signed without it", || t.home.roster().is_some_and(|r| r.device(&t.tower_id).is_none())).await;
+    let removal = t.home.roster().unwrap();
+    for _ in 0..50 {
+        if t.laptop.pull_now().await.is_ok() && seq_of(&t.laptop) == removal.body.seq {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(seq_of(&t.laptop), removal.body.seq);
+    t.home.shutdown().await;
+    t.tower.shutdown().await;
+    (file, code.into(), removal)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_backup_restored_once_more_takes_the_removal_again() {
+    let t = three().await;
+    let (file, code, removal) = backup_and_removal(&t).await;
+    for time in ["first", "second"] {
+        let nd = scratch(time);
+        let (new, _) = able(&nd, t.hub, t.server, t.binds.0).await;
+        new.home_restore(&file, &code).await.unwrap();
+        looking(&format!("the removal is taken the {time} time"), &[&new, &t.laptop], || {
+            is_home(&new) && new.devices().is_ok_and(|d| d.iter().all(|d| d.id != t.tower_id))
+        })
+        .await;
+        let claim = |k: &Shared| k.roster().map(|r| r.stamp().claim());
+        let told = |b: &Value| {
+            let by = serde_json::from_value::<Claim>(b["told"].clone());
+            by.is_ok_and(|c| claim(&new).is_some_and(|n| n.same_home(&c)))
+        };
+        looking("the laptop holds its list, and showed it the ones before", &[&new, &t.laptop], || {
+            let v = std::fs::read(&t.laptop.places.roster).unwrap_or_default();
+            let v: Value = serde_json::from_slice(&v).unwrap_or_default();
+            claim(&new) == claim(&t.laptop) && v["before"].as_array().is_none_or(|l| l.iter().all(told))
+        })
+        .await;
+
+        // a home part that stops says to nobody that it has looked, and keeps what is still to be looked at
+        let rt = new.runtime().unwrap();
+        new.shutdown().await;
+        let witness = nd.join("home-witness.json");
+        std::fs::write(&witness, serde_json::to_vec(&[&removal.envelope]).unwrap()).unwrap();
+        assert_eq!(new.home_sees(&removal.envelope), Err(RosterError::NotSaved));
+        new.ask_witnesses(&rt).await;
+        assert_eq!(home::witnesses(&witness), std::slice::from_ref(&removal.envelope));
+        let gone = HomeLists(rt.home.as_ref().unwrap().held.clone(), std::sync::Weak::new());
+        assert_eq!(own::Lists::offer(&gone, &removal.envelope), Err(RosterError::NotSaved));
+    }
+    t.laptop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_the_restored_home_did_not_hear_of_at_first_is_shown_to_it_again() {
+    let t = three().await;
+    let (nd, new, removal) = removed_after_the_backup(&t).await;
+    // the laptop gets the restored home's list, which still has the tower on it, before it could show its own: its
+    // offer was lost on the way, or the hub or another computer was faster
+    let c: Value = serde_json::from_slice(&std::fs::read(nd.join("roster-state.json")).unwrap()).unwrap();
+    let key = DeviceKey::load(&nd.join("device.key")).unwrap().unwrap().0;
+    let mut body = removal.body.clone();
+    body.devices.push(RosterDevice {
+        id: t.tower_id,
+        name: "Tower".into(),
+        kind: Kind::Computer,
+        machine: Some("tower".into()),
+        ver: None,
+        own: None,
+        addrs: vec![],
+    });
+    body.restore = serde_json::from_value(c["restore"].clone()).unwrap();
+    (body.epoch, body.turn, body.seq) = (c["epoch"].as_u64().unwrap(), c["turn"].as_u64().unwrap(), 1);
+    // (and before that the list of another restore of the same home, which had the tower too)
+    let trial = roster::sign(&key, Body { restore: Some(TRIAL), epoch: 2, turn: 9, ..body.clone() }).unwrap();
+    let a = t.laptop.node_roster(&json!({"verb": "node.roster", "roster": trial.envelope}));
+    assert_eq!(a["ok"], true, "{a}");
+    let theirs = roster::sign(&key, body).unwrap();
+    let a = t.laptop.node_roster(&json!({"verb": "node.roster", "roster": theirs.envelope}));
+    assert_eq!(a["ok"], true, "{a}");
+    assert!(t.laptop.roster().unwrap().device(&t.tower_id).is_some(), "it holds the restored home's list now");
+
+    looking("the removal is taken from the laptop", &[&new, &t.laptop], || {
+        is_home(&new) && new.devices().is_ok_and(|d| d.iter().all(|d| d.id != t.tower_id))
+    })
+    .await;
+    // and the laptop, which asks once a minute by itself, refuses it again too
+    until("the list is signed without it", || new.roster().is_some_and(|r| r.device(&t.tower_id).is_none())).await;
+    for _ in 0..50 {
+        if t.laptop.pull_now().await.is_ok() && t.laptop.roster().unwrap().device(&t.tower_id).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(t.laptop.roster().unwrap().device(&t.tower_id).is_none());
+    // both are kept for another home, and this one isn't asked again
+    let ld = t.laptop.places.roster.clone();
+    let kept = || {
+        let v: Value = serde_json::from_slice(&std::fs::read(&ld).unwrap()).unwrap();
+        v["before"].as_array().cloned().unwrap_or_default()
+    };
+    let told = |list: &Envelope| {
+        let of = |b: &Value| serde_json::from_value::<Envelope>(b["list"].clone()).unwrap() == *list;
+        kept().iter().any(|b| of(b) && b["told"].is_object())
+    };
+    until("both were looked at", || told(&removal.envelope) && told(&trial.envelope)).await;
+    for k in [&new, &t.laptop] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_restored_home_takes_hangs_on_no_clock_and_is_not_lost_when_it_cannot_be_saved() {
+    let t = three().await;
+    let (nd, new, removal) = removed_after_the_backup(&t).await;
+    t.laptop.shutdown().await;
+    let key = DeviceKey::load(&nd.join("device.key")).unwrap().unwrap().0;
+    // the clock was years behind when the backup was restored and when a phone was paired after that, and is right now
+    bend(&nd, |v| v["restored"] = 1000.into());
+    let here = DeviceKey::generate().id();
+    Paired::load(&nd.join("paired.json")).add(a_phone(here, 1)).unwrap();
+    new.tick().await;
+    looking("it is home", &[&new], || is_home(&new)).await;
+    let has = |id: &DeviceId| new.devices().unwrap().iter().any(|d| d.id == *id);
+    assert!(has(&t.tower_id) && has(&here));
+
+    // the disk refuses the removal: the one who showed the list is told, and it is taken the next time
+    *new.kit.full_at.lock().unwrap() = Some("removal");
+    assert_eq!(new.home_sees(&removal.envelope), Err(RosterError::NotSaved));
+    assert!(has(&t.tower_id));
+    *new.kit.full_at.lock().unwrap() = None;
+    assert_eq!(new.home_sees(&removal.envelope), Ok(false));
+    assert!(!has(&t.tower_id), "removed after the backup");
+    assert!(has(&here), "paired after the restore, which that list can't know");
+
+    // a phone paired after the backup comes back in the first week. Once it is removed here, no such list brings it back
+    let rt = new.runtime().unwrap();
+    new.shutdown().await;
+    bend(&nd, |v| v["restored"] = unix_now().into());
+    rt.home.as_ref().unwrap().paired.add(a_phone(DeviceKey::generate().id(), 1)).unwrap();
+    // a list that the stopped one still had to sign writes nothing any more
+    let state = std::fs::read_to_string(nd.join("roster-state.json")).unwrap();
+    new.publish(&rt).await;
+    assert_eq!(std::fs::read_to_string(nd.join("roster-state.json")).unwrap(), state);
+    let (new, _) = able(&nd, t.hub, t.server, free_port().await).await;
+    looking("it is home again", &[&new], || is_home(&new)).await;
+    let has = |id: &DeviceId| new.devices().unwrap().iter().any(|d| d.id == *id);
+    let later = DeviceKey::generate().id();
+    let list = |seq: u64| {
+        let mut body = removal.body.clone();
+        body.seq = seq;
+        let entry = |id| RosterDevice {
+            id,
+            name: "Phone".into(),
+            kind: Kind::Phone,
+            machine: None,
+            ver: None,
+            own: None,
+            addrs: vec![],
+        };
+        body.devices.push(entry(later));
+        roster::sign(&key, body).unwrap().envelope
+    };
+    new.home_sees(&list(removal.body.seq + 1)).unwrap();
+    assert!(has(&later));
+    new.remove(&later).await.unwrap();
+    new.home_sees(&list(removal.body.seq + 2)).unwrap();
+    assert!(!has(&later), "it was removed here since");
+    new.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_from_another_restore_changes_nothing_and_does_not_hide_the_one_that_counts() {
+    for days in [0, 30] {
+        let t = three().await;
+        let (nd, new, removal) = removed_after_the_backup(&t).await;
+        t.laptop.shutdown().await;
+        bend(&nd, |v| v["restored"] = (unix_now() - days * 86_400).into());
+        new.tick().await;
+        looking("it is home", &[&new], || is_home(&new)).await;
+        let ids = || {
+            let mut l: Vec<_> = new.devices().unwrap().iter().map(|d| d.id.to_string()).collect();
+            l.sort();
+            l
+        };
+        let was = ids();
+        assert_eq!(was.len(), 2);
+        // a trial restore from a time when only a phone was paired, which was lost since. The second one is by a
+        // version that raises the epoch and says nothing else
+        let key = DeviceKey::load(&nd.join("device.key")).unwrap().unwrap().0;
+        let lost = DeviceKey::generate().id();
+        for (restore, epoch) in [(Some(TRIAL), 2), (Some(TRIAL), 40), (None, 2)] {
+            let mut body = removal.body.clone();
+            body.devices = vec![listed(t.id, Kind::Computer), listed(lost, Kind::Phone)];
+            (body.restore, body.epoch, body.seq) = (restore, epoch, 900);
+            let list = roster::sign(&key, body).unwrap().envelope;
+            assert_eq!(new.home_sees(&list), Err(RosterError::NotUsed), "{days} {restore:?} {epoch}");
+            assert_eq!(ids(), was, "{days} {restore:?} {epoch}");
+            // (nor when a device this home refuses shows it)
+            new.home_shown(&serde_json::to_vec(&list).unwrap());
+            assert_eq!(ids(), was);
+        }
+        // the removal counts after that as before, and the clock has no say in it
+        assert_eq!(new.home_sees(&removal.envelope), Ok(false));
+        assert!(new.devices().unwrap().iter().all(|d| d.id != t.tower_id) && ids().len() == 1);
+        new.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_removed_on_a_restored_home_stays_removed_also_after_a_move() {
+    let t = three().await;
+    let (nd, new, removal) = removed_after_the_backup(&t).await;
+    t.laptop.shutdown().await;
+    new.tick().await;
+    looking("it is home", &[&new], || is_home(&new)).await;
+    // a phone from after the backup is paired here again by hand, and removed
+    let phone = DeviceKey::generate().id();
+    let rt = new.runtime().unwrap();
+    rt.home.as_ref().unwrap().paired.add(a_phone(phone, unix_now())).unwrap();
+    new.remove(&phone).await.unwrap();
+    let key = DeviceKey::load(&nd.join("device.key")).unwrap().unwrap().0;
+    let old = |seq: u64, tower: bool| {
+        let mut body = removal.body.clone();
+        body.seq = seq;
+        body.devices.push(listed(phone, Kind::Phone));
+        if tower {
+            body.devices.push(listed(t.tower_id, Kind::Computer));
+        }
+        roster::sign(&key, body).unwrap().envelope
+    };
+    assert_eq!(new.home_sees(&old(removal.body.seq + 1, true)), Ok(false));
+    let has = |k: &Shared, id: &DeviceId| k.devices().unwrap().iter().any(|d| d.id == *id);
+    assert!(!has(&new, &phone) && has(&new, &t.tower_id));
+
+    // the home computer moves on before anybody has shown it that the tower was removed
+    let (_, v) = control(&new, "POST", "/pair/new", Some(json!({}))).await;
+    let sd = scratch("studio");
+    let (studio, _) = able(&sd, t.hub, t.server, free_port().await).await;
+    studio.join(v["link"].as_str().unwrap(), Some("Studio".into()), new.addrs(), false).await.unwrap();
+    studio.tick().await;
+    until("it reaches home", || reaches_home(&studio)).await;
+    let to = studio.status().unwrap().id;
+    until("home sees it", || new.devices().unwrap().iter().any(|d| d.id == to && d.path.is_some())).await;
+    new.publish_now().await;
+    studio.pull_now().await.unwrap(); // (without a list it lets nobody in)
+    let (status, v) = ask_long(&new, "/home/move", json!({"to": to.to_string()})).await;
+    assert_eq!((status, v["state"].as_str()), (200, Some("done")), "{v}");
+    looking("the studio is home", &[&studio], || is_home(&studio)).await;
+    assert!(has(&studio, &t.tower_id));
+    assert_eq!(studio.home_sees(&old(removal.body.seq + 2, false)), Ok(false));
+    assert!(!has(&studio, &t.tower_id), "removed after the backup");
+    assert!(!has(&studio, &phone), "removed after the restore");
+    // pairing it by hand does count
+    let rt = studio.runtime().unwrap();
+    rt.home.as_ref().unwrap().paired.add(a_phone(phone, unix_now())).unwrap();
+    assert_eq!(studio.home_sees(&old(removal.body.seq + 3, false)), Ok(false));
+    assert!(has(&studio, &phone));
+    for k in [&studio, &new] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_that_is_restored_where_it_was_takes_the_removals_from_its_own_last_list() {
+    let t = three().await;
+    let backup = t.home.home_backup(None).await.unwrap();
+    let (file, code) = (PathBuf::from(backup["file"].as_str().unwrap()), backup["code"].as_str().unwrap());
+    t.tower.shutdown().await;
+    t.laptop.shutdown().await;
+    t.home.remove(&t.tower_id).await.unwrap();
+    until("the list is signed without it", || t.home.roster().is_some_and(|r| r.device(&t.tower_id).is_none())).await;
+    // a trial restore elsewhere made this one step back
+    let key = DeviceKey::load(&t.hd.join("device.key")).unwrap().unwrap().0;
+    let mut body = t.home.roster().unwrap().body.clone();
+    (body.restore, body.epoch) = (Some(TRIAL), 2);
+    let trial = roster::sign(&key, body).unwrap().envelope;
+    let _ = t.home.home_sees(&trial);
+    looking("it stopped", &[&t.home], || !is_home(&t.home)).await;
+    t.home.home_restore(&file, code).await.unwrap();
+    looking("the removal is taken", &[&t.home], || {
+        is_home(&t.home) && t.home.devices().is_ok_and(|d| d.len() == 1 && d[0].id != t.tower_id)
+    })
+    .await;
+    until("and nothing is left to look at", || !t.hd.join("home-witness.json").exists()).await;
+    // what an older version kept is one list
+    let file = t.hd.join("home-witness.json");
+    std::fs::write(&file, serde_json::to_vec(&trial).unwrap()).unwrap();
+    assert_eq!(home::witnesses(&file), [trial]);
+    t.home.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_home_goes_above_whatever_an_older_version_answers_with_and_restoring_again_goes_above_that() {
+    let t = three().await;
+    let backup = t.home.home_backup(None).await.unwrap();
+    let (file, code) = (PathBuf::from(backup["file"].as_str().unwrap()), backup["code"].as_str().unwrap());
+    let key = DeviceKey::load(&t.hd.join("device.key")).unwrap().unwrap().0;
+    let body = t.home.roster().unwrap().body.clone();
+    let list = |b: Body| roster::sign(&key, b).unwrap().envelope;
+    let nd = scratch("new");
+    let bind = free_port().await;
+    let (new, _) = able(&nd, t.hub, t.server, bind).await;
+    new.home_restore(&file, code).await.unwrap();
+    new.shutdown().await;
+    // (the week in which it takes changes is over)
+    bend(&nd, |v| v["restored"] = 1000.into());
+    let (new, _) = able(&nd, t.hub, t.server, bind).await;
+    looking("it is home", &[&new], || is_home(&new) && epoch_of(&new) == 2).await;
+
+    // an older version knows epochs only
+    let older = list(Body { epoch: 5, ..body.clone() });
+    assert_eq!(new.home_sees(&older), Err(RosterError::NotUsed));
+    until("its list has a higher epoch", || epoch_of(&new) == 6).await;
+    assert!(is_home(&new) && note_why(&nd).is_none());
+    assert_eq!(new.devices().unwrap().len(), 2, "nothing else is taken from that list any more");
+    // a computer that carries that list gets the one from here for it, and nobody else does
+    let shown = |e: &Envelope| new.home_shown(&serde_json::to_vec(e).unwrap());
+    let answer: Envelope = serde_json::from_slice(&shown(&older).unwrap()).unwrap();
+    assert_eq!(roster::verify(&answer, &t.id, None).unwrap().body.epoch, 6);
+    assert!(shown(&list(body.clone())).is_none());
+    // another home is told the claim here and no device
+    let as_home = |e: &Envelope| {
+        let ask = json!({"v": e.v, "body": e.body, "sig": e.sig, "as_home": true});
+        new.home_shown(ask.to_string().as_bytes())
+    };
+    let answer: Envelope = serde_json::from_slice(&as_home(&older).unwrap()).unwrap();
+    let mine = roster::verify_claim(&answer, &t.id).unwrap();
+    assert!(mine.epoch == 6 && mine.restore.is_some());
+
+    // a later restore, by a clock that is two hours ahead: its list isn't taken, but it is home
+    let restore = Some(roster::Restore { at: unix_now() + 7200, id: 1 });
+    let ahead = list(Body { restore, epoch: 2, at: unix_now() + 7200, ..body.clone() });
+    assert_eq!(new.home_sees(&ahead), Err(RosterError::Ahead));
+    assert_eq!(note_why(&nd).as_deref(), Some("superseded"));
+    // it says nothing while it steps back that would make another one step back
+    assert!(as_home(&older).is_none() && shown(&older).is_none());
+
+    // a person who wants this one restores here again: that is above what it stepped back for
+    looking("it stopped", &[&new], || !is_home(&new)).await;
+    new.home_restore(&file, code).await.unwrap();
+    looking("it is home again", &[&new], || is_home(&new)).await;
+    let _ = new.home_sees(&ahead);
+    assert!(is_home(&new) && note_why(&nd).is_none());
+    for k in [&new, &t.home, &t.tower, &t.laptop] {
+        k.shutdown().await;
+    }
 }

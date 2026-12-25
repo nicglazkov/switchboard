@@ -96,8 +96,8 @@ minutes after its cache goes cold, and wakes up when you open it or reply to it.
 
 ### What happens to a question a sleeping chat had asked?
 
-The chat keeps it. A chat that asked you something and then went to sleep still says **Asked**, with its
-question. When you answer, the chat wakes up and Claude is told what it had asked.
+The chat keeps it. A chat that asked you something and then went to sleep stays in **Needs you**,
+with its question, for up to a day. When you answer, the chat wakes up and Claude is told what it had asked.
 
 ### Does an open tab keep a chat running?
 

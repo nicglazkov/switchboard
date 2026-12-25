@@ -133,13 +133,25 @@ class Direct:
     def __init__(self, path, clock=time.time):
         self.path, self.clock = Path(path), clock
         self._lock = threading.Lock()
+        self._disk, self._saving = threading.Lock(), False  # one write at a time, and never while _lock is held
+        self.spawn = lambda fn: threading.Thread(target=fn, name='sb-direct-seen', daemon=True).start()
         self._saved = {}  # kind -> the time that is on disk
-        d, status = durable.load(self.path, None, dict)
+        self._wait = {}  # what was noted while the file would not open: put in once it does
+        self.mem = durable.Memory(self.path, self._take)
+        self.mem.open()
+
+    def _take(self, d, status):
         seen = d.get('seen') if isinstance(d, dict) else None
         since = d.get('since') if isinstance(d, dict) else None
         num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
         self.seen = {k: float(v) for k, v in (seen if isinstance(seen, dict) else {}).items() if k in KINDS and num(v)}
         self._saved = dict(self.seen)
+        if not self.mem.loaded:
+            self.since = None  # not known
+            return
+        for k, v in self._wait.items():
+            self.seen[k] = max(v, self.seen.get(k, 0))
+        self._wait = {}
         if num(since):
             self.since = float(since)
         else:
@@ -150,31 +162,58 @@ class Direct:
             self._write(force=status == durable.BROKEN)
 
     def _write(self, force=False):
+        seen = dict(self.seen)
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            durable.put(self.path, json.dumps({'since': self.since, 'seen': self.seen}, indent=1), force=force)
-            self._saved = dict(self.seen)
+            self.mem.save({'since': self.since, 'seen': seen}, force=force)
+            self._saved = seen
         except OSError:
             pass  # still right in memory, and the next change tries again
 
     def note(self, addr, ua):
-        """One answered request. Does nothing for one from this computer."""
+        """One answered request. Does nothing for one from this computer. The request doesn't wait for the disk, which
+        can take seconds on a busy computer: the file is written on a thread of its own."""
         if is_loopback(addr):
             return
         kind, now = client_kind(ua), float(self.clock())
         with self._lock:
+            if not self.mem.open():
+                self._wait[kind] = now
+                return
             self.seen[kind] = now
-            if now - self._saved.get(kind, float('-inf')) >= SAVE_EVERY:
-                self._write()
+            due = not self._saving and now - self._saved.get(kind, float('-inf')) >= SAVE_EVERY
+            self._saving = self._saving or due
+        if due:
+            try:
+                self.spawn(self._save)
+            except RuntimeError:  # no thread to be had: the next request tries again
+                self._saving = False
+
+    def _save(self):
+        more = True
+        try:
+            while more:
+                was = self._saved
+                self.flush()
+                with self._lock:  # a kind first seen during the write goes in too; after a failed one the next request tries
+                    more = self._saved is not was and any(t - self._saved.get(k, float('-inf')) >= SAVE_EVERY for k, t in self.seen.items())
+                    self._saving = more
+        except BaseException:
+            self._saving = False
+            raise
 
     def flush(self):
-        with self._lock:
-            if self.seen != self._saved:
+        with self._disk:  # not under _lock: once the store is loaded, only this writes it
+            with self._lock:
+                due = self.mem.open() and self.seen != self._saved
+            if due:
                 self._write()
 
     def view(self):
         with self._lock:
-            return {'since': self.since, 'seen': dict(self.seen)}
+            if self.mem.open():
+                return {'since': self.since, 'seen': dict(self.seen)}
+            # When the watching began isn't known now, so it counts from here: readiness never says yes too early.
+            return {'since': float(self.clock()), 'seen': {**self.seen, **self._wait}}
 
 
 # ---------------------------------------------------------------- is "only" safe yet
@@ -294,6 +333,8 @@ def set_mode(path, want):
     d, status = durable.load(path, None, dict)
     if status == durable.BROKEN or (d is None and durable._bads(path)):
         raise RuntimeError('server.json could not be read and has no good copy. Put a good server.json back first.')
+    if durable.unopened(path):
+        raise RuntimeError("server.json is there but can't be opened right now, so nothing was changed. Try again in a moment.")
     if d is None:
         raise RuntimeError(f'There is no server.json yet. Start Switchboard once first: {cmd("start")}')
     before = mode_of(d)[0]

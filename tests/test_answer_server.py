@@ -1,0 +1,135 @@
+"""The server's side of answering a chat (#159): it passes answers on, sends messages and stops turns."""
+import json, threading, unittest, urllib.error, urllib.request
+from tests.test_server import sess
+from tests.test_server_jobs import Machine, ServerJobTest, SID
+import server
+
+QID = 'q-' + 'a' * 32
+APP = 'Mozilla/5.0 SwitchboardApp/1'
+
+
+class Chat(Machine):
+    def __init__(self, **row):
+        super().__init__()
+        self.row, self.features, self.said = row, ['answer', 'relaunch', 'busy'], {}
+
+    def __call__(self, target, req, timeout):
+        r = super().__call__(target, req, timeout)
+        if req['verb'] == 'list':
+            return dict(r, features=self.features, sessions=[sess(SID, title='Lights', **self.row)])
+        if req['verb'] == 'busy':
+            return dict({'ok': True, 'live': False, 'subagents': [], 'commands': [], 'replying': False, 'pending': [], 'summary': ''},
+                        **self.said.get('busy', {}))
+        return dict(r, **self.said.get(req['verb'], {}))
+
+    def got(self, verb):
+        return [c for c in self.calls if c['verb'] == verb]
+
+
+class AnswerServerTest(unittest.TestCase):
+    make, wait = ServerJobTest.make, ServerJobTest.wait
+
+    def chat(self, **row):
+        app = self.make(Chat(**dict({'kind': 'background', 'status': 'idle'}, **row)))
+        app._poll_soon = lambda *a, **k: None
+        return app
+
+    def fails(self, code, *a, **k):
+        with self.assertRaises(server.HttpError) as e:
+            a[0].post(*a[1:], **k)
+        self.assertEqual(e.exception.code, code)
+        return str(e.exception)
+
+    def test_an_answer_goes_on_with_its_id_and_who_sent_it(self):
+        app = self.chat(status='waiting', asks=[{'id': QID}])
+        row = next(s for m in app.sessions()['machines'] for s in m['sessions'] if s['sid'] == SID)
+        self.assertEqual(row['asks'], [{'id': QID}])
+        body = {'machine': 'desk', 'sid': SID, 'id': QID, 'choice': 'deny', 'message': 'no', 'device': ' My\nphone ', 'by': {'app': 'x'}, 'verb': 'stop'}
+        app.post('/api/answer', body, APP, peer='192.0.2.7')
+        self.assertEqual(self.m.got('answer'), [{'verb': 'answer', 'sid': SID, 'id': QID, 'choice': 'deny', 'message': 'no',
+                                                 'by': {'app': 'iPhone', 'device': 'My phone', 'from': '192.0.2.7'}}])
+        self.assertTrue(app.get(f'/api/asks/desk/{SID}')['ok'])
+        for bad in ({'id': None}, {'choice': None}, {'id': 5}, {'sid': '../x'}, {'machine': 'nope'}):
+            self.fails(400, app, '/api/answer', dict(body, **bad))
+        self.m.said['answer'] = {'ok': False, 'error': "That isn't open anymore, so nothing was sent."}
+        self.assertIn("isn't open", self.fails(400, app, '/api/answer', body))
+
+    def test_an_older_helper_or_a_codex_chat_is_refused(self):
+        app = self.chat(agent='codex')
+        for path in ('/api/answer', '/api/message', '/api/interrupt'):
+            self.assertIn('Codex', self.fails(409, app, path, {'machine': 'desk', 'sid': SID}))
+        app.fleet.state['desk']['features'] = []
+        self.assertIn('Update Switchboard', self.fails(409, app, '/api/answer', {'machine': 'desk', 'sid': SID}))
+
+    def test_a_message_resumes_the_chat_once(self):
+        app = self.chat(launch={'flags': [['--permission-mode', 'plan']]})
+        body = {'machine': 'desk', 'sid': SID, 'text': 'One\nTwo', 'id': 'message-1'}
+        a = app.post('/api/message', body, APP)
+        self.assertEqual(self.wait(app, a['job'])['state'], 'done')
+        b = app.post('/api/message', body, APP)
+        self.assertEqual(a['job'], b['job'])
+        sent = self.m.got('resume')
+        self.assertEqual(len(sent), 1)
+        self.assertEqual({k: sent[0][k] for k in ('relaunch', 'message', 'prompt', 'cut', 'flags')},
+                         {'relaunch': True, 'message': True, 'prompt': 'One\nTwo', 'cut': False, 'flags': [['--permission-mode', 'plan']]})
+        self.fails(409, app, '/api/message', dict(body, text='Other'))
+        for bad in ({'text': ' '}, {'text': 5}, {'text': 'x' * 20_001}, {'id': 'a b'}, {'when': 'soon'}):
+            self.fails(400, app, '/api/message', dict(body, **bad))
+
+    def test_the_same_message_at_the_same_moment_is_one(self):
+        app = self.chat()
+        app._drive = lambda jid: None
+        got, body = [], {'machine': 'desk', 'sid': SID, 'text': 'Hello', 'id': 'message-1'}
+        ts = [threading.Thread(target=lambda: got.append(app.post('/api/message', body, APP)['job'])) for _ in range(8)]
+        [t.start() for t in ts]
+        [t.join(10) for t in ts]
+        self.assertEqual((len(got), len(set(got))), (8, 1))
+
+    def test_a_message_asks_before_it_cuts_anything_off(self):
+        app, body = self.chat(status='busy'), {'machine': 'desk', 'sid': SID, 'text': 'Hello'}
+        self.m.said['busy'] = {'live': True, 'replying': True, 'summary': 'Claude is still replying.'}
+        self.assertEqual(app.post('/api/message', body)['need'], 'busy')
+        self.assertEqual(self.m.got('resume'), [])
+        self.wait(app, app.post('/api/message', dict(body, when='now'))['job'])
+        self.assertTrue(self.m.got('resume')[0]['cut'])
+        self.assertIn('asking something', self.fails(409, self.chat(status='waiting'), '/api/message', body))
+        self.assertEqual(self.chat(kind='interactive').post('/api/message', body)['need'], 'terminal')
+
+    def test_interrupt(self):
+        app, body = self.chat(status='busy'), {'machine': 'desk', 'sid': SID}
+        self.m.said['interrupt'] = {'how': 'prompt'}
+        self.assertEqual(app.post('/api/interrupt', body)['how'], 'prompt')
+        self.assertEqual(self.m.got('stop'), [])
+        self.m.said.update(interrupt={'how': 'stop'}, busy={'live': True, 'replying': True, 'subagents': ['Look'], 'summary': 'A subagent is running.'})
+        self.assertEqual(app.post('/api/interrupt', body)['need'], 'busy')
+        self.assertEqual(self.m.got('stop'), [])
+        self.assertEqual(app.post('/api/interrupt', dict(body, when='now'))['how'], 'stop')
+        self.m.said['busy'] = {'live': True, 'replying': True}
+        app.post('/api/interrupt', body)
+        self.assertEqual(len(self.m.got('stop')), 2)
+
+    def test_over_http_it_needs_the_header_and_gives_the_address(self):
+        app = self.chat()
+        s = server.make_server('127.0.0.1', 0, app)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+
+        def send(**h):
+            req = urllib.request.Request(f'http://127.0.0.1:{s.server_port}/api/answer', method='POST',
+                                         data=json.dumps({'machine': 'desk', 'sid': SID, 'id': QID, 'choice': 'allow'}).encode(),
+                                         headers=dict({'Content-Type': 'application/json'}, **h))
+            return json.load(urllib.request.urlopen(req, timeout=10))
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            send()
+        e.exception.close()
+        self.assertEqual(self.m.got('answer'), [])
+        self.assertTrue(send(**{'X-Switchboard': '1'})['ok'])
+        self.assertEqual(self.m.got('answer')[0]['by']['from'], '127.0.0.1')
+
+
+del ServerJobTest  # its own tests run in test_server_jobs, not here too
+
+
+if __name__ == '__main__':
+    unittest.main()

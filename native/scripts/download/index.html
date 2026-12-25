@@ -345,10 +345,10 @@ h2 { margin: 0; font: 700 19px/1.25 var(--display); letter-spacing: -0.012em; }
       <p class="req">x86_64 with Vulkan, on X11 or Wayland. Paste into a terminal.</p>
       <div class="cmd">
         <span class="prompt" aria-hidden="true">&#9656;</span>
-        <code id="cmd-linux">mkdir -p ~/.local/bin &amp;&amp; curl -fsSL {{BASE}}/{{LINUX_FILE}} -o ~/.local/bin/sb.new &amp;&amp; chmod +x ~/.local/bin/sb.new &amp;&amp; mv -f ~/.local/bin/sb.new ~/.local/bin/switchboard &amp;&amp; setsid -f ~/.local/bin/switchboard &gt;/dev/null 2&gt;&amp;1</code>
+        <code id="cmd-linux">mkdir -p ~/.local/bin &amp;&amp; curl -fsSL {{BASE}}/{{LINUX_FILE}} -o ~/.local/bin/sb.new &amp;&amp; chmod +x ~/.local/bin/sb.new &amp;&amp; mv -f ~/.local/bin/sb.new ~/.local/bin/switchboard-app &amp;&amp; setsid -f ~/.local/bin/switchboard-app &gt;/dev/null 2&gt;&amp;1</code>
         <button class="copy" type="button" data-for="cmd-linux">Copy</button>
       </div>
-      <p class="note">One file, saved as <code>~/.local/bin/switchboard</code>. Run it again to update.</p>
+      <p class="note">One file, saved as <code>~/.local/bin/switchboard-app</code>. Run it again to update.</p>
       <p class="meta">
         <a href="{{LINUX_FILE}}" download>{{LINUX_FILE}}</a>
         <span>{{LINUX_SIZE}}</span>

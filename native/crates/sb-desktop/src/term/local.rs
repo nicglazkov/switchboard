@@ -2,12 +2,18 @@
 //! (`Conn`), so the tab draws it with everything a chat's terminal has. Nothing goes through the server, and it is
 //! never on the board.
 //!
-//! Three threads: one reads the output, one takes the tab's input and resizes, one waits for the shell to end. A
-//! close from the tab (or the tab going away) kills the shell.
+//! Four threads: one reads the output, one takes what the tab asks for (input, sizes, Close) in order, one writes the
+//! input, and one waits for the shell to end. A close from the tab (or the tab going away) ends the shell.
+//!
+//! The writer is on its own because a program that doesn't read its input stops it for as long as that takes: a sleep
+//! or a build with a long paste behind it. Sizes, Ctrl+C and Close still get through then.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use sb_core::term::shells::{self, Profile};
@@ -53,6 +59,198 @@ fn name_of(pid: u32) -> Option<String> {
     Some(base).filter(|s| !s.is_empty())
 }
 
+/// Input goes to the terminal in pieces of this much, so little is left to go in after a Close or a Ctrl+C.
+const PIECE: usize = 512;
+/// How long Ctrl+C waits to go in as a key before the program is interrupted directly.
+#[cfg(unix)]
+const CTRL_C_WAIT: Duration = Duration::from_millis(300);
+/// How long the shell gets to end by itself after a Close.
+#[cfg(unix)]
+const HANGUP_WAIT: Duration = Duration::from_secs(1);
+
+type Master = Mutex<Box<dyn MasterPty + Send>>;
+/// None once the shell has been waited for: its PID may belong to another process by then.
+type Killer = Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>;
+
+/// What was typed and pasted and has not gone into the terminal yet. There is no limit: nothing typed is dropped.
+#[derive(Default)]
+struct Keys {
+    state: Mutex<KeysState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct KeysState {
+    waiting: VecDeque<Vec<u8>>,
+    /// A write is under way, and may be stuck.
+    writing: bool,
+    /// Counts the times everything was called off: a write that began before the last one stops at its next piece.
+    called_off: u64,
+    /// The shell is gone: the writer lets go of the terminal.
+    over: bool,
+}
+
+impl Keys {
+    fn lock(&self) -> MutexGuard<'_, KeysState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, b: Vec<u8>) {
+        self.lock().waiting.push_back(b);
+        self.changed.notify_all();
+    }
+
+    fn call_off(&self) {
+        let mut g = self.lock();
+        g.waiting.clear();
+        g.called_off += 1;
+    }
+
+    fn over(&self) {
+        self.lock().over = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until everything has gone in. False: it has not after `limit`.
+    #[cfg(unix)]
+    fn sent(&self, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        let mut g = self.lock();
+        while g.writing || !g.waiting.is_empty() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            g = self.changed.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+
+    /// The writer's thread, until `over`. It keeps hold of `to` until then: letting go of a terminal types an end of
+    /// input into it, which must not reach a shell that is still there.
+    fn write_to(&self, to: &mut impl Write) {
+        let mut g = self.lock();
+        loop {
+            if g.over {
+                return;
+            }
+            let Some(next) = g.waiting.pop_front() else {
+                g = self.changed.wait(g).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            g.writing = true;
+            let began = g.called_off;
+            for piece in next.chunks(PIECE) {
+                if g.called_off != began {
+                    break;
+                }
+                drop(g);
+                // (it fails once the shell is gone, which the tab hears about by itself)
+                let ok = to.write_all(piece).and_then(|_| to.flush()).is_ok();
+                g = self.lock();
+                if !ok {
+                    break;
+                }
+            }
+            g.writing = false;
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// Throws away what the terminal holds and no program has read. It goes through the terminal's own device, as the
+/// side a program reads from.
+#[cfg(unix)]
+fn flush_input(master: &Master) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(tty) = master.lock().ok().and_then(|m| m.tty_name()) else { return };
+    let opened =
+        std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(tty);
+    if let Ok(f) = opened {
+        // SAFETY: a plain call on a descriptor that is open for as long as `f` lives.
+        unsafe { libc::tcflush(f.as_raw_fd(), libc::TCIFLUSH) };
+    }
+}
+
+/// Signals the program in front and everything it started with it.
+#[cfg(unix)]
+fn signal_front(master: &Master, signal: i32) {
+    let front = master.lock().ok().and_then(|m| m.process_group_leader());
+    if let Some(group) = front.filter(|g| *g > 1) {
+        // SAFETY: no pointers; a group that is gone by now only makes it fail.
+        unsafe { libc::kill(-group, signal) };
+    }
+}
+
+/// Ctrl+C while input is stuck. Where the terminal turns the key into an interrupt, it also throws away what was
+/// typed before it, so that is done here for all of it: the rest of a paste must not run as commands once the
+/// program has ended. A program that reads Ctrl+C as a key like any other gets it in its turn.
+fn ctrl_c(keys: &Keys, master: &Master) {
+    #[cfg(unix)]
+    {
+        let interrupts = master
+            .lock()
+            .ok()
+            .and_then(|m| m.get_termios())
+            .is_some_and(|t| t.local_flags.bits() & libc::ISIG != 0 && t.control_chars[libc::VINTR] == CTRL_C);
+        if interrupts && !keys.sent(Duration::ZERO) {
+            keys.call_off();
+            flush_input(master);
+            // the piece that was stuck goes in now: that goes too
+            if keys.sent(CTRL_C_WAIT) {
+                flush_input(master);
+                keys.push(vec![CTRL_C]);
+            }
+            if !keys.sent(CTRL_C_WAIT) {
+                keys.call_off();
+                signal_front(master, libc::SIGINT);
+            }
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = master;
+    keys.push(vec![CTRL_C]);
+}
+
+const CTRL_C: u8 = 3;
+
+/// The tab closed: nothing more goes in, and the shell ends, whatever the writer is stuck in.
+fn close(keys: &Keys, master: &Master, killer: &Killer, pid: Option<u32>) {
+    let alive = || killer.lock().is_ok_and(|k| k.is_some());
+    keys.call_off();
+    if alive() {
+        // As when a terminal's window closes: the shell hears of it, and so does the program in front.
+        if let Ok(mut k) = killer.lock()
+            && let Some(k) = k.as_mut()
+        {
+            let _ = k.kill();
+        }
+        #[cfg(unix)]
+        {
+            signal_front(master, libc::SIGHUP);
+            let end = Instant::now() + HANGUP_WAIT;
+            while alive() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // It would not go. The lock is held, so it has not been waited for and its PID is still its own.
+            if let (Ok(k), Some(pid)) = (killer.lock(), pid)
+                && k.is_some()
+            {
+                // SAFETY: no pointers.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+    // A program that lives on without the terminal (nohup) must not read the paste either.
+    #[cfg(unix)]
+    flush_input(master);
+    #[cfg(not(unix))]
+    let _ = (master, pid);
+    keys.over();
+}
+
 fn size(cols: u16, rows: u16) -> PtySize {
     PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 }
 }
@@ -85,13 +283,12 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
     let pid = child.process_id();
     let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
     let mut writer = pair.master.take_writer().map_err(io_err)?;
-    // None once the shell has been waited for: its PID may belong to another process by then.
-    let killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>> =
-        Arc::new(Mutex::new(Some(child.clone_killer())));
+    let killer: Arc<Killer> = Arc::new(Mutex::new(Some(child.clone_killer())));
     let master = Arc::new(Mutex::new(pair.master));
 
     let (out_tx, out_rx) = smol::channel::bounded::<FromHub>(256);
-    let (in_tx, in_rx) = smol::channel::bounded::<ToHub>(256);
+    // No limit, as for a chat: the tab can't wait, and what doesn't fit would be lost.
+    let (in_tx, in_rx) = smol::channel::unbounded::<ToHub>();
     let _ = out_tx.try_send(FromHub::Status("open".into()));
 
     // Output. It ends at EOF (or EIO once the shell and everything it started are gone).
@@ -111,31 +308,27 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
         let _ = done_tx.send(());
     })?;
 
-    // Input and size. A close, or the tab dropping its end, kills the shell.
-    let m = master.clone();
-    let k = killer.clone();
-    std::thread::Builder::new().name("local-write".into()).spawn(move || {
+    let keys = Arc::new(Keys::default());
+    let k = keys.clone();
+    std::thread::Builder::new().name("local-write".into()).spawn(move || k.write_to(&mut writer))?;
+
+    // What the tab asks for. A close, or the tab dropping its end, ends the shell.
+    let (m, k) = (master.clone(), killer.clone());
+    std::thread::Builder::new().name("local-ask".into()).spawn(move || {
         while let Ok(msg) = in_rx.recv_blocking() {
             match msg {
-                ToHub::Input(b) => {
-                    if writer.write_all(&b).and_then(|_| writer.flush()).is_err() {
-                        break;
-                    }
-                }
+                ToHub::Input(b) if b == [CTRL_C] => ctrl_c(&keys, &m),
+                ToHub::Input(b) | ToHub::Paste(b) => keys.push(b),
                 ToHub::Resize { cols, rows } => {
                     if let Ok(m) = m.lock() {
                         let _ = m.resize(size(cols, rows));
                     }
                 }
                 ToHub::Focus | ToHub::Redraw => {}
-                ToHub::Close => break,
+                ToHub::Close | ToHub::Cut => break,
             }
         }
-        if let Ok(mut k) = k.lock()
-            && let Some(k) = k.as_mut()
-        {
-            let _ = k.kill();
-        }
+        close(&keys, &m, &k, pid);
     })?;
 
     // The end: the code once the shell exits, after the last output (a program it left behind holding the
@@ -156,4 +349,117 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
 /// portable-pty returns anyhow errors; this keeps anyhow out of our own dependency list.
 fn io_err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = Instant::now() + LONG;
+        while !ok() {
+            assert!(Instant::now() < end, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The threads of local terminals this process has now.
+    #[cfg(target_os = "linux")]
+    fn threads() -> usize {
+        let names = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+        names.filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|n| n.starts_with("local-"))).count()
+    }
+
+    fn runs(pid: i32) -> bool {
+        // SAFETY: signal 0 only asks.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A shell running `program`, with 256 KB pasted behind it that would each make `ran` if a shell read them.
+    /// Gives the program's process group, and what the terminal has shown.
+    fn stuck(program: &str, name: &str, ran: &std::path::Path) -> (Conn, Pty, i32, Arc<Mutex<Vec<u8>>>) {
+        let sh = Profile { id: "sh".into(), name: "sh".into(), program: "/bin/sh".into(), args: vec!["-i".into()] };
+        let (conn, pty) = spawn(&sh, 80, 24).unwrap();
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let (rx, out) = (conn.rx.clone(), shown.clone());
+        std::thread::spawn(move || {
+            while let Ok(ev) = rx.recv_blocking() {
+                if let FromHub::Data(b) = ev {
+                    out.lock().unwrap().extend(b);
+                }
+            }
+        });
+        conn.tx.try_send(ToHub::Input(format!("{program}\n").into_bytes())).unwrap();
+        until("the program is in front", || pty.busy().as_deref() == Some(name));
+        let front = pty.master.lock().unwrap().process_group_leader().unwrap();
+        let line = format!("touch {}\n", ran.display());
+        conn.tx.try_send(ToHub::Input(line.repeat(256 * 1024 / line.len() + 1).into_bytes())).unwrap();
+        // the write is stuck by now
+        std::thread::sleep(Duration::from_millis(300));
+        // more keys than the queue used to hold
+        for _ in 0..400 {
+            conn.tx.try_send(ToHub::Input(b"x".to_vec())).expect("no key is dropped");
+        }
+        (conn, pty, front, shown)
+    }
+
+    // One test, so that nothing else has local terminals open while the threads are counted.
+    #[test]
+    fn a_program_that_does_not_read_can_be_interrupted_and_closed() {
+        let ran = crate::testdir::path("sb-local-ran");
+
+        // Ctrl+C ends it, and the shell takes the next command instead of the rest of the paste.
+        let (conn, pty, front, shown) = stuck("sleep 600", "sleep", &ran);
+        conn.tx.try_send(ToHub::Input(vec![CTRL_C])).unwrap();
+        until("Ctrl+C ended it", || !runs(front));
+        conn.tx.try_send(ToHub::Input(b"echo so-$((40+2))\n".to_vec())).unwrap();
+        until("the shell answers", || String::from_utf8_lossy(&shown.lock().unwrap()).contains("so-42"));
+        assert!(!ran.exists(), "the paste ran after Ctrl+C");
+        conn.tx.try_send(ToHub::Close).unwrap();
+        drop((conn, pty));
+        #[cfg(target_os = "linux")]
+        until("no thread is left", || threads() == 0);
+
+        // Close ends the shell and the program, also a program and a shell that ignore a hangup.
+        for (program, name) in [("sleep 600", "sleep"), ("trap '' HUP; sleep 5", "sleep")] {
+            let (conn, pty, front, _) = stuck(program, name, &ran);
+            let shell = pty.pid.unwrap() as i32;
+            conn.tx.try_send(ToHub::Close).unwrap();
+            drop((conn, pty));
+            until("the shell ended", || !runs(shell));
+            #[cfg(target_os = "linux")]
+            until("no thread is left", || threads() == 0);
+            until("the program ended", || !runs(front));
+        }
+        assert!(!ran.exists(), "the paste ran after Close");
+    }
+
+    #[test]
+    fn what_is_called_off_stops_at_the_next_piece() {
+        struct Slow<'a>(&'a Keys, Vec<u8>);
+        impl Write for Slow<'_> {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.1.extend(b);
+                if self.1.len() == 2 * PIECE {
+                    self.0.call_off(); // while this piece is on its way
+                    self.0.push(b"next".to_vec());
+                } else if b == b"next" {
+                    self.0.over();
+                }
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let keys = Keys::default();
+        keys.push(vec![b'a'; 10 * PIECE]);
+        keys.push(b"after".to_vec());
+        let mut to = Slow(&keys, Vec::new());
+        keys.write_to(&mut to);
+        assert_eq!(to.1.len(), 2 * PIECE + 4);
+        assert!(to.1.ends_with(b"next"));
+    }
 }

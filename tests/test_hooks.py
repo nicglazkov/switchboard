@@ -1,4 +1,4 @@
-import io, json, os, sys, tempfile, unittest
+import io, json, os, re, sys, tempfile, unittest
 from unittest import mock
 from tests.helpers import fresh_sb, user, assistant, write_transcript
 
@@ -53,6 +53,38 @@ class HookTest(unittest.TestCase):
         ctx = out['hookSpecificOutput']['additionalContext']
         self.assertIn('PURPLE', ctx); self.assertIn('fix the lights', ctx)
         self.assertIsNone(self.run_hook({'hook_event_name': 'SessionStart', 'source': 'clear', 'session_id': 'S3', 'transcript_path': '/n'}, now=self.now + 90))
+
+    LONG = 'Here is the log.\n' + 'filler line\n' * 1000 + 'Now rename the porch light.'
+    CLEAR = {'hook_event_name': 'SessionStart', 'source': 'clear', 'session_id': 'S2', 'transcript_path': '/n'}
+
+    def test_a_long_held_message_reaches_the_new_chat_whole(self):
+        self.assertGreater(len(self.LONG), 9500)
+        self.run_hook(self.ups(self.LONG))
+        self.sb.handoff_path('S1').write_text('# Handoff: test\nPURPLE')
+        ctx = self.run_hook(self.CLEAR, now=self.now + 60)['hookSpecificOutput']['additionalContext']
+        self.assertIn('PURPLE', ctx)
+        self.assertLessEqual(len(ctx), self.sb.INJECT_MAX)
+        path = re.search(r'Read the whole file (.+?\.md) ', ctx).group(1)
+        with open(path, encoding='utf-8') as f:
+            self.assertEqual(f.read(), self.LONG)
+        self.assertIsNone(self.sb.held_get('S1'))
+
+    def test_a_long_held_message_goes_in_whole_when_its_file_cannot_be_written(self):
+        self.run_hook(self.ups(self.LONG))
+        self.sb.handoff_path('S1').write_text('PURPLE')
+        with mock.patch.object(self.sb, '_jput_text', side_effect=OSError('disk full')):
+            ctx = self.run_hook(self.CLEAR, now=self.now + 60)['hookSpecificOutput']['additionalContext']
+        self.assertIn('Now rename the porch light.', ctx)
+
+    def test_the_held_message_is_kept_until_the_new_chat_has_it(self):
+        self.run_hook(self.ups('fix the lights'))
+        self.sb.handoff_path('S1').write_text('PURPLE')
+        with mock.patch.object(self.sb, '_fresh_context', side_effect=OSError('gone')), self.assertRaises(OSError):
+            self.run_hook(self.CLEAR, now=self.now + 60)
+        self.assertEqual(self.sb.held_get('S1')['prompt'], 'fix the lights')
+        ctx = self.run_hook(self.CLEAR, now=self.now + 90)['hookSpecificOutput']['additionalContext']
+        self.assertIn('fix the lights', ctx)
+        self.assertIsNone(self.sb.held_get('S1'))
 
     def test_clear_without_pending_injects_nothing(self):
         self.assertIsNone(self.run_hook({'hook_event_name': 'SessionStart', 'source': 'clear', 'session_id': 'S2', 'transcript_path': '/n'}))

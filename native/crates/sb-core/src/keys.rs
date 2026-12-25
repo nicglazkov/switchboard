@@ -324,6 +324,20 @@ pub fn read_devices(v: &Value) -> Option<Vec<Device>> {
     v.get("devices")?.as_array().map(|a| a.iter().filter_map(read_device).collect())
 }
 
+/// `{"removing": ["Laptop"]}` in the same answer: computers that were removed and that the hub has not forgotten
+/// yet. Nothing from a server or a node that does not say.
+pub fn read_removing(v: &Value) -> Vec<String> {
+    let names = v.get("removing").and_then(Value::as_array);
+    names.map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+/// The line under Devices while a removal is not complete.
+pub fn removing_line(names: &[String]) -> Option<String> {
+    let (first, more) = names.split_first()?;
+    let who = if more.is_empty() { format!("{first} is") } else { format!("{} are", names.join(", ")) };
+    Some(format!("{who} removed, but the home computer hasn't finished yet. This completes by itself."))
+}
+
 /// The node's `GET /roster`: the home computer's list of devices as this computer holds it.
 pub fn read_held(v: &Value) -> HeldList {
     let r = v.get("roster").filter(|r| r.is_object());
@@ -780,7 +794,7 @@ pub fn join_body(input: &str, name: Option<&str>, addrs: &[String], replace: boo
 /// This computer's name as the system has it ("Sams-Netbook-Pro"), for the home computer's list. None when the
 /// system gives none: the node then uses its own.
 pub fn this_computer() -> Option<String> {
-    let out = std::process::Command::new("hostname").output().ok()?;
+    let out = crate::quiet::command("hostname").output().ok()?;
     computer_name(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -1962,6 +1976,11 @@ mod tests {
         assert_eq!(d[1].last_seen, None);
         assert_eq!(d[1].path, None);
         assert_eq!(read_devices(&json!({"ok": true})), None, "no list is not an empty list");
+        assert!(read_removing(&json!({"devices": []})).is_empty());
+        let one = read_removing(&json!({"devices": [], "removing": ["Laptop", 5]}));
+        assert_eq!(one, ["Laptop"]);
+        assert!(removing_line(&[]).is_none() && removing_line(&one).unwrap().starts_with("Laptop is removed"));
+        assert!(removing_line(&["Laptop".into(), "Tower".into()]).unwrap().starts_with("Laptop, Tower are removed"));
     }
 
     #[test]

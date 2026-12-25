@@ -1,9 +1,10 @@
 """Claude Code accounts (docs/specs/2026-12-16-accounts-and-agents.md, issue 91): the registry, each account's own
 Claude folder, launches and look-ups routed by account, per-account limits, week and budget on the server, and the
 rules that never bend: no secret is ever read or written outside the keychain, and nothing picks an account by usage."""
-import json, os, sys, tempfile, unittest
+import contextlib, io, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest import mock
 from tests.helpers import fresh_sb, user, assistant, entry, write_transcript
 from tests.test_library import FakeKeys
 from tests.test_rpc import NOW, SID_A, SID_B
@@ -44,7 +45,7 @@ class AccountsBase(unittest.TestCase):
             if args[:2] == ['auth', 'status']:
                 return json.dumps({'loggedIn': aid == 'default', 'authMethod': 'claude.ai' if aid == 'default' else 'none',
                                    'apiProvider': 'firstParty', 'email': 'someone@example.com', 'orgName': 'Example'})
-            return ''
+            return f'stopped {args[1]}' if args[0] == 'stop' else ''
         self.agents = {}
         self.sb.run_claude_cmd = run
 
@@ -184,6 +185,15 @@ class SecretsTest(AccountsBase):
         self.assertIn('no keychain', str(e.exception))
         self.assertFalse((self.tmp / 'secrets.json').exists())
 
+    def test_a_removed_account_says_when_a_copy_of_its_key_is_left(self):
+        self.add_work(auth='api_key')
+        self.sb.KEYCHAIN = mock.Mock(kind='test')
+        self.sb.KEYCHAIN.rm.side_effect = self.sb.SecretLeft('Delete ~/secrets.json.bak.')
+        with self.assertRaises(ValueError) as e:
+            self.sb.account_remove({'account': 'work'}, NOW, lambda: [])
+        self.assertEqual(str(e.exception), 'The account is removed. Delete ~/secrets.json.bak.')
+        self.assertNotIn('work', [a['id'] for a in self.sb.accounts()])
+
     def test_linux_saves_an_account_key_only_in_the_secret_service(self):
         self.add_work(auth='api_key')
         ls = self.sb.LinuxSecrets(self.tmp / 'secrets.json')
@@ -306,7 +316,7 @@ class AgentsAndTranscriptsTest(AccountsBase):
 class ReaperTest(AccountsBase):
     def test_a_second_accounts_background_chat_is_never_reaped(self):
         self.add_work()
-        P = lambda ppid, name, age_h=10: {'ppid': ppid, 'name': name, 'age': age_h * 3600, 'mb': 100, 'tty': '??'}
+        P = lambda ppid, name, age_h=10: {'ppid': ppid, 'name': 'claude.exe' if self.sb.IS_WIN else name, 'age': age_h * 3600, 'mb': 100, 'tty': '??'}
         (self.cdir / 'daemon').mkdir()
         (self.cdir / 'daemon' / 'roster.json').write_text(json.dumps({'supervisorPid': 100, 'workers': {'w1': {'pid': 110}}}))
         (self.work_home() / 'daemon').mkdir()
@@ -397,7 +407,8 @@ class LaunchTest(AccountsBase):
         ran = []
         os.environ['SSH_ORIGINAL_COMMAND'] = f'term {tok}'
         try:
-            rc = self.sb.run_term(f'term {tok}', isatty=lambda: True, execve=lambda exe, argv, env: ran.append((argv, env)))
+            rc = self.sb.run_term(f'term {tok}', isatty=lambda: True, execve=lambda exe, argv, env: ran.append((argv, env)),
+                                  run=lambda argv, env, cwd: ran.append((argv, env)) or subprocess.CompletedProcess(argv, 0))  # Windows
         finally:
             os.environ.pop('SSH_ORIGINAL_COMMAND', None)
         self.assertEqual(rc, 0)
@@ -416,7 +427,8 @@ class LaunchTest(AccountsBase):
         self.add_work()
         self.agents = {'work': [{'id': 'bbbb2222', 'kind': 'background', 'status': 'busy', 'sessionId': SID_W}]}
         ran = []
-        self.sb.run_term('term bbbb2222', isatty=lambda: True, execve=lambda exe, argv, env: ran.append((argv, env)))
+        self.sb.run_term('term bbbb2222', isatty=lambda: True, execve=lambda exe, argv, env: ran.append((argv, env)),
+                         run=lambda argv, env, cwd: ran.append((argv, env)) or subprocess.CompletedProcess(argv, 0))  # Windows
         self.assertEqual(ran[0][0][1:], ['attach', 'bbbb2222'])
         self.assertEqual(ran[0][1]['CLAUDE_CONFIG_DIR'], str(self.work_home()))
 
@@ -439,6 +451,92 @@ class InstallTest(AccountsBase):
         self.assertFalse(s.get('hooks'))
         self.assertNotIn('switchboard', json.loads((wh / '.claude.json').read_text()).get('mcpServers') or {})
         self.assertEqual((wh / '.credentials.json').read_text(), '{"not": "read"}')
+
+    def uninstall(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
+            code = self.sb.uninstall(home=self.home)
+        return code, err.getvalue()
+
+    def test_uninstall_says_which_account_it_could_not_clean_and_cleans_the_rest(self):
+        """A hook left behind runs a sb.py that is gone: Claude Code takes its exit code 2 as "block this message"."""
+        homes = {}
+        for name in ('Work', 'Other'):
+            homes[name] = Path(self.sb.account_add({'name': name}, NOW, install=lambda p: None)['account']['home'])
+        for d in (*homes.values(), self.cdir):
+            self.sb.install_account_folder(d, sb_path='/x/sb.py', python='python3', opts={})
+        good = (homes['Work'] / 'settings.json').read_text()
+        (homes['Work'] / 'settings.json').write_text(good + '}')
+        code, err = self.uninstall()
+        self.assertEqual(code, 1, err)
+        self.assertIn(str(homes['Work'] / 'settings.json'), err)
+        self.assertNotIn(str(homes['Other']), err)
+        self.assertNotIn('Traceback', err)
+        for d in (homes['Other'], self.cdir):
+            self.assertNotIn('sb.py', (d / 'settings.json').read_text())
+        self.assertNotIn('switchboard', json.loads((homes['Work'] / '.claude.json').read_text()).get('mcpServers') or {})
+        (homes['Work'] / 'settings.json').write_text(good)
+        self.assertEqual(self.uninstall(), (0, ''))
+        self.assertNotIn('sb.py', (homes['Work'] / 'settings.json').read_text())
+
+    def test_uninstall_cleans_the_other_accounts_when_the_default_one_fails(self):
+        wh = Path(self.sb.account_add({'name': 'Work'}, NOW, install=lambda p: None)['account']['home'])
+        self.sb.install_account_folder(wh, sb_path='/x/sb.py', python='python3', opts={})
+        (self.cdir / 'settings.json').write_text('{')
+        code, err = self.uninstall()
+        self.assertEqual(code, 1, err)
+        self.assertIn(str(self.cdir / 'settings.json'), err)
+        self.assertNotIn('sb.py', (wh / 'settings.json').read_text())
+
+    def test_uninstall_without_a_readable_list_of_accounts(self):
+        """It takes the accounts it can find by their folder's name, and says that it can't be sure."""
+        wh = Path(self.sb.account_add({'name': 'Work'}, NOW, install=lambda p: None)['account']['home'])
+        self.sb.install_account_folder(wh, sb_path='/x/sb.py', python='python3', opts={})
+        mine = self.home / '.claude-mine'
+        mine.mkdir()
+        (mine / 'settings.json').write_text('{"model": "opus"}')
+        self.sb.accounts_file().write_text('{')
+        code, err = self.uninstall()
+        self.assertEqual(code, 1, err)
+        self.assertIn(str(self.sb.accounts_file()), err)
+        self.assertNotIn('sb.py', (wh / 'settings.json').read_text())
+        self.assertEqual([p.name for p in mine.iterdir()], ['settings.json'])
+
+    def test_uninstall_deletes_the_search_index_and_names_it_when_it_cannot(self):
+        """It holds the text of chats, so it is never left behind without a word."""
+        d, off = self.sb.search_dir(), self.sb._search_off()
+        d.mkdir(parents=True)
+        (d / 'said.db').write_text('words')
+        self.assertEqual(self.uninstall(), (0, ''))
+        self.assertFalse(d.exists() or off.exists())
+        d.mkdir()
+        (d / 'said.db-wal').write_text('words')  # (what is left when only the main file could go)
+        real, now = self.sb.shutil.rmtree, self.sb.time.monotonic
+        late = iter(range(0, 10000, 3))
+
+        def stuck(p, *a, **kw):
+            if Path(p) == d:
+                raise PermissionError(13, 'in use', str(p))
+            return real(p, *a, **kw)
+        with mock.patch.object(self.sb.shutil, 'rmtree', stuck), mock.patch.object(self.sb.time, 'monotonic', lambda: next(late)), \
+                mock.patch.object(self.sb.time, 'sleep', lambda s: self.assertTrue(off.exists(), 'a pass at work is told to stop')):
+            code, err = self.uninstall()
+        self.assertEqual(code, 1, err)
+        self.assertIn(f'{d} could not be deleted (in use)', err)
+        self.assertFalse(off.exists(), 'search is not off after a new install')
+        self.assertEqual(self.uninstall(), (0, ''))
+        self.assertFalse(d.exists())
+
+    def test_uninstall_names_a_codex_account_it_could_not_clean(self):
+        ch = self.home / '.codex-work'
+        ch.mkdir()
+        self.sb.accounts_file().parent.mkdir(parents=True, exist_ok=True)
+        self.sb.accounts_file().write_text(json.dumps({'accounts': [{'id': 'cx', 'name': 'Cx', 'agent': 'codex', 'home': str(ch)}]}))
+        (ch / 'hooks.json').write_text('{"hooks": "mine"')
+        code, err = self.uninstall()
+        self.assertEqual(code, 1, err)
+        self.assertIn(str(ch / 'hooks.json'), err)
+        self.assertEqual((ch / 'hooks.json').read_text(), '{"hooks": "mine"')
 
     def test_a_status_line_the_user_had_comes_back(self):
         self.sb.account_add({'name': 'Work'}, NOW, install=lambda p: None)
@@ -600,6 +698,32 @@ class ServerAccountsTest(unittest.TestCase):
             self.app.post('/api/accounts', {'op': 'steal', 'machine': 'desk'})
         g = self.app.get('/api/accounts')
         self.assertEqual({a['id']: a['machines'] for a in g['accounts']}, {'default': ['desk', 'tower'], 'work': ['desk']})
+        self.assertEqual(r['machine'], 'desk')
+        self.assertFalse([a for a in g['accounts'] if 'attention' in a])
+
+    def test_the_computer_that_needs_a_sign_in_is_named_in_either_order(self):
+        rows = lambda ok: [{'id': 'work', 'name': 'Work', 'signed_in': ok, 'auth': 'plan'},
+                           {'id': 'key', 'name': 'Key', 'auth': 'api_key', 'has_key': ok}]
+        for good, bad in (('desk', 'tower'), ('tower', 'desk')):
+            for name in (good, bad):
+                self.f.store(name, {'accounts': fleet.clean_accounts(rows(name == good))})
+            g = {a['id']: a for a in self.app.get('/api/accounts')['accounts']}
+            where = {'machine': bad, 'label': self.app._label(bad), 'online': True}
+            self.assertEqual(g['work']['attention'], [dict(where, need='sign_in')])
+            self.assertEqual(g['key']['attention'], [dict(where, need='key')])
+            self.assertEqual(g['work']['machines'], ['desk', 'tower'])
+
+    def test_each_kind_of_problem_has_its_own_need(self):
+        key = {'auth': 'api_key', 'method': 'api_key'}
+        rows = {'fine': dict(key, has_key=True, signed_in=True), 'unknown': dict(key, has_key=True),
+                'no-key': dict(key, has_key=False, signed_in=False), 'refused': dict(key, has_key=True, signed_in=False),
+                'out': {'signed_in': False}, 'none': {'method': 'none'},
+                'no-codex': {'agent': 'codex', 'installed': False, 'signed_in': False},
+                'no-codex-key': dict(key, agent='codex', installed=False, has_key=False, signed_in=False)}
+        self.f.store('desk', {'accounts': fleet.clean_accounts([dict(r, id=i, name=i) for i, r in rows.items()])})
+        needs = {a['id']: a['attention'][0]['need'] for a in self.app.get('/api/accounts')['accounts'] if 'attention' in a}
+        self.assertEqual(needs, {'no-key': 'key', 'refused': 'replace_key', 'out': 'sign_in', 'none': 'sign_in',
+                                 'no-codex': 'install', 'no-codex-key': 'install'})
 
 
 if __name__ == '__main__':

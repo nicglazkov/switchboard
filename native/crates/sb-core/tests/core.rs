@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "../../../testdir.rs"]
+mod testdir;
+
 use sb_core::actions::{self, ActionId};
 use sb_core::api::{ApiFolders, ApiSessions};
 use sb_core::board::{self, Column};
@@ -28,8 +31,7 @@ fn hand() -> model::Snapshot {
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("sb-core-test-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = crate::testdir::path(&format!("sb-core-test-{tag}"));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -255,13 +257,12 @@ fn design_lab_sample_parses() {
     assert_eq!(s.sessions().len(), 76);
     let b = board::build(&s, now, &HashSet::new(), None);
     let total: u32 = b.column_counts.iter().sum();
-    // One chat on studio has waited six hours with a cold cache: it is with the quiet chats now, not in Needs you,
-    // so one older chat fewer fills that column.
-    assert_eq!(total, 76 - 52 + 11, "older chats only fill Quiet up to QUIET_KEEP per computer");
+    assert_eq!(total, 76 - 52 + 12, "older chats only fill Quiet up to QUIET_KEEP per computer");
     let asked = "studio:0cc479d1";
     let asked = s.sessions().into_iter().find(|x| x.key.starts_with(asked)).unwrap();
-    assert!(asked.asked_cold(now) && !asked.needs_you(now));
-    assert_eq!((b.locate(&asked.key).unwrap().1, b.column_counts[Column::Need.index()]), (Column::Quiet, 0));
+    // it has waited six hours with a cold cache, and still needs you
+    assert!(asked.asked_cold(now) && asked.needs_you(now));
+    assert_eq!((b.locate(&asked.key).unwrap().1, b.column_counts[Column::Need.index()]), (Column::Need, 1));
     // list-form flags still produce chips
     let first = s.session("studio:c03ef0d9-fb19-40d7-ba39-eca0294f5d87").unwrap();
     assert_eq!(first.flags.effort.as_deref(), Some("ultracode"));
@@ -527,6 +528,108 @@ fn same_board_ignores_fetch_times_only() {
     let mut d = b.clone();
     d.machines[1].online = Some(d.machines[1].online == Some(false));
     assert!(!a.same_board(&d), "a computer going on or offline is a new board");
+}
+
+#[test]
+fn an_answer_where_only_times_moved_draws_the_same_board() {
+    let raw: ApiSessions = serde_json::from_slice(&fixture("api_sessions.json")).unwrap();
+    // The server's clock and this one, `s` seconds on. Every computer answered 2 seconds before.
+    let answer = |s: f64, jitter: f64| {
+        let mut r = raw.clone();
+        r.now = Some(NOW + s);
+        r.summary.limits_updated = Some(NOW + s - 5.0);
+        for m in &mut r.machines {
+            m.as_of = Some(NOW + s - 2.0);
+        }
+        model::normalize(&r, NOW + s + jitter)
+    };
+    let a = answer(0.0, 0.03);
+    assert!(a.same_board(&answer(10.0, 0.04)));
+    // half a second either way puts all times a second apart
+    assert!(answer(0.0, 0.49).same_board(&answer(10.0, 0.51)));
+
+    // a computer that stopped answering is drawn gray, and in color again when it's back
+    let mut quiet = answer(60.0, 0.03);
+    for c in &mut quiet.machines[0].sessions {
+        c.as_of = NOW;
+    }
+    assert!(!a.same_board(&quiet), "gone quiet");
+    assert!(!quiet.same_board(&answer(70.0, 0.03)), "back");
+    // the plan's numbers say how old they are after ten minutes
+    let mut old = answer(700.0, 0.03);
+    old.plan.updated = Some(NOW);
+    assert!(!a.same_board(&old));
+}
+
+#[test]
+fn a_change_to_anything_shown_is_a_new_board() {
+    let raw: ApiSessions = serde_json::from_slice(&fixture("api_sessions.json")).unwrap();
+    let a = model::normalize(&raw, NOW);
+    let mut later = raw.clone();
+    later.now = later.now.map(|n| n + 10.0);
+    let b = model::normalize(&later, NOW + 10.0);
+    assert!(a.same_board(&b));
+    type Change = fn(&mut model::Snapshot);
+    let changes: [(&str, Change); 10] = [
+        ("budget", |s| {
+            s.budget = Some(sb_core::api::ApiBudget {
+                status: Some(sb_core::api::ApiBudgetStatus { today: Some(17.0), ..Default::default() }),
+                ..Default::default()
+            })
+        }),
+        ("computer use", |s| {
+            s.machines[0].computer_use =
+                Some(sb_core::api::ApiComputerUse { supported: true, note: Some("x".into()), ..Default::default() })
+        }),
+        ("setup notice", |s| s.machines[0].setup.push(Default::default())),
+        ("account", |s| s.machines[0].accounts.push(Default::default())),
+        ("address", |s| s.addresses.push(Default::default())),
+        ("origins", |s| s.origins = !s.origins),
+        ("last active", |s| s.machines[0].sessions[0].active += 1.0),
+        ("warm until", |s| s.machines[0].sessions[0].cache_until += 60.0),
+        ("working since", |s| s.machines[0].sessions[0].working_since += 60.0),
+        ("week", |s| s.plan.week = Some(99.5)),
+    ];
+    for (what, change) in changes {
+        let mut c = b.clone();
+        change(&mut c);
+        assert!(!a.same_board(&c), "{what}");
+    }
+    // memory counts as finely as it is shown
+    let with = |s: &model::Snapshot, mb: f64| {
+        let mut s = s.clone();
+        s.machines[0].mem = Some(model::Mem { claude_mb: mb, procs: 3, orphans: 0, orphan_mb: 0.0 });
+        s
+    };
+    assert!(with(&a, 3120.0).same_board(&with(&b, 3135.0)), "3.1 GB both times");
+    assert!(!with(&a, 3120.0).same_board(&with(&b, 3180.0)));
+    assert!(!with(&a, 1990.0).same_board(&with(&b, 2010.0)), "the line about memory starts above 2 GB");
+}
+
+#[test]
+fn an_address_a_full_list_has_no_room_for_is_no_change() {
+    use sb_core::api::ApiAddress;
+    use sb_core::servers::{MAX, Saved};
+    let at = |i: usize| format!("http://192.0.2.{}:8130", 10 + i);
+    let listed: Vec<ApiAddress> =
+        (0..=MAX).map(|i| ApiAddress { kind: "lan".into(), host: String::new(), url: at(i) }).collect();
+    let mut s = Saved::default();
+    assert!(s.learn(&listed, 1000.0));
+    s.worked(&at(0), 1000.0);
+    let full = s.clone();
+    assert_eq!(full.servers.len(), MAX);
+    assert!(!s.learn(&listed, 1005.0), "the next refresh: nothing to save");
+    assert_eq!(s, full);
+    // one that fails makes room, once
+    assert!(s.failed(&at(3), 1010.0));
+    assert!(s.learn(&listed, 1015.0));
+    assert!(!s.learn(&listed, 1020.0));
+
+    // a list full of typed ones has no room for the one in use either
+    let mut t = Saved::default();
+    (0..MAX).for_each(|i| t.add_typed(&at(i)));
+    assert!(!t.worked(&at(MAX), 1000.0));
+    assert_eq!(t.servers.len(), MAX);
 }
 
 #[test]

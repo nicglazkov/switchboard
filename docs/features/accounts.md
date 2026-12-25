@@ -63,7 +63,8 @@ A Silk Compute account is Claude Code on Silk's models, paid from its credit. It
 paste its API key. Its row shows the balance and what is left of its plan in place of the limit meters. With no
 plan limits there is no budget for it either. New chat lists its models when you pick it.
 
-If the sign-in doesn't finish within five minutes, the window says so and offers Try again. The account stays
+If the sign-in doesn't finish within five minutes, the window says so and offers Try again. If the connection
+drops first, the tab says so and its Try again starts over. Closing the tab ends the sign-in. The account stays
 added either way.
 
 ### Pick an account for a new chat

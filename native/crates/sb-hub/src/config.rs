@@ -292,13 +292,7 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let d = std::env::temp_dir().join(format!(
-            "sbhub-cfg-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::testdir::path(&format!("sbhub-cfg-{tag}"));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

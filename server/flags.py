@@ -460,6 +460,36 @@ def plan(s, want, root=None, ask=None, models=(), efforts=()):
                          **({'computer': computer} if computer != (COMPUTER in have) else {}))}
 
 
+# ---- changes that wait for a chat add up (server.App._one_job)
+def _named(flags, name):
+    return [f for f in flags if f[0] == name]
+
+
+def diff(was, flags):
+    """What was changed in a whole set of flags that a client sent back: {flags: {name: its flags now, [] when it was
+    taken out}, dirs: folders added, gone: folders taken out}. `put` makes the same change to another set."""
+    said = lambda fs, n: [f for f in _named(fs, n) if not (n == '--permission-mode' and f[1] in ASK_MODES)]  # no flag asks too
+    dirs = lambda fs: [f[1] for f in _named(fs, '--add-dir')]
+    names = dict.fromkeys(f[0] for f in [*was, *flags] if f[0] != '--add-dir')
+    return {'flags': {n: _named(flags, n) for n in names if said(was, n) != said(flags, n)},
+            'dirs': [d for d in dirs(flags) if d not in dirs(was)], 'gone': [d for d in dirs(was) if d not in dirs(flags)]}
+
+
+def put(flags, c):
+    """`flags` with a change (diff) made to them. gone True: every folder is taken out before the new ones go in."""
+    new, gone = c.get('flags') or {}, c.get('gone') or []
+    out = [f for f in flags if (f[0] not in new or _named(flags, f[0]) == new[f[0]]) and
+           not (f[0] == '--add-dir' and (gone is True or f[1] in gone))]
+    out += [f for n, fs in new.items() if _named(flags, n) != fs for f in fs]
+    out += [['--add-dir', d] for d in c.get('dirs') or [] if ['--add-dir', d] not in out]
+    if len(_named(out, '--add-dir')) > FLAG_REPEAT['--add-dir']:
+        raise FlagError(f'A chat takes up to {FLAG_REPEAT["--add-dir"]} more folders, with those that wait to be added.')
+    for on, off in (('--chrome', '--no-chrome'), ('--no-chrome', '--chrome')):  # the one just asked for stays
+        if new.get(on):
+            out = [f for f in out if f[0] != off]
+    return out
+
+
 # ---- Codex (agent/sb.py codex_opts checks the same on the machine)
 CODEX_MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
 CODEX_PROFILE_RE = re.compile(r'[A-Za-z0-9_-]{1,32}')

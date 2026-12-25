@@ -11,6 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/hosts.sh
+. scripts/remote-dir.sh
 sb_hosts SB_MAC_BUILD_HOST
 sb_update_env
 # Signing settings may also live in the hosts file; the environment still wins.
@@ -19,6 +20,7 @@ H=$SB_MAC_BUILD_HOST
 REMOTE=${SB_REMOTE:-src/switchboard-dmg}  # SB_REMOTE: a separate build dir per worktree
 
 # The repo's layout, so build.rs finds branding.toml one level above native/.
+sb_take_dir "$H" "$REMOTE" SB_REMOTE
 ssh -q $H "mkdir -p $REMOTE/native"
 rsync -a --delete --exclude target --exclude dist ./ $H:$REMOTE/native/
 rsync -a ../branding.toml $H:$REMOTE/

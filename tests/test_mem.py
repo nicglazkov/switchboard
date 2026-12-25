@@ -1,11 +1,66 @@
 """Claude's memory and orphans on a machine, and timeouts that end the whole process tree."""
-import os, shutil, subprocess, sys, tempfile, time, unittest
+import json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
-from tests.helpers import fresh_sb
+from unittest import mock
+from tests.helpers import fresh_sb, until
 
 
 def P(ppid, name, age_h=10, mb=100, tty='??'):
     return {'ppid': ppid, 'name': name, 'age': age_h * 3600, 'mb': mb, 'tty': tty}
+
+
+class EndTreeOnWindowsTest(unittest.TestCase):
+    """What kill_tree ends there, on a made-up list of processes. Windows leaves a dead parent's number on its children and
+    gives that number to someone else."""
+    def setUp(self):
+        self.sb = fresh_sb(tempfile.mkdtemp())
+        self.table = {400: (1, 'git.exe'), 404: (400, 'git.exe'), 408: (404, 'git-remote.exe'),
+                      500: (400, 'editor.exe'), 504: (500, 'shell.exe')}  # the editor's parent was an earlier 400
+        self.made = {400: 100.0, 404: 100.5, 408: 101.0, 500: 7.0, 504: 200.0}
+        self.open, self.ended, self.later, self.keep = [], [], None, ()
+
+    def end(self):
+        test = self
+
+        class K32:
+            def OpenProcess(self, access, inherit, pid):
+                if pid not in test.made:
+                    return None
+                test.open.append(pid)
+                return pid
+
+            def TerminateProcess(self, h, code):
+                test.assertIn(h, test.open)
+                test.ended.append(h)
+
+            def CloseHandle(self, h):
+                test.open.remove(h)
+        looks = [self.table, self.later or self.table]
+        with mock.patch.multiple(self.sb, IS_WIN=True, _win_k32=K32, _win_created=lambda k, h: self.made[h],
+                                 process_table=lambda: looks.pop(0), protected_pids=lambda agents, procs: set(self.keep)):
+            self.sb.kill_tree(mock.Mock(pid=400))
+        self.assertEqual(self.open, [], 'every one of them is let go')
+        return self.ended
+
+    def test_what_it_started_is_ended_and_an_unrelated_program_is_not(self):
+        self.assertEqual(self.end(), [408, 404])
+        self.ended.clear()
+        self.keep = (408,)  # Claude's own service
+        self.assertEqual(self.end(), [404])
+
+    def test_no_time_to_be_had_is_no_reason_to_end_it(self):
+        self.made[404] = None
+        self.assertEqual(self.end(), [])
+        self.made.update({400: None, 404: 100.5})
+        self.assertEqual(self.end(), [])
+        self.made.update({400: 100.0})
+        del self.made[408]  # it can't be opened
+        self.assertEqual(self.end(), [404])
+
+    def test_a_number_that_went_to_another_program_meanwhile(self):
+        self.later = dict(self.table)
+        self.later[408] = (77, 'notes.exe')  # between the list and the look at it
+        self.assertEqual(self.end(), [404])
 
 
 class OrphanRulesTest(unittest.TestCase):
@@ -228,10 +283,10 @@ class RealProcessTest(unittest.TestCase):
     def _alive(self, pid):
         try:
             os.kill(pid, 0)
-        except OSError:
+            st = Path(f'/proc/{pid}/stat')
+            return not (st.exists() and ') Z' in st.read_text())
+        except OSError:  # (also when it ends between the two)
             return False
-        st = Path(f'/proc/{pid}/stat')
-        return not (st.exists() and ') Z' in st.read_text())
 
     def test_timeout_ends_grandchildren(self):
         tmp = Path(tempfile.mkdtemp())
@@ -239,40 +294,96 @@ class RealProcessTest(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             self.sb.run_tree(['sh', '-c', f'sleep 60 & echo $! > {pidf}; wait'], '', 1)
         gpid = int(pidf.read_text())
-        time.sleep(0.2)
-        self.assertFalse(self._alive(gpid), 'a claude -p timeout left its children running')
+        until(lambda: not self._alive(gpid), 'a claude -p timeout ends its children too')
 
     def test_run_to_file_timeout_ends_grandchildren(self):
         tmp = Path(tempfile.mkdtemp())
         pidf = tmp / 'grandchild'
         with self.assertRaises(RuntimeError):
             self.sb._run_to_file(['sh', '-c', f'sleep 60 & echo $! > {pidf}; wait'], 1)
-        time.sleep(0.2)
-        self.assertFalse(self._alive(int(pidf.read_text())))
+        until(lambda: not self._alive(int(pidf.read_text())), 'its children end too')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the user service of Linux')
+    def test_a_time_limit_outlives_the_request_that_set_it(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / 'state').mkdir()
+        code = (f'import sys, pathlib; sys.path.insert(0, {str(Path(self.sb.__file__).parent)!r}); import sb; '
+                f'sb.paths = lambda: {{"state": pathlib.Path({str(tmp / "state")!r})}}; '
+                f'sb._run_to_file(["sh", "-c", "echo $$ > {tmp}/hangs; setsid sleep 60 & echo $! > {tmp}/service; sleep 60"], 5)')
+        p = subprocess.Popen([sys.executable, '-c', code])
+        for _ in range(100):
+            if (tmp / 'service').exists() and (tmp / 'service').read_text().strip() and list((tmp / 'state/timed').glob('*')):
+                break
+            time.sleep(0.1)
+        hangs, service = (int((tmp / n).read_text()) for n in ('hangs', 'service'))
+        self.addCleanup(lambda: subprocess.run(['kill', str(service)]))
+        p.kill()  # as the node does with a request that takes too long
+        p.wait()
+        self.assertTrue(self._alive(hangs), 'nobody waits for it now')
+        with mock.patch.object(self.sb, 'paths', lambda: {'state': tmp / 'state'}):
+            self.assertEqual(self.sb.end_overdue(), 0, 'it still has time')
+            with mock.patch.object(self.sb.time, 'time', lambda: time.monotonic() + 1e10):
+                self.assertEqual(self.sb.end_overdue(), 0, 'the clock was changed, no time went by')
+            later = time.monotonic() + 40
+            entry = next((tmp / 'state/timed').iterdir())
+            d = json.loads(entry.read_text())
+            entry.write_text(json.dumps({**d, 'boot': 'another'}))
+            with mock.patch.object(self.sb.time, 'monotonic', lambda: later):
+                self.assertEqual(self.sb.end_overdue(), 0, 'from before the computer started')
+                self.assertTrue(self._alive(hangs))
+                entry.write_text(json.dumps(d))
+                self.assertEqual(self.sb.end_overdue(), 1)
+            until(lambda: not self._alive(hangs), 'it ends')
+            self.assertTrue(self._alive(service), 'a service it started in its own session is not part of it')
+            self.assertEqual(list((tmp / 'state/timed').iterdir()), [])
+            # a number that belongs to another program by now is left alone
+            (tmp / 'state/timed/1.json').write_text(json.dumps({**d, 'pid': service, 'start': 1, 'until': 0}))
+            self.assertEqual(self.sb.end_overdue(), 0)
+            self.assertFalse((tmp / 'state/timed/1.json').exists())
+            self.assertTrue(self._alive(service))
+            # and one that ended by itself leaves nothing behind
+            self.sb._run_to_file(['true'], 5)
+            self.sb.run_tree(['true'], '', 5)
+            self.assertEqual(list((tmp / 'state/timed').iterdir()), [])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the user service of Linux')
+    def test_a_program_that_is_still_waited_for_is_never_ended(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        p = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        real = time.monotonic, time.time
+        with mock.patch.object(self.sb, 'paths', lambda: {'state': tmp}), self.sb.time_limit(p.pid, 60):
+            # whatever a clock says after a sleep or a change
+            with mock.patch.object(self.sb.time, 'monotonic', lambda: real[0]() + 3600), \
+                    mock.patch.object(self.sb.time, 'time', lambda: real[1]() + 3600):
+                self.assertEqual(self.sb.end_overdue(), 0)
+            self.assertIsNone(p.poll())
+            self.assertEqual(len(list((tmp / 'timed').iterdir())), 1, 'it stays noted')
 
     @unittest.skipUnless(sys.platform.startswith('linux') or sys.platform == 'darwin', 'ps')
     def test_a_real_orphan_is_found_and_killed(self):
         tmp = Path(tempfile.mkdtemp())
         exe = tmp / 'claude'
         os.symlink(shutil.which('sleep'), exe)
-        pidf = tmp / 'pid'
-        subprocess.run(['sh', '-c', f'( setsid {exe} 300 < /dev/null > /dev/null 2>&1 & echo $! > {pidf} ) &'], check=True)
-        for _ in range(50):
-            if pidf.exists() and pidf.read_text().strip():
-                break
-            time.sleep(0.05)
-        pid = int(pidf.read_text())
-        time.sleep(0.3)
+        # through a Python that ends at once (a Mac has no setsid command)
+        start = ('import subprocess, sys; n = subprocess.DEVNULL\n'
+                 'print(subprocess.Popen([sys.argv[1], "300"], stdin=n, stdout=n, stderr=n, start_new_session=True).pid)')
+        pid = int(subprocess.run([sys.executable, '-c', start, str(exe)], check=True, capture_output=True, text=True).stdout)
         try:
+            until(lambda: pid in self.sb.claude_procs(), 'it runs under its own name')
             procs = self.sb.claude_procs()
             if procs.get(pid, {}).get('ppid') != 1:
                 self.skipTest('orphans are re-parented to a subreaper here, not pid 1')
             found = [o for o in self.sb.find_orphans([], procs, {'workers': {}}) if o['pid'] == pid]
             self.assertEqual(len(found), 1, 'the planted orphan was not found')
-            self.assertEqual(self.sb.find_orphans([{'pid': pid}], procs, {'workers': {}}), [], 'a session pid counted as orphan')
+            # (only this one: another copy of this test on the same computer has planted its own)
+            listed = [o['pid'] for o in self.sb.find_orphans([{'pid': pid}], procs, {'workers': {}})]
+            self.assertNotIn(pid, listed, 'a session pid counted as orphan')
             self.sb._kill_orphan(found[0], sleep=lambda s: time.sleep(s))
-            time.sleep(0.2)
-            self.assertFalse(self._alive(pid))
+            until(lambda: not self._alive(pid), 'it is ended')
         finally:
             try:
                 os.kill(pid, 9)

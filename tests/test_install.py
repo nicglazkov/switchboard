@@ -1,5 +1,6 @@
-import json, re, tempfile, unittest
+import json, os, re, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 from tests.helpers import fresh_sb, sb_options
 
 SETUP_ON = dict(setup_subagent_rule=True, setup_explore_agent=True, setup_compact_window=True)
@@ -61,23 +62,28 @@ class InstallTest(unittest.TestCase):
 
     def test_switchboards_own_python_is_what_claude_code_is_told_to_run(self):
         # no Python of Switchboard's on this computer: the one on PATH, by name
+        win, home = os.name == 'nt', self.home.as_posix()
+        env = mock.patch.dict(os.environ, {'LOCALAPPDATA': str(self.home / 'AppData' / 'Local')})
+        env.start()
+        self.addCleanup(env.stop)
         self.sb.install(home=self.home)
         s = json.loads(self.settings.read_text())
-        self.assertEqual(s['statusLine']['command'], f'python3 {self.home}/.claude/switchboard/sb.py statusline')
+        self.assertEqual(s['statusLine']['command'], f'{"python" if win else "python3"} {home}/.claude/switchboard/sb.py statusline')
         # the installer put one in place: hooks, status line and the MCP server name it by its full path
-        own = self.home / '.local' / 'share' / 'switchboard' / 'python' / 'bin' / 'python3'
+        own = self.home / ('AppData/Local/Switchboard/python/python.exe' if win else '.local/share/switchboard/python/bin/python3')
         own.parent.mkdir(parents=True)
         own.write_text('#!/bin/sh\n')
-        self.assertIsNone(self.sb.own_python(self.home), 'a file that cannot be run is not a Python')
+        if not win:  # there every file can be run
+            self.assertIsNone(self.sb.own_python(self.home), 'a file that cannot be run is not a Python')
         own.chmod(0o755)
         self.sb.install(home=self.home)
         s = json.loads(self.settings.read_text())
-        self.assertEqual(s['statusLine']['command'], f'{own} {self.home}/.claude/switchboard/sb.py statusline')
+        self.assertEqual(s['statusLine']['command'], f'{own.as_posix()} {home}/.claude/switchboard/sb.py statusline')
         for ev in ('UserPromptSubmit', 'SessionStart', 'SessionEnd'):
             cmds = [h['command'] for g in s['hooks'][ev] for h in g['hooks'] if 'sb.py' in h['command']]
-            self.assertEqual(cmds, [f'{own} {self.home}/.claude/switchboard/sb.py hook'], ev)
+            self.assertEqual(cmds, [f'{own.as_posix()} {home}/.claude/switchboard/sb.py hook'], ev)
         mcp = json.loads((self.home / '.claude.json').read_text())['mcpServers']['switchboard']
-        self.assertEqual(mcp['command'], str(own))
+        self.assertEqual(mcp['command'], own.as_posix())
         # and uninstall still knows its own hooks when they are written that way
         self.sb.uninstall(home=self.home)
         s = json.loads(self.settings.read_text())
@@ -197,6 +203,149 @@ class SetupOptionsTest(unittest.TestCase):
             self.assertFalse(self.ex.exists())
         finally:
             os.environ.pop('SB_CLAUDE_DIR', None)
+
+
+class KeepTheUsersFilesTest(unittest.TestCase):
+    """#306: turning the rule off, updating or uninstalling takes out only what Switchboard wrote."""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(); self.sb = fresh_sb(self.tmp)
+        self.home = Path(self.tmp) / 'home'; self.cdir = self.home / '.claude'; self.cdir.mkdir(parents=True)
+        self.settings, self.cm = self.cdir / 'settings.json', self.cdir / 'CLAUDE.md'
+        self.settings.write_text('{}')
+        self.block = f'{self.sb.CLAUDE_MD_OPEN}\n{self.sb.CLAUDE_MD_RULE}\n{self.sb.CLAUDE_MD_CLOSE}\n'
+
+    def rule_on(self, text):
+        self.cm.write_bytes(text.encode() if isinstance(text, str) else text)
+        self.sb.install(home=self.home)
+        self.assertEqual(self.sb.apply_setup(self.cdir, {'setup_subagent_rule': True}), {'setup_subagent_rule': 'added'})
+
+    def both_ways(self, change, want):
+        """Install, let the user change CLAUDE.md, then turn the setting off and (from the start again) uninstall."""
+        for off in (lambda: self.sb.apply_setup(self.cdir, {}), lambda: self.sb.uninstall(home=self.home)):
+            self.rule_on('# Mine\n')
+            self.cm.write_bytes(change(self.cm.read_text()).encode())
+            off()
+            self.assertEqual(self.cm.read_bytes().decode(), want)
+
+    def test_a_missing_or_changed_closing_comment_takes_nothing_else(self):
+        rest = '\n# Later\n\n- One.\n\n\n\n- Two.\n'
+        self.both_ways(lambda t: t.replace(self.sb.CLAUDE_MD_CLOSE + '\n', '') + rest, '# Mine\n' + rest)
+        for close in (self.sb.CLAUDE_MD_CLOSE + ' ', '<!-- / switchboard -->'):
+            self.both_ways(lambda t: t.replace(self.sb.CLAUDE_MD_CLOSE, close) + rest, '# Mine\n\n' + close + '\n' + rest)
+
+    def test_lines_the_user_put_inside_the_block_stay(self):
+        self.both_ways(lambda t: t.replace(self.sb.CLAUDE_MD_CLOSE, '- Mine, inside.\n' + self.sb.CLAUDE_MD_CLOSE),
+                       '# Mine\n\n- Mine, inside.\n')
+        self.both_ways(lambda t: t.replace('"haiku"', '"sonnet"'),
+                       '# Mine\n\n' + self.sb.CLAUDE_MD_RULE.replace('"haiku"', '"sonnet"') + '\n')
+
+    def test_a_moved_block_leaves_the_blank_line_between_the_users_lines(self):
+        self.both_ways(lambda t: 'One\n\n' + self.block + 'Two\n', 'One\n\nTwo\n')
+
+    def test_the_users_own_bytes_come_back_exactly(self):
+        for raw in (b'# A\n\n\n\n- b  \n\n\n', b'# A\r\n- b\n- c\r\n', b'\n\n# A \xff\xfe\n', b'', b'\n \n'):
+            for off in (lambda: self.sb.apply_setup(self.cdir, {}), lambda: self.sb.uninstall(home=self.home)):
+                self.rule_on(raw)
+                self.assertTrue(self.cm.read_bytes().startswith(raw), 'adding the rule only adds')
+                off()
+                self.assertEqual(self.cm.read_bytes(), raw)
+
+    def test_an_older_bare_rule_twice_is_left_alone(self):
+        text = f'{self.sb.CLAUDE_MD_RULE}\n# Mine\n{self.sb.CLAUDE_MD_RULE}\n'
+        self.assertEqual(self.sb._strip_rule(text), text)
+
+    def test_a_file_that_changes_meanwhile_keeps_the_change(self):
+        self.rule_on('# Mine\n')
+        real, n = self.sb._backup, []
+
+        def backup(p):
+            real(p)
+            if Path(p) == self.cm and not n:
+                n.append(1)
+                self.cm.write_text(self.cm.read_text() + '- Just now.\n')
+        self.sb._backup = backup
+        self.sb.apply_setup(self.cdir, {})
+        self.assertEqual(self.cm.read_text(), '# Mine\n\n- Just now.\n')
+
+    def test_uninstall_copies_claude_md_first(self):
+        self.rule_on('# Mine\n')
+        for b in self.cdir.glob('CLAUDE.md.bak-sb-*'):
+            b.unlink()
+        before = self.cm.read_bytes()
+        self.sb.uninstall(home=self.home)
+        self.assertEqual([b.read_bytes() for b in self.cdir.glob('CLAUDE.md.bak-sb-*')], [before])
+
+    def test_a_second_uninstall_takes_nothing(self):
+        self.sb.install(home=self.home)
+        self.sb.uninstall(home=self.home)
+        self.cm.write_text('# Mine\n\n' + self.sb.CLAUDE_MD_RULE + '\n')
+        self.settings.write_text(json.dumps({'env': {self.sb.COMPACT_KEY: self.sb.COMPACT_WINDOW}}))
+        self.sb.uninstall(home=self.home)
+        self.assertEqual(self.cm.read_text(), '# Mine\n\n' + self.sb.CLAUDE_MD_RULE + '\n')
+        self.assertEqual(json.loads(self.settings.read_text())['env'], {self.sb.COMPACT_KEY: self.sb.COMPACT_WINDOW})
+
+    def line(self, cmd=None):
+        s = json.loads(self.settings.read_text())
+        if cmd is None:
+            return (s.get('statusLine') or {}).get('command')
+        s['statusLine'] = {'type': 'command', 'command': cmd}
+        self.settings.write_text(json.dumps(s))
+
+    def test_the_old_status_line_goes_back_only_over_switchboards(self):
+        prev = self.cdir / 'switchboard' / 'statusline.prev.json'
+        self.line('printf old')
+        self.sb.install(home=self.home)
+        for own in ('printf new', 'python3 ~/bin/mysb.py statusline', f'python3 {self.cdir}/switchboard/sb.py statusline | tr a b'):
+            self.line(own)
+            self.sb.uninstall(home=self.home)
+            self.assertEqual(self.line(), own)
+            self.assertFalse(prev.exists())
+            self.sb.install(home=self.home)  # the next install keeps the one there now
+            self.sb.uninstall(home=self.home)
+            self.assertEqual(self.line(), own)
+            self.assertFalse(prev.exists(), 'put back, so no longer kept')
+            self.sb.install(home=self.home)
+
+    def test_an_update_keeps_the_status_line_the_user_chose_last(self):
+        self.line('printf old')
+        self.sb.install(home=self.home)
+        self.line('printf new')
+        self.sb.install(home=self.home)
+        self.sb.install(home=self.home)
+        self.sb.uninstall(home=self.home)
+        self.assertEqual(self.line(), 'printf new')
+
+    def test_a_status_line_the_user_took_out_does_not_come_back(self):
+        for again in (False, True):
+            self.line('printf old')
+            self.sb.install(home=self.home)
+            s = json.loads(self.settings.read_text())
+            s.pop('statusLine')
+            self.settings.write_text(json.dumps(s))
+            if again:
+                self.sb.install(home=self.home)
+            self.sb.uninstall(home=self.home)
+            self.assertIsNone(self.line())
+
+    def test_a_hook_the_user_added_to_switchboards_group_stays(self):
+        self.sb.install(home=self.home)
+        s = json.loads(self.settings.read_text())
+        mine = [{'type': 'command', 'command': c} for c in ('printf mine', 'python3 ~/bin/mysb.py hook')]
+        group = s['hooks']['Stop'][0]
+        group['matcher'] = 'x'
+        group['hooks'] = [mine[0], *group['hooks'], mine[1]]
+        self.settings.write_text(json.dumps(s))
+        for _ in range(2):  # an update, and one more
+            self.sb.install(home=self.home)
+            stop = json.loads(self.settings.read_text())['hooks']['Stop']
+            self.assertEqual(stop[0], {'matcher': 'x', 'hooks': mine})
+            self.assertEqual([self.sb._sb_hook(h['command']) for g in stop[1:] for h in g['hooks']], [True])
+        s = json.loads(self.settings.read_text())
+        s['hooks']['Stop'][1]['hooks'].append(mine[0])
+        self.settings.write_text(json.dumps(s))
+        self.sb.uninstall(home=self.home)
+        self.assertEqual(json.loads(self.settings.read_text())['hooks'],
+                         {'Stop': [{'matcher': 'x', 'hooks': mine}, {'hooks': [mine[0]]}]})
 
 
 class BrandingTest(unittest.TestCase):

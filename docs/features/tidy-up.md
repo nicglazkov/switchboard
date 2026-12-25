@@ -34,7 +34,7 @@ Four more kinds are handled automatically. Each needs version 0.9.6 or later on 
 
 | Kind | What happens |
 |---|---|
-| A chat that asked you something | It waits as long as a finished chat. Its computer saves the question first. The sleeping chat still says **Asked**, with its question. When you answer, the chat wakes up and Claude is told what it had asked. |
+| A chat that asked you something | It waits as long as a finished chat. Its computer saves the question first. The sleeping chat stays in **Needs you**, with its question, until it is a day old. When you answer, the chat wakes up and Claude is told what it had asked. |
 | A chat that says it is working | It is put to sleep after a day in which nothing was written in it or under it and none of its processes used the processor. If a command runs anywhere under the chat, or the processor use can't be read, the chat is left alone. When it wakes up, Claude is told that its work was cut off. |
 | A chat held only by a leftover command | See below. |
 | A leftover process that Claude started | A helper process that no chat owns, 6 hours old or more. Only a process that is certainly Claude's own counts: a background helper of Claude Code, or a run that Switchboard started itself. It is left alone while it uses the processor. |
@@ -110,7 +110,8 @@ described above, with its question kept.
 
 Switchboard also never puts a chat to sleep automatically when:
 
-- It runs a subagent or a background command that is in use, or holds a result it hasn't delivered.
+- It runs a subagent or a background command that is in use, or holds a result it hasn't delivered. Subagents that
+  other subagents or a workflow started count too, also in the middle of a long command.
 - It set a timer to wake itself and the timer hasn't run out.
 - Another chat is waiting for its report.
 - It woke up or restarted within the wait.
@@ -153,7 +154,7 @@ Right-click a card and select one of:
 | Action | What it does |
 |---|---|
 | **Stop** | Ends a running background chat. It wakes up when you open it. |
-| **Dismiss** | Hides the chat from the board until it is used again. On a running background chat it also stops the chat. On a chat that is open in a terminal on its own computer it only hides the chat, and the terminal stays open. |
+| **Dismiss** | Hides the chat from the board until it is used again. On a running background chat it stops the chat first, and the chat stays on the board if it can't be stopped. On a chat that is open in a terminal on its own computer it only hides the chat, and the terminal stays open. |
 
 ### Wake a chat up
 
@@ -205,6 +206,11 @@ If a chat still runs a background command, Switchboard leaves it alone until the
 you set, and then checks once a day whether it is in use. A chat with a scheduled task is never put to sleep.
 A chat that is still watching a page for comments is left for three days after its last message, because
 closing it ends the watch.
+
+### No chats are suggested for a while
+
+When Switchboard hasn't been able to check which chats are open for five minutes, it stops suggesting chats to
+stop, because one of them could be open. The suggestions return once it can check again.
 
 ### The strip keeps coming back
 

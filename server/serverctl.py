@@ -6,19 +6,22 @@ check it, unpack it, run its install-server.sh. The installer stops and starts t
 selfupdate.py, outside it (a systemd transient unit on Linux, its own session elsewhere), and writes how far it got
 to <state>/update/state.json, which this server reads back once it is running again.
 
-The kit's SHA-256 comes from the app, which read it from the release's signed latest.json and checked the signature
-with the key compiled into it: this server only downloads the file the app named, from the release the app named,
-and installs it only if it matches.
+The app names the version and the kit's SHA-256, which it read from the release's signed latest.json. selfupdate.py
+does not take its word for it: it reads that list and its signature itself, checks them with the release key this
+server was installed with (update.pub, which pack-server-kit.sh puts in the kit), and installs the kit only when its
+SHA-256 is the one in the signed list.
 """
-import json, os, platform, re, shutil, socket, subprocess, sys, threading, time, urllib.request
+import hashlib, json, os, platform, re, shutil, socket, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
 
 import durable
+import logfile
 import releases as releases_mod
 
 KIT = 'switchboard-server-kit.tar.gz'
 VERSION_RE = re.compile(r'\d{1,4}\.\d{1,4}\.\d{1,4}')
 SHA_RE = re.compile(r'[0-9a-f]{64}')
+KEY_RE = re.compile(r'[A-Za-z0-9+/]{43}=')
 PARTS = ('server', 'hub', 'downloads')
 LOG_LINES = 400
 STARTED = time.time()
@@ -37,25 +40,64 @@ HUB_URL = (os.environ.get('SWITCHBOARD_HUB_URL') or f"http://127.0.0.1:{os.envir
 DOWNLOADS_URL = f"http://127.0.0.1:{os.environ.get('SWITCHBOARD_DOWNLOADS_PORT') or 8131}"
 
 
-def version():
-    """("0.8.11", "abc1234") from the VERSION file the installer leaves next to the server, or the repository's
-    Cargo.toml when it runs from a checkout. ("", "") when neither says."""
-    for f in (HERE.parent / 'VERSION',):
-        try:
-            text = f.read_text(encoding='utf-8').strip().splitlines()[0]
-        except (OSError, IndexError):
-            continue
-        m = re.match(r'(\d+\.\d+\.\d+)(?:\s*\(([0-9a-f]{4,40})\))?', text)
-        if m:
-            return m.group(1), m.group(2) or ''
+def codeprint(root):
+    """One SHA-256 over the server's Python files and sb.py under `root` (names and bytes). The kit and
+    deploy-server.sh write it into VERSION, so a copy whose files come from two versions can be told from a whole one.
+    Line ends are read as one kind, for a copy that git or an editor changed on Windows. '' when it can't be read."""
+    root = Path(root)
+    h = hashlib.sha256()
     try:
-        toml = (HERE.parent / 'native' / 'Cargo.toml').read_text(encoding='utf-8')
-        m = re.search(r'^version = "(\d+\.\d+\.\d+)"', toml, re.M)
-        if m:
-            return m.group(1), ''
+        for f in sorted((root / 'server').glob('*.py')) + [root / 'agent' / 'sb.py']:
+            h.update(f'{f.parent.name}/{f.name}\n'.encode())
+            h.update(hashlib.sha256(f.read_bytes().replace(b'\r\n', b'\n')).digest())
     except OSError:
-        pass
-    return '', ''
+        return ''
+    return h.hexdigest()
+
+
+def _read_version():
+    """(version, commit, why not known) of the files next to this one, as they are now."""
+    root = HERE.parent
+    try:
+        lines = (root / 'VERSION').read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    m = re.match(r'(\d+\.\d+\.\d+)(?:\s*\(([0-9a-f]{4,40})\))?', lines[0].strip()) if lines else None
+    if m:
+        code = next((x.split()[1] for x in lines[1:] if re.fullmatch(r'code [0-9a-f]{64}\s*', x)), None)
+        if code and code != codeprint(root):  # (an older VERSION has no code line, and is believed)
+            return '', '', f"Its files don't match version {m.group(1)}, which its VERSION file names."
+        return m.group(1), m.group(2) or '', None
+    # A git checkout has its files and native/Cargo.toml from one commit. A copy with no .git may have them from two:
+    # its Cargo.toml says nothing about the Python files beside it.
+    if (root / '.git').exists():
+        try:
+            m = re.search(r'^version = "(\d+\.\d+\.\d+)"', (root / 'native' / 'Cargo.toml').read_text(encoding='utf-8'), re.M)
+        except (OSError, UnicodeDecodeError):
+            m = None
+        if m:
+            return m.group(1), '', None
+    return '', '', 'It has no VERSION file that says which version its files are.'
+
+
+_running = {}  # what _read_version said when this server started, by folder
+
+
+def _version():
+    """Read once, when this module loads: files put in place later are not the code that is running."""
+    if HERE not in _running:
+        _running[HERE] = _read_version()
+    return _running[HERE]
+
+
+def version():
+    """(version, commit) of the code that is running, or ('', '') when that can't be told (see version_note)."""
+    return _version()[:2]
+
+
+def version_note():
+    """Why version() can't say, or None."""
+    return _version()[2]
 
 
 def vkey(v):
@@ -74,6 +116,19 @@ def mode():
     if (HOME / '.config' / 'systemd' / 'user' / 'switchboard.service').is_file() and shutil.which('systemctl'):
         return 'systemd'
     return 'plain'
+
+
+def in_systemd():
+    """Whether this process is the systemd user service "switchboard". A checkout can run as one too, and its log is
+    then in the journal, although mode() says "checkout" (there is still nothing to update or restart from here)."""
+    if not (sys.platform.startswith('linux') and shutil.which('systemctl')):
+        return False
+    try:
+        r = subprocess.run(['systemctl', '--user', 'show', 'switchboard', '-p', 'MainPID'], capture_output=True,
+                           text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.stdout.strip() == f'MainPID={os.getpid()}'
 
 
 def stuck(m=None):
@@ -103,9 +158,25 @@ def _probe(url, timeout=1.5):
         return None
 
 
+def hub_installed():
+    """Was a hub put on this computer (not with --no-hub)? When that cannot be told, yes. No request is made."""
+    if os.environ.get('SWITCHBOARD_HUB_URL'):
+        return True  # it is somewhere else
+    if sys.platform == 'win32':
+        base = HERE.parent.parent  # install-server.ps1: app, the command and the hub are all in one folder
+        if HERE.parent.name != 'app' or not (base / 'switchboard.ps1').is_file():
+            return True  # a copy of the repository
+        exe = base / 'switchboard-hub.exe'
+    elif mode() == 'checkout':
+        return True
+    else:
+        exe = BIN / 'switchboard-hub'
+    return exe.is_file() or exe.with_name(exe.name + '.old').is_file()  # .old: an update is swapping it right now
+
+
 def hub():
     """{installed, running, version, open, linked} from the hub's /healthz on this machine."""
-    installed = (BIN / 'switchboard-hub').is_file() or mode() == 'checkout'
+    installed = hub_installed()
     raw = _probe(HUB_URL + '/healthz')
     try:
         h = json.loads(raw) if raw else {}
@@ -155,11 +226,14 @@ def info(state, latest=None, now=None, keys=None):
     v, commit = version()
     m = mode()
     up = update_state(state, now)
+    why, note = why_not(m), version_note()
+    if why and note and not v:
+        why += ' ' + "It can't tell which version it is. " + note
     out = {
-        'ok': True, 'version': v, 'commit': commit, 'mode': m, 'started': STARTED,
+        'ok': True, 'version': v, 'commit': commit, 'version_note': note, 'mode': m, 'started': STARTED,
         'host': socket.gethostname(), 'os': _os_name(), 'python': platform.python_version(),
         'hub': hub(), 'downloads': downloads(keys), 'disk': disk(state),
-        'can_manage': why_not(m) is None, 'why_not': why_not(m), 'update': up,
+        'can_manage': why_not(m) is None, 'why_not': why, 'update': up,
         'install_line': f'curl -fsSL https://github.com/{releases_mod.repo() or releases_mod.REPO}'
                         f'/releases/latest/download/get-server.sh | bash',
     }
@@ -182,13 +256,24 @@ def _os_name():
     return platform.system()
 
 
+def log_folder(m=None):
+    """Where the parts' logs are when they are plain files, or None (the journal has them, or nothing keeps them)."""
+    m = m or mode()
+    if m == 'launchd':
+        return HOME / 'Library' / 'Logs' / 'Switchboard'
+    if m == 'windows':  # install-server.ps1's $Base\logs
+        base = os.environ.get('SWITCHBOARD_BASE') or Path(os.environ.get('LOCALAPPDATA') or HOME / 'AppData' / 'Local') / 'Switchboard'
+        return Path(base) / 'logs'
+    return SHARE / 'logs' if m == 'plain' else None
+
+
 def logs(part, lines=200):
     """The newest `lines` lines of one part's log, as text."""
     if part not in PARTS:
         raise ValueError('no such part')
     lines = max(10, min(int(lines), LOG_LINES))
     m = mode()
-    if m == 'systemd':
+    if m == 'systemd' or m == 'checkout' and in_systemd():
         unit = 'switchboard' if part == 'server' else f'switchboard-{part}'
         try:
             r = subprocess.run(['journalctl', '--user', '-u', unit, '-n', str(lines), '--no-pager', '-o', 'short-iso'],
@@ -196,17 +281,11 @@ def logs(part, lines=200):
             return r.stdout or r.stderr
         except (OSError, subprocess.SubprocessError) as e:
             return f"Couldn't read the log: {e}"
-    folder = HOME / 'Library' / 'Logs' / 'Switchboard' if m == 'launchd' else SHARE / 'logs'
-    f = folder / f'{part}.log'
+    f = (log_folder(m) or SHARE / 'logs') / f'{part}.log'
     try:
-        with open(f, 'rb') as fh:
-            fh.seek(0, 2)
-            size = fh.tell()
-            fh.seek(max(0, size - 400_000))
-            text = fh.read().decode('utf-8', 'replace')
+        return '\n'.join(logfile.tail(f, lines))
     except OSError:
         return f'There is no log at {f} yet.'
-    return '\n'.join(text.splitlines()[-lines:])
 
 
 def detach(argv, name, log_to=None):
@@ -237,18 +316,39 @@ def restart():
     return {'ok': True}
 
 
+def update_keys():
+    """The release's public keys (base64, one to a line) in update.pub next to this file. More than one while the key
+    is being changed. Empty for a server from a kit that was packed without one, or from a copy of the code."""
+    try:
+        lines = (HERE / 'update.pub').read_text(encoding='ascii').splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    return [x.strip() for x in lines if KEY_RE.fullmatch(x.strip())]
+
+
+def cannot_update():
+    """Why this server would refuse any update from the app, or None. The list of waiting updates says the same."""
+    if why_not():
+        return why_not()
+    if not releases_mod.repo():
+        return 'Updates from GitHub are turned off on this server (SWITCHBOARD_RELEASES=off).'
+    if not update_keys():
+        return ("This server has no release key, so it can't check that an update is genuine. Run the install line once on "
+                'the server.')
+    return None
+
+
 def start_update(state, want, sha, busy_ok=False, now=None):
-    """POST /api/server/update {version, sha256}: installs that release's server kit if its SHA-256 matches."""
-    why = why_not()
+    """POST /api/server/update {version, sha256}: installs that release's server kit if the release's
+    signed list names it with that SHA-256."""
+    why = cannot_update()
     if why:
         raise PermissionError(why)
     if not (isinstance(want, str) and VERSION_RE.fullmatch(want)):
         raise ValueError('That is not a version.')
     if not (isinstance(sha, str) and SHA_RE.fullmatch(sha)):
         raise ValueError("That is not the kit's SHA-256.")
-    r = releases_mod.repo()
-    if not r:
-        raise PermissionError('Updates from GitHub are turned off on this server (SWITCHBOARD_RELEASES=off).')
+    r, keys = releases_mod.repo(), update_keys()
     cur, _ = version()
     if not cur:
         # It used to take any version then, an old one too: the check below needs something to compare with. The
@@ -274,9 +374,12 @@ def start_update(state, want, sha, busy_ok=False, now=None):
             durable.put(d / 'state.json', json.dumps(first))
             # The updater runs from a copy: the installer replaces the folder this one is in.
             tool = d / 'selfupdate.py'
-            shutil.copyfile(HERE / 'selfupdate.py', tool)
+            for f in ('ed25519.py', 'selfupdate.py'):
+                shutil.copyfile(HERE / f, d / f)
             argv = [sys.executable or 'python3', '-I', str(tool), '--version', want, '--sha256', sha, '--repo', r,
-                    '--dir', str(d), '--url', releases_mod.asset(r, want, KIT)]
+                    '--dir', str(d), '--url', releases_mod.asset(r, want, KIT), '--list', releases_mod.asset(r, want, 'latest.json')]
+            for k in keys:
+                argv += ['--key', k]
             if not (BIN / 'switchboard-hub').is_file():
                 argv.append('--no-hub')
             detach(argv, 'switchboard-update', log_to=d / 'update.log')
@@ -315,3 +418,10 @@ def _take_lock(d, now, running, force):
             f.write(str(int(now)))
         return
     raise RuntimeError('An update is already running.')
+
+
+version()  # now, while the files on disk are the ones being loaded
+
+
+if __name__ == '__main__' and sys.argv[1:2] == ['codeprint'] and len(sys.argv) == 3:
+    print(codeprint(sys.argv[2]))  # pack-server-kit.sh, install-server.sh and deploy-server.sh write it into VERSION

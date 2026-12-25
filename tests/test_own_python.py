@@ -150,6 +150,28 @@ class OwnPython(scripts.Installs):
         self.assertIn(f'{got}  python-{kind}.tar.gz', (dl / 'SHA256SUMS').read_text())
 
 
+    def test_a_copy_of_python_that_finds_no_room_is_not_used(self):
+        kit = self.kit('1.0.0')
+        for k in KINDS:
+            f = kit.parents[2] / 'python' / k / 'bin' / 'python3'
+            f.parent.mkdir(parents=True)
+            f.write_text(OWN % ('one', sys.executable))
+            f.chmod(0o755)
+        for where in ('/python.new/', '/python.tmp/python'):
+            self.shim('cp', f'''#!/bin/bash
+PATH=/usr/bin:/bin; cp "$@"
+case "$*" in *{where}) echo "No space left on device" >&2; exit 1 ;; esac
+''')
+            code, out = self.run_script(kit, '--yes', '--no-setup', '--plain', '--no-service', '--no-link')
+            with self.subTest(where):
+                if where == '/python.new/':  # there is another one to run the server with
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("the kit's Python could not be copied", out)
+                    self.assertFalse((self.share / 'python').exists())
+                else:
+                    self.assertNotEqual(code, 0, out)
+
+
 class AgentPython(scripts.Scripts):
     def agent(self, text=None, sums=None):
         dl = self.tmp / 'dl'
@@ -262,10 +284,10 @@ class Fetch(scripts.Scripts):
 
 @unittest.skipIf(os.name == 'nt' or not shutil.which('bash') or not shutil.which('git'), 'needs bash and git')
 class Pack(Fetch):
-    def pack(self, *args):
+    def pack(self, *args, **env):
         kit = self.tmp / 'packed' / 'switchboard-server-kit.tar.gz'
         code, out = self.run_script(INSTALL / 'pack-server-kit.sh', '--out', str(kit.parent), '--no-binaries', '--no-sources', '--no-vendor', *args,
-                                    PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin')
+                                    PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin', **env)
         return code, out, kit
 
     def test_the_kit_carries_python_with_its_checksums_or_is_not_made(self):
@@ -278,12 +300,33 @@ class Pack(Fetch):
                              ['python/SHA256SUMS', 'python/VERSION', 'python/python-linux-x86_64.tar.gz', 'python/python-mac-arm64.tar.gz'])
             self.assertEqual(tar.extractfile(f'{top}/python/python-mac-arm64.tar.gz').read(), self.data['mac-arm64'])
             self.assertIn(f'{top}/scripts/install/fetch-python.sh', names)
+            # VERSION names the files it came with, so a server can tell when they are not all of one version
+            for m in (m for m in tar.getmembers() if m.name.endswith(('.py', '/VERSION'))):
+                (self.tmp / 'x' / m.name).parent.mkdir(parents=True, exist_ok=True)
+                (self.tmp / 'x' / m.name).write_bytes(tar.extractfile(m).read())
+            code_line = (self.tmp / 'x' / top / 'VERSION').read_text().splitlines()[1]
+            sys.path.insert(0, str(scripts.ROOT / 'server'))
+            import serverctl
+            self.assertEqual(code_line, 'code ' + serverctl.codeprint(self.tmp / 'x' / top))
             self.assertIn(f'{top}/scripts/install/python-pins.txt', names)
+        # the kit inside the apps is laid out by another script, and says it too
+        out_dir = self.tmp / 'appkit'
+        code, out = self.run_script(scripts.ROOT / 'native' / 'scripts' / 'server-kit.sh', str(scripts.ROOT), str(out_dir))
+        self.assertEqual(code, 0, out)
+        self.assertEqual((out_dir / 'VERSION').read_text().splitlines()[1], code_line)
         code, out, kit = self.pack('--no-python')
         self.assertEqual(code, 0, out)
         self.assertIn('Python: none', out)
+        self.assertIn("can't be updated from the app", out)
         with tarfile.open(kit) as tar:
             self.assertFalse([n for n in tar.getnames() if '/python/' in n])
+            self.assertFalse([n for n in tar.getnames() if n.endswith('update.pub')])
+        key = 'K' * 43 + '='
+        code, out, kit = self.pack('--no-python', SB_UPDATE_PUBKEY=key)
+        self.assertEqual(code, 0, out)
+        with tarfile.open(kit) as tar:
+            self.assertEqual(tar.extractfile('switchboard-server-kit/server/update.pub').read().decode(), key + '\n')
+        self.assertNotEqual(self.pack('--no-python', SB_UPDATE_PUBKEY='nonsense')[0], 0)
         kit.unlink()
         self.write_pins(mac_arm64='0' * 64)
         shutil.rmtree(self.tmp / 'cache')

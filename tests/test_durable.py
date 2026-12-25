@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-import durable, features, budget, library  # noqa: E402
+import durable, features, budget  # noqa: E402
 from tests.test_rpc import RpcBase, NOW  # noqa: E402
 
 
@@ -48,7 +48,7 @@ class ServerDurableTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.d), ['a.json'])
 
     def test_every_store_saves_that_way(self):
-        for save in (features.jsave, library.jsave, budget._jsave):
+        for save in (features.jsave, lambda p, d: durable.Memory(p, lambda *a: None).save(d), budget._jsave):
             with Order() as seen:
                 save(self.d / 'x.json', {'k': [1, 2]})
             self.assertEqual(seen, ['fsync', 'replace'], save)

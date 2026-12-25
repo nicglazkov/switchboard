@@ -171,7 +171,7 @@ pub fn this_mac() -> Option<&'static str> {
             .unwrap_or_else(|| home.join(".claude/switchboard"));
         let node = std::fs::read_to_string(home.join(".config/switchboard/node.json")).ok();
         let agent = std::fs::read_to_string(sb_home.join("agent.json")).ok();
-        let host = std::process::Command::new("hostname")
+        let host = sb_core::quiet::command("hostname")
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();

@@ -14,6 +14,9 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 
+#[path = "../../../testdir.rs"]
+mod testdir;
+
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct Lab {
@@ -35,13 +38,7 @@ async fn lab() -> Lab {
 }
 
 async fn lab_with(tweak: impl FnOnce(&mut Config)) -> Lab {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sbnode-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testdir::path("sbnode");
     std::fs::create_dir_all(&dir).unwrap();
     let machines = dir.join("machines.json");
     std::fs::write(&machines, r#"{"machines":[{"name":"desk","label":"Desk","target":"me@desk","os":"mac"}],"origins":["http://10.0.0.5:8130"]}"#).unwrap();
@@ -579,13 +576,7 @@ fn lan_address() -> Option<std::net::IpAddr> {
 }
 
 fn home_with(server_json: Option<&str>) -> PathBuf {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sbhub-home-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testdir::path("sbhub-home");
     std::fs::create_dir_all(dir.join(".config/switchboard")).unwrap();
     std::fs::create_dir_all(dir.join(".local/share/switchboard")).unwrap();
     if let Some(text) = server_json {
@@ -716,6 +707,68 @@ async fn a_node_that_stopped_reading_is_unlinked() {
     assert!(!online, "still shown as linked");
     typing.abort();
     drop(node);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_paste_does_not_lose_sizes_requests_or_new_terminals() {
+    let lab = lab_with(|c| c.link_patience = Duration::from_secs(30)).await;
+    let token = lab.pair("lab").await;
+    let mut node = lab.node(&token).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut chans = vec![];
+    let mut terms = vec![];
+    for bg in ["c03ef0d9", "c03ef0da"] {
+        let mut term = lab.term(bg).await;
+        let Got::Msg(ToNode::TermOpen { ch, .. }) = from_hub(&mut node).await else { panic!("expected term.open") };
+        node.send(Message::Binary(link_proto::frame(ch, b"up\r\n").into())).await.unwrap();
+        viewer(&mut term, |_, o| o.contains("up")).await;
+        chans.push(ch);
+        terms.push(term);
+    }
+    let mut other = terms.pop().unwrap();
+    let mut pasting = terms.pop().unwrap();
+    // The computer is slow to take a big paste (here: it takes nothing until told to), and the line fills.
+    const PASTE: usize = 24 << 20;
+    let paste = tokio::spawn(async move {
+        for _ in 0..PASTE / (256 << 10) {
+            pasting.send(Message::Binary(vec![b'x'; 256 << 10].into())).await.unwrap();
+        }
+        pasting.send(Message::Text(r#"{"type":"resize","cols":72,"rows":22}"#.into())).await.unwrap();
+        pasting
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for cols in [70, 71] {
+        let size = json!({"type": "resize", "cols": cols, "rows": 20}).to_string();
+        other.send(Message::Text(size.into())).await.unwrap();
+    }
+    let ask = tokio::spawn(http(lab.addr, "POST", "/internal/rpc/lab?timeout=20", r#"{"verb":"list"}"#));
+    let mut new = lab.term("c03ef0db").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // It reads on: the size, the request and the new terminal are there long before the paste has ended.
+    let (mut bytes, mut sizes, mut asked, mut opened) = (0, vec![], None, None);
+    while bytes < PASTE || sizes.last() != Some(&(chans[0], 72, 22)) {
+        match from_hub(&mut node).await {
+            Got::Bin(ch, b) => {
+                assert_eq!(ch, chans[0]);
+                bytes += b.len();
+            }
+            Got::Msg(ToNode::TermResize { ch, cols, rows }) => sizes.push((ch, cols, rows)),
+            Got::Msg(ToNode::Rpc { id, .. }) => {
+                asked = Some(bytes);
+                let res = FromNode::RpcResult { id, res: json!({"ok": true}) };
+                node.send(Message::Text(link_proto::encode(&res).into())).await.unwrap();
+            }
+            Got::Msg(ToNode::TermOpen { .. }) => opened = Some(bytes),
+            Got::Msg(m) => panic!("{m:?}"),
+            Got::Close(c) => panic!("the link closed ({c}) after {bytes} bytes"),
+        }
+    }
+    assert!(sizes.contains(&(chans[1], 71, 20)), "the last size of the other terminal: {sizes:?}");
+    assert!(asked.is_some_and(|b| b < PASTE) && opened.is_some_and(|b| b < PASTE), "{asked:?} {opened:?}");
+    assert_eq!(ask.await.unwrap(), (200, json!({"ok": true})));
+    let (texts, _, close) = viewer(&mut new, |t, _| t.iter().any(|t| t["type"] == "size")).await;
+    assert_eq!(close, None, "the new terminal is still open: {texts:?}");
+    paste.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

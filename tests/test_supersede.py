@@ -1,4 +1,5 @@
-import json, os, unittest
+import json, os, random, unittest
+from pathlib import Path
 from tests.helpers import user, assistant, entry, write_transcript
 from tests.test_rpc import RpcBase, NOW, SID_A, SID_B, _iso
 
@@ -6,7 +7,7 @@ SID_C = 'cccccccc-1111-2222-3333-444444444444'
 SID_D = 'dddddddd-1111-2222-3333-444444444444'
 
 
-class SupersedeTest(RpcBase):
+class ChatsBase(RpcBase):
     def chat(self, sid, title, started, last, prompt=None, entrypoint='cli', custom=True, cwd=None):
         cwd, prompt = cwd or str(self.root / 'proj'), prompt or f'first thing I asked in {sid[:8]}'
         rows = [dict(user(_iso(started), prompt), cwd=cwd, entrypoint=entrypoint, sessionId=sid),
@@ -21,6 +22,64 @@ class SupersedeTest(RpcBase):
         r = self.sb.rpc({'verb': 'list'}, now, agents=list(agents))
         self.assertTrue(r['ok'], r)
         return [s['sid'] for s in r['sessions']], {x['sid']: x for x in r['replaced']}, r
+
+    def watch(self):
+        """Each call to supersede: the rows it was given."""
+        real, calls = self.sb.supersede, []
+
+        def supersede(rows, marks):
+            calls.append(list(rows))
+            return real(rows, marks)
+        self.sb.supersede = supersede
+        return real, calls
+
+class SupersedeTest(ChatsBase):
+    def test_many_scripted_runs_are_sorted_out_once(self):
+        for i in range(2000):
+            self.chat(f'{i:08x}-1111-2222-3333-444444444444', None, NOW - 90_000 - i, NOW - 60 - i, prompt='check the feeds',
+                      entrypoint='sdk-cli')
+        _, calls = self.watch()
+        shown, gone, r = self.listing()
+        self.assertEqual((len(shown), gone, r['sessions'][0]['repeats']), (1, {}, 1999))
+        self.assertLessEqual(len(calls), 2)
+
+    def test_the_list_stops_at_the_same_chat_as_asking_after_every_row(self):
+        for seed in range(12):
+            rng = random.Random(seed)
+            for f in (self.cdir / 'projects').glob('*/*.jsonl'):
+                f.unlink()
+            sids = [f'{seed:04x}{i:04x}-1111-2222-3333-444444444444' for i in range(120)]
+            marks, agents = {}, []
+            for i, sid in enumerate(sids):
+                last, kind = NOW - 60 - i * 50, rng.choice(('own', 'own', 'sdk', 'sdk', 'copy', 'name', 'mark', 'part'))
+                kw = {'sdk': dict(title=None, prompt=f'job {rng.randrange(3)}', entrypoint='sdk-cli'),
+                      'copy': dict(title=None, prompt='same start'), 'name': dict(title=f'Topic {rng.randrange(3)}'),
+                      'part': dict(title=f'Long one (part {rng.randrange(2, 6)})')}.get(kind, dict(title=f'Chat {i}'))
+                self.chat(sid, started=NOW - 90_000 if kind == 'copy' else last - 40, last=last, **kw)
+                if kind == 'mark' and i:
+                    marks[sid] = {'ts': last + 5, 'how': 'fresh', 'by': {'machine': self.sb.machine_name(), 'sid': rng.choice(sids[:i])}}
+                if rng.random() < .1:
+                    agents.append({'sessionId': sid, 'id': f'{i:08x}', 'kind': 'background', 'pid': 9,
+                                   'status': rng.choice(('busy', 'idle'))})
+            (self.sb.paths()['state'] / 'replaced.json').write_text(json.dumps(marks))
+            real, calls = self.watch()
+            self.sb.LIST_MAX = 10 ** 6
+            self.listing(agents=agents)
+            rows = calls[-1]
+            self.assertEqual(len(rows), 120)
+            idle = lambda rs: [r for r in rs if not r['running']]  # noqa: E731
+            stop = next((n for n in range(15, 121) if len(idle(real(rows[:n], marks)[0])) >= 15), 120)
+            want = rows[:stop] + [r for r in rows[stop:] if r['running']]  # past the cap only the running ones are read
+            show, gone = real(want, marks)
+            over = {r['sid'] for r in idle(show)[15:]}
+            gone = sorted(gone, key=lambda r: -r['active'])[:self.sb.REPLACED_SHOW]
+            calls.clear()
+            self.sb.LIST_MAX = 15
+            shown, hidden, _ = self.listing(agents=agents)
+            self.assertEqual([r['sid'] for r in calls[-1]], [r['sid'] for r in want], seed)
+            self.assertEqual((shown, set(hidden)), ([r['sid'] for r in show if r['sid'] not in over], {r['sid'] for r in gone}), seed)
+            self.assertLess(len(calls), 12, seed)
+            self.sb.supersede = real
 
     def test_start_fresh_by_name_hides_the_source(self):
         self.chat(SID_A, 'Garden planner', NOW - 9000, NOW - 5000, custom=False)
@@ -174,6 +233,92 @@ class SupersedeTest(RpcBase):
         shown, gone, _ = self.listing()
         self.assertEqual(len(shown), cap)
         self.assertTrue(all(s.endswith('0000-000000000000') for s in shown))
+
+
+class RunningStaysTest(ChatsBase):
+    """A chat with a live process is on the list however many newer chats there are."""
+    OLD = 'eeeeeeee-1111-2222-3333-444444444444'
+
+    def bg(self, sid, status='idle', **kw):
+        return dict({'sessionId': sid, 'id': sid[:8], 'kind': 'background', 'status': status, 'pid': 7, 'startedAt': (NOW - 50) * 1000}, **kw)
+
+    def many(self, n):
+        for i in range(n):
+            self.chat(f'{i:08x}-0000-0000-0000-000000000000', f'Topic {i}', NOW - 5000 + i, NOW - 4000 + i)
+
+    def test_the_oldest_of_61_and_more_is_listed_while_it_runs(self):
+        cap = self.sb.LIST_MAX
+        for n in (cap, cap + 15):
+            self.many(n)
+            self.chat(self.OLD, 'Long build', NOW - 90000, NOW - 80000)
+            for status in ('idle', 'busy', 'waiting'):
+                with self.subTest(n=n, status=status):
+                    shown, _, r = self.listing(agents=[self.bg(self.OLD, status)])
+                    self.assertEqual((len(shown), shown[-1]), (cap + 1, self.OLD), 'and it takes nobody else\'s place')
+                    self.assertEqual(r['sessions'][-1]['status'], status)
+            shown, _, _ = self.listing(agents=[self.bg(self.OLD, 'stopped')])
+            self.assertEqual(len(shown), cap)
+            self.assertNotIn(self.OLD, shown)
+
+    def test_one_nobody_wrote_to_for_two_months_is_listed_while_it_runs(self):
+        self.chat(self.OLD, 'Long build', NOW - 61 * 86400, NOW - 60 * 86400)
+        self.assertEqual(self.listing()[0], [])
+        self.assertEqual(self.listing(agents=[self.bg(self.OLD, kind='interactive')])[0], [self.OLD])
+
+    def test_an_old_copy_of_it_is_not_a_second_row(self):
+        old = Path(self.chat(self.OLD, 'Long build', NOW - 61 * 86400, NOW - 60 * 86400))
+        for days, name in ((55, 'p2'), (1, 'p3')):  # the same id in other project folders: all old, then one new
+            p = self.cdir / 'projects' / name / old.name
+            p.parent.mkdir()
+            p.write_bytes(old.read_bytes())
+            os.utime(p, (NOW - days * 86400,) * 2)
+            shown, _, r = self.listing(agents=[self.bg(self.OLD)])
+            self.assertEqual((shown, r['sessions'][0]['mtime']), ([self.OLD], NOW - days * 86400))
+
+    def test_it_stays_when_claude_code_does_not_answer(self):
+        self.many(self.sb.LIST_MAX)
+        self.chat(self.OLD, 'Long build', NOW - 90000, NOW - 80000)
+        self.assertIn(self.OLD, self.listing(agents=[self.bg(self.OLD)])[0])
+        for now in (NOW, NOW + 5):
+            self.assertIn(self.OLD, [s['sid'] for s in self.sb.list_sessions(now, self.sb._NoAgents())])
+        self.assertNotIn(self.OLD, self.listing()[0], 'it answered: the chat stopped')
+
+    def test_dismissed_and_replaced_ones_still_step_aside(self):
+        self.many(self.sb.LIST_MAX)
+        self.chat(self.OLD, 'Long build', NOW - 90000, NOW - 80000)
+        on = [self.bg(self.OLD)]
+        self.sb.mark_replaced(self.OLD, 'fresh', NOW - 10, {'machine': self.sb.machine_name(), 'sid': SID_B})
+        shown, gone, _ = self.listing(agents=on)
+        self.assertNotIn(self.OLD, shown)
+        self.assertIn(self.OLD, gone)
+        (self.sb.paths()['state'] / 'replaced.json').unlink()
+        (self.sb.paths()['state'] / 'dismissed.json').write_text(json.dumps({self.OLD: NOW - 10}))
+        self.assertNotIn(self.OLD, self.listing(agents=on)[0])
+
+    def test_one_without_a_title_gets_a_stand_in(self):
+        p = write_transcript(self.cdir / 'projects' / 'p1', [entry('bridge-session', _iso(NOW - 60), sessionId=self.OLD)], name=f'{self.OLD}.jsonl')
+        os.utime(p, (NOW - 60, NOW - 60))
+        self.assertEqual(self.listing()[0], [])
+        title = lambda **kw: [s['title'] for s in self.listing(agents=[self.bg(self.OLD, **kw)])[2]['sessions']]
+        self.assertEqual(title(), [self.sb.UNTITLED])
+        self.assertEqual(title(name='Check the build'), ['Check the build'])
+
+    def test_one_that_has_written_nothing_yet_is_listed(self):
+        on = self.bg(self.OLD, 'waiting', name='Check the build', cwd=str(self.root / 'proj'))
+        shown, _, r = self.listing(agents=[on, self.bg(SID_A, name=self.sb.WAKE_NAME), self.bg(SID_B, 'stopped')])
+        self.assertEqual(shown, [self.OLD])
+        s = r['sessions'][0]
+        self.assertEqual((s['title'], s['folder'], s['status'], s['active']), ('Check the build', 'proj', 'waiting', NOW - 50))
+        self.assertNotIn('sched', s)
+        (self.sb.paths()['state'] / 'dismissed.json').write_text(json.dumps({self.OLD: NOW - 10}))
+        self.assertEqual(self.listing(agents=[on])[0], [])
+
+    def test_a_scripted_run_that_waits_is_not_folded_away(self):
+        p = 'New activity arrived. Read README.md and act.'
+        for i, sid in enumerate((SID_A, SID_B)):
+            self.chat(sid, None, NOW - 9000 + i * 1000, NOW - 8000 + i * 1000, prompt=p, entrypoint='sdk-cli')
+        self.assertEqual(self.listing()[0], [SID_B])
+        self.assertEqual(self.listing(agents=[self.bg(SID_A, 'waiting')])[0], [SID_B, SID_A])
 
 
 class SupersedeHookTest(unittest.TestCase):

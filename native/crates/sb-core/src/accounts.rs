@@ -502,6 +502,55 @@ pub struct OnMachine {
     pub folders: Vec<String>,
 }
 
+/// An account problem on one computer: what to say, and the button that fixes it there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attention {
+    /// The machine to send the fix to.
+    pub machine: String,
+    pub label: String,
+    pub state: State,
+    /// "Signed out on Laptop"
+    pub line: String,
+    /// "Sign in on Laptop"; None when no button fixes it (an error the agent reported).
+    pub button: Option<String>,
+}
+
+impl OnMachine {
+    pub fn attention(&self) -> Option<Attention> {
+        let button = match self.state {
+            State::SignedIn | State::Unknown => return None,
+            State::SignedOut => Some("Sign in on"),
+            State::NoKey => Some("Add key on"),
+            State::KeyRejected => Some("Replace key on"),
+            State::NotInstalled => Some("Get it on"),
+            State::Error(_) => None,
+        };
+        Some(Attention {
+            machine: self.machine.clone(),
+            label: self.label.clone(),
+            state: self.state.clone(),
+            line: format!("{} on {}", self.state.word(), self.label),
+            button: button.map(|b| format!("{b} {}", self.label)),
+        })
+    }
+}
+
+/// The state of an account that is on several machines, whichever of them is listed first: working anywhere counts
+/// as working, and what is wrong elsewhere is in `Account::attention`.
+fn state_across(ms: &[OnMachine], api_key: bool) -> State {
+    let rank = |s: &State| match s {
+        State::SignedIn => 0,
+        State::Unknown if api_key => 1, // (it has a key there, and nothing said the key is bad)
+        State::KeyRejected => 2,
+        State::NoKey => 3,
+        State::SignedOut => 4,
+        State::Error(_) => 5,
+        State::Unknown => 6,
+        State::NotInstalled => 7,
+    };
+    ms.iter().map(|m| &m.state).min_by_key(|s| rank(s)).cloned().unwrap_or(State::Unknown)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Account {
     pub id: String,
@@ -574,6 +623,14 @@ impl Account {
     /// "checking" either. Its usage page stays empty.
     pub fn reports_nothing(&self) -> bool {
         self.metered && self.agent != Agent::Silk && self.windows.is_empty() && self.balance.is_none()
+    }
+    /// Every computer where this account needs something, also when it works on another one.
+    pub fn attention(&self) -> Vec<Attention> {
+        self.machines.iter().filter_map(OnMachine::attention).collect()
+    }
+    /// The computers a sign-out can go to: where it is signed in (or may be). With more than one, the person picks.
+    pub fn sign_out_on(&self) -> Vec<&OnMachine> {
+        self.machines.iter().filter(|m| m.state.ok()).collect()
     }
     /// The folders tied to it on one machine.
     pub fn folders_on(&self, machine: &str) -> Vec<String> {
@@ -707,10 +764,19 @@ fn state_of(r: &ApiAccountRow) -> State {
     if r.key_ok == Some(false) {
         return State::KeyRejected;
     }
-    if r.auth.as_deref() == Some("api_key") && r.has_key == Some(false) {
+    let api_key = r.auth.as_deref() == Some("api_key");
+    if api_key && r.has_key == Some(false) {
         return State::NoKey;
     }
     match (r.signed_in, r.method.as_deref()) {
+        // (there is no sign-in for an account on a key: the one it has was refused)
+        (Some(false), _) | (_, Some("none")) if api_key => {
+            if r.has_key == Some(true) {
+                State::KeyRejected
+            } else {
+                State::NoKey
+            }
+        }
         (Some(false), _) | (_, Some("none")) => State::SignedOut,
         (Some(true), _) => State::SignedIn,
         _ => State::Unknown,
@@ -870,13 +936,7 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
                 .or_else(|| usage.and_then(|u| u.plan.as_deref()).and_then(plan_short))
                 .filter(|_| !api_key || agent == Agent::Silk);
             // Signed in anywhere: the account's state is the best one across machines.
-            let state = if ms.iter().any(|m| m.state == State::SignedIn) {
-                State::SignedIn
-            } else if ms.iter().any(|m| m.state == State::Unknown) || ms.is_empty() {
-                state_of(&r)
-            } else {
-                ms[0].state.clone()
-            };
+            let state = state_across(&ms, api_key);
             let metered = r.metered == Some(true) || usage.is_some_and(|u| u.metered == Some(true));
             // Claude Code on another API that is not Silk's (a custom endpoint): Switchboard reads no usage from it,
             // so it has no windows to wait for, and its report's "no balance" is no failure.
@@ -1320,6 +1380,38 @@ mod tests {
     }
 
     #[test]
+    fn a_problem_on_one_computer_is_named_whichever_is_listed_first() {
+        let studio = machine(
+            "studio",
+            json!([{"id":"work","name":"Work","signed_in":true},
+                   {"id":"key","name":"Key","auth":"api_key","has_key":true},
+                   {"id":"both","name":"Both","signed_in":false}]),
+        );
+        let laptop = machine(
+            "laptop",
+            json!([{"id":"work","name":"Work","signed_in":false,"method":"none"},
+                   {"id":"key","name":"Key","auth":"api_key","has_key":false},
+                   {"id":"both","name":"Both","agent":"claude","installed":false}]),
+        );
+        for ms in [[studio.clone(), laptop.clone()], [laptop, studio]] {
+            let a = build_from(&ms, None);
+            let of = |id: &str| a.iter().find(|x| x.id == id).unwrap();
+            let work = of("work");
+            assert_eq!(work.state, State::SignedIn, "it works on one of them");
+            let [need] = &work.attention()[..] else { panic!("{:?}", work.attention()) };
+            assert_eq!((need.machine.as_str(), need.line.as_str()), ("laptop", "Signed out on LAPTOP"));
+            assert_eq!(need.button.as_deref(), Some("Sign in on LAPTOP"));
+            assert_eq!(work.sign_out_on().iter().map(|m| m.machine.as_str()).collect::<Vec<_>>(), ["studio"]);
+            let key = of("key");
+            assert!(key.state.ok(), "{:?}", key.state);
+            assert_eq!(key.attention()[0].button.as_deref(), Some("Add key on LAPTOP"));
+            assert_eq!(key.attention().len(), 1);
+            assert_eq!(of("both").state, State::SignedOut);
+            assert_eq!(of("both").attention().len(), 2);
+        }
+    }
+
+    #[test]
     fn states_come_from_the_row() {
         let ms = [machine(
             "desk",
@@ -1327,7 +1419,9 @@ mod tests {
                    {"id":"a","name":"A","signed_in":false},
                    {"id":"b","name":"B","method":"none"},
                    {"id":"c","name":"C","auth":"api_key","has_key":false},
-                   {"id":"d","name":"D","agent":"codex","installed":false}]),
+                   {"id":"d","name":"D","agent":"codex","installed":false,"signed_in":false},
+                   {"id":"e","name":"E","auth":"api_key","has_key":true,"signed_in":false,"method":"api_key"},
+                   {"id":"f","name":"F","auth":"api_key","signed_in":false}]),
         )];
         let a = build_from(&ms, None);
         let st = |id: &str| a.iter().find(|x| x.id == id).unwrap().state.clone();
@@ -1335,6 +1429,10 @@ mod tests {
         assert_eq!(st("b"), State::SignedOut);
         assert_eq!(st("c"), State::NoKey);
         assert_eq!(st("d"), State::NotInstalled);
+        assert_eq!(st("e"), State::KeyRejected, "its key is kept and refused: there is no sign-in for it");
+        assert_eq!(st("f"), State::NoKey);
+        let needs = |id: &str| a.iter().find(|x| x.id == id).unwrap().attention()[0].button.clone().unwrap();
+        assert_eq!((needs("d").as_str(), needs("e").as_str()), ("Get it on DESK", "Replace key on DESK"));
         assert_eq!(chip(&a, Some("a"), NOW).unwrap().body, ChipBody::SignedOut);
         assert_eq!(chip(&a, Some("c"), NOW).unwrap().body, ChipBody::Alarm("No key".into()));
     }

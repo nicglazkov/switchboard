@@ -10,8 +10,11 @@ everything in it stayed for good. So each run writes its process id into its fol
 the folders of runs that are no longer there.
 """
 import atexit
+import ctypes
+import io
 import os
 import shutil
+import sys
 import tempfile
 import time
 
@@ -63,6 +66,24 @@ def sweep(parent, now=None, keep=None):
     return gone
 
 
+def quiet():
+    """Give whatever still prints a place without a lock. A test's server leaves its job threads running, and they log
+    at the very end, when their folder goes. Python can't take stdout's lock from a thread it has already frozen, so
+    now and then it aborted (exit code -6) after every test had passed."""
+    for name in ('stdout', 'stderr'):
+        was = getattr(sys, name)
+        setattr(sys, name, io.StringIO())
+        # A thread that looked up the old one just before the swap can still take its lock after this flush. Python
+        # only wants that lock again to close the file when it lets go of it, so it's never let go of.
+        for f in (was, getattr(was, 'buffer', None)):
+            if f is not None:
+                ctypes.pythonapi.Py_IncRef(ctypes.py_object(f))
+        try:
+            was.flush()  # waits for the one printing now
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def use():
     root = os.environ.get(KEY)
     if root and os.path.isdir(root):  # a program a test started, or this module imported under a second name
@@ -82,6 +103,7 @@ def use():
 
     def remove():
         if os.getpid() == pid:  # not a forked child on its way out
+            quiet()
             shutil.rmtree(root, ignore_errors=True)
 
     atexit.register(remove)

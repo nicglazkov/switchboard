@@ -1,8 +1,10 @@
 import json, sys, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import addresses, server  # noqa: E402
+from tests.helpers import until  # noqa: E402
 
 IP_ADDR = """1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
 2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global dynamic eth0\\       valid_lft 85000sec
@@ -52,7 +54,8 @@ def fake(tools, ts=TS_UP, ip=IP_ADDR, ifconfig=IFCONFIG, calls=None, delay=0):
 
 def make(tools=('ip', 'tailscale'), allowed=None, bind=None, **kw):
     which, run = fake(tools, **kw)
-    a = addresses.Addresses(8130, allowed=allowed, bind=bind, run=run, which=which, hostname=lambda: 'Studio.example')
+    a = addresses.Addresses(8130, allowed=allowed, bind=bind, run=run, which=which, hostname=lambda: 'Studio.example',
+                            exists=lambda p: False)
     a.route_ip = lambda: None
     return a
 
@@ -111,6 +114,10 @@ class ListTest(unittest.TestCase):
                          'a LAN address it does not list and .local names (not allowed) are left out')
 
     def test_bound_to_some_addresses_only(self):
+        self.assertEqual(make(bind=['::']).refresh()['list'], [], 'IPv6 only')
+        for more in ('::', '192.0.2.11'):
+            for both in (['0.0.0.0', more], [more, '0.0.0.0']):
+                self.assertEqual(make(bind=both).refresh(), make(bind=['0.0.0.0']).refresh(), both)
         v = make(bind=['192.0.2.11']).refresh()
         self.assertEqual(hosts(v), [('lan', '192.0.2.11'), ('bonjour', 'studio.local')])
 
@@ -132,15 +139,12 @@ class ListTest(unittest.TestCase):
 class CacheTest(unittest.TestCase):
     def test_get_never_waits_and_keeps_the_answer(self):
         calls = []
-        a = make(calls=calls, delay=0.3)
-        t = time.time()
-        first = a.get()
-        self.assertLess(time.time() - t, 0.1, 'a slow tailscale must not hold up the request')
-        self.assertEqual(first, {'port': 8130, 'list': []})
-        for _ in range(50):
-            if a.get()['list']:
-                break
-            time.sleep(0.05)
+        a, answer = make(calls=calls), threading.Event()
+        run = a.run
+        a.run = lambda args, **kw: (args[0] != 'tailscale' or answer.wait(30)) and run(args, **kw)
+        self.assertEqual(a.get(), {'port': 8130, 'list': []}, 'a slow tailscale must not hold up the request')
+        answer.set()
+        until(lambda: a.get()['list'], 'the look')
         self.assertEqual(len(a.get()['list']), 5)
         n = len(calls)
         a.get()
@@ -201,6 +205,74 @@ class KeysTest(unittest.TestCase):
         self.assertIsNone(app.addresses)
         self.assertNotIn('addresses', app.summary())
         self.assertNotIn('addresses', app.sessions()['summary'])
+
+
+
+APP = '/Applications/Tailscale.app/Contents/MacOS/Tailscale'
+VPN = IFCONFIG + """utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet 10.0.0.77 --> 10.0.0.77 netmask 0xffffffff
+ppp0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet 10.0.0.78 --> 10.0.0.1 netmask 0xff000000
+"""
+
+
+class MacTest(unittest.TestCase):
+    """The Mac service's path has neither /sbin nor the Tailscale app's own command (#312)."""
+
+    def mac(self, files=('/sbin/ifconfig', APP), path=(), ifconfig=IFCONFIG, route='192.0.2.10'):
+        self.ran = []
+
+        def run(args, **kw):
+            self.ran.append((args[0], (kw.get('env') or {}).get('TAILSCALE_BE_CLI')))
+            return Done(ifconfig if args[0].endswith('ifconfig') else TS_UP)
+        a = addresses.Addresses(8130, run=run, which=lambda n: f'/usr/local/bin/{n}' if n in path else None,
+                                hostname=lambda: 'Studio.example', exists=lambda p: str(p) in files)
+        a.route_ip = lambda: route
+        return a
+
+    ALL = [('lan', '192.0.2.10'), ('bonjour', 'studio.local'), ('tailscale', '100.64.0.10'),
+           ('magicdns', 'studio.tail0000.ts.net')]
+
+    def test_with_only_the_app(self):
+        self.assertEqual(hosts(self.mac().refresh()), self.ALL)
+        self.assertEqual(self.ran, [('/sbin/ifconfig', None), (APP, '1')], 'the app is told to act as the command')
+
+    def test_with_the_separate_command(self):
+        self.assertEqual(hosts(self.mac(path=('tailscale',)).refresh()), self.ALL)
+        self.assertEqual([a for a, _ in self.ran], ['/sbin/ifconfig', 'tailscale'])
+
+    def test_without_tailscale(self):
+        self.assertEqual(hosts(self.mac(files=('/sbin/ifconfig',)).refresh()), self.ALL[:2])
+
+    def test_a_vpns_address_is_never_the_home_network(self):
+        a = self.mac(ifconfig=VPN, route='10.0.0.77')
+        self.assertEqual(hosts(a.refresh()), self.ALL)
+        self.assertEqual(a.home_ip(), '192.0.2.10')
+        only = VPN.replace('en0:', 'utun0:')  # no home network at all, only tunnels
+        a = self.mac(ifconfig=only, route='10.0.0.77')
+        self.assertEqual([k for k, _ in hosts(a.refresh())], ['tailscale', 'magicdns'])
+        self.assertIsNone(a.home_ip())
+
+    def test_a_home_network_on_a_bridge_is_still_found(self):
+        a = self.mac(ifconfig=IFCONFIG.replace('inet 192.0.2.10 ', 'inet 169.254.1.1 '), route='192.0.2.99')
+        self.assertEqual(hosts(a.refresh())[0], ('lan', '192.0.2.99'))
+        self.assertEqual(a.home_ip(), '192.0.2.99')
+
+    def test_home_ip_is_the_routes_when_it_is_an_ordinary_one(self):
+        a = make(tools=('ip',))
+        a.route_ip = lambda: '192.0.2.11'
+        self.assertEqual(a.home_ip(), '192.0.2.11')
+        a = make(tools=())  # nothing to check it against
+        a.route_ip = lambda: '192.0.2.12'
+        self.assertEqual(a.home_ip(), '192.0.2.12')
+        a.route_ip = lambda: '127.0.0.1'
+        self.assertIsNone(a.home_ip())
+
+    def test_the_first_start_uses_the_same_lookup(self):
+        here = self.mac(ifconfig=VPN, route='10.0.0.77')
+        with mock.patch.object(server.addresses_mod, 'Addresses', lambda *a, **kw: here), \
+                mock.patch.object(server.socket, 'gethostname', lambda: 'Studio.example'):
+            self.assertEqual(server._local_addresses(), ['100.64.0.10', '192.0.2.10', 'studio'])
 
 
 if __name__ == '__main__':

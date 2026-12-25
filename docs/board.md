@@ -34,14 +34,17 @@ The figure leaves out the top line above the grid and the **Sent by Claude** lin
 
 | Column | What puts a chat there |
 |---|---|
-| <span class="sb-pill need">Needs you</span> | Claude is waiting for your answer and the chat hasn't gone cold yet, or Switchboard is holding a message you sent to a big cold chat. |
+| <span class="sb-pill need">Needs you</span> | Claude has been waiting for your answer for less than a day, or Switchboard is holding a message you sent to a big cold chat. |
 | <span class="sb-pill run">Working</span> | Claude is working. A chat with no progress for 6 hours says **Stalled**. |
 | <span class="sb-pill warm">Warm now</span> | The chat is idle and a reply is still cheap. The chat that goes cold soonest is first. |
 | <span class="sb-pill cold">Gone cold</span> | The chat is idle, a reply would read the whole chat again, and the chat is big (150k tokens or more). |
 | <span class="sb-pill">Quiet</span> | Everything else, one line each, newest first: small chats that have gone cold, chats whose cost isn't known yet, and chats Switchboard has put to sleep. |
 
-A chat that has waited more than a day stays in **Needs you**, but it's muted, sorted to the bottom and left
-out of the count. Its card says **Waiting 2 days**.
+A chat in **Needs you** stays there when it goes cold, and its card then says what your answer costs. After a day
+it moves to **Quiet**, or to **Gone cold** when it's big and cold, and its row says **Waiting 2 days**.
+
+Each computer lists every chat that is still running, and its 60 newest chats that aren't. A running chat drops
+off only when you clear it or a newer chat takes its place.
 
 The **Quiet** column keeps each computer's 8 newest idle chats, however old they are. Older ones are in History,
 and a link under the column says **N more in History**.

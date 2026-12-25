@@ -247,22 +247,19 @@ class ServerLiveTest(unittest.TestCase):
         _, _, row = self.row()
         self.assertEqual((row['held'], row['activity']), (True, 'held'))
 
-    def test_needs_you_ends_when_the_chat_goes_cold(self):
+    def test_needs_you_stays_when_the_chat_goes_cold_and_ends_after_a_day(self):
         pushed = []
         self.app.pusher = lambda *a: pushed.append(a)
         self.f.rows = [s(status='waiting', ctx=300_000, cache_expires_at=NOW - 30 + 100)]
         self.app.fleet.poll()
-        snap, _, row = self.row()
-        self.assertEqual((row['activity'], row['cache'], row['cold_at']), ('needs', 'warm', NOW + 100))
-        self.assertEqual(snap['summary']['note']['kind'], 'need')
-        self.assertEqual(self.app.get('/api/summary')['note']['kind'], 'need')
-        self.assertEqual(snap['summary']['cold'], 0)
+        seen = lambda: (self.row()[2]['activity'], self.row()[2]['cache'], (self.row()[0]['summary']['note'] or {}).get('kind') == 'need',
+                        (self.app.get('/api/summary')['note'] or {}).get('kind') == 'need', self.row()[0]['summary']['cold'],
+                        self.row()[0]['summary']['machine_list'][0]['cold'])
+        self.assertEqual(seen(), ('needs', 'warm', True, True, 0, 0))
         self.now[0] = NOW + 101  # it went cold while it waited; no poll in between
-        snap, _, row = self.row()
-        self.assertEqual((row['activity'], row['cache'], row['cold_at']), ('needs', 'cold', NOW + 100), 'the fields the apps read stay as they were')
-        self.assertNotEqual((snap['summary']['note'] or {}).get('kind'), 'need')
-        self.assertNotEqual((self.app.get('/api/summary')['note'] or {}).get('kind'), 'need')
-        self.assertEqual((snap['summary']['cold'], snap['summary']['machine_list'][0]['cold']), (1, 1), 'it is a cold chat now')
+        self.assertEqual(seen(), ('needs', 'cold', True, True, 0, 0), 'cold is a separate fact: it still needs you, and counts once')
+        self.now[0] = NOW + 86400 + 60
+        self.assertEqual(seen(), ('parked', 'cold', False, False, 1, 1), 'a day old: a cold chat like any other')
         self.assertEqual(pushed, [], 'going cold is not news')
 
     def test_summary_counts_from_derive(self):

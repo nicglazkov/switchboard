@@ -14,10 +14,17 @@
 //!
 //! A hub that stops answering shows within seconds, not at the next ping: typing into a silent link asks the hub
 //! for a sign of life (`ASK_AFTER`), the UI hears `Quiet` if none comes (`QUIET_AFTER`), and the link counts as lost
-//! after `GONE_AFTER`, so the tab comes back by itself.
+//! after `GONE_AFTER`, so the tab comes back by itself. That goes for a paste too: what is sent waits in a queue
+//! (`Outgoing`), so reading, these checks and a close never wait for it.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::future::poll_fn;
+use std::io;
 use std::net::{SocketAddr, TcpStream};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, ready};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,10 +33,11 @@ use async_tungstenite::tungstenite::http::HeaderValue;
 use async_tungstenite::tungstenite::protocol::CloseFrame;
 use async_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use async_tungstenite::tungstenite::{Error as WsError, Message};
-use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use smol::channel::{Receiver, Sender, bounded, unbounded};
+use smol::io::{AsyncRead, AsyncWrite};
 use smol::{Async, Timer};
 
 /// How often the client pings, and how long silence may last before the connection counts as lost.
@@ -49,14 +57,21 @@ pub const QUIET_AFTER: Duration = if cfg!(test) { Duration::from_millis(200) } e
 /// Asked and still silent for this long: the link is lost. A big paste into a slow program can keep the hub busy for
 /// a while, so this is well past anything a working hub takes.
 pub const GONE_AFTER: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(12) };
+/// With all of it out, the hub gets at most this long to close its end.
+const CLOSE_ANSWER: Duration = Duration::from_secs(12);
 /// While the UI is behind, how often this thread looks for room again.
 const ROOM_EVERY: Duration = Duration::from_millis(5);
 /// Input goes out in frames of at most this much (the hub takes frames up to 1 MiB).
 pub const INPUT_FRAME: usize = 64 * 1024;
+/// In a big paste the hub is asked for a sign of life after this many frames. Its answers show it is still taking the
+/// paste, however much of it the system holds.
+const ASK_EVERY: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToHub {
     Input(Vec<u8>),
+    /// Input too, and `Pasted` comes back once the hub has taken all of it.
+    Paste(Vec<u8>),
     /// The size this viewer would like. The grid here changes only when the hub's `Size` comes back.
     Resize {
         cols: u16,
@@ -68,6 +83,8 @@ pub enum ToHub {
     Redraw,
     /// Detach: close the socket. The session keeps running on its machine.
     Close,
+    /// End the link now, without what hasn't gone out yet: a new one takes its place, and text from both would mix.
+    Cut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +94,8 @@ pub enum FromHub {
     /// The hub's status: "connecting" (ssh is starting) or "open".
     Status(String),
     Data(Vec<u8>),
+    /// The hub has taken all of one `Paste` (one each, in order).
+    Pasted,
     /// The terminal's size from here on: output after this is drawn at it.
     Size {
         cols: u16,
@@ -243,19 +262,111 @@ enum Ev {
     Tick,
     /// The UI was behind: time to look for room again.
     Room,
+    /// One message is out.
+    Sent(Result<(), WsError>),
 }
 
-/// Asking a silent hub for a sign of life: when it was asked, and whether the UI has been told it is quiet.
+/// Asking a silent hub for a sign of life: when it was asked, how many answers are still to come, and whether the UI
+/// has been told it is quiet.
 #[derive(Default)]
 struct Ask {
     since: Option<Instant>,
+    owed: usize,
     told: bool,
 }
 
-impl Ask {
-    /// When to look at it next.
-    fn due(&self) -> Option<Instant> {
-        self.since.map(|t| t + if self.told { GONE_AFTER } else { QUIET_AFTER })
+/// The TCP connection, noting when it last took something to send.
+struct Noted {
+    tcp: Async<TcpStream>,
+    took: Rc<Cell<Instant>>,
+    /// Ending it throws away what the system still holds to send. Otherwise that would go out once the network is
+    /// back, next to what the tab's new link sends.
+    cut: Rc<Cell<bool>>,
+}
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        if self.cut.get() {
+            let _ = socket2::SockRef::from(self.tcp.get_ref()).set_linger(Some(Duration::ZERO));
+        }
+    }
+}
+
+impl AsyncRead for Noted {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.tcp).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Noted {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let n = ready!(Pin::new(&mut self.tcp).poll_write(cx, buf))?;
+        self.took.set(Instant::now());
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_close(cx)
+    }
+}
+
+/// What waits to be sent, in order.
+struct Outgoing {
+    queue: VecDeque<Message>,
+    /// The front one is handed over and not all of it is out yet.
+    flushing: bool,
+    /// Something typed is among it.
+    typed: bool,
+    /// When the queue last went from empty to not.
+    since: Instant,
+}
+
+impl Outgoing {
+    fn push(&mut self, m: Message) {
+        if self.is_empty() {
+            self.since = Instant::now();
+        }
+        self.queue.push_back(m);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty() && !self.flushing
+    }
+
+    /// Sends the next one. Dropped halfway, the next call goes on where it was. With nothing to send it never ends.
+    async fn send_next<S: Sink<Message, Error = WsError> + Unpin>(&mut self, sink: &mut S) -> Result<(), WsError> {
+        poll_fn(|cx| {
+            if !self.flushing {
+                if self.queue.is_empty() {
+                    return Poll::Pending;
+                }
+                ready!(sink.poll_ready_unpin(cx))?;
+                if let Some(m) = self.queue.pop_front() {
+                    self.flushing = true;
+                    sink.start_send_unpin(m)?;
+                }
+            }
+            ready!(sink.poll_flush_unpin(cx))?;
+            self.flushing = false;
+            Poll::Ready(Ok(()))
+        })
+        .await
+    }
+}
+
+/// Reads what comes and shows each to `seen`, until the stream ends. It lets others run after each, so a hub that
+/// never stops sending can't hold back a timer beside it.
+async fn throw_away<S>(stream: &mut S, seen: impl Fn(&Message))
+where
+    S: Stream<Item = Result<Message, WsError>> + Unpin,
+{
+    while let Some(Ok(m)) = stream.next().await {
+        seen(&m);
+        smol::future::yield_now().await;
     }
 }
 
@@ -336,6 +447,9 @@ async fn run(
         req.headers_mut().insert("User-Agent", v);
     }
     // a proxy or a stuck hub can take the connection and never answer: give up rather than wait in Dial for good
+    let took = Rc::new(Cell::new(Instant::now()));
+    let cut = Rc::new(Cell::new(false));
+    let stream = Noted { tcp: stream, took: took.clone(), cut: cut.clone() };
     let handshake = async { Some(async_tungstenite::client_async(req, stream).await) };
     let timeout = async {
         Timer::after(HANDSHAKE).await;
@@ -362,59 +476,134 @@ async fn run(
     let mut last_in = Instant::now();
     let mut next_ping = Instant::now() + PING_EVERY;
     let mut ask = Ask::default();
+    let mut out = Outgoing { queue: VecDeque::new(), flushing: false, typed: false, since: Instant::now() };
+    // The hub answers every ping, in order. A paste is all there once the ping sent behind it is answered.
+    let (mut pings, mut pongs) = (0_u64, 0_u64);
+    let mut pastes: VecDeque<u64> = VecDeque::new();
+    // when the last of something typed went out: until then the hub had reason to say nothing
+    let mut busy_until = last_in;
     // What the UI had no room for (one event, or `Quiet(false)` and the event that ended the silence). While it
     // waits, the socket is not read (the hub sees this viewer fall behind), but typing, pings and a close still go
     // out: nothing here waits on the UI.
     let mut held: VecDeque<FromHub> = VecDeque::new();
-    let lost = || Closed::Lost("The connection to the terminal hub dropped.".into());
+    let lost = || {
+        cut.set(true);
+        Closed::Lost("The connection to the terminal hub dropped.".into())
+    };
     loop {
-        let wake = ask.due().map_or(next_ping, |d| d.min(next_ping));
+        // since when the hub has owed a sign of life: it takes nothing of what waits to be sent, or hasn't answered
+        let silent_since = |ask: &Ask, out: &Outgoing, last_in: Instant| {
+            if out.is_empty() { ask.since } else { Some(out.since.max(took.get()).max(last_in)) }
+        };
+        let look = if ask.told { GONE_AFTER } else { QUIET_AFTER };
+        let wake = silent_since(&ask, &out, last_in).map_or(next_ping, |t| (t + look).min(next_ping));
         let waiting = !held.is_empty();
+        // sending and reading take turns: neither holds the other back
+        let traffic = smol::future::race(async { Ev::Sent(out.send_next(&mut sink).await) }, async {
+            if waiting {
+                Timer::after(ROOM_EVERY).await;
+                Ev::Room
+            } else {
+                Ev::In(stream.next().await)
+            }
+        });
         let ev = smol::future::or(
             async { Ev::Out(to_rx.recv().await.ok()) },
-            smol::future::or(
-                async {
-                    if waiting {
-                        Timer::after(ROOM_EVERY).await;
-                        Ev::Room
-                    } else {
-                        Ev::In(stream.next().await)
-                    }
-                },
-                async {
-                    Timer::at(wake).await;
-                    Ev::Tick
-                },
-            ),
+            smol::future::or(traffic, async {
+                Timer::at(wake).await;
+                Ev::Tick
+            }),
         )
         .await;
         match ev {
-            Ev::Out(None) | Ev::Out(Some(ToHub::Close)) => {
-                let frame = CloseFrame { code: CloseCode::Normal, reason: "detach".into() };
-                let close = async {
-                    let _ = sink.close(Some(frame)).await;
-                };
-                let wait = async {
-                    Timer::after(Duration::from_secs(1)).await;
-                };
-                smol::future::or(close, wait).await;
+            Ev::Out(Some(ToHub::Cut)) => {
+                cut.set(true);
                 return Closed::ByClient;
             }
-            Ev::Out(Some(ToHub::Input(bytes))) => {
+            Ev::Out(None) | Ev::Out(Some(ToHub::Close)) => {
+                let frame = CloseFrame { code: CloseCode::Normal, reason: "detach".into() };
+                let progress = Cell::new(Instant::now());
+                let all_out = Cell::new(None::<Instant>);
+                let send = async {
+                    // what was typed or pasted just before still goes, however slowly the hub takes it
+                    while !out.is_empty() {
+                        if out.send_next(&mut sink).await.is_err() {
+                            return;
+                        }
+                    }
+                    if sink.close(Some(frame)).await.is_ok() {
+                        progress.set(Instant::now());
+                        all_out.set(Some(Instant::now()));
+                        std::future::pending::<()>().await;
+                    }
+                };
+                // Reading goes on until the hub closes: with output left unread, the system would drop the connection
+                // and what it still holds of the paste.
+                let read = throw_away(&mut stream, |m| {
+                    // output alone doesn't show that the hub takes anything
+                    if all_out.get().is_some() || is_pong(m) {
+                        progress.set(Instant::now());
+                    }
+                });
+                // As patient as an open tab: on a slow link the end of a paste and its Enter are still on their way, and
+                // nobody waits for this thread.
+                let stuck = async {
+                    loop {
+                        let until = progress.get().max(took.get()) + GONE_AFTER;
+                        let now = Instant::now();
+                        if now >= until || all_out.get().is_some_and(|t| now >= t + CLOSE_ANSWER) {
+                            return;
+                        }
+                        Timer::at(until).await;
+                    }
+                };
+                smol::future::or(send, smol::future::or(read, stuck)).await;
+                return Closed::ByClient;
+            }
+            Ev::Out(Some(typed @ (ToHub::Input(_) | ToHub::Paste(_)))) => {
+                let (bytes, paste) = match typed {
+                    ToHub::Paste(b) => (b, true),
+                    ToHub::Input(b) => (b, false),
+                    _ => continue,
+                };
                 // a big paste goes in pieces; the hub takes each as fast as the machine reads it
-                for piece in bytes.chunks(INPUT_FRAME) {
+                for (i, piece) in bytes.chunks(INPUT_FRAME).enumerate() {
                     note(Kind::Input, piece);
-                    if sink.send(Message::binary(piece.to_vec())).await.is_err() {
-                        return lost();
+                    if i > 0 && i % ASK_EVERY == 0 {
+                        out.push(Message::text(PING_FRAME));
+                        pings += 1;
+                        ask.owed += 1;
+                    }
+                    out.push(Message::binary(piece.to_vec()));
+                }
+                if paste {
+                    out.push(Message::text(PING_FRAME));
+                    pings += 1;
+                    ask.owed += 1;
+                    pastes.push_back(pings);
+                }
+                out.typed = true;
+            }
+            Ev::Sent(Err(_)) => return lost(),
+            Ev::Sent(Ok(())) => {
+                let now = Instant::now();
+                if out.is_empty() {
+                    // typed into a silent link: is the hub there? (Not while the UI is behind: its answer would wait
+                    // unread, and the silence would be this side's.)
+                    if out.typed && ask.owed == 0 && held.is_empty() && last_in.elapsed() > ASK_AFTER {
+                        out.push(Message::text(PING_FRAME));
+                        pings += 1;
+                        ask.owed = 1;
+                    } else if ask.owed > 0 && ask.since.is_none() && held.is_empty() {
+                        ask.since = Some(now);
+                    }
+                    if std::mem::take(&mut out.typed) {
+                        busy_until = now;
                     }
                 }
-                // typed into a silent link: is the hub there? (Not while the UI is behind: its answer would wait
-                // unread, and the silence would be this side's.)
-                if ask.since.is_none() && held.is_empty() && last_in.elapsed() > ASK_AFTER {
-                    if sink.send(Message::text(PING_FRAME)).await.is_err() {
-                        return lost();
-                    }
-                    ask.since = Some(Instant::now());
+                if ask.told && ask.since.is_none() {
+                    ask.told = false; // it takes what is sent again
+                    hand(from_tx, FromHub::Quiet(false), &mut held);
                 }
             }
             Ev::Out(Some(control @ (ToHub::Resize { .. } | ToHub::Focus | ToHub::Redraw))) => {
@@ -424,9 +613,7 @@ async fn run(
                     _ => REDRAW_FRAME.to_string(),
                 };
                 note(Kind::TextOut, text.as_bytes());
-                if sink.send(Message::text(text)).await.is_err() {
-                    return lost();
-                }
+                out.push(Message::text(text));
             }
             Ev::Room => {
                 room(from_tx, &mut held);
@@ -440,12 +627,14 @@ async fn run(
                 if !held.is_empty() {
                     // not reading the socket: nothing to judge the hub by
                     ask = Ask::default();
+                    out.since = now;
                     next_ping = now + PING_EVERY;
                     continue;
                 }
-                if let Some(since) = ask.since {
+                if let Some(since) = silent_since(&ask, &out, last_in) {
                     let silent = now.saturating_duration_since(since);
                     if silent >= GONE_AFTER {
+                        cut.set(true);
                         return Closed::Lost("The terminal hub stopped answering.".into());
                     }
                     if silent >= QUIET_AFTER && !ask.told {
@@ -454,20 +643,35 @@ async fn run(
                     }
                 }
                 if now >= next_ping {
-                    if last_in.elapsed() > SILENCE {
-                        return Closed::Lost("The terminal hub stopped answering.".into());
-                    }
                     next_ping = now + PING_EVERY;
-                    if sink.send(Message::text(PING_FRAME)).await.is_err() {
-                        return lost();
+                    if out.is_empty() {
+                        if last_in.max(busy_until).elapsed() > SILENCE {
+                            cut.set(true);
+                            return Closed::Lost("The terminal hub stopped answering.".into());
+                        }
+                        out.push(Message::text(PING_FRAME));
+                        pings += 1;
                     }
                 }
             }
             Ev::In(None) | Ev::In(Some(Err(_))) => return lost(),
             Ev::In(Some(Ok(msg))) => {
                 last_in = Instant::now();
-                if std::mem::take(&mut ask).told {
+                let was = std::mem::take(&mut ask);
+                if was.told {
                     hand(from_tx, FromHub::Quiet(false), &mut held);
+                }
+                if is_pong(&msg) {
+                    pongs += 1;
+                    while pastes.front().is_some_and(|n| *n <= pongs) {
+                        pastes.pop_front();
+                        hand(from_tx, FromHub::Pasted, &mut held);
+                    }
+                    if was.owed > 1 {
+                        // it has more of the paste to take, and to answer for
+                        ask.owed = was.owed - 1;
+                        ask.since = out.is_empty().then_some(last_in);
+                    }
                 }
                 let ev = match msg {
                     Message::Binary(b) => {
@@ -496,6 +700,10 @@ async fn run(
             }
         }
     }
+}
+
+fn is_pong(m: &Message) -> bool {
+    matches!(m, Message::Text(t) if t.len() < 40 && t.contains("\"pong\""))
 }
 
 /// Hands the UI an event, or keeps it in `held` (after what already waits there) when the UI has no room for it yet.
@@ -673,6 +881,202 @@ mod tests {
         let seen = hub.join().unwrap();
         let ins: Vec<usize> = seen.iter().filter(|s| s.starts_with("in:p")).map(|s| s.len() - 3).collect();
         assert_eq!(ins, vec![INPUT_FRAME, INPUT_FRAME, 10]);
+    }
+
+    /// More than the system holds for a connection, on both ends together.
+    const HUGE: usize = 32 << 20;
+
+    #[test]
+    fn a_hub_that_stops_reading_during_a_paste_is_given_up() {
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        let (url, hub) = hub_that(move |ws| {
+            let _ = wait.recv();
+            drop(ws);
+        });
+        let c = connect(url, "t".into());
+        let start = Instant::now();
+        c.tx.try_send(ToHub::Input(vec![b'p'; HUGE])).unwrap();
+        let evs = collect(&c.rx);
+        assert!(evs.contains(&FromHub::Quiet(true)), "{evs:?}");
+        assert_eq!(evs.last(), Some(&FromHub::Closed(Closed::Lost("The terminal hub stopped answering.".into()))));
+        let took = start.elapsed();
+        assert!(took >= GONE_AFTER && took < GONE_AFTER * 4, "{took:?}");
+        drop(stop);
+        hub.join().unwrap();
+    }
+
+    #[test]
+    fn a_tab_closes_and_goes_on_reading_during_a_stuck_paste() {
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        let (url, hub) = hub_that(move |mut ws| {
+            // says something now and then, so the link is alive, and takes nothing
+            while wait.recv_timeout(QUIET_AFTER / 4).is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if ws.send(Message::binary(b"tick".to_vec())).is_err() {
+                    return;
+                }
+            }
+        });
+        let c = connect(url, "t".into());
+        c.tx.try_send(ToHub::Input(vec![b'p'; HUGE])).unwrap();
+        thread::sleep(GONE_AFTER * 2);
+        let seen: Vec<FromHub> = std::iter::from_fn(|| c.rx.try_recv().ok()).collect();
+        assert!(seen.iter().filter(|e| matches!(e, FromHub::Data(_))).count() > 5, "{seen:?}");
+        assert!(!seen.iter().any(|e| matches!(e, FromHub::Closed(_))), "{seen:?}");
+        let start = Instant::now();
+        c.tx.try_send(ToHub::Close).unwrap();
+        assert_eq!(collect(&c.rx).last(), Some(&FromHub::Closed(Closed::ByClient)));
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        drop(stop);
+        hub.join().unwrap();
+    }
+
+    #[test]
+    fn a_tab_closed_during_a_paste_still_sends_all_of_it() {
+        let (url, hub) = hub_that(|mut ws| {
+            let mut got = 0;
+            while let Ok(m) = ws.read() {
+                if let Message::Binary(b) = m {
+                    got += b.len();
+                    thread::sleep(Duration::from_millis(8));
+                    let _ = ws.send(Message::binary(b"output".to_vec()));
+                }
+            }
+            got
+        });
+        let c = connect(url, "t".into());
+        let start = Instant::now();
+        c.tx.try_send(ToHub::Input(vec![b'p'; HUGE])).unwrap();
+        c.tx.try_send(ToHub::Close).unwrap();
+        assert_eq!(hub.join().unwrap(), HUGE);
+        assert!(start.elapsed() > GONE_AFTER * 2, "not slow enough to say anything");
+        assert_eq!(collect(&c.rx).last(), Some(&FromHub::Closed(Closed::ByClient)));
+    }
+
+    #[test]
+    fn a_link_cut_for_a_new_one_sends_nothing_more() {
+        let (url, hub) = hub_that(|mut ws| {
+            let (mut got, mut last) = (0, Vec::new());
+            while let Ok(m) = ws.read() {
+                if let Message::Binary(b) = m {
+                    got += b.len();
+                    last = b.to_vec();
+                    thread::sleep(Duration::from_millis(8));
+                }
+            }
+            (got, last)
+        });
+        let c = connect(url, "t".into());
+        c.tx.try_send(ToHub::Paste(vec![b'p'; HUGE])).unwrap();
+        c.tx.try_send(ToHub::Input(b"\r".to_vec())).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        c.tx.try_send(ToHub::Cut).unwrap();
+        assert_eq!(collect(&c.rx).last(), Some(&FromHub::Closed(Closed::ByClient)));
+        assert!(start.elapsed() < GONE_AFTER, "{:?}", start.elapsed());
+        let (got, last) = hub.join().unwrap();
+        assert!(got < HUGE && last != b"\r", "the rest of the paste and the Enter still came: {got}");
+    }
+
+    /// Takes input and answers pings until it has had `take` bytes, then stops for good.
+    fn hub_taking(take: usize) -> (String, thread::JoinHandle<()>) {
+        hub_that(move |mut ws| {
+            let mut got = 0;
+            while let Ok(m) = ws.read() {
+                match m {
+                    Message::Binary(b) => got += b.len(),
+                    Message::Text(t) if t.as_str() == PING_FRAME => {
+                        let _ = ws.send(Message::text(r#"{"type":"pong"}"#));
+                    }
+                    _ => {}
+                }
+                if got >= take {
+                    return; // the link is gone
+                }
+            }
+        })
+    }
+
+    fn pasted(evs: &[FromHub]) -> usize {
+        evs.iter().filter(|e| **e == FromHub::Pasted).count()
+    }
+
+    #[test]
+    fn a_link_lost_in_the_middle_of_a_paste_leaves_it_open() {
+        let (url, hub) = hub_taking(3 << 20);
+        let c = connect(url, "t".into());
+        c.tx.try_send(ToHub::Paste(b"a short one".to_vec())).unwrap();
+        c.tx.try_send(ToHub::Paste(vec![b'p'; HUGE])).unwrap();
+        let evs = collect(&c.rx);
+        assert!(matches!(evs.last(), Some(FromHub::Closed(Closed::Lost(_)))), "{evs:?}");
+        assert_eq!(pasted(&evs), 1, "only the short one arrived");
+        hub.join().unwrap();
+    }
+
+    #[test]
+    fn a_paste_that_all_arrived_is_said_to_have() {
+        let (url, hub) = hub_taking(usize::MAX);
+        let c = connect(url, "t".into());
+        c.tx.try_send(ToHub::Input(b"typed".to_vec())).unwrap();
+        for n in [5, INPUT_FRAME * (ASK_EVERY * 2 + 1)] {
+            c.tx.try_send(ToHub::Paste(vec![b'p'; n])).unwrap();
+        }
+        let start = Instant::now();
+        let mut evs = Vec::new();
+        while pasted(&evs) < 2 && start.elapsed() < Duration::from_secs(5) {
+            evs.extend(c.rx.try_recv());
+            thread::sleep(Duration::from_millis(1));
+        }
+        c.tx.try_send(ToHub::Close).unwrap();
+        evs.extend(collect(&c.rx));
+        assert_eq!(pasted(&evs), 2, "{evs:?}");
+        hub.join().unwrap();
+    }
+
+    #[test]
+    fn a_hub_that_never_stops_sending_leaves_time_for_others() {
+        let mut endless = futures_util::stream::repeat_with(|| Ok(Message::binary(b"output".to_vec())));
+        let start = Instant::now();
+        // (the count ends it when it never lets go)
+        let read = Cell::new(0_u64);
+        let count = |_: &Message| {
+            read.set(read.get() + 1);
+            assert!(start.elapsed() < Duration::from_secs(5), "it never let go");
+        };
+        smol::block_on(smol::future::or(throw_away(&mut endless, count), async {
+            Timer::after(Duration::from_millis(50)).await;
+        }));
+        assert!(read.get() > 0);
+    }
+
+    #[test]
+    fn a_slow_hub_gets_the_whole_paste() {
+        let size = 12 << 20;
+        let (url, hub) = hub_that(move |mut ws| {
+            let mut got = 0;
+            while let Ok(m) = ws.read() {
+                match m {
+                    Message::Binary(b) => {
+                        got += b.len();
+                        thread::sleep(Duration::from_millis(15));
+                        if got == size {
+                            let _ = ws.close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() }));
+                        }
+                    }
+                    Message::Text(t) if t.as_str() == PING_FRAME && got < size => {
+                        let _ = ws.send(Message::text(r#"{"type":"pong"}"#));
+                    }
+                    _ => {}
+                }
+            }
+            got
+        });
+        let c = connect(url, "t".into());
+        let start = Instant::now();
+        c.tx.try_send(ToHub::Input(vec![b'p'; size])).unwrap();
+        let evs = collect(&c.rx);
+        assert_eq!(evs.last(), Some(&FromHub::Closed(Closed::Normal)), "{evs:?}");
+        assert!(start.elapsed() > GONE_AFTER * 2, "not slow enough to say anything");
+        assert_eq!(hub.join().unwrap(), size);
     }
 
     #[test]

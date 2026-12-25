@@ -110,7 +110,7 @@ FILES+=("$SIGNED/latest.json")
 if [ -n "$KEY" ]; then
   sb_host_opt SB_UPDATE_PUBKEY || true
   python3 "$HERE/publish_render.py" sign --key "$KEY" --in "$SIGNED/latest.json" --out "$SIGNED/latest.json.sig" \
-    ${SB_UPDATE_PUBKEY:+--expect "$SB_UPDATE_PUBKEY"}
+    ${SB_UPDATE_PUBKEY:+--expect "$SB_UPDATE_PUBKEY"} ${KIT_ARG[@]+"${KIT_ARG[@]}"}
   FILES+=("$SIGNED/latest.json.sig")
   echo "publish: latest.json signed"
 else

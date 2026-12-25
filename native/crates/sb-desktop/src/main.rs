@@ -28,15 +28,18 @@ mod menu;
 mod menubar;
 mod nav;
 mod notices;
+mod optional;
 mod palette;
 mod panics;
 mod perf;
 mod place;
 mod qr;
 mod rename;
+mod save;
 mod serversetup;
 mod settings;
 mod settings_context;
+mod setupscene;
 mod sheet;
 mod slider;
 mod state;
@@ -85,6 +88,11 @@ fn main() {
         gpui_base::init(cx);
 
         let app = AppState::init(cx);
+        // Screenshots of setup show it without being the first start.
+        let shot = cfg!(feature = "shots") && std::env::var("SB_SHOT").is_ok_and(|s| s.starts_with("setup="));
+        if app.read(cx).core.needs_server() || shot {
+            setupscene::get_ready(cx);
+        }
         // The theme before the first window, so the first frame is already the right one.
         let mode = std::env::var("SB_THEME")
             .ok()
@@ -105,9 +113,7 @@ fn main() {
         perf::watch(cx);
         hang::start(cx);
         // The shells for Cmd+T, found off the main thread (Windows asks wsl.exe for its distros).
-        std::thread::spawn(|| {
-            let _ = state::profiles();
-        });
+        state::find_shells(cx);
         menubar::install(cx);
 
         // Clicking a needs-you notification brings the board forward with that chat selected.
@@ -127,6 +133,19 @@ fn main() {
             })
             .detach();
         }
+        // Setup's picture may still be giving its graphics memory back: closing the window dropped it a moment ago. After
+        // the window's own handler, so what that one saves is saved first.
+        cx.on_app_quit(|_| {
+            setupscene::wait_closed();
+            async {}
+        })
+        .detach();
         cx.activate(true);
     });
+    // The same for a picture that only went with its window. On a Mac the program has ended before this.
+    setupscene::wait_closed();
 }
+
+#[cfg(test)]
+#[path = "../../../testdir.rs"]
+mod testdir;

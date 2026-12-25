@@ -22,9 +22,11 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Hub {
@@ -39,6 +41,7 @@ pub struct Hub {
     sessions: tokio::sync::Mutex<HashMap<(String, String), Arc<Shared>>>,
     /// Set in a hub that a helper runs inside itself: terminals on this computer and nowhere else.
     local: Option<Local>,
+    started: Instant,
 }
 
 /// What a hub inside a helper (switchboard-node) knows: the one computer it opens terminals on, and the program
@@ -69,8 +72,68 @@ pub fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Writes a line to the hub's log. One that comes again and again is written once, then how often it came, at most
+/// once a minute.
 pub fn log(msg: impl AsRef<str>) {
-    eprintln!("{}", msg.as_ref());
+    static REPEATS: Mutex<Repeats> = Mutex::new(Repeats { last: String::new(), more: 0, since: None });
+    let lines = REPEATS.lock().unwrap_or_else(|e| e.into_inner()).lines(msg.as_ref(), Instant::now());
+    static LOG: LazyLock<Option<PathBuf>> = LazyLock::new(|| std::env::var_os("SWITCHBOARD_LOG").map(PathBuf::from));
+    for l in lines {
+        write_line(&l, &mut std::io::stderr(), LOG.as_deref());
+    }
+}
+
+/// Never stops the hub: `eprintln!` panics when it can't write. On Windows the output is a pipe to the program that
+/// writes the log (server/logfile.py). When that one is gone, the line goes into the log (`path`) from here.
+fn write_line(line: &str, out: &mut impl Write, path: Option<&Path>) {
+    if writeln!(out, "{line}").is_ok() {
+        return;
+    }
+    let Some(path) = path else { return };
+    let old = |n: u32| PathBuf::from(format!("{}.{n}", path.display()));
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_MAX) {
+        for n in (1..LOG_KEEP).rev() {
+            let _ = std::fs::rename(old(n), old(n + 1));
+        }
+        let _ = std::fs::rename(path, old(1));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+        let _ = f.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+/// As server/logfile.py has them: a log's size, and how many old ones stay.
+const LOG_MAX: u64 = 4 << 20;
+const LOG_KEEP: u32 = 3;
+
+struct Repeats {
+    last: String,
+    more: u64,
+    since: Option<Instant>,
+}
+
+impl Repeats {
+    /// What to write for this message.
+    fn lines(&mut self, msg: &str, now: Instant) -> Vec<String> {
+        let same = self.since.is_some() && msg == self.last;
+        if same {
+            self.more += 1;
+            if self.since.is_some_and(|t| now.duration_since(t) < Duration::from_secs(60)) {
+                return Vec::new();
+            }
+        }
+        let mut out = Vec::new();
+        if self.more > 0 {
+            let s = if self.more == 1 { "" } else { "s" };
+            out.push(format!("(the same again, {} more time{s})", self.more));
+        }
+        if !same {
+            out.push(msg.to_string());
+            self.last = msg.to_string();
+        }
+        (self.more, self.since) = (0, Some(now));
+        out
+    }
 }
 
 /// A place in the open list; leaving it (drop) frees the place.
@@ -99,6 +162,7 @@ impl Hub {
             next: AtomicU64::new(1),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             local: None,
+            started: Instant::now(),
         }))
     }
 
@@ -115,6 +179,7 @@ impl Hub {
             next: AtomicU64::new(1),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             local: Some(local),
+            started: Instant::now(),
         })
     }
 
@@ -289,12 +354,14 @@ pub fn not_local(peer: &SocketAddr) -> Option<Response> {
         .then(|| (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "only from this machine"}))).into_response())
 }
 
-/// Which background sessions have a terminal open right now. The server's reaper never stops those.
+/// Which background sessions have a terminal open right now. The server's reaper never stops those. `up` is how many
+/// seconds this hub has run: after a start nothing is open until the apps are back, and the server waits for them.
 async fn internal_open(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Response {
     if let Some(r) = not_local(&peer) {
         return r;
     }
-    ([(header::CACHE_CONTROL, "no-store")], Json(json!({"ok": true, "open": hub.open_terms()}))).into_response()
+    let body = json!({"ok": true, "open": hub.open_terms(), "up": hub.started.elapsed().as_secs()});
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -802,6 +869,49 @@ pub async fn serve_public(hub: Arc<Hub>, listener: tokio::net::TcpListener) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_repeats_is_logged_once_with_a_count() {
+        let mut r = Repeats { last: String::new(), more: 0, since: None };
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        assert_eq!(r.lines("a", at(0)), ["a"]);
+        assert!(r.lines("a", at(1)).is_empty());
+        assert!(r.lines("a", at(2)).is_empty());
+        assert_eq!(r.lines("b", at(3)), ["(the same again, 2 more times)", "b"]);
+        assert_eq!(r.lines("a", at(4)), ["a"]);
+        assert_eq!(r.lines("a", at(70)), ["(the same again, 1 more time)"]);
+        assert_eq!(r.lines("b", at(71)), ["b"]);
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_written_goes_into_the_log_and_stops_nothing() {
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = crate::testdir::path("sb-hub-log");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("hub.log");
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+        write_line("lost", &mut Gone, None);
+        write_line("no such folder", &mut Gone, Some(&dir.join("none").join("hub.log")));
+        write_line("one", &mut Gone, Some(&log));
+        write_line("two", &mut Gone, Some(&log));
+        assert_eq!(read("hub.log"), "one\ntwo\n");
+        std::fs::write(&log, vec![b'x'; LOG_MAX as usize + 1]).unwrap();
+        write_line("three", &mut Gone, Some(&log));
+        assert_eq!((read("hub.log").as_str(), read("hub.log.1").len()), ("three\n", LOG_MAX as usize + 1));
+        let mut out = Vec::new();
+        write_line("four", &mut out, Some(&log));
+        assert_eq!((out.as_slice(), read("hub.log").as_str()), (&b"four\n"[..], "three\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_tunnel_listener_knows_four_paths_and_no_other() {

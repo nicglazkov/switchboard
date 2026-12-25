@@ -1,6 +1,6 @@
 """The `ask` card on a waiting chat's row (spec 2026-10-13 needs-shaped replies): AskUserQuestion mapping, the Haiku
-card's validation and limits, the cache by transcript mtime, and `list` never waiting on Haiku."""
-import json, os, sys, time, unittest
+card's validation and limits, the cache by last message, and `list` never waiting on Haiku."""
+import json, os, subprocess, sys, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 from tests.helpers import entry, user, assistant, write_transcript, sb_options
@@ -146,7 +146,7 @@ class BuildAskTest(RpcBase):
             return out
         return run
 
-    def test_haiku_card_is_cached_for_the_mtime(self):
+    def test_haiku_card_is_cached_for_the_message(self):
         out = json.dumps({'kind': 'choose', 'summary': 'Pick an option',
                           'options': [{'label': 'Option 1', 'reply': 'Option 1.', 'recommended': True},
                                       {'label': 'Option 2', 'reply': 'Option 2.'}]})
@@ -155,14 +155,37 @@ class BuildAskTest(RpcBase):
         self.assertIn('Option 1 (I recommend it) or option 2?', self.seen[0][0])  # past the /exit noise
         self.assertIn('Never answer for the user', self.seen[0][1])
         cached = json.loads((self.sb.paths()['state'] / f'{SID_A}.ask.json').read_text())
-        self.assertEqual(cached, {'for': RPC_NOW - 60, 'ask': a})
+        self.assertEqual(cached, {'for': '2026-10-01T00:00:05Z', 'ask': a})
         got = self.sb.session_ask(SID_A, Path(self.path), RPC_NOW - 60, None, None, RPC_NOW)
         self.assertEqual(got, a)
         spawned = []
         self.sb.spawn_ask = lambda *x: spawned.append(x)
+        self.append(assistant('2026-10-01T00:03:00Z', 'Or option 3?'))
         later = self.sb.session_ask(SID_A, Path(self.path), RPC_NOW - 30, None, 'Pick one', RPC_NOW)  # changed since
         self.assertEqual((later['kind'], later['source'], later['summary']), ('open', 'claude_code', 'Pick one'))
         self.assertEqual(len(spawned), 1)
+
+    def append(self, *rows):
+        with open(self.path, 'a', encoding='utf-8') as f:
+            f.write(''.join(json.dumps(r) + '\n' for r in rows))
+
+    def test_bookkeeping_lines_start_no_new_run(self):
+        # Claude Code adds a line every few minutes while it watches a page: each one used to pay for the card again
+        run = self.runner(json.dumps({'kind': 'open', 'summary': 'Reply'}))
+        self.sb.spawn_ask = lambda path, sid, short: (self.sb.build_ask(path, sid, short, runner=run), self.sb.ask_release())
+
+        def look(mtime, *rows):
+            self.append(*rows)
+            os.utime(self.path, (mtime, mtime))
+            return self.sb.session_ask(SID_A, Path(self.path), mtime, None, None, RPC_NOW)
+        look(RPC_NOW - 900)
+        for i in range(3):
+            card = look(RPC_NOW - 800 + i * 100, {'type': 'artifact-watch', 'sessionId': SID_A, 'n': i})
+            self.assertEqual((card['source'], card['summary']), ('haiku', 'Reply'))
+        self.assertEqual(len(self.seen), 1)
+        look(RPC_NOW - 300, user('2026-10-01T00:04:00Z', 'option 2'), assistant('2026-10-01T00:04:05Z', 'Which color?'))
+        self.assertEqual(len(self.seen), 2)
+        self.assertIn('Which color?', self.seen[1][0])
 
     def test_a_failed_runner_caches_the_needs_card(self):
         self.cdir.joinpath('jobs', 'abcd1234').mkdir(parents=True)
@@ -210,6 +233,44 @@ class BuildAskTest(RpcBase):
         a = self.sb.build_ask(p, SID_A, None, runner=self.runner(AssertionError('not called')))
         self.assertEqual(a['source'], 'question_tool')
         self.assertEqual(self.seen, [])
+
+    def slow_claude(self, seconds):
+        """A stand-in for `claude -p` that takes this long to answer, on a made-up clock."""
+        def run(argv, text, timeout, **kw):
+            if seconds > timeout:
+                raise subprocess.TimeoutExpired('claude', timeout)
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'result': json.dumps({'kind': 'open', 'summary': 'Reply'})}), '')
+        self.sb.run_tree, self.sb._claude_exe = run, lambda: 'claude'
+
+    def test_a_card_that_takes_longer_than_30_seconds_is_kept(self):
+        sb = self.sb
+        for seconds, source in ((45, 'haiku'), (149, 'haiku'), (151, 'claude_code')):
+            with self.subTest(seconds=seconds):
+                sb._ask_cache(SID_A).unlink(missing_ok=True)
+                self.slow_claude(seconds)
+                self.assertTrue(sb.ask_slot(RPC_NOW))
+                sb.run_need_ask(self.path, SID_A, '')
+                self.assertEqual(sb.session_ask(SID_A, Path(self.path), RPC_NOW - 60, None, None, RPC_NOW)['source'], source)
+        self.assertGreater(sb.ASK_LOCK_TTL, 150 + 10, 'no second pass starts beside one that is still at it')
+        self.slow_claude(45)
+        with self.assertRaises(sb.RpcError):  # picking a computer still gives up: the server has 20 s for it
+            sb.rpc_ask({'prompt': 'Which one?', 'system': 'Pick'}, RPC_NOW, mac=False)
+
+    def test_a_card_never_shows_under_a_newer_question(self):
+        """Its buttons would answer the wrong one. A slow card can be done after the chat has moved on."""
+        sb = self.sb
+        self.slow_claude(149)
+        sb.run_need_ask(self.path, SID_A, '')
+        look = lambda mtime, busy: sb.session_ask(SID_A, Path(self.path), mtime, None, 'Which colour?', RPC_NOW, busy)
+        for mtime, busy in ((RPC_NOW - 60, True), (RPC_NOW - 5, False), (RPC_NOW - 5, True)):
+            self.assertEqual(look(mtime, busy)['source'], 'haiku', 'the same question keeps its card')
+        with open(self.path, 'a', encoding='utf-8') as f:
+            for row in (user('2026-10-01T00:01:00Z', 'option 1'), assistant('2026-10-01T00:01:05Z', 'Red or blue?')):
+                f.write(json.dumps(row) + '\n')
+        for mtime, busy in ((RPC_NOW - 60, True), (RPC_NOW - 5, False), (RPC_NOW - 5, True)):
+            with self.subTest(mtime=mtime - RPC_NOW, busy=busy):
+                a = look(mtime, busy)
+                self.assertEqual((a['source'], a['summary']), ('claude_code', 'Which colour?'))
 
     def test_the_detached_pass_frees_the_slot(self):
         self.assertTrue(self.sb.ask_slot(RPC_NOW))

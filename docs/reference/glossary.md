@@ -181,7 +181,7 @@ them. See [Library](../features/library.md).
 ## Needs you
 
 **Needs you** is the board's first column. A chat is there when Claude is waiting for an answer or a permission
-and the chat hasn't gone cold yet, or when the guard is holding a message you typed.
+and has waited for less than a day, or when the guard is holding a message you typed.
 
 ## Notices
 
@@ -207,8 +207,8 @@ computer. It works once and for ten minutes. See [Pair a computer](../features/p
 
 ## Parked
 
-A parked chat has waited for you for more than a day. It stays in **Needs you**, muted, and stops counting toward
-the badge and notifications.
+A parked chat has waited for you for more than a day. It has left **Needs you** for **Quiet** or **Gone
+cold**, and no longer counts toward the badge and notifications. You can still answer it.
 
 ## Place
 

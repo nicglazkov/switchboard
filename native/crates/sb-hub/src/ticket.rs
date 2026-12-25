@@ -306,8 +306,7 @@ mod tests {
 
     #[test]
     fn key_file_is_made_once_with_mode_600() {
-        let dir = std::env::temp_dir().join(format!("sbhub-key-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testdir::path("sbhub-key");
         let p = dir.join("cfg").join("term.key");
         let a = load_or_create_key(&p).unwrap();
         let b = load_or_create_key(&p).unwrap();

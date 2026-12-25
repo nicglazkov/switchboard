@@ -4,7 +4,7 @@ description: Every state a Claude Code chat can be in on the Switchboard board, 
 
 # Chat states
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+<p class="sb-meta">Last validated: Dec 24, 2026</p>
 
 This page describes every state a Claude Code chat can be in, what moves a chat from one state to the next,
 and how Switchboard knows. Read it when a chat is in a column you didn't expect.
@@ -19,12 +19,20 @@ A chat is in <span class="sb-pill need">Needs you</span> when Claude has paused 
 That can be a question at the end of a reply, a question Claude asks in the middle of its work, or a request
 for permission to use a tool.
 
-A chat stays in **Needs you** only until it goes cold, which means Claude no longer keeps a ready copy of it
-and the next message reads the whole chat again. It then leaves the column and isn't counted or announced. It
-says **Asked**, the question is still there, and you can answer it as usual.
+A chat stays in **Needs you** until you answer it, dismiss it, or a day has passed. The counts, the widgets and
+Claude Code's status line follow the same rule. The rule holds when Switchboard has put the chat to sleep in the
+meantime.
 
-A chat that has waited more than a day is parked. While it is still in the column it is muted, sorted to the
-bottom, and not counted or announced. You can still answer it as usual.
+Going cold doesn't change that. It means Claude no longer keeps a ready copy of the chat, so your answer reads the
+whole chat again. The row says **cold** next to the question, and for a big chat what the answer costs, such as
+"re-reads 200k".
+
+A chat that has waited more than a day is parked. It leaves **Needs you** for **Quiet**, or for **Gone cold** when
+it is big and cold, and isn't counted or announced. Its row says how long it has waited, such as "Waiting 2 days",
+with the question. You can still answer it as usual.
+
+A chat that another chat started is different: its questions go to the chat that started it. It needs you only while
+it is stopped at a prompt that only you can answer.
 
 ## Reply held
 
@@ -90,9 +98,9 @@ cold chat, whose reply is held first.</figcaption>
 Two things move a chat to the right without anyone doing anything: a reply ends, and then the cache runs out.
 Where the chat lands after that depends only on its size.
 
-When Claude asks something, the chat moves to **Needs you**. Your answer or reply moves it back to
-**Working**. A message to a chat in **Gone cold** moves the chat to **Needs you** first, and to **Working**
-only once you send the message anyway.
+When Claude asks something, the chat moves to **Needs you**. Your answer or reply moves it back to **Working**,
+and after a day without one the chat is parked. A message to a chat in **Gone cold** moves the chat to **Needs
+you** first, and to **Working** only once you send the message anyway.
 
 A chat leaves the board when it has gone unused long enough: 2 days for a chat that nothing has open, or 7 days
 for one that is still open. The **Quiet** column still keeps each computer's 8 newest chats, however old. The
@@ -114,7 +122,7 @@ computer again every few seconds. A signal from Claude Code shows on the board w
 waiting for the next round.
 
 The home computer then decides the state in a fixed order. A held message comes first, then waiting, then
-working, and a chat that is none of these is quiet. For a quiet chat, the cache and the size choose between
+working, and a chat that is none of these is quiet. For a quiet or parked chat, the cache and the size choose between
 **Warm now**, **Gone cold** and **Quiet**. Because one computer decides, the board, the terminal tabs and the
 phone apps all show the same state for a chat.
 

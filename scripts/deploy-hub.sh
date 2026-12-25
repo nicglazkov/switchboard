@@ -6,12 +6,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . native/scripts/hosts.sh
+. native/scripts/remote-dir.sh
 sb_hosts SB_SERVER_HOST
 H=$SB_SERVER_HOST
 REMOTE=${SB_REMOTE:-switchboard-hub-build}
 
+sb_take_dir "$H" "$REMOTE" SB_REMOTE
 ssh -q $H "mkdir -p $REMOTE/server"
-rsync -a --delete --exclude target --exclude dist --exclude server ./native/ ./branding.toml $H:$REMOTE/
+rsync -a --delete --exclude "/$SB_DIR_MARK" --exclude target --exclude dist --exclude server ./native/ ./branding.toml $H:$REMOTE/
 rsync -a server/fleet.py server/term.py server/switchboard-hub.service $H:$REMOTE/server/
 ssh -q $H "set -e; export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/$REMOTE
 cargo build --release --locked -q -p sb-hub

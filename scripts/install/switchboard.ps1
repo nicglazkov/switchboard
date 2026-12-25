@@ -12,7 +12,10 @@ $ErrorActionPreference = 'Stop'
 
 # (SWITCHBOARD_BASE and the ports below are for this script's own tests, and for a server run on other ports beside
 # the real one)
-$Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } else { Join-Path $env:LOCALAPPDATA 'Switchboard' }
+$RealBase = Join-Path $env:LOCALAPPDATA 'Switchboard'
+# (a server in a folder of its own has this script in it, which is for that one)
+$InBase = @('by-hand.txt', 'python.txt', 'app\server\server.py', 'uninstall\leftovers.py' | Where-Object { Test-Path (Join-Path $PSScriptRoot $_) }).Count -gt 0
+$Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } elseif ($InBase) { $PSScriptRoot } else { $RealBase }
 # install-server.ps1 -NoTasks leaves this file: nothing starts when you sign in, and this command starts and stops
 # every part itself, the node too.
 $ByHand = Test-Path (Join-Path $Base 'by-hand.txt')
@@ -52,7 +55,7 @@ $NodeExe = Join-Path $Base 'switchboard-node.exe'
 $KeysPy = Join-Path $App 'server\keys.py'
 function Procs {
     Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" |
-        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$App\server\server.py*" -or $_.CommandLine -like "*$App\server\downloads.py*" -or $_.CommandLine -like '*http.server 8131*') }
+        Where-Object { $_.CommandLine -and ($_.CommandLine -like "*$App\server\server.py*" -or $_.CommandLine -like "*$App\server\downloads.py*" -or ($Base -eq $RealBase -and $_.CommandLine -like '*http.server 8131*')) }
     $exes = @($HubExe); if ($ByHand) { $exes += $NodeExe }
     Get-CimInstance Win32_Process -Filter "Name = 'switchboard-hub.exe' OR Name = 'switchboard-node.exe'" |
         Where-Object { $_.ExecutablePath -and ($exes -contains $_.ExecutablePath) }
@@ -74,7 +77,14 @@ function Start-Parts {
         if (Test-Path $vbs) { Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$vbs`"" | Out-Null }
     }
 }
-function Stop-Parts { Procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
+# Apple's dns-sd, when this PC has it, announces the server on the network (server\bonjour.py starts it). It outlives a
+# server that is ended, and keeps app in use. Only the one for this server's port, by its exact command, and
+# none when nothing says which port a server in its own folder has.
+function Announcer {
+    if (-not $env:SWITCHBOARD_PORT -and ($Base.TrimEnd('\') -ne $RealBase.TrimEnd('\') -or ($ByHand -and -not (Test-Path $EnvFile)))) { return }
+    Get-CimInstance Win32_Process -Filter "Name = 'dns-sd.exe'" | Where-Object { $_.CommandLine -like "* _switchboard._tcp local $Port url=*" }
+}
+function Stop-Parts { @(Procs) + @(Announcer) | Where-Object { $_ } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
 
 # Runs a program and returns what it printed, a line each; $script:Rc is how it ended. What it prints as an error
 # is kept with the rest (and is not an error of this script).
@@ -85,10 +95,14 @@ function Run-Out([string]$exe, [string[]]$a) {
     return $out
 }
 
+# Runs a block with programs in it. Windows PowerShell 5 takes what a program prints as an error, and `2>` catches, for an
+# error of this script, and stops at it; not in here.
+function Quietly([scriptblock]$do) { $ErrorActionPreference = 'Continue'; & $do }
+
 # off, both or only; off where this server knows nothing of keys
 function Keys-Mode {
     if (-not $Py -or -not (Test-Path $KeysPy)) { return 'off' }
-    try { $m = (& $Py $KeysPy mode 2>$null | Select-Object -First 1) } catch { $m = '' }
+    try { $m = (Quietly { & $Py $KeysPy mode 2>$null } | Select-Object -First 1) } catch { $m = '' }
     if ($m -in 'both', 'only') { return $m }
     return 'off'
 }
@@ -171,10 +185,10 @@ function Ask([string]$what) {
     return ([string]$out[0]).Trim()
 }
 
-# Writes the small script that runs one part with no window, its output in a log.
+# Writes the small script that runs one part with no window, its output in a log. As UTF-16: see install-server.ps1.
 function Runner([string]$name, [string]$cmdline, [string]$log) {
     $inner = "cmd /c cd /d ""$App"" && $cmdline >> ""$log"" 2>&1"
-    Set-Content -Path (Join-Path $Base "$name.vbs") -Encoding ascii -Value ("CreateObject(""WScript.Shell"").Run """ + ($inner -replace '"', '""') + """, 0, False")
+    Set-Content -Path (Join-Path $Base "$name.vbs") -Encoding unicode -Value ("CreateObject(""WScript.Shell"").Run """ + ($inner -replace '"', '""') + """, 0, False")
 }
 
 # Links this PC to the server it runs, so its own chats show on the board: the helper for Claude Code, a code from
@@ -253,65 +267,144 @@ function Node-Cmd {
     exit $LASTEXITCODE
 }
 
+# What a logon task runs: its programs and what they are given, or '' when it is missing or could not be read. From the
+# scheduler itself: schtasks prints ? for letters the console's code page has not got. Read as XML: an apostrophe or an &
+# in a path is written another way there.
+function Task-Runs([string]$name) {
+    try {
+        $s = New-Object -ComObject Schedule.Service
+        $s.Connect()
+        $x = [string]$s.GetFolder('\').GetTask($name).Xml
+    } catch {
+        try { $x = @(Quietly { schtasks /Query /TN $name /XML 2>$null }) -join "`n" } catch { $x = '' }
+    }
+    try { return [string]([xml]$x.Trim()).DocumentElement.Actions.InnerText } catch { return $x }
+}
+# True when a logon task starts something in this server's folder. Their names are fixed, so with a second server in
+# another folder the tasks are the other one's.
+function Task-Here([string]$name) {
+    return (Task-Runs $name).IndexOf($Base.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+# Why a logon task may still be there, or '' when Windows lists its tasks and it is not one of them. (Asking for one
+# task by name ends the same way whether it is missing or could not be read.)
+function Task-Left([string]$name, [bool]$here) {
+    $all = @(Run-Out 'schtasks' @('/Query', '/FO', 'CSV', '/NH'))
+    if ($script:Rc -ne 0) { return "the logon task $name may still be there: Windows did not list its tasks. Look in Task Scheduler." }
+    if (-not @($all | Where-Object { $_ -like "*\$name`"*" }).Count) { return '' }
+    if ($here) { return "the logon task $name, which could not be removed. Remove it in Task Scheduler." }
+    if (Task-Runs $name) { return "the logon task $name, which starts something else than this server." }
+    return "the logon task $name, which could not be read. Look in Task Scheduler."
+}
+
+# What install-server.ps1 and this command put in a server's folder.
+$BaseNames = @('app', 'app.old', 'app.new', 'downloads', 'logs', 'python', 'python.old', 'python.new', 'python.bad', 'python.txt', 'old', 'new', 'bad',
+               'by-hand.txt', 'env.txt', 'update', 'uninstall', 'Switchboard*.vbs', 'switchboard.ps1', 'switchboard-hub.exe*',
+               'switchboard-node.exe', 'switchboard-node.*.old', 'switchboard-node.vbs', 'switchboard-node-task.xml')
+
+# A server run from a folder of its own beside the real one: only that folder's own things go. Everything else on
+# this PC (the logon tasks, the helper, the computer link, the app, settings and keys) belongs to the real one.
+function Uninstall-Beside {
+    if (-not (Test-Path (Join-Path $App 'server\server.py')) -and -not (Test-Path (Join-Path $Base 'python.txt')) -and -not $ByHand) {
+        Write-Host "There is no Switchboard server in $Base. Nothing was removed."; exit 1
+    }
+    Stop-Parts
+    $ours = @($Tasks | Where-Object { Task-Here $_ })
+    foreach ($t in $ours) { Run-Out 'schtasks' @('/Delete', '/TN', $t, '/F') | Out-Null }
+    Start-Sleep 1
+    Remove-Names $BaseNames
+    Write-Host "Removed the Switchboard server in $Base."
+    foreach ($t in $ours) { $l = Task-Left $t $true; if ($l) { Write-Host "Left: $l" } }
+    $rest = @(Get-ChildItem -Force $Base -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    if ($rest.Count) { Write-Host "Left in that folder: $($rest -join ', ')" }
+    else { Remove-Item -Force $Base -ErrorAction SilentlyContinue }
+    Write-Host 'Left as they were, because this PC''s other Switchboard uses them: any logon tasks of its own, the helper in Claude'
+    Write-Host "Code, switchboard-node, the app, and the settings, history and keys in $Cfg and $Me\.local\share\switchboard."
+    Write-Host "To remove that one, run: powershell -ExecutionPolicy Bypass -File `"$RealBase\switchboard.ps1`" uninstall"
+}
+function Remove-Names([string[]]$names) {
+    Get-ChildItem -Force $Base -ErrorAction SilentlyContinue | Where-Object { $n = $_.Name; $names | Where-Object { $n -like $_ } } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Uninstall {
     $purge = @($Rest | Where-Object { $_ -in '--purge', '-Purge', '-purge' }).Count -gt 0
     $yes = @($Rest | Where-Object { $_ -in '--yes', '-y', '-Yes', '-yes' }).Count -gt 0
     $odd = @($Rest | Where-Object { $_ -notin '--purge', '-Purge', '-purge', '--yes', '-y', '-Yes', '-yes' })
     if ($odd.Count) { Write-Host 'usage: switchboard.ps1 uninstall [--purge] [--yes]'; exit 2 }
-    if (-not $yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-        $q = if ($purge) { 'Remove Switchboard from this PC, with its settings, history and keys? [y/N]' } else { 'Remove Switchboard from this PC? Settings and history are kept. [y/N]' }
-        if ((Read-Host $q) -notmatch '^(y|yes)$') { Write-Host 'Nothing was removed.'; exit 1 }
+    if (-not $env:SWITCHBOARD_BASE -and -not $InBase -and $PSScriptRoot.TrimEnd('\') -ne $RealBase.TrimEnd('\')) {
+        Write-Host "This copy of switchboard.ps1 is not in a server's folder, so it can't tell which server to remove. Nothing was removed."
+        Write-Host "Set SWITCHBOARD_BASE to the server's folder and run it again. The usual one is $RealBase"
+        exit 1
     }
+    # Beside another server, when no logon task starts this one or when the usual folder has a server too: settings,
+    # keys and the helper are for the whole PC, so they stay.
+    $beside = $Base.TrimEnd('\') -ne $RealBase.TrimEnd('\') -and
+        ((Test-Path (Join-Path $RealBase 'app\server\server.py')) -or -not @($Tasks | Where-Object { Task-Here $_ }).Count)
+    # The list of what is outside this folder (server\leftovers.py, the one the installer uses too), where a run
+    # that was stopped halfway finds it again.
+    $Tool = @((Join-Path $App 'server\leftovers.py'), (Join-Path $Base 'uninstall\leftovers.py')) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $keys = $yes
+    if (-not $yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        $q = if ($beside) { "Remove only the Switchboard server in ${Base}? [y/N]" } elseif ($purge) { 'Remove Switchboard from this PC, with its settings, history and keys? [y/N]' } else { 'Remove Switchboard from this PC? Settings and history are kept. [y/N]' }
+        if ((Read-Host $q) -notmatch '^(y|yes)$') { Write-Host 'Nothing was removed.'; exit 1 }
+        if ($purge -and -not $beside -and $Tool -and $Py) {
+            $here = @(Run-Out $Py @($Tool, 'keys', '--os', 'windows'))
+            if ($script:Rc -eq 0 -and $here.Count) {
+                Write-Host 'These saved keys are here too:'
+                $here | ForEach-Object { Write-Host "  $_" }
+                $keys = (Read-Host 'Remove them as well? You will need to enter or make them again. [y/N]') -match '^(y|yes)$'
+            }
+        }
+    }
+    if ($beside) { Uninstall-Beside; return }
     $removed = @(); $left = @()
     $hadKeys = $false
-    $HelperDir = Join-Path $HOME '.claude\switchboard'
+    $HelperDir = Join-Path $Me '.claude\switchboard'
     $Sb = Join-Path $HelperDir 'sb.py'
     $helperLeft = $false
+    if ($Tool) {
+        New-Item -ItemType Directory -Force (Join-Path $Base 'uninstall') | Out-Null
+        $copy = Join-Path $Base 'uninstall\leftovers.py'
+        if ($Tool -ne $copy) { Copy-Item $Tool $copy -Force; $Tool = $copy }
+    }
 
     # 1. the helper: Claude Code's hooks, status line and tools go back to how they were
     if (Test-Path $Sb) {
-        $ok = $false
-        if ($Py) { try { & $Py $Sb uninstall 2>&1 | Out-Null; $ok = ($LASTEXITCODE -eq 0) } catch { $ok = $false } }
+        $ok = $false; $out = @()
+        if ($Py) { $out = @(Run-Out $Py @($Sb, 'uninstall')); $ok = ($script:Rc -eq 0) }
         if ($ok) {
             Remove-Item -Force $Sb -ErrorAction SilentlyContinue
-            $removed += "the helper: its hooks, status line and tools are out of Claude Code ($HOME\.claude)"
+            $removed += "the helper: its hooks, status line and tools are out of Claude Code ($Me\.claude)"
         } else {
             $helperLeft = $true
-            $left += "$Sb  the helper, which could not take itself out of Claude Code"
+            $left += "$Sb  the helper, which could not take itself out of Claude Code$(if ($out.Count) { ": $($out -join ' ')" }). Its hooks may still be in Claude Code. To try again, run: `"$(if ($Py) { $Py } else { 'python' })`" `"$Sb`" uninstall"
         }
     }
 
-    # 2. switchboard-node, which links this PC to a server
+    # 2. switchboard-node, which links this PC to a server. (Stopping it here does not stop what it started, so this
+    #    goes on in a terminal that Switchboard opened.)
     $Node = Join-Path $Base 'switchboard-node.exe'
+    $nodeLeft = $false
     if (Test-Path $Node) {
         $out = @(); $ok = $false
-        $hadKeys = (Test-Path (Join-Path $HOME '.config\switchboard\device.key')) -or (Test-Path (Join-Path $HOME '.local\share\switchboard\paired.json'))
+        $hadKeys = (Test-Path (Join-Path $Me '.config\switchboard\device.key')) -or (Test-Path (Join-Path $Me '.local\share\switchboard\paired.json'))
         $nodeArgs = @('uninstall'); if ($purge) { $nodeArgs += '--purge' }  # (its key and its paired devices stay unless --purge)
-        try { $out = @(& $Node @nodeArgs 2>&1 | ForEach-Object { "$_" }); $ok = ($LASTEXITCODE -eq 0) } catch { $out += "$_" }
+        $out = @(Run-Out $Node $nodeArgs); $ok = ($script:Rc -eq 0)
         if ($ok) { $removed += 'switchboard-node, which linked this PC to a server'; $removed += $out | ForEach-Object { "  $_" } }
-        else { $left += "$Node  it could not remove itself. Run: `"$Node`" uninstall"; $left += $out | ForEach-Object { "  $_" } }
+        else { $nodeLeft = $true; $left += "$Node  it could not remove itself. Run: `"$Node`" uninstall"; $left += $out | ForEach-Object { "  $_" } }
     }
 
-    # 3. the server, its downloads and their logon tasks; then Switchboard's own Python, which nothing uses once
-    #    the helper and the server are gone (a program still running from it is stopped first)
+    # 3. the server, its hub and downloads, and the logon tasks that start them (only the ones that start this one)
     Stop-Parts
-    foreach ($t in $Tasks) { schtasks /Delete /TN $t /F 2>$null | Out-Null }
-    if (Test-Path $App) { $removed += 'the server, its downloads and the logon tasks that started them' }
-    $OwnPy = Join-Path $Base 'python'
-    $keep = @()
-    if (Test-Path $Node) { $keep += 'switchboard-node*' }
-    if (Test-Path $OwnPy) {
-        if ($helperLeft) { $keep += 'python'; $left += "$OwnPy  Switchboard's own Python, which the helper still uses" }
-        else {
-            Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath -like "$OwnPy\*" -and $_.ProcessId -ne $PID } |
-                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-            $removed += "Switchboard's own Python"
-        }
+    if (Test-Path $App) { $removed += 'the server and its downloads' }
+    $gone = @()
+    foreach ($t in $Tasks) {
+        $here = Task-Here $t
+        if ($here) { Run-Out 'schtasks' @('/Delete', '/TN', $t, '/F') | Out-Null }
+        $l = Task-Left $t $here
+        if ($l) { $left += $l } elseif ($here) { $gone += $t }
     }
-    Get-ChildItem -Force $Base -ErrorAction SilentlyContinue | Where-Object { $n = $_.Name; -not ($keep | Where-Object { $n -like $_ }) } |
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    if (-not (Get-ChildItem -Force $Base -ErrorAction SilentlyContinue)) { Remove-Item -Force $Base -ErrorAction SilentlyContinue }
-    $removed += 'the switchboard command (switchboard.ps1)'
+    if ($gone.Count) { $removed += "the logon tasks $($gone -join ', '), which started them" }
 
     # 4. the app, through its own uninstaller when it is here
     $AppUn = Join-Path $env:LOCALAPPDATA 'Programs\Switchboard\Uninstall Switchboard.exe'
@@ -321,16 +414,51 @@ function Uninstall {
         if ($ok) { $removed += 'the Switchboard app' } else { $left += "$(Split-Path $AppUn)  the app. Remove it in Settings, Apps." }
     }
 
-    # 5. settings, history and keys
-    foreach ($d in @(@((Join-Path $HOME '.config\switchboard'), 'settings and keys'), @((Join-Path $HOME '.local\share\switchboard'), 'history and logs'),
-                     @($HelperDir, "the helper's own files"))) {
-        if (-not (Test-Path $d[0])) { continue }
-        if ($purge -and -not ($helperLeft -and $d[0] -eq $HelperDir)) {
-            Remove-Item -Recurse -Force $d[0] -ErrorAction SilentlyContinue
-            if (-not (Test-Path $d[0])) { $removed += "$($d[0])  $($d[1])"; continue }
+    # 5. settings, history, logs, copies, keys, and what stays whatever is asked for
+    $swept = $false
+    if ($Tool -and $Py) {
+        $a = @($Tool, 'sweep', '--os', 'windows')
+        if ($purge) { $a += '--purge' }
+        if ($keys) { $a += '--keys' }
+        if ($helperLeft) { $a += '--helper-stays' }
+        foreach ($l in @(Run-Out $Py $a)) {
+            $how, $what = $l -split "`t", 2
+            if ($how -eq 'removed') { $removed += $what } elseif ($how -eq 'left') { $left += $what } elseif ($how -eq 'ok') { $swept = $true }
         }
-        $left += "$($d[0])  $($d[1])"
     }
+    if (-not $swept) {
+        foreach ($d in @(@($Cfg, 'settings and keys'), @((Join-Path $Me '.local\share\switchboard'), 'history and logs'), @($HelperDir, "the helper's own files"))) {
+            if (Test-Path $d[0]) { $left += "$($d[0])  $($d[1]), which may still be there" }
+        }
+        $left += "Not every place could be checked (the list needs Python and the server's own files). Install Switchboard again and run this again."
+    }
+
+    # 6. this folder, with Switchboard's own Python, which nothing uses now (a program still running from it is
+    #    stopped first)
+    $OwnPy = Join-Path $Base 'python'
+    $keep = @()
+    if ($nodeLeft) { $keep += 'switchboard-node*' }
+    if (Test-Path $OwnPy) {
+        if ($helperLeft) { $keep += 'python'; $left += "$OwnPy  Switchboard's own Python, which the helper still uses" }
+        else {
+            Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath -like "$OwnPy\*" -and $_.ProcessId -ne $PID } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            $removed += "Switchboard's own Python"
+        }
+    }
+    # (the real folder is Switchboard's alone, the app's cache and logs included; one named in SWITCHBOARD_BASE may
+    # have been there before)
+    $mine = if ($Base.TrimEnd('\') -eq $RealBase.TrimEnd('\')) { @('*') } else { $BaseNames }
+    $go = @(Get-ChildItem -Force $Base -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } |
+        Where-Object { $n = $_; ($mine | Where-Object { $n -like $_ }) -and -not ($keep | Where-Object { $n -like $_ }) })
+    if ($go.Count) { Remove-Names $go }
+    $rest = @(Get-ChildItem -Force $Base -ErrorAction SilentlyContinue | Where-Object { $n = $_.Name; -not ($keep | Where-Object { $n -like $_ }) } | ForEach-Object { $_.Name })
+    if ($rest.Count) { $left += "$Base  could not be removed, or is not Switchboard's: $($rest -join ', ')" }
+    elseif (-not $keep.Count) {
+        Remove-Item -Force $Base -ErrorAction SilentlyContinue
+        if (Test-Path $Base) { $left += "$Base  could not be read or removed" }
+    }
+    $removed += 'the switchboard command (switchboard.ps1)'
 
     Write-Host 'Switchboard is removed from this PC.'
     Write-Host 'Removed:'
@@ -340,7 +468,7 @@ function Uninstall {
         $left | ForEach-Object { Write-Host "  $_" }
         if (-not $purge) { Write-Host 'Settings, history and keys are kept in case you install it again. Delete those folders if you do not want them.' }
     } else { Write-Host 'Nothing of Switchboard is left on this PC.' }
-    if ($purge -and $hadKeys -and -not (Test-Path (Join-Path $HOME '.config\switchboard\device.key'))) {
+    if ($purge -and $hadKeys -and -not (Test-Path (Join-Path $Me '.config\switchboard\device.key'))) {
         Write-Host "This computer's key and its list of paired devices are removed: every device that was paired with this computer will need to pair again."
     }
     Write-Host 'Your other computers each have their own copy. Run this on them too.'
@@ -351,7 +479,7 @@ switch ($Verb) {
     'stop' { Stop-Parts; Write-Host 'Stopped.' }
     'restart' { Stop-Parts; Start-Sleep 1; Start-Parts; Start-Sleep 3; Status }
     'status' { Status }
-    'logs' { foreach ($p in 'server', 'hub', 'downloads', 'node') { $f = Join-Path $Logs "$p.log"; if (Test-Path $f) { "== $p"; Get-Content $f -Tail 30 } } }
+    'logs' { foreach ($p in 'server', 'hub', 'downloads', 'node') { $f = Join-Path $Logs "$p.log"; if (Test-Path $f) { "== $p"; @("$f.1", $f) | Where-Object { Test-Path $_ } | ForEach-Object { Get-Content $_ -Tail 30 } | Select-Object -Last 30 } } }
     'setup' { & $Py (Join-Path $App 'install\setup.py') @Rest }
     'link' { Link }
     'keys' { Keys }

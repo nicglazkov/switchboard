@@ -111,8 +111,11 @@ pub struct RosterRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateRow {
     pub machine: String,
-    /// "paired" or "needs update".
+    /// "paired", "needs update" (its helper doesn't know the question) or "can't" (something else is in the way).
     pub state: String,
+    /// What is in the way and what to do about it, unless it is paired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// `GET /status`.

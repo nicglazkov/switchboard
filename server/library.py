@@ -6,7 +6,7 @@ machine keeps its own in its keychain, and only their names travel.
 server.App owns one Library through Features and calls: plan_tools() when a job is submitted, ready() just before a
 job reaches its machine, job_done() when it finishes, decorate() on /api/sessions, after_poll() from the poller, and
 get()/post() for the /api/library routes."""
-import base64, hashlib, io, json, os, re, shutil, tarfile, threading, time, traceback, uuid, zlib
+import base64, hashlib, io, json, re, shutil, tarfile, threading, time, traceback, uuid, zlib
 from pathlib import Path
 
 import durable
@@ -51,17 +51,7 @@ def log(msg):
     print(time.strftime('%Y-%m-%d %H:%M:%S'), msg, flush=True)
 
 
-def jload(p, default):
-    try:
-        d = json.loads(Path(p).read_text(encoding='utf-8'))
-        return d if isinstance(d, type(default)) else default
-    except (OSError, ValueError):
-        return default
-
-
-def jsave(p, obj):
-    p = Path(p)
-    durable.put(p, json.dumps(obj, indent=1), tmp=p.with_name(f'{p.name}.{os.getpid()}.{threading.get_ident()}.tmp'))
+LATE_WAITS = (0.2, 0.5, 1, 2, 3)  # how long a start waits for a library.json that will not open
 
 
 def ck(machine, sid):
@@ -203,19 +193,27 @@ class Library:
         self.lock = threading.RLock()
         self.push_locks, self.refreshing, self.errors = {}, set(), {}
         self.background = background or (lambda fn: threading.Thread(target=fn, daemon=True).start())
-        self.d = self._load()
-        self.states = jload(self.state_file, {})  # machine -> its last library_state answer, kept for when it is offline
+        self._waiting = []  # jobs that ended while library.json would not open: what they say is kept once it does
+        self.mem = durable.Memory(self.file, self._take)
+        self.mem.open()
+        self.states, self.states_mem = {}, durable.Memory(self.state_file, self._take_states)  # machine -> its last library_state answer, kept for when it is offline
+        self.states_mem.open()
 
     # ---- the store
-    def _load(self):
+    def _take_states(self, d, status):
+        self.states = {k: v for k, v in (d or {}).items() if isinstance(v, dict)}
+
+    def _take(self, d, status):
         """library.json. One that cannot be read is not an empty library: taken for one, every machine would be told
         to drop every tool. It is put aside (library.json.bad-<time>) and its last good copy is used (durable.load).
         With no good copy the library starts empty, and until a readable library.json is back and the server starts
-        again, nothing is dropped from any machine."""
-        d, status = durable.load(self.file, None, dict)
+        again, nothing is dropped from any machine. Nor while it is there and will not open (durable.Memory)."""
         # (library.json.bad: where a server from before durable.load put it. Nobody has looked at it yet.)
-        self.broken = status == durable.BROKEN or (status == durable.ABSENT and self.file.with_name(self.file.name + '.bad').exists())
-        if status == durable.RECOVERED:
+        if status is not None:  # (None: a change was taken back, and the library is as lost as it was)
+            self.broken = not self.mem.loaded or status == durable.BROKEN or (status == durable.ABSENT and self.file.with_name(self.file.name + '.bad').exists())
+        if self.mem.late:
+            pass  # said the first time
+        elif status == durable.RECOVERED:
             log('library: library.json could not be read, so its last good copy is in use')
         elif status == durable.BROKEN:
             log("library: library.json could not be read and has no good copy, so no machine's tools are touched")
@@ -225,21 +223,31 @@ class Library:
         d['defaults'] = [t for t in d.get('defaults') or [] if t in d['tools']] if isinstance(d.get('defaults'), list) else []
         for k in ('machines', 'chats', 'modes'):  # modes: {machine/sid: 'auto'} for chats whose tools are picked at launch
             d[k] = d.get(k) if isinstance(d.get(k), dict) else {}
-        return d
+        self.d = d
+        if self.mem.loaded and self._waiting:
+            waiting, self._waiting = self._waiting, []
+            for job in waiting:
+                self.job_done(job)
 
-    def _save(self):  # caller holds lock
+    def _held(self):  # caller holds lock
         if len(self.d['chats']) > CHATS_KEEP:
             for k in list(self.d['chats'])[:len(self.d['chats']) - CHATS_KEEP]:
                 del self.d['chats'][k]
                 self.d['modes'].pop(k, None)
+        return self.d
+
+    def _save(self):  # caller holds lock
+        """For what the server notes by itself. What a person changes goes through _change."""
         try:
-            # fresh: the copy beside it is of this save, so a tool that was deleted, or taken off a machine, never
-            # comes back from the copy. force: a library that was lost starts over with what is published next,
-            # and the lost file stays beside it; `broken` keeps every machine's tools until the next start.
-            durable.put(self.file, json.dumps(self.d, indent=1), fresh=True, force=True,
-                        tmp=self.file.with_name(f'{self.file.name}.{os.getpid()}.{threading.get_ident()}.tmp'))
+            self.mem.save(self._held(), fresh=True)
         except OSError:
             log('could not save library.json: ' + traceback.format_exc(limit=1))
+
+    def _change(self):  # caller holds lock
+        """Around a change someone asked for (durable.Memory.change). fresh: the copy beside it is of this save, so a tool
+        that was deleted, or taken off a machine, never comes back from the copy. A library that was lost starts over with
+        what is published next, and the lost file stays beside it; `broken` keeps every machine's tools."""
+        return self.mem.change(self._held, fresh=True)
 
     def _bundle(self, tool, v):
         return self.root / tool / f'{v}.tar.gz'
@@ -255,7 +263,10 @@ class Library:
     def known(self, v):
         self.tool_name(v)
         if v not in self.d['tools']:
-            raise self._err(404, f"There's no tool {v} in the library.")
+            with self.lock:
+                self.mem.need()  # (it may only not be known now)
+                if v not in self.d['tools']:
+                    raise self._err(404, f"There's no tool {v} in the library.")
         return v
 
     def check_tools(self, v):
@@ -311,15 +322,15 @@ class Library:
             p = self._bundle(tool, v)
             p.parent.mkdir(parents=True, exist_ok=True)
             durable.put(p, blob, tmp=p.with_name(f'.{v}.{uuid.uuid4().hex}.tmp'))
-            t.update(description=(description or info['description'] or t.get('description') or '')[:500], kinds=info['kinds'],
-                     mode=info['mode'], secrets=info['secrets'], skill_secrets=info['skill_secrets'], latest=v)
-            t.setdefault('auto', True)
-            if isinstance(when, str) and when.strip():
-                t['when'] = ' '.join(when.split())[:WHEN_MAX]
-            t['versions'].append({'v': v, 'at': self.app.clock(), 'by': str(by or '')[:64], 'sha256': sha, 'size': len(blob),
-                                  'note': str(note or '')[:500]})
-            self.d['tools'][tool] = t
-            self._save()
+            with self._change():
+                t.update(description=(description or info['description'] or t.get('description') or '')[:500], kinds=info['kinds'],
+                         mode=info['mode'], secrets=info['secrets'], skill_secrets=info['skill_secrets'], latest=v)
+                t.setdefault('auto', True)
+                if isinstance(when, str) and when.strip():
+                    t['when'] = ' '.join(when.split())[:WHEN_MAX]
+                t['versions'].append({'v': v, 'at': self.app.clock(), 'by': str(by or '')[:64], 'sha256': sha, 'size': len(blob),
+                                      'note': str(note or '')[:500]})
+                self.d['tools'][tool] = t
         log(f'library: {tool} v{v} from {by}')
         self._push_all(tool)
         self.app.bump()
@@ -374,8 +385,9 @@ class Library:
             raise
         self.errors.pop((name, tool), None)
         with self.lock:
-            st = self.states.setdefault(name, {})
-            st.setdefault('tools', {}).setdefault(tool, {})['installed'] = v
+            if self.states_mem.open():  # (else the computer says it, once it is asked)
+                st = self.states.setdefault(name, {})
+                st.setdefault('tools', {}).setdefault(tool, {})['installed'] = v
         if refresh:
             self._try(self.refresh, name)
         return v
@@ -384,13 +396,20 @@ class Library:
         """The machine's library_state, kept for /api/library (and for when it is offline)."""
         r = self.app._call(name, {'verb': 'library_state'}, timeout=30)
         with self.lock:
-            self.states[name] = {'at': self.app.clock(), 'tools': r.get('tools') if isinstance(r.get('tools'), dict) else {},
-                                 'keychain': r.get('keychain'), 'warning': r.get('warning')}
-            try:
-                jsave(self.state_file, self.states)
-            except OSError:
-                pass
-        return self.states[name]
+            rec = {'at': self.app.clock(), 'tools': r.get('tools') if isinstance(r.get('tools'), dict) else {},
+                   'keychain': r.get('keychain'), 'warning': r.get('warning')}
+            for tool, had in rec['tools'].items():
+                # A send whose last answer was lost still worked: the computer has the version, so its error goes.
+                latest = (self.d['tools'].get(tool) or {}).get('latest')
+                if latest and isinstance(had, dict) and had.get('installed') == latest:
+                    self.errors.pop((name, tool), None)
+            if self.states_mem.open():  # (else not kept: it is asked again)
+                self.states[name] = rec
+                try:
+                    self.states_mem.save(self.states)
+                except OSError:
+                    pass
+        return rec
 
     def reconcile(self, name):
         """A machine that was away catches up: tools it should have get their latest version, tools it should not
@@ -416,6 +435,9 @@ class Library:
     def after_poll(self):
         """Every online machine with the library is asked what it has at most every STATE_EVERY seconds."""
         now = self.app.clock()
+        with self.lock:
+            if not all([self.mem.open(), self.states_mem.open()]):
+                return  # they are asked once both files open
         for name in list(self.app.fleet.machines):
             st = self.app.fleet.state.get(name) or {}
             if not st.get('online') or not self.has_feature(name) or name in self.refreshing:
@@ -436,7 +458,15 @@ class Library:
     # ---- chats: what a start, resume or relaunch carries, and what a finished job records
     def plan_tools(self, kind, machine, plan):
         """At submit: the job's plan gets the tool list its chat starts with. New chats (start, fresh) get the
-        defaults too; resume, relaunch, fresh, compact and continue carry the chat's recorded list."""
+        defaults too; resume, relaunch, fresh, compact and continue carry the chat's recorded list. While library.json
+        would not open the list isn't known: ready() picks it, just before the job goes out."""
+        with self.lock:
+            if self.mem.open():
+                return self._pick(kind, machine, plan)
+            plan['tools_wait'] = [kind, machine]
+        return plan
+
+    def _pick(self, kind, machine, plan):
         with self.lock:
             defaults = [t for t in self.d['defaults'] if t in self.d['tools']]
             chats = self.d['chats']
@@ -448,7 +478,7 @@ class Library:
                 else:
                     asked = [t for t in plan.get('tools') or [] if t in self.d['tools']]
                     plan['tools'], plan['tools_asked'] = list(dict.fromkeys(asked + defaults)), asked
-            elif kind in ('resume', 'fresh', 'relaunch', 'compact') and isinstance(req.get('sid'), str):
+            elif kind in ('resume', 'fresh', 'relaunch', 'message', 'compact') and isinstance(req.get('sid'), str):
                 key = ck(machine, req['sid'])
                 rec = chats.get(key)
                 if self.d['modes'].get(key) == 'auto':  # an auto chat gets the library as it is now
@@ -466,9 +496,29 @@ class Library:
                     plan['tools'] = [t for t in rec if t in self.d['tools']]
         return plan
 
-    def ready(self, name, plan, req):
+    def _late(self, plan, jid):
+        """The list of a job that was submitted while library.json would not open. It waits a moment for the file. If that
+        stays shut, a chat that goes on keeps its own list (its computer knows it), and a new one gets what the older copy
+        names. Neither is written down then (job_done)."""
+        for wait in LATE_WAITS:
+            with self.lock:
+                if self.mem.open():
+                    break
+            self.app.sleep(wait)
+        with self.lock:
+            known, (kind, machine) = self.mem.open(), plan['tools_wait']
+            if known or kind in ('start', 'continue'):
+                self._pick(kind, machine, plan)
+        if known:
+            plan.pop('tools_wait')
+            if jid:
+                self.app._set(jid, plan=dict(plan))
+
+    def ready(self, name, plan, req, jid=None):
         """Just before the job reaches its machine: tools it does not have yet are pushed first, and the request
         carries the list. An agent without the library gets nothing extra, unless tools were asked for by name."""
+        if plan.get('tools_wait') and req.get('verb') in ('start', 'resume', 'fresh', 'compact'):
+            self._late(plan, jid)
         tools = plan.get('tools')
         if tools is None or req.get('verb') not in ('start', 'resume', 'fresh', 'compact'):
             return req
@@ -486,7 +536,7 @@ class Library:
             try:
                 self.push(name, tool, refresh=False)
                 self._connect_record(name, tool)
-            except self.HttpError as e:  # the chat still starts; the agent names what it could not find
+            except (self.HttpError, OSError) as e:  # the chat still starts; the agent names what it could not find
                 log(f'library: {tool} to {name} before a start: {e}')
         out = dict(req, tools=list(tools), tools_meta=self.tools_meta(tools))
         if plan.get('tools_mode') == 'auto':
@@ -495,22 +545,25 @@ class Library:
 
     def _connect_record(self, name, tool):
         with self.lock:
-            ts = self.d['machines'].setdefault(name, [])
-            if tool not in ts:
-                ts.append(tool)
-                self._save()
+            self.mem.need()
+            if tool not in self.d['machines'].get(name, []):
+                with self._change():
+                    self.d['machines'].setdefault(name, []).append(tool)
 
     def job_done(self, job):
         """A finished start, resume, fresh, relaunch, compact or continue: the new chat keeps the list it started with."""
         try:
             plan = job.get('plan') or {}
             tools, sid = plan.get('tools'), job.get('sid')
-            if job.get('state') != 'done' or tools is None or not isinstance(sid, str) or not SID_RE.fullmatch(sid):
+            if job.get('state') != 'done' or tools is None or plan.get('tools_wait') or not isinstance(sid, str) or not SID_RE.fullmatch(sid):
                 return
             got = job.get('tools')  # what the machine attached (an auto chat leaves out tools that lack a key there)
             if isinstance(got, list) and all(valid_tool(t) for t in got):
                 tools = got
             with self.lock:
+                if not self.mem.open():
+                    self._waiting = self._waiting[-199:] + [json.loads(json.dumps(job))]
+                    return
                 key = ck(job['machine'], sid)
                 self.d['chats'].pop(key, None)  # newest last, so the oldest go first when the list is trimmed
                 self.d['chats'][key] = list(tools)
@@ -537,6 +590,7 @@ class Library:
     # ---- routes
     def view(self):
         with self.lock:
+            self.mem.open()
             tools = [dict({k: t.get(k) for k in ('description', 'kinds', 'mode', 'secrets', 'skill_secrets', 'latest', 'versions')},
                           name=n, auto=t.get('auto') is not False, when=t.get('when') or '')
                      for n, t in sorted(self.d['tools'].items())]
@@ -661,10 +715,9 @@ class Library:
             self.app.bump()
             return {'ok': True, 'tool': tool, 'machine': name, 'connected': True, 'installed': v}
         with self.lock:
-            ts = self.d['machines'].get(name) or []
-            if tool in ts:
-                ts.remove(tool)
-                self._save()
+            if tool in (self.d['machines'].get(name) or []):
+                with self._change():
+                    self.d['machines'][name].remove(tool)
             self.errors.pop((name, tool), None)
         st = self.app.fleet.state.get(name) or {}
         if st.get('online') and self.has_feature(name):  # offline: dropped when it is back (reconcile)
@@ -687,13 +740,13 @@ class Library:
                 raise self._err(400, f'{k} is one line of text, up to {cap} characters.')
         with self.lock:
             t = self.d['tools'][tool]
-            if 'auto' in body:
-                t['auto'] = body['auto']
-            if 'when' in body:
-                t['when'] = ' '.join(body['when'].split())
-            if 'description' in body and body['description'].strip():
-                t['description'] = ' '.join(body['description'].split())
-            self._save()
+            with self._change():
+                if 'auto' in body:
+                    t['auto'] = body['auto']
+                if 'when' in body:
+                    t['when'] = ' '.join(body['when'].split())
+                if 'description' in body and body['description'].strip():
+                    t['description'] = ' '.join(body['description'].split())
             out = {'ok': True, 'tool': tool, 'auto': t.get('auto') is not False, 'when': t.get('when') or '',
                    'description': t.get('description') or ''}
         self.app.bump()
@@ -705,11 +758,11 @@ class Library:
             raise self._err(400, 'on must be true or false')
         with self.lock:
             ds = self.d['defaults']
-            if on and tool not in ds:
-                ds.append(tool)
-            elif not on and tool in ds:
-                ds.remove(tool)
-            self._save()
+            with self._change():
+                if on and tool not in ds:
+                    ds.append(tool)
+                elif not on and tool in ds:
+                    ds.remove(tool)
             out = list(ds)
         self.app.bump()
         return {'ok': True, 'defaults': out}
@@ -721,8 +774,8 @@ class Library:
             if not isinstance(v, int) or isinstance(v, bool) or not any(x.get('v') == v for x in t['versions']) \
                     or not self._bundle(tool, v).is_file():
                 raise self._err(400, f'{tool} has no version {v}.')
-            t['latest'] = v
-            self._save()
+            with self._change():
+                t['latest'] = v
         log(f'library: {tool} rolled back to v{v}')
         self._push_all(tool)
         self.app.bump()
@@ -732,15 +785,15 @@ class Library:
         tool = self.known(body.get('tool'))
         with self.lock:
             had = self._connected(tool)
-            del self.d['tools'][tool]
-            if tool in self.d['defaults']:
-                self.d['defaults'].remove(tool)
-            for ts in list(self.d['machines'].values()) + list(self.d['chats'].values()):
-                if tool in ts:
-                    ts.remove(tool)
+            with self._change():
+                del self.d['tools'][tool]
+                if tool in self.d['defaults']:
+                    self.d['defaults'].remove(tool)
+                for ts in list(self.d['machines'].values()) + list(self.d['chats'].values()):
+                    if tool in ts:
+                        ts.remove(tool)
             for k in [k for k, e in self.errors.items() if k[1] == tool]:
                 del self.errors[k]
-            self._save()
         shutil.rmtree(self.root / tool, ignore_errors=True)
         for m in had:
             if (self.app.fleet.state.get(m) or {}).get('online') and self.has_feature(m):
@@ -758,10 +811,10 @@ class Library:
         if tools and not self.has_feature(name):
             raise self._err(409, f'Update Switchboard on {self._label(name)} to use tools from the library.')
         with self.lock:
-            self.d['chats'].pop(ck(name, sid), None)
-            self.d['chats'][ck(name, sid)] = tools
-            self.d['modes'].pop(ck(name, sid), None)  # picked by hand: no longer auto
-            self._save()
+            with self._change():
+                self.d['chats'].pop(ck(name, sid), None)
+                self.d['chats'][ck(name, sid)] = tools
+                self.d['modes'].pop(ck(name, sid), None)  # picked by hand: no longer auto
         self.app.bump()
         return {'ok': True, 'machine': name, 'sid': sid, 'tools': tools}
 
@@ -789,4 +842,7 @@ class Library:
                   '/api/library/defaults': self.defaults, '/api/library/rollback': self.rollback, '/api/library/delete': self.delete,
                   '/api/library/attach': self.attach, '/api/library/new': self.new, '/api/library/update': self.update}
         fn = routes.get(path)
+        if fn:
+            with self.lock:
+                self.mem.need()  # before anything is sent to a computer
         return fn(body) if fn else None

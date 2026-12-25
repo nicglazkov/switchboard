@@ -12,6 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/hosts.sh
+. scripts/remote-dir.sh
 sb_hosts SB_LINUX_HOST
 H=$SB_LINUX_HOST
 REMOTE=${SB_REMOTE:-switchboard-installer-shots}
@@ -23,6 +24,7 @@ SCREENS=("$@")
   welcome-win welcome-win-update welcome-win-slowgpu options-win progress-win done-win uninstall-win uninstall-win-done)
 mkdir -p "$OUT"
 # The repo root's branding.toml sits next to native/ there too, where build.rs looks for it.
+sb_take_dir "$H" "$REMOTE" SB_REMOTE
 ssh -q $H "mkdir -p $REMOTE/native"
 rsync -a --delete --exclude target --exclude dist --exclude frames ./ $H:$REMOTE/native/
 rsync -a ../branding.toml $H:$REMOTE/

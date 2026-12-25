@@ -146,9 +146,10 @@ class ComputerUseTest(RpcBase):
     def setUp(self):
         super().setUp()
         self.sb.sys = _Sys(sys)
-        self.sb.sys.platform = 'darwin'
+        self.sb.sys.platform, self.sb.IS_WIN = 'darwin', False
+        self.sb._win_cu_install = lambda: self.fail('a test would install Windows-MCP here')
         self.sb._git_top = lambda cwd: None
-        self.folder = str(self.root / 'proj')
+        self.folder = self.sb.trust_key(self.root / 'proj')  # as Claude Code writes it, also on Windows
 
     def cj(self):
         return json.loads(self.cjson.read_text())

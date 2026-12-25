@@ -11,6 +11,7 @@ from tests.test_codex import CodexBase, FakeServer
 from tests.test_silk import SilkBase, KEY
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, flags as flags_mod, models as models_mod, server  # noqa: E402
+from tests.helpers import hub_says  # noqa: E402
 
 # Claude Code's model catalog as it might look once a new family ("lyric") and a new effort level ("turbo") ship,
 # and haiku is retired: in the shape ~/.claude/cache/model-catalog/<org>-cc.json has.
@@ -36,6 +37,7 @@ def write_catalog(cdir, doc=NEW_CATALOG):
 class ClaudeAgentTest(RpcBase):
     def setUp(self):
         super().setUp()
+        self.sb.trigger_launcher = lambda: None
         exe = self.tmp / 'claude'
         exe.write_text('#!/bin/sh\n')
         self.sb._claude_exe = lambda: str(exe)
@@ -130,7 +132,7 @@ class ClaudeServerTest(unittest.TestCase):
         app = server.App(fleet.Fleet(v2.MACH, CatalogFake(), clock=lambda: v2.NOW), state_dir=state, web_dir=state,
                          clock=lambda: v2.NOW, cfg_dir=cfg, retry_waits=(0, 0))
         app._refresh_soon = lambda *a, **k: None
-        app.feat.reaper.opened = lambda: set()
+        hub_says(app.feat.reaper)
         app.fleet.poll()
         r = app.get('/api/models')
         self.assertIn('lyric', [m['id'] for m in r['models']])

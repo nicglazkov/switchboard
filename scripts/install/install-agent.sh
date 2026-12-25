@@ -199,11 +199,20 @@ fi
 if [ -n "$SSHKEY" ]; then
   case "$SSHKEY" in ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-*) ;; *) die "--ssh-key takes a public key (ssh-ed25519 ...)" ;; esac
   case "$SSHKEY" in *\"*|*\'*) die "--ssh-key has quotes in it; paste the key line exactly" ;; esac
+  # The same names are refused as on Windows (install-agent.ps1): one that a shell could run, were it read another way.
+  for sign in '$' '`' '%' '“' '”' '„' '‘' '’' '‚' '‛'; do
+    case "$PY$SB" in *"$sign"*) die "--ssh-key can't be used here, because of the $sign in the path of $PY or $SB. The key was not added. Linking with a code works: run this with --code in place of --ssh-key." ;; esac
+  done
   keybody=$(printf '%s' "$SSHKEY" | awk '{print $2}')
   mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
   touch "$HOME/.ssh/authorized_keys" && chmod 600 "$HOME/.ssh/authorized_keys"
   # One line for this key, limited to the agent: no shell, no forwarding. A PTY is allowed (the hub's terminals).
-  line="command=\"$PY $SB rpc\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding $SSHKEY"
+  # (a path with more than plain letters and signs in it is in quotes for the shell; sshd reads \" as a quote)
+  if [ -n "$(printf '%s' "$PY$SB" | LC_ALL=C tr -d 'A-Za-z0-9_/.@+=:,-')" ]; then
+    in_quotes() { printf '%s' "$1" | LC_ALL=C sed -e "s/'/'\\\\''/g" -e 's/"/\\"/g'; }
+    run="'$(in_quotes "$PY")' '$(in_quotes "$SB")'"
+  else run="$PY $SB"; fi
+  line="command=\"$run rpc\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding $SSHKEY"
   { grep -vF "$keybody" "$HOME/.ssh/authorized_keys" || true; printf '%s\n' "$line"; } > "$HOME/.ssh/ak.tmp"
   mv "$HOME/.ssh/ak.tmp" "$HOME/.ssh/authorized_keys" && chmod 600 "$HOME/.ssh/authorized_keys"
   say "The server can now reach the agent here over ssh (and nothing else)."

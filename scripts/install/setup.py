@@ -8,6 +8,8 @@ Claude folder. Run it on the server machine after install-server (`switchboard s
   setup.py --ssh studio=me@host   add a machine reached over ssh
   setup.py --root studio=~/Code   set a machine's Claude folder
   setup.py --ssh-key              print the key a machine added over ssh lets in
+  setup.py --options              list the optional settings, and which are on
+  setup.py --set ai_chat_names=on turn an optional setting on or off (again for each one)
   setup.py --yes                  take the suggested answer everywhere and ask nothing
 
 It talks only to the server on this machine (http://127.0.0.1:8130) and writes ~/.config/switchboard/server.json.
@@ -16,9 +18,11 @@ Python 3.9 or newer, nothing to install.
 import argparse, json, os, re, shutil, socket, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
-PORT, HUB_PORT, DOWNLOADS_PORT = 8130, 8132, 8131
+# (a server run on other ports, or with its settings elsewhere, says so in the environment, as for the server itself)
+PORT, HUB_PORT, DOWNLOADS_PORT = (int(os.environ.get(f'SWITCHBOARD_{k}') or n)
+                                  for k, n in (('PORT', 8130), ('HUB_PORT', 8132), ('DOWNLOADS_PORT', 8131)))
 LOCAL = f'http://127.0.0.1:{PORT}'
-CFG = Path.home() / '.config' / 'switchboard'
+CFG = Path(os.environ.get('SWITCHBOARD_CONFIG_DIR') or Path.home() / '.config' / 'switchboard')
 KEY = Path.home() / '.ssh' / 'switchboard_ed25519'
 NAME_RE = re.compile(r'[a-z0-9]{1,32}')
 IS_WIN = os.name == 'nt'
@@ -40,21 +44,26 @@ def _run(argv, timeout=4):
         return ''
 
 
+def _lookup():
+    """The server's own address lookup (server/addresses.py), beside this file's folder in an installed copy and at
+    the top of the repo or the kit."""
+    here = Path(__file__).resolve().parent
+    for d in (here.parent / 'server', here.parents[1] / 'server'):
+        if (d / 'addresses.py').is_file() and str(d) not in sys.path:
+            sys.path.append(str(d))
+    import addresses
+    return addresses.Addresses(PORT)
+
+
 def lan_ip():
-    """The address this machine uses on its network (no packet is sent: connect only picks a route)."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
-            u.connect(('10.255.255.255', 1))  # leakscan: allow
-            ip = u.getsockname()[0]
-            return None if ip.startswith('127.') else ip
-    except OSError:
-        return None
+    """The address this machine uses on its network, never a VPN's."""
+    return _lookup().home_ip()
 
 
 def tailscale():
     """(ips, MagicDNS name) when Tailscale is running here."""
     try:
-        d = json.loads(_run(['tailscale', 'status', '--json']) or '{}')
+        d = json.loads(_lookup().tailscale_status() or '{}')
     except ValueError:
         return [], None
     me = d.get('Self') or {}
@@ -81,17 +90,58 @@ def candidates(lan=lan_ip, ts=tailscale, hostname=socket.gethostname, mac=sys.pl
 
 def server_json(address, others, old=None, port=PORT):
     """server.json for the chosen address: it comes first (what the apps and the machines are told), the others are
-    accepted too. Settings the person wrote themselves ("allow", extra hosts) are kept."""
+    accepted too. Every other setting stays as it is, also one this does not know: "keys", "peers" and "allow" say who
+    gets in, and a file without them lets in more."""
     old = old if isinstance(old, dict) else {}
+    listed = lambda k: [x for x in old[k] if isinstance(x, str)] if isinstance(old.get(k), list) else []
     hosts = [address] + [h for h in others if h != address]
-    hosts += [h for h in old.get('hosts') or [] if isinstance(h, str) and h not in hosts]
+    hosts += [h for h in listed('hosts') if h not in hosts]
     url = lambda h: f'http://[{h}]:{port}' if ':' in h else f'http://{h}:{port}'
     origins = [url(h) for h in hosts]
-    origins += [o for o in old.get('origins') or [] if isinstance(o, str) and o not in origins]
-    d = {'bind': old.get('bind') or ['0.0.0.0'], 'hosts': hosts, 'origins': origins}
-    if isinstance(old.get('allow'), list):
-        d['allow'] = old['allow']
-    return d
+    origins += [o for o in listed('origins') if o not in origins]
+    return dict(old, bind=old.get('bind') or ['0.0.0.0'], hosts=hosts, origins=origins)
+
+
+def server_modules():
+    """(durable, keys): the server's own code for reading and writing server.json. It is beside this file's folder
+    where the server is installed, and one folder further up in a copy of the repository."""
+    here = Path(__file__).resolve().parent
+    folder = next((str(d) for d in (here.parent / 'server', here.parent.parent / 'server') if (d / 'durable.py').is_file()), None)
+    if folder is None:
+        raise SystemExit('setup: the server\'s files are not here. Install the server again.')
+    sys.path.insert(0, folder)
+    try:
+        import durable
+        import keys
+    finally:
+        sys.path.remove(folder)
+    return durable, keys
+
+
+def keys_only():
+    """Whether other devices reach this server with a key only, so that no address works for them."""
+    _, keys = server_modules()
+    return keys.read_mode(CFG / 'server.json') == keys.ONLY
+
+
+def save_address(address, others, ask):
+    """Write the address into server.json. True when that changed the file."""
+    durable, _ = server_modules()
+    path = CFG / 'server.json'
+    old, status = durable.load(path, None, dict)
+    if status == durable.BROKEN:
+        # What it said about who gets in is lost, and the server answers this computer only. A new file opens it.
+        if ask.yes or not ask.yes_no('server.json could not be read, so the server answers this computer only. Write a new '
+                                     'one? Devices on your network can then reach it without a key.', False):
+            raise SystemExit('setup: server.json could not be read and has no good copy. Nothing was changed.\n'
+                             f'Put a good server.json back in {CFG}, or run setup without --yes to write a new one.')
+    new = server_json(address, others, old)
+    if new == old:
+        return False
+    CFG.mkdir(parents=True, exist_ok=True)
+    # (fresh: the copy beside it is of the new file, as when the server changes "keys")
+    durable.put(path, json.dumps(new, indent=1), fresh=True, force=True)
+    return True
 
 
 def valid_address(a):
@@ -139,7 +189,8 @@ class Api:
 def restart_server():
     """Restart the server so it reads server.json again."""
     if IS_WIN:
-        ctl = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'Switchboard' / 'switchboard.ps1'
+        base = os.environ.get('SWITCHBOARD_BASE')  # a second server beside the real one
+        ctl = (Path(base) if base else Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'Switchboard') / 'switchboard.ps1'
         _run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ctl), 'restart'], timeout=60)
         return
     ctl = shutil.which('switchboard') or str(Path.home() / '.local' / 'bin' / 'switchboard')
@@ -172,6 +223,10 @@ def _paint(text):
     return '\n'.join(out)
 
 
+class Stopped(Exception):
+    """The input ended in the middle of the optional settings: nothing is saved."""
+
+
 class Ask:
     def __init__(self, yes=False, inp=input, out=print):
         self.yes, self.inp, self.out = yes, inp, out
@@ -179,7 +234,8 @@ class Ask:
         if self.styled:
             self.out = lambda text='': print(_paint(text))
 
-    def line(self, prompt, default=''):
+    def line(self, prompt, default='', must=False):
+        """What was typed, or the default. must: the end of the input stops the step (Stopped) instead."""
         if self.yes:
             return default
         try:
@@ -188,6 +244,8 @@ class Ask:
             else:
                 v = self.inp(f'{prompt}' + (f' [{default}]' if default else '') + ': ').strip()
         except EOFError:
+            if must:
+                raise Stopped()
             return default
         return v or default
 
@@ -208,7 +266,7 @@ class Ask:
 
 # ---------------------------------------------------------------- steps
 def step_address(api, ask, given=None):
-    ask.out('\nStep 1 of 3: the server\'s address')
+    ask.out('\nStep 1 of 4: the server\'s address')
     ask.out('Your phone, your browser and your other computers reach Switchboard at this address.')
     found = candidates()
     try:  # the address picked last time comes first
@@ -229,21 +287,15 @@ def step_address(api, ask, given=None):
         if ask.yes:
             raise SystemExit(f'setup: "{address}" is not an address')
         address = ask.line('That is not an address. Type an IP or a name, like 10.0.0.5 or studio.local')
-    path = CFG / 'server.json'
-    try:
-        old = json.loads(path.read_text())
-    except (OSError, ValueError):
-        old = None
-    new = server_json(address, [a for a, _ in found], old)
-    if new != old:
-        CFG.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(new, indent=1))
-        os.replace(tmp, path)
+    if save_address(address, [a for a, _ in found], ask):
         ask.out('Saved. Restarting the server so it answers there...')
         restart_server()
         api.wait_up(45)
-    ask.out(f'Open Switchboard at http://{address}:{PORT} (in the iPhone app: Settings, Server).')
+    if keys_only():
+        ask.out(f'Keys only is still on: other devices reach this server with a key, not at this address. '
+                f'On this computer, open {LOCAL}.')
+    else:
+        ask.out(f'Open Switchboard at http://{address}:{PORT} (in the iPhone app: Settings, Server).')
     (CFG / 'setup.json').write_text(json.dumps({'address': address}, indent=1))
     return address
 
@@ -395,9 +447,12 @@ def step_folder(api, name, ask, given=None):
 
 
 def step_machines(api, address, ask):
-    ask.out('\nStep 2 of 3: your computers')
+    ask.out('\nStep 2 of 4: your computers')
     ask.out('Each computer that runs Claude Code gets a small agent. A computer can link with a code (nothing to open')
     ask.out('on it) or be reached over ssh.')
+    if keys_only():
+        ask.out('Keys only is on, so the lines below do not work from another computer. Get a code that does with: '
+                + ('switchboard.ps1' if IS_WIN else 'switchboard') + ' code')
     added = []
     while True:
         have = api.machines()
@@ -432,6 +487,133 @@ def step_machines(api, address, ask):
         added += names
 
 
+def _listed(options):
+    return ', '.join(o['label'] for o in options)
+
+
+def say_new(d, ask):
+    """One mention of the settings that came with an update. They're off until someone turns them on."""
+    new = [o for o in d['options'] if o['key'] in d['new']]
+    if new:
+        ask.out(f'New since you last looked: {_listed(new)}. ' + ('It\'s off.' if len(new) == 1 else 'They\'re off.'))
+    return bool(new)
+
+
+def say_chosen(d, ask):
+    """The last word on the optional settings: what's on, and where to change it."""
+    on = [o for o in d['options'] if o['on']]
+    if not on:
+        ask.out('All the optional settings are off.')
+    else:
+        ask.out('On now:')
+        for o in on:
+            ask.out(f'  {o["label"]}  ({o["where"]})')
+    ask.out('To change these later, open Settings in the app or run: switchboard setup')
+
+
+def one_option(o, i, total, picked, ask):
+    """Asks about one setting: True, False, or None to go back a step."""
+    ask.out(f'\n{i} of {total}: {o["label"]}')
+    ask.out(f'  {o["does"]}')
+    ask.out(f'  {o["sends"]}')
+    ask.out(f'  {o["usage"] or "Uses none of your plan."}')
+    while True:
+        v = ask.line('Turn it on? y, n, or b to go back', 'y' if picked else 'n', must=True).lower()
+        if v in ('y', 'yes', 'n', 'no'):
+            return v[0] == 'y'
+        if v in ('b', 'back'):
+            return None
+        ask.out('  Type y, n or b.')
+
+
+def pick_options(options, ask):
+    """Goes through the settings one at a time, and back with b. {key: bool}, or None when they went back out of it.
+    Nothing is saved on the way."""
+    picks, i = {o['key']: o['on'] for o in options}, 0
+    while True:
+        if i < len(options):
+            v = one_option(options[i], i + 1, len(options), picks[options[i]['key']], ask)
+            if v is None:
+                if i == 0:
+                    return None
+                i -= 1
+                continue
+            picks[options[i]['key']] = v
+            i += 1
+            continue
+        on = [o for o in options if picks[o['key']]]
+        ask.out('\nYou picked: ' + _listed(on) if on else '\nYou left everything off.')
+        v = ask.line('Enter saves, b goes back', must=True).lower()
+        if v == '':
+            return picks
+        if v in ('b', 'back'):
+            i -= 1
+
+
+def step_options(api, ask):
+    """The optional settings, in the server's words (server/options.py). Enter changes nothing, so on a new server they
+    all stay off. Choices are saved together at the end, so stopping halfway changes nothing either."""
+    ask.out('\nStep 4 of 4: optional settings')
+    try:
+        d = api.call('GET', '/api/setup/options')
+    except RuntimeError as e:
+        ask.out(f'Could not read them ({e}). They\'re in the app, under Settings.')
+        return
+    options, sending = d['options'], False
+    if ask.yes:
+        return say_chosen(d, ask)
+    ask.out('Some of these send chat text to Claude or change your Claude setup.'
+            + ('' if any(o['on'] for o in options) else ' They\'re off unless you turn them on.'))
+    try:
+        while True:
+            ask.out('')
+            for o in options:
+                ask.out(f'  {"on " if o["on"] else "off"}  {o["label"]}')
+            say_new(d, ask)
+            some = any(o['on'] for o in options)
+            v = ask.line('Enter keeps these, c goes through them, o turns them all off' if some else
+                         'Enter leaves them all off, c goes through them', must=True).lower()
+            if v == '':
+                picks = {}
+            elif v == 'c':
+                picks = pick_options(options, ask)
+                if picks is None:
+                    continue
+            elif v == 'o' and some:
+                picks = {o['key']: False for o in options}
+            else:
+                ask.out('  Type c' + (', o' if some else '') + ' or press Enter.')
+                continue
+            break
+        now, sending = {o['key']: o['on'] for o in options}, True
+        body = {k: v for k, v in picks.items() if v != now[k]}
+        if d.get('ask'):  # the app would ask an earlier install about these (#276): this is the answer
+            body['answered'] = True
+        d = api.call('POST', '/api/setup/options', body)
+    except (Stopped, KeyboardInterrupt):
+        if sending:
+            ask.out('\nStopped while saving, so these may have changed. To see them, run: switchboard setup --options')
+            return
+        ask.out('\nStopped, so none of these changed.')
+    except RuntimeError as e:
+        ask.out(f'That didn\'t save, so none of these changed: {e}')
+    ask.out('')
+    say_chosen(d, ask)
+
+
+def parse_set(specs):
+    """--set KEY=on, or several with commas between them: {key: bool}. ValueError says what's wrong."""
+    out = {}
+    for spec in ','.join(specs).split(','):
+        key, eq, v = spec.strip().partition('=')
+        if not key and not eq:
+            continue
+        if not key or v.lower() not in ('on', 'off'):
+            raise ValueError(f'--set takes setting=on or setting=off, got {spec.strip()}')
+        out[key] = v.lower() == 'on'
+    return out
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description='First-run setup for a Switchboard server.')
     p.add_argument('--address', help='the address devices use for this server')
@@ -439,10 +621,20 @@ def main(argv=None):
     p.add_argument('--ssh', action='append', default=[], metavar='ID=USER@HOST', help='add a computer reached over ssh')
     p.add_argument('--root', action='append', default=[], metavar='ID=FOLDER', help="set a computer's Claude folder")
     p.add_argument('--ssh-key', action='store_true', help="print this server's ssh public key (made the first time)")
+    p.add_argument('--options', action='store_true', help='list the optional settings, and which are on')
+    p.add_argument('--set', action='append', default=[], metavar='SETTING=on|off', help='turn an optional setting on or off')
+    p.add_argument('--new-options', action='store_true', help=argparse.SUPPRESS)  # the installer, after an update
     p.add_argument('--yes', '-y', action='store_true', help='take the suggested answer everywhere')
     p.add_argument('--json', action='store_true', help='with --code: print JSON')
     p.add_argument('--server', default=LOCAL, help=argparse.SUPPRESS)
     a = p.parse_args(argv)
+    try:
+        chosen = parse_set(a.set)
+        if a.address and (chosen or a.options) and not valid_address(a.address):  # before anything is saved
+            raise ValueError(f'"{a.address}" is not an address')
+    except ValueError as e:
+        print(f'setup: {e}', file=sys.stderr)
+        return 2
     ask = Ask(yes=a.yes or bool(a.ssh or a.root or a.code) or not sys.stdin.isatty())
     api = Api(a.server)
     try:
@@ -457,6 +649,26 @@ def main(argv=None):
     if a.ssh_key:
         print(ssh_key())
         return 0
+    if a.options or a.new_options or chosen:
+        try:
+            d = api.call('POST', '/api/setup/options', chosen) if chosen else api.call('GET', '/api/setup/options')
+            if a.new_options:
+                if say_new(d, ask):
+                    ask.out('You can turn it on in Settings in the app, or with: switchboard setup' if len(d['new']) == 1 else
+                            'You can turn them on in Settings in the app, or with: switchboard setup')
+                    api.call('POST', '/api/setup/options', {})
+            elif a.options:
+                for o in d['options']:
+                    ask.out(f'{o["key"]:<22} {"on " if o["on"] else "off"}  {o["label"]}')
+            else:
+                say_chosen(d, ask)
+        except RuntimeError as e:
+            print(f'setup: {e}', file=sys.stderr)
+            return 1
+        if not (a.ssh or a.root or a.code):
+            if a.address:
+                step_address(api, ask, a.address)
+            return 0
     if a.code:
         address = a.address or saved or (candidates() or [(lan_ip() or '127.0.0.1', '')])[0][0]
         api.host = address
@@ -485,11 +697,11 @@ def main(argv=None):
     address = step_address(api, ask, a.address)
     api.host = address
     if ask.yes:
-        ask.out('\nStep 2 of 3: your computers (skipped; add them with: switchboard setup)')
+        ask.out('\nStep 2 of 4: your computers (skipped; add them with: switchboard setup)')
         added = []
     else:
         added = step_machines(api, address, ask)
-    ask.out('\nStep 3 of 3: Claude folders')
+    ask.out('\nStep 3 of 4: Claude folders')
     have = api.machines()
     todo = [m for m in have if m['name'] in added or not m.get('root')]
     if not have:
@@ -504,6 +716,10 @@ def main(argv=None):
             step_folder(api, m['name'], ask)
         except RuntimeError as e:
             ask.out(f'{m["label"]}: {e}')
+    step_options(api, ask)
+    if keys_only():
+        ask.out(f'\nAll set. Open {LOCAL} in a browser on this computer.')
+        return 0
     ask.out(f'\nAll set. Open http://{address}:{PORT} in a browser, or put {address} in the app\'s Settings.')
     return 0
 

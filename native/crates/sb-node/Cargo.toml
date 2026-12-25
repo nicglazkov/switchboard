@@ -26,8 +26,11 @@ hyper = { version = "=1.12.0", default-features = false, features = ["http1", "s
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "service"] }
 # `switchboard-node code` draws the link as a QR code in the terminal. No image formats.
 qrcode = { version = "=0.14.1", default-features = false }
-tokio = { version = "=1.53.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util", "fs"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util", "fs"] }
 tokio-tungstenite = "=0.29.0"
 futures-util = "=0.3.34"
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { version = "=1.53.3", features = ["test-util"] }

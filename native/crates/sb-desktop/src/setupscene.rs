@@ -1,0 +1,878 @@
+//! The picture setup shows (the islands of the `sb-scene` crate) and the strip of words and buttons under it.
+//!
+//! `Picture` owns the scene: a thread draws it while something moves, and each finished picture becomes a GPUI image.
+//! The one before is dropped at once. Without a graphics chip, or when drawing fails or is too slow, it shows the
+//! crate's still pictures. Dropping the `Picture` ends the thread and gives the graphics memory back.
+//!
+//! The words, switches and fields are ordinary controls. Each screen (serversetup.rs, firstrun.rs) fills in a `Strip`.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, Bounds, Context, Corners, FocusHandle, FontWeight, IntoElement, ParentElement,
+    Pixels, RenderImage, Role, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription,
+    Task, Window, canvas, div, prelude::*, px, relative,
+};
+use sb_core::hostsetup::{Choices, HERE};
+use sb_scene::{Flag, Link, News, Setup, Sign, Spot, Stage, Step, Still, View};
+
+use crate::theme::Theme;
+use crate::ui;
+use crate::view::{BoardView, Ctx};
+
+/// The settings that have a flag, in the scene's order: the key, its sign, and which page (stretch of pier) it's on.
+const FLAGS: [(&str, Sign, u8); 10] = [
+    ("ai_ask_cards", Sign::ALL[0], 0),
+    ("ai_chat_names", Sign::ALL[1], 0),
+    ("ai_auto_machine", Sign::ALL[2], 0),
+    ("ai_stop_check", Sign::ALL[3], 0),
+    ("setup_subagent_rule", Sign::ALL[4], 1),
+    ("setup_explore_agent", Sign::ALL[5], 1),
+    ("setup_compact_window", Sign::ALL[6], 1),
+    ("setup_shared_context", Sign::ALL[7], 1),
+    ("notifications", Sign::ALL[8], 2),
+    (HERE, Sign::ALL[9], 2),
+];
+
+/// A flag for every setting this server has, up when its switch is on. None until the list is here: a flag that is down
+/// says "off", and that isn't known yet.
+pub fn flags(c: Option<&Choices>) -> Vec<Flag> {
+    let flag = |&(key, sign, page): &(&str, Sign, u8)| {
+        let on = c?.rows.iter().find(|o| o.key == key)?.on;
+        Some(Flag { sign, page, on })
+    };
+    FLAGS.iter().filter_map(flag).collect()
+}
+
+/// The pages of optional settings: the stretch of pier, and which of `Choices::rows` are on it. A setting this app has
+/// no flag for goes on the last page, and a page with nothing on it is left out.
+pub fn option_pages(c: &Choices) -> Vec<(u8, Vec<usize>)> {
+    let flag = |i: usize| FLAGS.iter().position(|f| f.0 == c.rows[i].key);
+    let rows = |p| {
+        let mut v: Vec<usize> = (0..c.rows.len()).filter(|&i| flag(i).map_or(2, |f| FLAGS[f].2) == p).collect();
+        // In the order of the flags, so each switch is under its own.
+        v.sort_by_key(|&i| flag(i).unwrap_or(FLAGS.len()));
+        v
+    };
+    (0..3).map(|p| (p, rows(p))).filter(|(_, r)| !r.is_empty()).collect()
+}
+
+/// If a setting has a flag.
+pub fn has_flag(key: &str) -> bool {
+    FLAGS.iter().any(|f| f.0 == key)
+}
+
+/// The names for what's in the picture. None: that computer or chat isn't there, or isn't known by name.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Who {
+    pub host: Option<String>,
+    pub added: Option<String>,
+    pub chat: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Name {
+    spot: Spot,
+    text: String,
+    on: bool,
+}
+
+/// Which names show at a step, and whether each one's light is on. `small`: too little room for the less needed ones.
+fn names(s: &Setup, who: &Who, small: bool) -> Vec<Name> {
+    let mut v = vec![];
+    let mut say = |spot, text: &str, on| v.push(Name { spot, text: text.into(), on });
+    match s.step {
+        Step::Install | Step::Options(_) => return v,
+        Step::Account => {
+            say(Spot::Claude, "Claude", s.claude == sb_scene::Account::On);
+            say(Spot::Codex, "Codex", s.codex == sb_scene::Account::On);
+            return v;
+        }
+        _ => {}
+    }
+    say(Spot::Here, "This computer", s.here == Link::On);
+    let hosted = s.code.is_some() || s.host != Link::Off;
+    if hosted {
+        let name = who.host.as_ref().map(|h| format!("{h}, home"));
+        say(Spot::Host, name.as_deref().unwrap_or("Your home computer"), s.host == Link::On);
+    }
+    if s.step == Step::Phone || (s.phone && s.step == Step::Done && !small) || (s.step == Step::Open && !small) {
+        say(Spot::Phone, "Phone", s.phone);
+    }
+    let added = s.added == Link::On;
+    let room = match s.step {
+        Step::Chat => false,
+        Step::Home => !small,
+        Step::Done => added,
+        _ => true,
+    };
+    if room && !hosted {
+        say(Spot::Added, who.added.as_deref().unwrap_or("Another computer"), added);
+    }
+    if s.step == Step::Chat && s.chat {
+        say(Spot::Chat, who.chat.as_deref().unwrap_or("Your first chat"), true);
+    }
+    v
+}
+
+/// How many of a still's pixels are one of `around`'s, and how many of those there are beside and above the still.
+const COARSE: usize = 8;
+const BESIDE: [usize; 2] = [1000, 150];
+
+/// What goes around a still where it doesn't fill the space: its edges, carried on. There's only water and sky, so it's
+/// small and soft. Blue, green, red, alpha, like `from`, which is `w` by `h`.
+fn around(from: &[u8], w: usize, h: usize) -> Option<image::RgbaImage> {
+    let (cw, ch) = (w / COARSE, h / COARSE);
+    if cw == 0 || ch == 0 || from.len() < w * h * 4 {
+        return None;
+    }
+    let small: Vec<[u8; 4]> = (0..cw * ch)
+        .map(|n| {
+            let (x, y) = (n % cw * COARSE, n / cw * COARSE);
+            let mut sum = [0u32; 4];
+            for row in y..y + COARSE {
+                for p in from[(row * w + x) * 4..][..COARSE * 4].chunks(4) {
+                    (0..4).for_each(|i| sum[i] += p[i] as u32);
+                }
+            }
+            sum.map(|v| (v / (COARSE * COARSE) as u32) as u8)
+        })
+        .collect();
+    let [bx, by] = BESIDE;
+    let size = [cw + 2 * bx, ch + 2 * by].map(|v| v as u32);
+    Some(image::RgbaImage::from_fn(size[0], size[1], |x, y| {
+        let (x, y) = ((x as usize).clamp(bx, bx + cw - 1) - bx, (y as usize).clamp(by, by + ch - 1) - by);
+        image::Rgba(small[y * cw + x])
+    }))
+}
+
+/// Where `around` goes when its still is at `at`.
+fn outer((x, y, w, h): Place, (iw, ih): (f32, f32)) -> Place {
+    let (px, py) = (w * COARSE as f32 / iw, h * COARSE as f32 / ih);
+    let [bx, by] = BESIDE.map(|v| v as f32);
+    (x - bx * px, y - by * py, w + 2. * bx * px, h + 2. * by * py)
+}
+
+/// A small file that's there while the graphics chip is being started. A driver that crashes takes the app with it, and
+/// then the file is still there the next time: that version of the app shows the still pictures from then on.
+struct Mark(PathBuf);
+
+impl Mark {
+    /// None: it's there from last time, so don't start the chip.
+    fn start(dir: &Path, version: &str) -> Option<Mark> {
+        let at = dir.join("setup-picture-starting");
+        if std::fs::read_to_string(&at).is_ok_and(|v| v == version) {
+            return None;
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(&at, version);
+        Some(Mark(at))
+    }
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The folder of the app's settings.
+fn folder() -> Option<PathBuf> {
+    match std::env::var_os("SB_SETTINGS") {
+        Some(p) => PathBuf::from(p).parent().map(Path::to_owned),
+        None => sb_core::cache::settings_dir(),
+    }
+}
+
+/// The mark of a search for the chip that began before there was a `Picture`.
+static EARLY: Mutex<Option<Mark>> = Mutex::new(None);
+
+fn early() -> std::sync::MutexGuard<'static, Option<Mark>> {
+    EARLY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// SB_SCENE=off shows the still pictures, for checking them and for a computer whose driver misbehaves.
+fn off() -> bool {
+    cfg!(test) || std::env::var("SB_SCENE").is_ok_and(|v| v == "off")
+}
+
+/// Setup is about to be shown: looks for the graphics chip while the window opens. Windows needs half a second for that.
+pub fn get_ready(cx: &gpui::App) {
+    let Some(mark) = folder().filter(|_| !off()).and_then(|d| Mark::start(&d, sb_core::version())) else { return };
+    *early() = Some(mark);
+    // The `Picture` has taken the mark by the end, or there is none.
+    let done = || drop(early().take());
+    cx.on_app_quit(move |_| {
+        done();
+        async {}
+    })
+    .detach();
+    std::thread::spawn(move || {
+        sb_scene::find_chip();
+        done();
+    });
+}
+
+/// The app is ending: closes the scene, and only then waits for it.
+fn leave<S>(stage: &mut Option<S>, wait: impl FnOnce()) {
+    *stage = None;
+    wait();
+}
+
+/// Waits until the scene has given its graphics memory back, at most 2 s however often it's called. In the handlers for
+/// quitting it has to wait right there: GPUI gives the futures they return 200 ms, and on a Mac the program ends after
+/// them, without coming back to `main`.
+pub fn wait_closed() {
+    if !sb_scene::wait_closed(Duration::from_secs(2)) {
+        log::warn!("setup picture: the graphics chip was still busy when the app ended");
+    }
+}
+
+/// How long the space stays empty while the chip starts. After that a still picture fills in: Windows takes a second.
+const EMPTY: Duration = Duration::from_millis(300);
+/// How long the scene's first picture takes to come in, and a still, which is late already.
+const COME: f32 = 0.4;
+const FILL: f32 = 0.15;
+/// How long it takes from a still to the scene. They line up, so the scene comes in over the still.
+const TURN: f32 = 0.35;
+
+/// Where a picture is painted in its space: x, y, width, height.
+type Place = (f32, f32, f32, f32);
+
+/// The picture that's under the one that comes in.
+struct Was {
+    img: Arc<RenderImage>,
+    around: Option<Arc<RenderImage>>,
+    at: Place,
+    /// How much of it showed.
+    o: f32,
+}
+
+impl Was {
+    fn all(self) -> impl Iterator<Item = Arc<RenderImage>> {
+        [Some(self.img), self.around].into_iter().flatten()
+    }
+}
+
+/// The scene in one window.
+pub struct Picture {
+    stage: Option<Stage>,
+    /// What's shown now: the newest picture of the scene, or a still.
+    img: Option<Arc<RenderImage>>,
+    /// The still that is in `img`, so that it isn't read again. None while the scene draws.
+    still: Option<Still>,
+    /// What's around the still in `img`.
+    around: Option<Arc<RenderImage>>,
+    /// What was shown before, until this one is all there, and since when it comes in.
+    was: Option<Was>,
+    since: Instant,
+    mark: Option<Mark>,
+    /// The first picture takes too long.
+    late: bool,
+    spots: [[f32; 2]; 7],
+    setup: Setup,
+    who: Who,
+    calm: bool,
+    at: Bounds<Pixels>,
+    view: Option<View>,
+    _tasks: [Task<()>; 2],
+    _subs: Vec<Subscription>,
+}
+
+impl Picture {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Picture {
+        let (tx, rx) = smol::channel::unbounded();
+        let off = off();
+        let found = early().take();
+        let mark = match found {
+            Some(m) => Some(Some(m)),
+            None => folder().filter(|_| !off).map(|d| Mark::start(&d, sb_core::version())),
+        };
+        let crashed = matches!(mark, Some(None));
+        if crashed {
+            log::warn!("setup picture: still, because the graphics chip didn't get to a picture last time");
+        }
+        let stage = (!off && !crashed).then(|| {
+            Stage::open(move |n| {
+                let _ = tx.try_send(n);
+            })
+        });
+        if let Some(s) = &stage {
+            s.seen(window.is_visible());
+        }
+        let news = cx.spawn(async move |this, cx| {
+            while let Ok(n) = rx.recv().await {
+                let gone = this.update(cx, |p: &mut Picture, cx| {
+                    if let News::Still(why) = n {
+                        log::info!("setup picture: still ({why:?})");
+                        p.stage = None;
+                        p.mark = None;
+                    }
+                    cx.notify();
+                });
+                if gone.is_err() {
+                    break;
+                }
+            }
+        });
+        let late = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(EMPTY).await;
+            let _ = this.update(cx, |p: &mut Picture, cx| {
+                p.late = p.img.is_none();
+                cx.notify();
+            });
+        });
+        let quit = cx.on_app_quit(|p: &mut Picture, _| {
+            p.mark = None;
+            leave(&mut p.stage, wait_closed);
+            async {}
+        });
+        let seen = cx.observe_window_visibility(window, |p, v, _, _| {
+            if let Some(s) = &p.stage {
+                s.seen(v.is_visible());
+            }
+        });
+        let end = cx.on_release(|p, cx| {
+            for i in p.img.take().into_iter().chain(p.around.take()).chain(p.was.take().into_iter().flat_map(Was::all))
+            {
+                cx.drop_image(i, None);
+            }
+        });
+        Picture {
+            stage,
+            img: None,
+            still: None,
+            around: None,
+            was: None,
+            since: Instant::now(),
+            mark: mark.flatten(),
+            late: false,
+            spots: [[-9.; 2]; 7],
+            setup: Setup::default(),
+            who: Who::default(),
+            calm: false,
+            at: Bounds::default(),
+            view: None,
+            _tasks: [news, late],
+            _subs: vec![seen, end, quit],
+        }
+    }
+
+    /// What is true now. The scene moves there.
+    fn show(&mut self, setup: Setup, who: Who, calm: bool) {
+        self.who = who;
+        if let Some(s) = &self.stage {
+            if calm != self.calm {
+                s.calm(calm);
+            }
+            if setup != self.setup || self.img.is_none() {
+                s.set(setup.clone());
+            }
+        }
+        (self.calm, self.setup) = (calm, setup);
+    }
+
+    /// Where the flags of a page are, from and to, 0 to 1 across, also before the scene has drawn them. None when there's
+    /// only a still picture, which isn't cut the same way: the switches are the real controls.
+    pub fn flags_at(&self) -> Option<[[f32; 2]; 4]> {
+        self.stage.is_some().then_some(self.view.as_ref()).flatten().map(sb_scene::islands::flags_at)
+    }
+
+    /// The strip's top edge, once it's laid out: what's above it is free for the picture.
+    fn free_to(&mut self, y: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let (w, h) = (f32::from(self.at.size.width), f32::from(self.at.size.height));
+        let free = f32::from(y - self.at.origin.y).clamp(0., h);
+        let v = View { free: [0., 0., w, free], ..View::full(w, h, window.scale_factor()) };
+        if w < 1. || h < 1. || self.view == Some(v) {
+            return;
+        }
+        self.view = Some(v);
+        if let Some(s) = &self.stage {
+            s.view(v);
+        }
+        // The names, and a still picture, go by the size: they're placed again in the next frame.
+        let me = cx.weak_entity();
+        window.on_next_frame(move |_, cx| {
+            let _ = me.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    /// Shows another picture. Between a still and the scene the new one comes in over the one before.
+    fn swap(&mut self, img: Arc<RenderImage>, still: Option<Still>, window: &mut Window) {
+        let (at, o) = (self.place(), self.shows());
+        let around = still.and_then(|_| {
+            let size = img.size(0);
+            around(img.as_bytes(0)?, size.width.0 as usize, size.height.0 as usize)
+        });
+        let around = around.map(|i| Arc::new(RenderImage::new(vec![image::Frame::new(i)])));
+        let around = std::mem::replace(&mut self.around, around);
+        let mut old = self.img.replace(img).map(|img| Was { img, around, at, o });
+        if old.is_none() || self.still.is_some() != still.is_some() {
+            self.since = Instant::now();
+            old = std::mem::replace(&mut self.was, old);
+        }
+        self.still = still;
+        for i in old.into_iter().flat_map(Was::all) {
+            let _ = window.drop_image(i);
+        }
+    }
+
+    /// A still that no longer fits goes, and the sky is there until the scene is.
+    fn clear(&mut self) {
+        let (at, o) = (self.place(), self.shows());
+        let Some(img) = self.img.take() else { return };
+        self.was = Some(Was { img, around: self.around.take(), at, o });
+        (self.still, self.since) = (None, Instant::now());
+    }
+
+    /// How much of the picture shows.
+    fn shows(&self) -> f32 {
+        let len = match (&self.was, self.still) {
+            _ if self.calm => return 1.,
+            (Some(_), _) => TURN,
+            (None, Some(_)) => FILL,
+            (None, None) => COME,
+        };
+        (self.since.elapsed().as_secs_f32() / len).min(1.)
+    }
+
+    /// Takes the newest picture, or reads the still for this step when there's no scene.
+    fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(stage) = &self.stage {
+            let new = stage.take().and_then(|f| Some((f.spots, image::RgbaImage::from_raw(f.w, f.h, f.bgra)?)));
+            if let Some((spots, buf)) = new {
+                (self.spots, self.mark) = (spots, None);
+                self.swap(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])), None, window);
+                return;
+            }
+            // The last picture stays until there's a new one. A still one only fills in for the very first.
+            if !self.late || (self.img.is_some() && self.still.is_none()) {
+                return;
+            }
+            // A click on a flag goes by the scene's flags. A still has all of them, and this server may not.
+            if !sb_scene::same_flags(&self.setup) {
+                self.clear();
+                return;
+            }
+        }
+        let s = sb_scene::still(&self.setup);
+        // While the scene is on its way the names are already where it will have them, so they stay where they are.
+        self.spots = match (&self.stage, &self.view) {
+            (Some(_), Some(v)) => sb_scene::islands::spots_at(&self.setup, v),
+            _ => s.spots,
+        };
+        if self.still.is_some_and(|o| std::ptr::eq(o.jpeg, s.jpeg)) {
+            return;
+        }
+        let img = gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, s.jpeg.to_vec());
+        match img.to_image_data(cx.svg_renderer()) {
+            Ok(i) => {
+                self.swap(i, Some(s), window);
+            }
+            Err(e) => log::warn!("setup picture: {e}"),
+        }
+    }
+
+    fn place(&self) -> Place {
+        let (w, h) = (f32::from(self.at.size.width), f32::from(self.at.size.height));
+        match (&self.still, &self.view) {
+            (Some(s), Some(v)) => sb_scene::islands::line_up(&self.setup, s, v).into(),
+            _ => (0., 0., w, h),
+        }
+    }
+}
+
+impl Render for Picture {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.next(window, cx);
+        let o = self.shows();
+        if o >= 1. {
+            for i in self.was.take().into_iter().flat_map(Was::all) {
+                let _ = window.drop_image(i);
+            }
+        }
+        let shown = self.img.is_some();
+        if (shown || self.was.is_some()) && o < 1. {
+            window.request_animation_frame();
+        }
+        let calm = self.calm;
+        let me = cx.entity();
+        let space = canvas(move |b, _, cx| me.update(cx, |p, _| p.at = b), |_, _, _, _| {}).absolute().inset_0();
+        let at = self.place();
+        let (x, y, w, h) = if self.still.is_some() && self.stage.is_some() {
+            // The names go by the scene that's coming, which fills the space.
+            (0., 0., f32::from(self.at.size.width), f32::from(self.at.size.height))
+        } else {
+            at
+        };
+        let now = self.img.clone().map(|i| paint(i, self.around.clone(), at));
+        let was = self.was.as_ref().map(|w| (paint(w.img.clone(), w.around.clone(), w.at), w.o));
+        // A still is two pictures on top of each other, so it's never half clear itself: the scene is, on top of it, or
+        // the sky is.
+        let (under, over, sky) = match was {
+            None => (now, None, 1. - o),
+            // Only the sky comes after it.
+            Some((was, w)) if now.is_none() => (Some(was), None, 1. - w * (1. - o)),
+            Some((was, w)) if self.still.is_some() => (now, Some(was.opacity(1. - o)), (1. - w) * (1. - o)),
+            Some((was, w)) => (Some(was), now.map(|d| d.opacity(o)), (1. - w) * (1. - o)),
+        };
+        let sky = div().absolute().inset_0().bg(gpui::rgb(sb_scene::BACK)).opacity(sky);
+        let small = self.view.is_some_and(|v| v.w < 760.);
+        // The strip covers the rest of the picture.
+        let end = self.view.map_or(f32::from(self.at.size.height), |v| v.free[1] + v.free[3]);
+        let tags = names(&self.setup, &self.who, small).into_iter().filter_map(|n| {
+            let i = Spot::ALL.iter().position(|s| *s == n.spot)?;
+            let [fx, fy] = self.spots[i];
+            if !shown || !(0. ..=1.).contains(&fx) || !(0. ..=1.).contains(&fy) {
+                return None;
+            }
+            let id = SharedString::from(format!("name-{i}-{}", n.text));
+            Some(tag(n, x + fx * w, whole(y + fy * h, end)?, id, calm))
+        });
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .bg(gpui::rgb(sb_scene::BACK))
+            .child(space)
+            .children(under)
+            .children(over)
+            .child(sky)
+            .children(tags)
+    }
+}
+
+/// One picture, with what's around it.
+fn paint(i: Arc<RenderImage>, around: Option<Arc<RenderImage>>, at: Place) -> gpui::Div {
+    let one = |i: Arc<RenderImage>, (x, y, w, h): Place| {
+        let pic = canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                let at = gpui::point(b.origin.x + px(x), b.origin.y + px(y));
+                let to = Bounds::new(at, gpui::size(px(w), px(h)));
+                let _ = window.paint_image(b, to, Corners::default(), i, 0, false);
+            },
+        );
+        pic.absolute().inset_0()
+    };
+    let size = i.size(0);
+    let out = around.map(|a| one(a, outer(at, (size.width.0 as f32, size.height.0 as f32))));
+    div().absolute().inset_0().children(out).child(one(i, at))
+}
+
+/// Fades in once, after `wait` of the time has passed.
+fn fade(d: gpui::Div, id: impl Into<gpui::ElementId>, wait: f32, calm: bool) -> AnyElement {
+    if calm {
+        return d.into_any_element();
+    }
+    let a = Animation::new(std::time::Duration::from_millis(400));
+    d.with_animation(id, a, move |d, k| d.opacity(((k - wait) / (1. - wait)).clamp(0., 1.))).into_any_element()
+}
+
+/// Where a name's top goes so that all of it is above `end`: a little higher if need be. None if its spot is under there.
+fn whole(y: f32, end: f32) -> Option<f32> {
+    (y < end).then(|| y.min(end - NAME - 4.).max(4.))
+}
+
+/// How tall a name is.
+const NAME: f32 = 25.;
+
+/// One name, centered under its spot; the chat's stands to the right of its kite. The same in light and dark: it's on
+/// the picture, which is always day.
+fn tag(n: Name, x: f32, y: f32, id: SharedString, calm: bool) -> AnyElement {
+    const W: f32 = 240.;
+    let side = n.spot == Spot::Chat;
+    let dot = div().flex_none().size(px(8.)).rounded_full();
+    let dot = if n.on { dot.bg(gpui::rgb(0xe07b00)) } else { dot.border_1().border_color(gpui::rgb(0x6f7d95)) };
+    let pill = div()
+        .max_w(px(W))
+        .h(px(NAME))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .rounded(px(6.))
+        .bg(gpui::rgb(0xf8f6f0))
+        .text_color(gpui::rgb(0x14223d))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(dot)
+        .child(ui::line(n.text));
+    let row = div()
+        .absolute()
+        .left(px(if side { x + 8. } else { x - W / 2. }))
+        .top(px(y))
+        .w(px(W))
+        .flex()
+        .when(!side, |d| d.justify_center())
+        .child(pill);
+    fade(row, id, 0.4, calm)
+}
+
+/// What a screen puts under the picture.
+#[derive(Default)]
+pub struct Strip {
+    pub title: String,
+    pub sub: String,
+    /// The title on top of the body instead of beside it.
+    pub wide: bool,
+    /// A few quiet words beside the buttons ("1 of 3").
+    pub hint: Option<String>,
+    pub body: Option<AnyElement>,
+    /// Left to right, the main one last.
+    pub buttons: Vec<AnyElement>,
+}
+
+/// The strip's parts that outlive a frame.
+pub struct Held<'a> {
+    pub focus: Option<&'a FocusHandle>,
+    pub scroll: Option<&'a ScrollHandle>,
+    /// Over the picture: the close button, or what a click on the flags does.
+    pub over: Vec<AnyElement>,
+}
+
+/// A button that also tells a screen reader what it is.
+pub fn named(b: Stateful<gpui::Div>, label: impl Into<SharedString>) -> Stateful<gpui::Div> {
+    let label = label.into();
+    b.role(Role::Button).aria_label(label.clone()).child(label)
+}
+
+/// The strip's main button.
+pub fn main_btn(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> Stateful<gpui::Div> {
+    named(ui::primary_btn(t, id, 36.).px(px(18.)), label)
+}
+
+/// The strip's other buttons.
+pub fn side_btn(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> Stateful<gpui::Div> {
+    named(ui::line_btn(t, id, 36.).px(px(16.)).text_size(px(13.)), label)
+}
+
+/// Whether the system or the app asks for less motion.
+fn calm(cx: &gpui::App) -> bool {
+    crate::acct_ui::reduce_motion() || cx.reduce_motion()
+}
+
+impl BoardView {
+    /// Opens, feeds or ends the picture, by what's on the screen. From render, before anything is drawn.
+    pub fn picture_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((setup, who)) = self.scene_now(cx) else {
+            self.picture = None;
+            return;
+        };
+        if self.picture.is_none() && !cfg!(test) {
+            crate::acct_ui::ask_desktop(cx);
+        }
+        let p = self.picture.get_or_insert_with(|| cx.new(|cx| Picture::new(window, cx))).clone();
+        let calm = calm(cx);
+        p.update(cx, |p, _| p.show(setup, who, calm));
+    }
+
+    /// The setup screen, or the empty board's: the picture with the strip under it.
+    pub fn scene_screen(&self, c: &Ctx, s: Strip, held: Held) -> AnyElement {
+        let t = c.t;
+        let tall = s.wide || self.win_w < 940.;
+        // The strip takes at most this much, and scrolls inside: its buttons stay in sight.
+        let most = ((self.win_h - ui::header()) * 0.64).max(200.);
+        let head = div()
+            .flex_none()
+            .when(!tall, |d| d.w(px(340.)))
+            .max_w(px(if tall { 760. } else { 340. }))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                ui::wrap(s.title.clone())
+                    .text_size(px(24.))
+                    .line_height(relative(1.2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink),
+            )
+            .child(ui::wrap(s.sub).text_size(px(14.)).line_height(relative(1.5)).text_color(t.ink2));
+        let words = div()
+            .id(SharedString::from(format!("strip-{}", s.title)))
+            .min_w_0()
+            .when(!tall, |d| d.flex_1().flex().items_start().gap(px(40.)))
+            .when(tall, |d| d.w_full().flex().flex_col().gap(px(16.)))
+            .max_h(px(most - 48. - if tall { 52. } else { 0. }))
+            .overflow_y_scroll()
+            // Room for a focused button's ring, which the scrolling would cut.
+            .p(px(3.))
+            .m(px(-3.))
+            .when_some(held.scroll.cloned(), |d, h| d.track_scroll(&h))
+            .child(head)
+            .children(s.body.map(|b| div().min_w_0().when(!tall, |d| d.flex_1()).child(b)));
+        let foot = (!s.buttons.is_empty() || s.hint.is_some()).then(|| {
+            div()
+                .flex_none()
+                .when(!tall, |d| d.self_end())
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .children(
+                    s.hint.map(|h| div().when(tall, |d| d.flex_1()).text_size(px(13.)).text_color(t.ink2).child(h)),
+                )
+                .children(s.buttons)
+        });
+        let picture = self.picture.clone();
+        let strip = div()
+            .id("setup-strip")
+            .role(Role::Group)
+            .aria_label(s.title)
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .px(px(if self.win_w < 760. { 20. } else { 40. }))
+            .py(px(24.))
+            .bg(t.panel2)
+            .border_t_1()
+            .border_color(t.line)
+            .occlude()
+            .flex()
+            .when(tall, |d| d.flex_col())
+            .gap(px(if tall { 16. } else { 32. }))
+            .when_some(held.focus, |d, f| d.track_focus(f))
+            .child(
+                canvas(
+                    move |b, window, cx| {
+                        if let Some(p) = picture {
+                            p.update(cx, |p, cx| p.free_to(b.origin.y, window, cx));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(words)
+            .children(foot);
+        div()
+            .id("setup-screen")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .relative()
+            .overflow_hidden()
+            .children(self.picture.clone())
+            .children(held.over)
+            .child(strip)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sb_core::api::{ApiSetupOption, ApiSetupOptions};
+
+    fn choices(keys: &[&str]) -> Choices {
+        let options = keys.iter().map(|k| ApiSetupOption { key: k.to_string(), ..Default::default() }).collect();
+        Choices::new(ApiSetupOptions { options, ..Default::default() }, false)
+    }
+
+    #[test]
+    fn a_crash_while_the_chip_starts_means_still_pictures_next_time() {
+        let dir = crate::testdir::path("sb-mark");
+        // It went well: nothing is left behind.
+        drop(Mark::start(&dir, "1").expect("nothing is known yet"));
+        // It crashed, so nobody took the file away.
+        std::mem::forget(Mark::start(&dir, "1").expect("it went well the last time"));
+        assert!(Mark::start(&dir, "1").is_none());
+        assert!(Mark::start(&dir, "1").is_none(), "and it stays that way");
+        // A new version may try again.
+        assert!(Mark::start(&dir, "2").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_flag_goes_up_with_its_own_switch() {
+        let mut c = choices(&["ai_ask_cards", "ai_stop_check", "setup_explore_agent", "notifications"]);
+        assert!(flags(None).is_empty(), "nothing is known yet, so nothing is shown as off");
+        assert!(flags(Some(&c)).iter().all(|f| !f.on), "all off at first");
+        // A still shows all four of the first page, so it's no stand-in here.
+        let on_page = |p, flags| sb_scene::same_flags(&Setup { step: Step::Options(p), flags, ..Default::default() });
+        assert!(!on_page(0, flags(Some(&c))));
+        let every = choices(&FLAGS.map(|f| f.0)[..9]);
+        assert!((0..3).all(|p| on_page(p, flags(Some(&every)))));
+        // This server has four of them, and the last one is this computer's own.
+        assert_eq!(flags(Some(&c)).len(), 5);
+        c.toggle("setup_explore_agent");
+        c.toggle(HERE);
+        let up: Vec<_> = flags(Some(&c)).into_iter().filter(|f| f.on).map(|f| (f.sign, f.page)).collect();
+        assert_eq!(up, [(Sign::ALL[5], 1), (Sign::ALL[9], 2)]);
+    }
+
+    #[test]
+    fn every_setting_is_on_one_page_and_no_page_is_empty() {
+        let c = choices(&["ai_chat_names", "notifications", "a_new_one"]);
+        // The last row is this computer's own notifications, which Choices adds.
+        assert_eq!(option_pages(&c), [(0, vec![0]), (2, vec![1, 3, 2])]);
+    }
+
+    #[test]
+    fn quitting_closes_the_scene_before_it_waits() {
+        struct Fake<'a>(&'a std::cell::RefCell<Vec<&'static str>>);
+        impl Drop for Fake<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("closed");
+            }
+        }
+        let log = std::cell::RefCell::new(vec![]);
+        let mut stage = Some(Fake(&log));
+        leave(&mut stage, || log.borrow_mut().push("waited"));
+        assert!(stage.is_none());
+        assert_eq!(*log.borrow(), ["closed", "waited"]);
+    }
+
+    #[test]
+    fn a_name_is_whole_or_not_there() {
+        assert_eq!(whole(100., 400.), Some(100.));
+        assert_eq!(whole(396., 400.), Some(371.));
+        assert_eq!(whole(401., 400.), None);
+        assert_eq!(whole(-3., 400.), Some(4.));
+    }
+
+    #[test]
+    fn names_say_what_is_there() {
+        let texts = |s: &Setup, small| {
+            let who = Who { host: Some("Studio".into()), added: Some("Tower".into()), chat: None };
+            names(s, &who, small).into_iter().map(|n| (n.text, n.on)).collect::<Vec<_>>()
+        };
+        let say = |v: &[(&str, bool)]| v.iter().map(|(t, on)| (t.to_string(), *on)).collect::<Vec<_>>();
+        let on = Setup { here: Link::On, ..Default::default() };
+        assert!(texts(&Setup { step: Step::Options(1), ..on.clone() }, false).is_empty());
+        let account = Setup { step: Step::Account, claude: sb_scene::Account::On, ..on.clone() };
+        assert_eq!(texts(&account, false), say(&[("Claude", true), ("Codex", false)]));
+        let joined = Setup { step: Step::Home, host: Link::On, ..on.clone() };
+        assert_eq!(texts(&joined, false), say(&[("This computer", true), ("Studio, home", true)]));
+        let two = Setup { step: Step::Computers, added: Link::On, ..on.clone() };
+        assert_eq!(texts(&two, false), say(&[("This computer", true), ("Tower", true)]));
+        // The last screen names only what was really added.
+        assert_eq!(texts(&Setup { step: Step::Done, ..on.clone() }, false), say(&[("This computer", true)]));
+        let home = Setup { step: Step::Home, ..Default::default() };
+        assert_eq!(texts(&home, true), say(&[("This computer", false)]), "a small picture names less");
+    }
+
+    #[test]
+    fn a_stills_edges_go_on_around_it() {
+        // Two blocks wide, one high: blue, then red.
+        let px = |x: usize| if x < COARSE { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+        let from: Vec<u8> = (0..2 * COARSE * COARSE).flat_map(|n| px(n % (2 * COARSE))).collect();
+        let a = around(&from, 2 * COARSE, COARSE).expect("it's big enough");
+        let [bx, by] = BESIDE.map(|v| v as u32);
+        assert_eq!(a.dimensions(), (2 + 2 * bx, 1 + 2 * by));
+        for (x, y) in [(0, 0), (bx, by), (bx, 2 * by)] {
+            assert_eq!(a.get_pixel(x, y).0, [255, 0, 0, 255]);
+            assert_eq!(a.get_pixel(1 + 2 * bx - x, y).0, [0, 0, 255, 255]);
+        }
+        assert!(around(&from[4..], 2 * COARSE, COARSE).is_none());
+        // Its middle is exactly under the still.
+        let (x, y, w, h) = outer((10., 20., 32., 16.), (16., 8.));
+        let one = w / a.width() as f32;
+        assert!((x + bx as f32 * one - 10.).abs() < 0.01 && (y + by as f32 * one - 20.).abs() < 0.01);
+        assert!((h / a.height() as f32 - one).abs() < 0.01);
+    }
+}

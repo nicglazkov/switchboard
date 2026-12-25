@@ -26,7 +26,7 @@ bindgen = ["uniffi/cli"]
 sb-link = { path = "../sb-link", features = ["standin"] }
 # The sentences the desktop app says about a code that cannot be right, so the phones say the same.
 sb-core = { path = "../sb-core" }
-tokio = { version = "=1.53.2", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio = { version = "=1.53.3", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 serde.workspace = true
 serde_json.workspace = true
 # The Swift and Kotlin sides of the API in lib.rs are generated from it. No UDL file: the attributes are the

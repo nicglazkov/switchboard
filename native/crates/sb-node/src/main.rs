@@ -34,9 +34,12 @@ macro_rules! complain {
 
 mod control;
 mod keys;
+mod lanes;
 mod link;
+mod logsize;
 mod own;
 mod uninstall;
+mod unit;
 
 use sb_core::durable::{Bak, Status, Store};
 use serde::{Deserialize, Serialize};
@@ -577,9 +580,10 @@ fn service_text(exe: &str, home: &str) -> String {
     } else if cfg!(windows) {
         launcher_text(Path::new(exe).file_name().and_then(|n| n.to_str()).unwrap_or("switchboard-node.exe"))
     } else {
+        let keeps: String = unit::KEEPS_CHATS.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
         format!(
             "[Unit]\nDescription=Switchboard node (links this machine to the hub)\nAfter=network-online.target\n\n[Service]\n\
-             ExecStart={} run\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+             ExecStart={} run\nRestart=always\nRestartSec=5\n{keeps}\n[Install]\nWantedBy=default.target\n",
             unit_word(exe)
         )
     }
@@ -743,10 +747,19 @@ fn install() -> i32 {
             let _ = sh("schtasks", &["/Run", "/TN", TASK]);
             Ok(format!("Runs at logon (task {TASK}), with no window. {WINDOWS_RETURNS}"))
         } else {
-            let unit = home().join(".config/systemd/user/switchboard-node.service");
+            let unit = unit::path(&home());
             std::fs::create_dir_all(unit.parent().unwrap()).map_err(|e| e.to_string())?;
             std::fs::write(&unit, text).map_err(|e| e.to_string())?;
-            sh("systemctl", &["--user", "daemon-reload"])?;
+            // (before the restart: it stops the old program by the unit systemd has read, and an old one ends chats)
+            systemctl(&["daemon-reload"]).map_err(|e| {
+                format!("{e}. Until `systemctl --user daemon-reload` works, restarting switchboard-node can end chats")
+            })?;
+            if let Some(why) = unit::loaded(&systemctl)?.ends_chats() {
+                return Err(format!(
+                    "the running switchboard-node wasn't restarted, because that would end chats: {why}. Remove the KillMode \
+                     line there, run: systemctl --user daemon-reload. Then install again"
+                ));
+            }
             sh("systemctl", &["--user", "enable", "switchboard-node"])?;
             sh("systemctl", &["--user", "restart", "switchboard-node"])?;
             Ok("Runs as the user service switchboard-node. To keep it up while logged out: loginctl enable-linger"
@@ -792,7 +805,7 @@ fn uninstall(args: &[String]) -> i32 {
         // (the home computer's list of devices and the local blocks go with the key they belong to)
         key: uninstall::with_copies(&key_places.key)
             .into_iter()
-            .chain([key_places.lock])
+            .chain([key_places.lock, key_places.next, key_places.key.with_file_name(keys::home::KEPT_KEY)])
             .chain(uninstall::with_copies(&key_places.roster))
             .chain(uninstall::with_copies(&key_places.blocked))
             .collect(),
@@ -800,6 +813,7 @@ fn uninstall(args: &[String]) -> i32 {
             .into_iter()
             .chain(uninstall::with_copies(&key_places.roster_state))
             .collect(),
+        logs: uninstall::logs(Os::here(), &home()),
     };
     let sh = |cmd: &str, args: &[String]| sh(cmd, &args.iter().map(String::as_str).collect::<Vec<_>>());
     let patience = if cfg!(windows) { uninstall::WINDOWS_PATIENCE } else { Duration::ZERO };
@@ -908,14 +922,86 @@ fn taken_for_good(times: u32, hub: &str) -> String {
 /// it starts again when `pair` writes a new token, or when it is restarted.
 async fn run(path: &Path, every: Duration, slow: Slow, keys: Option<std::sync::Arc<keys::Shared>>) -> i32 {
     let own = Own::here();
+    // On Windows an update can't end the helper that runs (`Own`): it gives its key to the new one and leaves.
+    if cfg!(windows)
+        && let (Some(k), Some(own)) = (&keys, Own::here())
+    {
+        k.hand_over_when(move || own.superseded());
+    }
     // keys look after themselves beside the link, and do nothing at all until they are turned on (keys.rs)
     let watching = keys.clone().map(|k| tokio::spawn(k.supervise(every)));
-    let code = run_link(path, every, slow, own, keys.as_ref()).await;
+    let replaced = async {
+        match &keys {
+            Some(k) => k.replaced().await,
+            None => std::future::pending().await,
+        }
+    };
+    let code = tokio::select! {
+        code = run_link(path, every, slow, own, keys.as_ref()) => code,
+        _ = replaced => {
+            link::log("an update replaced this switchboard-node and the new one has its key; exiting.");
+            0
+        }
+    };
     if let (Some(w), Some(k)) = (watching, keys) {
         w.abort();
         k.shutdown().await;
     }
+    link::requests_ended(Duration::from_secs(2)).await;
     code
+}
+
+/// What a new start puts right on Linux: a unit an earlier version wrote, which would end chats at the next stop,
+/// and requests a run that crashed left behind. A thread of its own: the link doesn't wait for it.
+///
+/// Only when systemd says that this process is the service: one started by hand under the same home folder leaves the
+/// service alone.
+fn tidy_service() {
+    let unit = unit::path(&home());
+    if !unit.exists() {
+        return;
+    }
+    match unit::loaded(&systemctl) {
+        Ok(l) if l.main_pid == std::process::id() => {}
+        Ok(_) => return,
+        Err(e) => return link::log(format!("couldn't look at the user service: a restart of it can end chats ({e})")),
+    }
+    let c = load_raw(&config_path()).unwrap_or_default();
+    match unit::keep_chats(&unit, &systemctl) {
+        Ok(true) => link::log("updated the user service, so that a restart no longer ends chats"),
+        Ok(false) => {}
+        Err(e) => link::log(format!("couldn't update the user service: a restart of it can end chats ({e})")),
+    }
+    let left = || unit::leftover_requests(Path::new("/proc"), std::process::id(), &c.python(), &c.sb());
+    let before = left();
+    if before.is_empty() {
+        return;
+    }
+    std::thread::sleep(link::RPC_GRACE);
+    for l in left().iter().filter(|l| before.contains(l)) {
+        let _ = sh("kill", &["-KILL", &l.pid.to_string()]);
+    }
+}
+
+fn systemctl(args: &[&str]) -> Result<String, String> {
+    sh("systemctl", &[&["--user"], args].concat())
+}
+
+/// Waits for what a crashed run was doing with the home computer's state and parts (`unit::Step`), and ends what
+/// doesn't finish, before this run looks at them.
+async fn end_home_steps(dir: &Path) {
+    let left = || unit::steps_left(Path::new("/proc"), dir);
+    if left().is_empty() {
+        return;
+    }
+    link::log("the run before this one ended in the middle of a step of the home computer; waiting for that step");
+    let began = Instant::now();
+    while !left().is_empty() && began.elapsed() < link::RPC_GRACE {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for l in left() {
+        let _ = sh("kill", &["-KILL", &l.pid.to_string()]);
+    }
 }
 
 async fn run_link(
@@ -1017,7 +1103,14 @@ async fn main() {
     let code = match args.first().map(String::as_str) {
         Some("pair") => pair(&args[1..]).await,
         Some("run") => match keys::Shared::here(&config_path()) {
-            Ok(keys) => run(&config_path(), RECHECK, SLOW, Some(keys)).await,
+            Ok(keys) => {
+                if cfg!(target_os = "linux") {
+                    std::thread::spawn(tidy_service);
+                    end_home_steps(config_path().parent().unwrap_or(Path::new("."))).await;
+                }
+                logsize::keep(&home(), &std::env::current_exe().unwrap_or_default());
+                run(&config_path(), RECHECK, SLOW, Some(keys)).await
+            }
             Err(e) => fail(&e, 2),
         },
         Some("status") => status().await,
@@ -1046,6 +1139,10 @@ async fn main() {
     };
     std::process::exit(code);
 }
+
+#[cfg(test)]
+#[path = "../../../testdir.rs"]
+mod testdir;
 
 #[cfg(test)]
 mod tests {
@@ -1213,6 +1310,17 @@ mod tests {
         assert!(t.contains("switchboard-node"));
         assert!(t.contains("run"));
         assert!(install_path().ends_with(if cfg!(windows) { "switchboard-node.exe" } else { "switchboard-node" }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restart_of_the_linux_service_leaves_chats_running() {
+        let t = service_text("/home/you/.local/bin/switchboard-node", "/home/you");
+        let service = t.split("[Service]").nth(1).unwrap().split("[Install]").next().unwrap();
+        for line in ["KillMode=process", "OOMPolicy=continue", "Restart=always"] {
+            assert!(service.lines().any(|l| l == line), "{line}: {t}");
+        }
+        assert_eq!(unit::with_missing_lines(&t), None);
     }
 
     #[test]
@@ -1435,8 +1543,7 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sbnode-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::testdir::path(&format!("sbnode-{tag}"));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

@@ -1,12 +1,12 @@
 ---
-description: History lists every Claude Code chat on every computer, with search, filters, a summary of each chat and one click to open it again or start fresh.
+description: History lists your Claude Code and Codex chats on every computer, with search, filters, a summary of each chat and one click to open it again or start fresh.
 ---
 
 # History
 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
-History lists every Claude Code chat you've had on any of your computers, newest first and grouped by day,
+History lists the Claude Code and Codex chats you've had on any of your computers, newest first and grouped by day,
 including chats that have left the board, the app's main view of every chat. Use it to find an old chat and
 go back to it.
 
@@ -20,7 +20,7 @@ asks every computer for its list and keeps an index of names, folders, sizes and
 each chat. History searches that index.
 
 The text of a chat stays on its computer. When you select a row, Switchboard reads that chat's first message, its
-latest messages, Claude's last answer and its summary from the chat's computer, so that computer has to be
+latest messages, the last answer and its summary from the chat's computer, so that computer has to be
 online for you to see them.
 
 ## Use History
@@ -87,9 +87,20 @@ Select a row. The details on the right show:
 To choose between going back into a chat and starting fresh, see
 [Resume or start fresh](resume-or-start-fresh.md).
 
+## Codex chats
+
+Chats from your Codex accounts are listed next to Claude's. Tasks run with `codex exec` aren't listed.
+
+Chats you started outside Switchboard, in your own `~/.codex`, are left out. To list them too, turn on **Show chats from
+your own Codex** in **Settings**, **AI and your Claude setup**. You can read them here, but not reopen them: go on with
+one in a terminal with `codex resume`. Switchboard never changes that folder.
+
 ## Limitations
 
-- You can read a chat's messages and summary only while its computer is online. The list still shows the chat.
+- **Start fresh** and **Compact into one chat** aren't there for Codex chats yet.
+- A Codex chat has no cost, because Codex doesn't write one down.
+- You can read a chat's messages and summary only while its computer is online. The list still shows the chat, and
+  Switchboard says when the computer can't be reached.
 - Search covers a chat's name, folder, first message and latest message, not every message in between.
 - **Compact into one chat** reads the 40 newest chats of a thread.
 - History can't delete a chat.

@@ -47,7 +47,8 @@ for each held message. See [Notifications](notifications.md).
 |---|---|
 | A message you type | Yes |
 | A message that starts with text you pasted | Yes |
-| A command that starts with `/` | No |
+| A message that starts with HTML or a file path, such as `<div>` or `/photos/shot.png` | Yes |
+| A command that starts with `/`, such as `/clear` | No |
 | A prompt fired by a schedule or a loop | No |
 | A background task or subagent reporting back | No |
 | A message from another chat or agent | No |
@@ -73,7 +74,7 @@ go
 ```
 
 To start fresh, type `/clear`, then send anything. Switchboard writes the summary, which takes about a minute,
-loads it in the new chat and carries your held message over.
+loads it in the new chat and carries your held message over, however long it is.
 
 ```text
 /clear

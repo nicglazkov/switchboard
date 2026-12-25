@@ -4,19 +4,24 @@ the auto machine (Claude picks where a task runs) and dispatch (a session asks a
 Kept apart from server.py so the parallel builds merge cleanly. server.App owns one Features and calls:
 after_poll() from the poller, decorate(snap) from sessions(), get()/post()/action() from its routes, and
 job_done() when a server job finishes."""
-import json, os, re, threading, time, traceback, urllib.request
+import json, math, os, re, threading, time, traceback, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import budget as budget_mod
+import changes as changes_mod
+import chatnames
 from fleet import ACCOUNT_DEFAULT
 import durable
 import flags as flags_mod
 import fleet as fleet_mod
+import later as later_mod
 import library as library_mod
 import nodes as nodes_mod
+import projects as projects_mod
+import serverctl
 
 SID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
-NAME_RE = re.compile(r"[A-Za-z0-9 ._,:'+#()-]{1,64}")
 LIVE = ('idle', 'busy', 'waiting')  # a background session that is running (stopped ones report 'stopped' or nothing)
 
 
@@ -31,16 +36,26 @@ def jload(p, default):
     return durable.load(p, default, type(default))[0]
 
 
-def jsave(p, obj):
+def jsave(p, obj, fresh=False):
     """Every store here is either saved because the user changed it, or gathered by the server itself: both may
-    start a lost file over (force). The file from before stays as its .bak."""
+    start a lost file over (force). The file from before stays as its .bak; fresh: the .bak is this one too, when
+    something was taken out for good."""
     p = Path(p)
     durable.put(p, json.dumps(obj, indent=1), tmp=p.with_name(f'{p.name}.{os.getpid()}.{threading.get_ident()}.tmp'),
-                keep_bak=True, force=True)
+                keep_bak=True, force=True, fresh=fresh)
+
+
+class Open(set):
+    """What the hub said is open. up: the seconds it has run by then, None from an older hub, which does not say."""
+    up = None
+
+    def __init__(self, rows=(), up=None):
+        super().__init__(rows)
+        self.up = up if isinstance(up, (int, float)) and not isinstance(up, bool) and up >= 0 else None
 
 
 def hub_open_known(url=None, timeout=1.5):
-    """{(machine, bg)} with a terminal open on the hub right now; None when the hub could not be asked.
+    """{(machine, bg)} with a terminal open on the hub right now (Open); None when the hub could not be asked.
     The hub is the one nodes.py talks to, so a hub on SWITCHBOARD_HUB_PORT or SWITCHBOARD_HUB_URL is found too."""
     try:
         with nodes_mod.direct_open(url or nodes_mod.HUB + '/internal/open', timeout=timeout) as r:  # never a proxy
@@ -48,7 +63,8 @@ def hub_open_known(url=None, timeout=1.5):
     except Exception:
         return None
     rows = d.get('open') if isinstance(d, dict) else d
-    return {(x.get('machine'), x.get('bg')) for x in (rows if isinstance(rows, list) else []) if isinstance(x, dict)}
+    return Open({(x.get('machine'), x.get('bg')) for x in (rows if isinstance(rows, list) else []) if isinstance(x, dict)},
+                d.get('up') if isinstance(d, dict) else None)
 
 
 def hub_open(url=None, timeout=1.5):
@@ -56,10 +72,15 @@ def hub_open(url=None, timeout=1.5):
     return hub_open_known(url, timeout) or set()
 
 
+def nfc(s):
+    """One way to write an accent: a Mac's keyboard and a file name can write the same letter two ways."""
+    return chatnames.unicodedata.normalize('NFC', s)
+
+
 def query_words(q):
     """The words of a search, lower case, in any script. A search made only of signs (C++, a path) is looked for as
     it was typed, so it never matches everything."""
-    q = q.lower() if isinstance(q, str) else ''
+    q = nfc(q).lower() if isinstance(q, str) else ''
     return re.findall(r'\w+', q) or ([q.strip()] if q.strip() else [])
 
 
@@ -95,6 +116,7 @@ IDLE_MIN_H = 72          # an idle background chat younger than three days is ne
 ORPHAN_H = 6
 TABS_KEEP = 30 * 86400   # an app that has not sent its tabs for this long is gone; its tabs stop counting
 OPEN_TRUST = 300         # while the hub does not answer, the terminals it last listed still count as open for this long
+OPEN_UNKNOWN = "Switchboard can't tell which chats are open right now, so it isn't suggesting any to stop."
 REAPED_KEEP = 200
 STOPPED_SHOW = 86400     # a chat stopped from the card stays there for a day, with Resume
 PUSH_EVERY = 86400       # the "not in use" notification comes at most once a day
@@ -111,7 +133,7 @@ AUTO_RETRY = 30 * 60     # one that could not be stopped, or still had something
 AUTO_REASONS = ('idle', 'archived', 'replaced', 'stalled', 'command')
 COMMAND_ACTS = ('quiet', 'needs', 'parked')  # what a chat held by a leftover command shows: never working, never stalled
 ASKED_TEXT = 'It was waiting for your answer.'
-NOTE_DROP_KINDS = ('resume', 'fresh', 'handoff', 'continue', 'relaunch')  # a job after which the chat carries on
+NOTE_DROP_KINDS = ('resume', 'fresh', 'handoff', 'continue', 'relaunch', 'message')  # a job after which the chat carries on
 AUTO_STALLED_H = 24      # a chat that says it is working stops by itself after this long with nothing happening
 CMD_H, CMD_MIN_H, CMD_MAX_H = 24, 1, 30 * 24  # `cmd_stop_h`: hours a chat held only by a leftover command stays up
 CHECK_WAIT = 86400       # a machine that looked whether a leftover command is in use is not asked again for this long
@@ -122,6 +144,10 @@ NOTE_DAYS = 60
 ASKED = 'it asked for something'
 STOP_CHECK = 'ai_stop_check'  # the option (options.py): a small model may look before a stop
 AUTO_USE_KINDS = ('resume', 'relaunch', 'start')  # a job that brought the chat up: it writes nothing to the transcript
+OPEN_SETTLE = 30         # a chat is not open when every answer of the hub for this long left it out: an app that lost its link tries
+                         # again every 10 s
+OPEN_GAP = 60            # nothing asked for this long is a silence too (a poll with a computer that is off takes over half a minute)
+NEVER = float('-inf')
 OPEN_FRESH = 45          # the hub must have said which terminals are open this recently for anything to stop by itself
 CLEANUP_URL = '/?cleanup=1'
 
@@ -205,13 +231,17 @@ def why_text(reason, s, now):
 
 
 class Reaper:
-    def __init__(self, app, cfg_path, opened=hub_open_known):
-        self.app, self.cfg_path, self.opened = app, Path(cfg_path), opened
+    def __init__(self, app, cfg_path, opened=hub_open_known, has_hub=serverctl.hub_installed):
+        self.app, self.cfg_path, self.opened, self.has_hub = app, Path(cfg_path), opened, has_hub
         self.keep_path, self.log_path = app.state_dir / 'keep.json', app.state_dir / 'reaped.json'
         self.seen_path = app.state_dir / 'cleanup_seen.json'
         self.tabs_path = app.state_dir / 'tabs.json'
         self.lock, self.busy = threading.Lock(), threading.Lock()
-        self._open, self._open_at = (0, set()), 0  # (asked when, what it said), and when the hub last answered
+        self._open, self._open_at = (NEVER, set()), NEVER  # (asked when, what counts as open), and the last answer that counts for "not open"
+        self._since, self._heard_at = None, NEVER  # since when the hub answers without a gap, and its last answer
+        self._out = {}                             # {what counts as open: since when the answers leave it out, None while they name it}
+        self._asking = False                       # the hub is being asked on a thread of its own
+        self.mono = time.monotonic                 # when the hub was asked and answered goes by this: a clock set back can't stop it
         self._auto_at, self._auto_later = 0, {}    # the last look at what may stop by itself; {key: not before}
         self._auto_used = {}                       # {key: when a resume, relaunch or start of it last finished}
         self.notes_path = app.state_dir / 'stop_notes.json'     # {key: what a chat was at when it stopped by itself}
@@ -219,17 +249,74 @@ class Reaper:
         self._sched_busy = threading.Lock()        # one look at a time, off the poller's thread
         self.spawn = lambda fn: threading.Thread(target=fn, daemon=True).start()
 
-    def open_now(self):
-        """Terminals open on the hub, asked at most every 10 s (every session list reads it)."""
-        t = time.time()
-        if t - self._open[0] > 10:
-            got = self.opened()
-            if got is None:  # the hub did not say (it is restarting): a terminal seen open a moment ago still counts
-                got = self._open[1] if t - self._open_at < OPEN_TRUST else set()
-            else:
-                self._open_at = t
-            self._open = (t, got)
+    def open_now(self, listing=False):
+        """Terminals open on the hub, asked at most every 10 s (every session list reads it). listing: for a list
+        someone waits for. When the last time brought no answer that counts, such a list goes out with what is known and the
+        hub is asked beside it: a hub that is down takes 1.5 s to say nothing (on Windows also with nothing there)."""
+        t, was = self.mono(), self._open
+        if t - was[0] > 10:
+            if not listing or self._open_at >= was[0]:
+                self._hear(t, self.opened, tell=not listing)
+            elif not self._asking:
+                self._asking = True
+                try:
+                    self.spawn(lambda: self._ask(t, was))
+                except RuntimeError:  # no thread to be had: the list goes out all the same, and the next one asks
+                    self._asking = False
         return self._open[1]
+
+    def _ask(self, t, was):
+        try:
+            self._hear(t, self.opened, was)
+        finally:
+            self._asking = False
+
+    def _hear(self, t, ask, was=None, tell=True):
+        before, got = (self._open[1], self._trusted()), ask()
+        if was is None or self._open is was:  # (else someone asked again meanwhile: a stop goes by what it asked itself)
+            self._heard(t, got)
+            if tell and (self._open[1], self._trusted()) != before:
+                self.app.bump()  # the lists that went out before said something else
+
+    def _heard(self, t, got):
+        """A chat counts as open until every answer of the last OPEN_SETTLE seconds left it out, without a gap: an app
+        whose link broke, or a hub that was restarted, leaves chats out that are open again a moment later."""
+        if got is None:  # what was open still counts
+            self._since = None
+        else:
+            if self._since is None or t - self._heard_at > OPEN_GAP:
+                self._since = t
+            if getattr(got, 'up', None) is not None:  # a chat opened and lost to a restart between two questions
+                self._since = max(self._since, t - got.up)
+            self._heard_at, out = t, dict.fromkeys(got)
+            for k, left in self._out.items():
+                if k not in out:
+                    left = t if left is None else max(left, self._since)
+                    if t - left < OPEN_SETTLE:
+                        out[k] = left
+            self._out = out
+            if t - self._since >= OPEN_SETTLE:
+                self._open_at = t
+        self._open = (t, set(self._out))
+
+    def open_known(self, listing=False):
+        """Has the hub said which terminals are open, now or in the last OPEN_TRUST seconds? When it has not, any
+        chat may be open, and none is offered. A server installed without a hub has no terminals to ask about."""
+        self.open_now(listing)
+        return self._trusted()
+
+    def _trusted(self):
+        return self.mono() - self._open_at < OPEN_TRUST or not self.has_hub()
+
+    def open_sure(self):
+        """Did the hub just say which terminals are open? What stops a chat by itself needs that: no answer may mean
+        the chat is open somewhere. A server installed without a hub has no terminals to ask about."""
+        self.open_now()
+        return self._sure() or not self.has_hub()
+
+    def _sure(self):
+        """The last question got an answer that counts (_heard)."""
+        return self._open_at >= self._open[0] and self.mono() - self._open_at <= OPEN_FRESH
 
     def config(self):
         """reaper.json, read on every run so a change needs no restart. A broken file turns suggestions off."""
@@ -350,7 +437,8 @@ class Reaper:
                      'reason': reason, 'why': why_text(reason, s, now), 'since': since, 'idle_h': int(q // 3600),
                      'mb': s.get('mb') if isinstance(s.get('mb'), int) else None}
                 # was: what it asked, as the apps showed it, should the stop come back without a note of it
-                out.append(dict(d, asked=True, was={'ask': v.get('ask'), 'needs': v.get('needs')}) if why else d)
+                out.append(dict(d, asked=True, was={'ask': v.get('ask'), 'needs': v.get('needs'),
+                                                       'prompt': v.get('status') == 'waiting'}) if why else d)
             out += self.leftovers(m, now, keep, claude)
         out.sort(key=lambda d: -(d['mb'] or 0))
         return out
@@ -419,17 +507,21 @@ class Reaper:
         if not cfg['enabled']:
             return []
         keep = set(self.keep())
-        now, opened = self.app.clock(), self.open_now()
+        listing = snap is not None
+        now, opened, known = self.app.clock(), self.open_now(listing), self.open_known(listing)
         try:  # "Show sessions started by Claude"; and with nothing stopping by itself they are the user's to stop
             claude = self.app.prefs().get('show_claude_procs') is True or not self.auto_wait()
         except Exception:
             claude = True
         if snap is None:
             out = self.decide(self.app.fleet.snapshot()['machines'], now, cfg, keep, opened, claude=claude)
+            if not known:
+                return [d for d in out if not d.get('sid')]  # a leftover process has no terminal: still offered
             if not any(d.get('sid') for d in out):
                 return out  # no chat to offer, the usual answer: nothing a star could take away
             snap = self.app.sessions()
-        return self.decide(snap['machines'], now, cfg, keep, opened, claude=claude)
+        out = self.decide(snap['machines'], now, cfg, keep, opened, claude=claude)
+        return out if known else [d for d in out if not d.get('sid')]
 
     # ---- "Stop idle chats": what stops without a click
     def auto_wait(self):
@@ -512,10 +604,12 @@ class Reaper:
         """Something still follows this chat: a task another chat sent (run_on) that has not reported, or a job
         (a stop when idle, a resume, a move) on its way."""
         feat = getattr(self.app, 'feat', None)
-        for r in list(getattr(getattr(feat, 'dispatch', None), 'd', {}).values()):
+        if not (self.app.jobs_open() and feat.dispatch.ready()):
+            return True  # what is on its way isn't known now
+        for r in list(feat.dispatch.d.values()):
             src = r.get('from') if isinstance(r.get('from'), dict) else {}
             mine = (r.get('machine') == machine and r.get('sid') == sid) or (src.get('machine') == machine and src.get('sid') == sid)
-            if mine and r.get('state') not in ('done', 'failed'):  # the chat doing the task, and the one that sent it
+            if mine and r.get('state') not in (*ENDED, 'queued'):  # the chat doing the task, and the one that sent it
                 return True
         with self.app.jobs_lock:
             jobs = list(self.app.jobs.values())
@@ -622,16 +716,15 @@ class Reaper:
                 log('cleanup: ' + traceback.format_exc(limit=3))
         if not on:
             return []
-        fresh = lambda: time.time() - self._open_at <= OPEN_FRESH  # a hub that does not answer may have terminals open
         opened = self.open_now()
-        todo = self.auto_due(cfg, now, opened)[:AUTO_BATCH] if fresh() else []
+        todo = self.auto_due(cfg, now, opened)[:AUTO_BATCH] if self._sure() else []  # a hub that does not answer may have terminals open
         if not todo:
             return []
         for name in {d['machine'] for d in todo}:
             self.app.fleet.poll_one(name)
-        self._open = (0, self._open[1])  # asked again: a terminal opened a moment ago counts
+        self._open = (NEVER, self._open[1])  # asked again: a terminal opened a moment ago counts
         opened = self.open_now()
-        still = {self.key(d): d for d in self.auto_due(cfg, now, opened)} if fresh() else {}
+        still = {self.key(d): d for d in self.auto_due(cfg, now, opened)} if self._sure() else {}
         feats = {m['name']: m.get('features') or [] for m in self.app.fleet.snapshot()['machines']}
         acfg, stopped = self.auto_cfg(cfg), []
         for k in [self.key(d) for d in todo]:
@@ -674,6 +767,8 @@ class Reaper:
                                    'text': was.get('needs') if isinstance(was.get('needs'), str) and was['needs'].strip()
                                    else said if isinstance(said, str) and said.strip() else ASKED_TEXT}, now)
             if note:
+                if (d.get('was') or {}).get('prompt'):
+                    note['prompt'] = True  # it was stopped at a prompt, which only the person can answer
                 self.note_put(k, note)
             self._log(dict({'at': now, 'machine': d['machine'], 'sid': d['sid'], 'title': d.get('title'), 'reason': d['reason'],
                             'mb': d['mb'], 'idle_h': d['idle_h'], 'by': 'auto'}, **({'note': note['kind']} if note else {})))
@@ -842,8 +937,8 @@ class Reaper:
                 self.auto(cfg)  # with the card off it stops nothing: only the day's look at scheduled chats is left
             except Exception:
                 log('stopping idle chats failed: ' + traceback.format_exc())
-            if not cfg['enabled']:
-                return
+            if not cfg['enabled'] or not self.open_known():
+                return  # (which chats are open is not known: what was seen stays seen, so nothing is told twice)
             now, items = self.app.clock(), self.decisions(cfg)
             try:  # what stops by itself is nobody's to hear about: the notification says "only if you say so"
                 self.auto_marks(items, None, now)
@@ -900,7 +995,7 @@ class Reaper:
             raise ValueError('too many items')
         for name in {k.split('/', 1)[0] for k in want}:
             self.app.fleet.poll_one(name)
-        self._open = (0, self._open[1])  # asked again: a terminal opened a moment ago counts
+        self._open = (NEVER, self._open[1])  # asked again: a terminal opened a moment ago counts
         now = self.app.clock()
         now_items = {self.key(d): d for d in self.decisions()}
         out = {'stopped': [], 'skipped': [], 'failed': []}
@@ -991,8 +1086,33 @@ class Reaper:
             stopped.append({'machine': r['machine'], 'label': self.app._label(r['machine']), 'sid': r['sid'],
                             'title': s.get('title') or r.get('title'), 'reason': r.get('reason'), 'at': r['at'], 'mb': r.get('mb'),
                             'by': r.get('by') or 'user'})
-        return {'ok': True, 'enabled': cfg['enabled'], 'items': items, 'count': len(items),
-                'mb': sum(d['mb'] or 0 for d in items), 'stopped': stopped}
+        out = {'ok': True, 'enabled': cfg['enabled'], 'items': items, 'count': len(items),
+               'mb': sum(d['mb'] or 0 for d in items), 'stopped': stopped}
+        if cfg['enabled'] and not self.open_known(snap is not None):
+            out['note'] = OPEN_UNKNOWN  # the list is short because of this, not because every chat is in use
+        return out
+
+    @staticmethod
+    def newer(m, s, at):
+        """Has the chat a message newer than this (a time by the server's clock)? Then what was noted is behind it."""
+        return (s.get('last_ts') or 0) + (m.get('skew') or 0.0) > at + 60
+
+    def asked(self, machines):
+        """A chat that stopped by itself while it waited on its user still waits: it keeps its question, and needs
+        them until they answer or dismiss it or a day has passed, as it would have running (derive in fleet.py)."""
+        notes, now = {k: n for k, n in self.notes().items() if isinstance(n, dict) and n.get('kind') == 'asked'}, self.app.clock()
+        for m in machines if notes else ():
+            for s in (m.get('sessions') or []) + (m.get('replaced') or []):
+                n = notes.get(f'{m["name"]}/{s.get("sid")}')
+                if (not n or not isinstance(n.get('at'), (int, float)) or self.newer(m, s, n['at'])
+                        or s.get('status') not in (None, 'stopped') or m.get('agents_ok') is False):
+                    continue
+                at = s.get('active') or s.get('mtime')
+                late = bool(at) and now - (at + (m.get('skew') or 0.0)) > fleet_mod.PARKED
+                s.update(activity='held' if s.get('held') else 'parked' if late else 'needs', needs=n.get('needs') or n.get('text') or '',
+                         **({'ask': n['ask']} if isinstance(n.get('ask'), dict) else {}))
+                if n.get('prompt'):
+                    s['at_prompt'] = True
 
     def decorate(self, snap):
         keep, reaped = self.keep(), self.reaped()
@@ -1001,23 +1121,17 @@ class Reaper:
         rep = self.report(snap)  # from this very list: asking for the list again here would never end
         by = {(d['machine'], d.get('sid')): d for d in rep['items'] if d.get('sid')}
         for m in snap['machines']:
-            # has the chat a message newer than this (a time by the server's clock)? Then what was noted is behind it
-            newer = lambda s, at: (s.get('last_ts') or 0) + (m.get('skew') or 0.0) > at + 60
             for s in (m.get('sessions') or []) + (m.get('replaced') or []):
                 k = f'{m["name"]}/{s.get("sid")}'
                 n = notes.get(k)
                 if isinstance(n, dict) and isinstance(n.get('at'), (int, float)):
-                    if newer(s, n['at']):
+                    if self.newer(m, s, n['at']):
                         old_notes.append(k)
                     else:
                         s['stop_note'] = {x: n.get(x) for x in ('kind', 'at', 'text', 'last')}
-                        if n.get('kind') == 'asked' and s.get('status') in (None, 'stopped') and m.get('agents_ok') is not False:
-                            # stopped while it waited on its user: the board still shows the question
-                            s.update(activity='parked', needs=n.get('needs') or n.get('text') or '',
-                                     **({'ask': n['ask']} if isinstance(n.get('ask'), dict) else {}))
                 c = (checks.get(k) or {}).get('check') if isinstance(checks.get(k), dict) else None
                 if isinstance(c, dict) and isinstance(c.get('at'), (int, float)):
-                    if newer(s, c['at']):
+                    if self.newer(m, s, c['at']):
                         old_checks.append(k)
                     elif s.get('status') in LIVE:
                         s['check'] = {x: c.get(x) for x in ('kind', 'at', 'text')}
@@ -1033,7 +1147,7 @@ class Reaper:
                         # nobody chose this stop, so it moves nothing: the chat stays on the board as long as it
                         # would have running, and goes to Older when it would have
                         s['stale'] = snap.get('now', r['at']) - (s.get('active') or s.get('mtime') or r['at']) > fleet_mod.STALE_OPEN
-        snap['cleanup'] = {k: rep[k] for k in ('items', 'count', 'mb', 'stopped')}
+        snap['cleanup'] = {k: rep[k] for k in ('items', 'count', 'mb', 'stopped', 'note') if k in rep}
         try:
             if old_notes:
                 self.forget(self.notes_path, old_notes)
@@ -1116,6 +1230,15 @@ class Stars:
             if (chats.get(k) or {}).get('sid') in d:
                 out.add((chats.get(r) or {}).get('sid'))
         return out
+
+    def starred(self, machine, sid):
+        """Does this chat show a star? For a row that did not go through decorate."""
+        d = self.all()
+        if not d or sid in d or not self.threads:
+            return sid in d
+        chats, _, roots, _ = self.threads.graph()
+        root = (chats.get(roots.get(ck(machine, sid))) or {}).get('sid')
+        return root is not None and (root in d or root in self.starred_threads(d))
 
     def set(self, sid, thread=None, on=None, others=()):
         """Star or unstar a chat; `others` are the other chats of its thread, so an unstar clears every part."""
@@ -1275,6 +1398,14 @@ class Groups:
                     s['group'] = gid
 
 
+OWN_CODEX = 'setup_own_codex'
+
+
+def own_codex(row):
+    """Is this browse row a chat from the user's own ~/.codex? Those have no account, and say so."""
+    return row.get('agent') == 'codex' and 'account' in row and row['account'] is None
+
+
 class Threads:
     """Chats linked into threads, oldest first. Links, strongest first: manual ("This continues..."), how a chat was
     made (Start fresh, Resume, Continue: from the server's jobs and the machines' replaced marks), a chat that read
@@ -1285,8 +1416,20 @@ class Threads:
         self.app = app
         self.path, self.chats_path = app.state_dir / 'threads.json', app.state_dir / 'chats.json'
         self.lock = threading.Lock()
-        self.chats = jload(self.chats_path, {})
-        self._sig, self._graph, self._version, self._dirty = None, None, 0, False
+        self._sig, self._graph, self._version, self._dirty, self._fresh = None, None, 0, False, False
+        self.chats, self.mem = {}, durable.Memory(self.chats_path, self._take)
+        self.mem.open()
+
+    def _take(self, d, status):
+        d = {k: v for k, v in (d or {}).items() if isinstance(v, dict)}
+        self.chats, self._version = d, self._version + 1
+        if self.mem.late and self.mem.loaded and not self.app.options().get(OWN_CODEX):  # turned off while the file would not open
+            self.chats = {k: v for k, v in d.items() if not v.get('own_codex')}
+            self._dirty = self._fresh = len(self.chats) != len(d)
+
+    def _save_chats(self):  # caller holds lock
+        self.mem.save(self.chats, fresh=self._fresh)
+        self._dirty = self._fresh = False
 
     # ---- stored state
     def store(self):
@@ -1314,10 +1457,17 @@ class Threads:
         """Remember every chat the machines list, with what threads need. Written to disk after a poll."""
         changed = False
         with self.lock:
+            if not self.mem.open():
+                return  # dropped: the computers list the same chats at the next poll
+            now = self.app.clock()
+            # A chat that would be dropped again below is not taken in: History's index lists chats of any age, and
+            # each look at one added it, dropped it, saved the file and worked every thread out again.
+            floor = min((v.get('ended') or 0 for v in self.chats.values()), default=0) if len(self.chats) >= CHATS_KEEP else None
+            own_on = self.app.options().get(OWN_CODEX) if any(own_codex(s) for m in machines for s in m.get('sessions') or []) else False
             for m in machines:
                 for s in (m.get('sessions') or []) + (m.get('replaced') or []):
                     sid = s.get('sid')
-                    if not isinstance(sid, str):
+                    if not isinstance(sid, str) or s.get('unsent'):  # a Codex chat with no id of its own yet
                         continue
                     k = ck(m['name'], sid)
                     was = self.chats.get(k) or {}
@@ -1329,8 +1479,15 @@ class Threads:
                            'kind': s.get('kind'), 'status': s.get('status'), 'warm': warm(s),
                            'by': s.get('by') if isinstance(s.get('by'), dict) else was.get('by'),
                            'rhow': s.get('how') or was.get('rhow')}
+                    if own_codex(s):
+                        if not own_on:  # asked for before it was turned off
+                            continue
+                        row['own_codex'] = True
                     if not row['started']:
                         row['started'] = min(row['ended'] or 0, s.get('mtime') or row['ended'] or 0) or None
+                    if k not in self.chats and (now - (row['ended'] or now) >= CHATS_DAYS * 86400 or
+                                                floor is not None and (row['ended'] or 0) <= floor):
+                        continue
                     if self.chats.get(k) != row:
                         old = self.chats.get(k) or {}
                         self.chats[k] = row
@@ -1339,16 +1496,24 @@ class Threads:
                                 (old.get('ended') or 0) // 600 != (row.get('ended') or 0) // 600:
                             self._version += 1  # something a link depends on: work the threads out again
             if changed:
-                now = self.app.clock()
                 keep = sorted(self.chats.items(), key=lambda kv: -(kv[1].get('ended') or 0))
                 self.chats = {k: v for k, v in keep[:CHATS_KEEP] if now - (v.get('ended') or now) < CHATS_DAYS * 86400}
                 self._dirty = True
             if save and self._dirty:
                 try:
-                    jsave(self.chats_path, self.chats)
-                    self._dirty = False
+                    self._save_chats()
                 except OSError:
                     log('could not save chats: ' + traceback.format_exc(limit=1))
+
+    def forget_own_codex(self):
+        with self.lock:
+            if not self.mem.open():
+                return  # they are left out when the file opens (_take)
+            keep = {k: v for k, v in self.chats.items() if not v.get('own_codex')}
+            if len(keep) != len(self.chats):
+                self.chats, self._dirty, self._fresh = keep, True, True
+                self._version += 1
+                self._save_chats()
 
     # ---- the graph
     def parents(self, chats=None):
@@ -1524,7 +1689,8 @@ class Threads:
         for k, c in chats.items():
             if k == exclude or (before and (c.get('started') or 0) >= before):
                 continue
-            hay = f'{c.get("title") or ""} {c.get("cwd") or ""} {c["machine"]} {self.app._label(c["machine"])}'.lower()
+            hay = f'{c.get("title") or ""} {c.get("cwd") or ""} {c["machine"]} {self.app._label(c["machine"])}'
+            hay = nfc(hay).lower()
             if all(w in hay for w in words):
                 rows.append(c)
         rows.sort(key=lambda c: ((c['machine'], repo_key(c.get('cwd'))) != home, -(c.get('ended') or 0)))
@@ -1812,8 +1978,13 @@ class Auto:
         self.app, self.cfg_file, self.HttpError = app, Path(cfg_file), http_error
         self.file = app.state_dir / 'caps.json'
         self.lock = threading.Lock()
-        self.data = jload(self.file, {})  # name -> {'at', 'caps', 'error'}
+        self.cfg_lock = threading.Lock()  # caps.json: read, change and save as one step
+        self.data, self.mem = {}, durable.Memory(self.file, self._take)  # name -> {'at', 'caps', 'error'}
+        self.mem.open()
         self.busy, self._cfg = set(), (None, {})
+
+    def _take(self, d, status):
+        self.data = {k: v for k, v in (d or {}).items() if isinstance(v, dict)}
 
     def settings(self):
         """{name: {'on', 'off', 'extra'}} from caps.json. Read again when the file changes."""
@@ -1832,15 +2003,16 @@ class Auto:
 
     def set_setting(self, name, body):
         """Settings: Auto on or off for a machine, tools it should not count on, and lines of its own."""
-        cur = self.settings().get(name) or cap_setting(None)
-        st = cap_setting({'on': body.get('on', cur['on']) is True, 'off': body.get('off', cur['off']), 'extra': body.get('extra', cur['extra'])})
         if 'off' in body and not isinstance(body['off'], list) or 'extra' in body and not isinstance(body['extra'], list):
             raise self.HttpError(400, 'off and extra are lists')
-        d = jload(self.cfg_file, {})
-        d = d if isinstance(d, dict) else {}
-        d[name] = True if st['on'] and not st['off'] and not st['extra'] else st
-        jsave(self.cfg_file, d)
-        self._cfg = (None, {})
+        with self.cfg_lock:  # two devices at once: each change lands on top of the other, none is lost
+            d = jload(self.cfg_file, {})
+            d = d if isinstance(d, dict) else {}
+            cur = cap_setting(d.get(name))
+            st = cap_setting({'on': body.get('on', cur['on']) is True, 'off': body.get('off', cur['off']), 'extra': body.get('extra', cur['extra'])})
+            d[name] = True if st['on'] and not st['off'] and not st['extra'] else st
+            jsave(self.cfg_file, d)
+            self._cfg = (None, {})
         return st
 
     def detected(self, name):
@@ -1862,6 +2034,8 @@ class Auto:
         c = self.detected(name)
         with self.lock:
             rec = self.data.get(name) or {}
+            if not self.mem.open():
+                rec = dict(rec, error=f'{self.file.name} on this home computer can\'t be read right now. Try again in a moment.')
         return {'ok': True, 'on': st['on'], 'extra': st['extra'], 'off': st['off'], 'tools': cap_rows(c, st) if c else None,
                 'measured': rec.get('at'), 'error': rec.get('error') if not c else None, 'can': can_line(apply_setting(c, st)) if c else None}
 
@@ -1876,10 +2050,12 @@ class Auto:
             with self.lock:
                 rec = dict(self.data.get(name) or {}, at=self.app.clock() - CAPS_EVERY + CAPS_RETRY, error=str(e)[:200])
         with self.lock:
-            self.data[name] = rec
             self.busy.discard(name)
+            if not self.mem.open():
+                return rec.get('caps')  # dropped: the computer is asked again after the next poll
+            self.data[name] = rec
             try:
-                jsave(self.file, self.data)
+                self.mem.save(self.data)
             except OSError:
                 log('could not save caps')
         return rec.get('caps')
@@ -1892,6 +2068,8 @@ class Auto:
             if not on.get(n) or not m.get('online'):
                 continue
             with self.lock:
+                if not self.mem.open():
+                    break
                 age = now - ((self.data.get(n) or {}).get('at') or 0)
                 if n in self.busy or (not force and age < CAPS_EVERY):
                     continue
@@ -2071,26 +2249,64 @@ class Auto:
 # ---------------------------------------------------------------- v2: dispatch (one session asks another machine for work)
 DISPATCH_KEEP, DISPATCH_MAX = 7 * 86400, 300
 DISPATCH_NOTE = ('You were sent this by a Claude Code session on {a}. Do the work here, then end with a short report: '
-                 'what you did, what changed (paths), what is left.')
+                 'what you did, what changed (paths), what is left. If you cannot go on without an answer, end with the question.')
 TASK_MAX = 18_000
+QUESTION_MAX = 2000
+REPORT_HEAD_RE = re.compile(r'\s*#|\W*(what (i did|(has )?changed)|what(.s| is) (left|next))\b', re.I)  # a heading of the report, not a question
+NO_CHAT = 'session not found'  # how a helper says it has no chat with that id (find_session)
+ENDED = ('done', 'failed', 'stopped')  # a task that is over; 'asked' is not
+UNSEEN_S = 120      # a launch nobody could check failed when its computer answered this long without its chat
+UNSEEN_STEP = 30    # what one answer adds to that at most: time between two answers may have been time away
 SHOW_LIST_S = 120  # a launched chat shows up in its machine's list within a poll or two
 ORIGINS_KEEP = 3000   # chats remembered as sent by a chat (far past the week a task's report is kept)
 SENT_STOP_AFTER = 120  # a finished task's process is stopped this long after its report was kept
+ASK_GRACE = 300       # a question nobody read goes to the person once the chat that sent the task sat idle this long
+ASK_KEYS = ('asked', 'asked_at', 'asked_read_at', 'question', 'passed_on', 'seen_use')  # what a task keeps of its question
+ARRIVE_WAIT = 60  # how long a repeat waits for the same task's first request
+LOST = 'Switchboard lost track of the launch, so it may have started. Ask the user before you send the task again.'
+DISPATCH_RE = re.compile(r'd-[0-9a-f]{12}')
+UNREAD_WAIT, UNREAD_MAX = 15, 300  # seconds until a report that couldn't be read is asked for again: the first wait, the longest
+UNREAD_ERRORS = 5     # errors in a row a machine may answer with before the task fails
 SENT_PER_PASS = 12    # tasks followed after one poll, so a long list never holds the next pass up
 # Links a chat's origin follows: the same chat going on under a new id. Not "same topic", which is a guess.
 ORIGIN_LINKS = ('fresh', 'resumed', 'continued', 'compacted', 'handoff')
 FOR_TAG_RE = re.compile(r'\(for ([A-Za-z0-9 ]{1,20})\)\s*$')
 
 
-def quick_topic(task, room):
+def closing_question(text):
+    """The question a reply ends with, in plain words, or None. It is the last paragraph when that ends with a
+    question mark; choices listed under the question belong to it."""
+    lines = [l.rstrip() for l in str(text or '').rstrip().splitlines()]
+    asks = lambda l: l.rstrip(' *_`"\')]\u201d\u2019').endswith(('?', '\uff1f'))
+    n = len(lines)
+    while n and (not lines[n - 1].strip() or (re.match(r'\s*([-*\u2022]|\(?\w{1,2}[.)])\s', lines[n - 1]) and not asks(lines[n - 1]))):
+        n -= 1  # the choices, back to the line that asks
+    if not n or not asks(lines[n - 1]) or (n < len(lines) and REPORT_HEAD_RE.match(lines[n - 1])):
+        return None
+    first = n - 1
+    while first and lines[first - 1].strip():
+        first -= 1
+    return '\n'.join(lines[first:]).strip()[-QUESTION_MAX:]
+
+
+def prompt_question(row):
+    """What a chat stopped at a prompt waits for: ('question' or 'permission', the words)."""
+    ask = row.get('ask') if isinstance(row.get('ask'), dict) else {}
+    text = lambda *xs: next((x.strip() for x in xs if isinstance(x, str) and x.strip()), '')[:QUESTION_MAX]
+    if ask.get('source') != 'question_tool':
+        return 'permission', text(ask.get('summary'), row.get('needs'))
+    parts = []
+    for q in ask.get('questions') if isinstance(ask.get('questions'), list) else []:
+        if isinstance(q, dict) and isinstance(q.get('q'), str):
+            parts += [q['q']] + [f'- {o}' for o in q.get('options') or [] if isinstance(o, str)]
+    return 'question', text('\n'.join(parts), ask.get('summary'), row.get('needs'))
+
+
+def quick_topic(task, room, any_name=True):
+    """A name for a sent task, from its first words. any_name: the computer takes names in any language."""
     first = next((l for l in str(task or '').splitlines() if l.strip()), '')
-    words = re.sub(r"[^A-Za-z0-9 ._,:'+#-]", ' ', first).split()
-    out = ''
-    for w in words[:8]:
-        if len((out + ' ' + w).strip()) > room:
-            break
-        out = (out + ' ' + w).strip()
-    out = out.rstrip(' .,:-') or 'Task'
+    first = re.sub(r'["“”*`()]', ' ', first) if any_name else re.sub(r"[^A-Za-z0-9 ._,:'+#-]", ' ', first)
+    out = chatnames.name_clean(' '.join(first.split()[:8]), room).rstrip(' .,:-') or 'Task'
     return out[0].upper() + out[1:]
 
 
@@ -2100,29 +2316,80 @@ class Dispatch:
         self.file = app.state_dir / 'dispatch.json'
         self.origins_file = app.state_dir / 'origins.json'
         self.lock = threading.Lock()
-        self.d = jload(self.file, {})
+        self.d, self.mem = {}, durable.Memory(self.file, self._take)
         self.polled = {}
-        self.threads, self.reaper = None, None  # Features hands them over: origins follow threads, stops respect Keep
+        self.threads, self.reaper, self.stars, self.later = None, None, None, None  # Features hands them over: origins follow threads, stops respect Keep and stars
         self.passing = threading.Lock()
+        self.arriving = {}  # {id: Event} of tasks on their way in: not unknown, and not lost for having no job yet
         # {"machine/sid": {'machine', 'sid', 'id', 'at'}}: the chat that sent this one, or {'mine': True, 'at'} once
         # the person took it over. Kept apart from the tasks: those go after a week, a chat's origin does not.
-        self.o = jload(self.origins_file, {})
+        self.o, self.omem, self._ready = {}, durable.Memory(self.origins_file, self._take_origins), False
         with self.lock:
-            if any([self._origin(did, r) for did, r in list(self.d.items())]):  # tasks sent before origins were kept
+            self._open()
+
+    def _take(self, d, status):
+        self.d = {k: v for k, v in (d or {}).items() if isinstance(v, dict)}
+
+    def _take_origins(self, d, status):
+        self.o = {k: v for k, v in (d or {}).items() if isinstance(v, dict)}
+
+    def _open(self):  # caller holds lock
+        """Whether the tasks and the origins are what their files hold (durable.Memory). Until both are, neither changes:
+        a task that moved on meanwhile is found out by _settle and the pass after a poll, and its origin comes from it."""
+        if not self._ready and all([self.mem.open(), self.omem.open()]):
+            self._ready = True
+            if any([self._origin(did, r) for did, r in list(self.d.items())]):  # tasks with no origin kept yet
                 self._save_origins()
+        return self._ready
+
+    def _need(self):  # caller holds lock
+        if not self._open():
+            self.mem.need()
+            self.omem.need()
+
+    def ready(self):
+        with self.lock:
+            return self._open()
+
+    def _held(self):  # caller holds lock
+        now = self.app.clock()
+        waits = lambda k: self.d[k].get('state') == 'queued'  # not started yet, however long ago it was sent
+        for k in [k for k, r in self.d.items() if now - r.get('created', 0) > DISPATCH_KEEP and not waits(k)]:
+            del self.d[k]
+        for k in sorted((k for k in self.d if not waits(k)), key=lambda k: self.d[k].get('created', 0))[:-DISPATCH_MAX]:
+            del self.d[k]
+        return self.d
 
     def _save(self):  # caller holds lock
-        now = self.app.clock()
-        for k in [k for k, r in self.d.items() if now - r.get('created', 0) > DISPATCH_KEEP]:
-            del self.d[k]
-        for k in sorted(self.d, key=lambda k: self.d[k].get('created', 0))[:-DISPATCH_MAX]:
-            del self.d[k]
         try:
-            jsave(self.file, self.d)
+            self.mem.save(self._held())
         except OSError:
             log('could not save dispatch.json')
 
     def start(self, body):
+        did = body.get('id')  # run_on makes the task's id, so it can ask for the task when no answer came back
+        if did is None:
+            did = 'd-' + os.urandom(6).hex()
+        elif not isinstance(did, str) or not DISPATCH_RE.fullmatch(did):
+            raise self.HttpError(400, 'bad id')
+        while True:
+            with self.lock:
+                self._need()
+                had, first = dict(self.d.get(did) or {}), self.arriving.get(did)
+                if not had and not first:
+                    self.arriving[did] = threading.Event()
+                    break
+            if not first:  # the same request again: its chat is on its way already
+                return self._answer(did, had)
+            if not first.wait(ARRIVE_WAIT):  # (one that was refused leaves nothing, and this one takes its turn)
+                raise self.HttpError(504, 'Switchboard is still sending this task.')
+        try:
+            return self._start(did, body)
+        finally:
+            with self.lock:
+                self.arriving.pop(did).set()
+
+    def _start(self, did, body):
         app = self.app
         src = body.get('from') if isinstance(body.get('from'), dict) else {}
         fm, fsid = src.get('machine'), src.get('sid')
@@ -2144,6 +2411,8 @@ class Dispatch:
         if acct in (None, '', ACCOUNT_DEFAULT):
             acct = None
         elif not isinstance(acct, str) or acct not in app.fleet.account_ids():
+            if isinstance(acct, str) and isinstance(body.get('machine'), str) and body['machine'] in app.fleet.machines:
+                app.sure_of(body['machine'], 'that account')
             raise self.HttpError(400, 'No computer has that account.')
         target, pick = body.get('machine'), None
         if target == 'auto':
@@ -2152,59 +2421,175 @@ class Dispatch:
         elif not isinstance(target, str) or target not in app.fleet.machines:
             raise self.HttpError(400, 'unknown machine')
         elif acct and acct not in app.fleet.accounts_of(target):
+            app.sure_of(target, 'that account')
             raise self.HttpError(400, f'{app._label(target)} does not have that account.')
         a = re.sub(r'[^A-Za-z0-9 ]', '', app._label(fm))[:20].strip() or 'another computer'
         tail = f' (for {a})'
-        name = quick_topic(task, 64 - len(tail)) + tail
+        there = app.fleet.state.get(target) or {}
+        can = 'any_name' in (there.get('features') or [])
+        name = quick_topic(task, 64 - len(tail), can) + tail
         req = {'verb': 'start', 'folder': folder, 'prompt': f'{task.strip()}\n\n{DISPATCH_NOTE.format(a=app._label(fm))}',
                'mode': mode, 'name': name}
         if mode == 'ultracode':
             req['model'] = 'opus'
         if acct:
             req['account'] = acct
-        elif named_default and fleet_mod.ACCOUNTS_FEATURE in ((app.fleet.state.get(target) or {}).get('features') or []):
+        elif named_default and (fleet_mod.ACCOUNTS_FEATURE in (there.get('features') or []) or not there.get('updated')):
+            # (also when nothing is known of it yet: left out, the task could run on another account without a word)
             req['account'] = ACCOUNT_DEFAULT
         mkdir = folder if pick and pick.get('create') else None
-        r = app._submit('start', target, {'req': req, 'mkdir': mkdir, 'sent': True}, name)  # sent: no push for its launch
-        did = 'd-' + os.urandom(6).hex()
-        rec = {'job': r['job'], 'from': {'machine': fm, 'sid': fsid}, 'machine': target, 'task': task[:300], 'folder': folder,
-               'name': name, 'created': app.clock(), 'state': 'starting', 'account': acct or ACCOUNT_DEFAULT}
+        plan = {'req': req, 'mkdir': mkdir, 'sent': True}  # sent: no push for its launch
+        when = self.later.parse(body.get('when'), target, acct)
+        rec = {'job': None if when else app.new_job(), 'from': {'machine': fm, 'sid': fsid}, 'machine': target, 'task': task[:300],
+               'folder': folder, 'name': name, 'created': app.clock(), 'state': 'starting', 'account': acct or ACCOUNT_DEFAULT}
+        if when:
+            rec.update(state='queued', later=self.later.new_id())
         if pick:
             rec.update(why=pick['why'], by=pick['by'])
-            picked = f'Auto picked {pick["label"]}. {pick["why"]}'
-            app._set(r['job'], picked=picked, note=picked, by=pick['by'])
-        with self.lock:
+        with self.lock:  # before its launch goes out: a server that ends in between still knows the task
             self.d[did] = rec
             self._save()
-        with app.jobs_lock:
-            j = dict(app.jobs.get(r['job']) or {})
-        if j.get('state') in ('done', 'error'):  # it finished before the task was written down
-            self.launched(r['job'], j)
-        out = {'ok': True, 'id': did, 'machine': target, 'label': app._label(target), 'job': r['job'],
-               'account': acct or ACCOUNT_DEFAULT}
-        if pick:
-            out['why'] = pick['why']
+        try:
+            if when:
+                self.later.add('start', target, plan, name, when, lid=rec['later'], dispatch=did)
+            else:
+                app._submit('start', target, plan, name, rec['job'])
+        except Exception:
+            with self.lock:
+                self.d.pop(did, None)
+                self._save()
+            raise
+        if pick and not when:
+            picked = f'Auto picked {pick["label"]}. {pick["why"]}'
+            app._set(rec['job'], picked=picked, note=picked, by=pick['by'])
+        return self._answer(did, rec)
+
+    def _answer(self, did, rec):
+        out = {'ok': True, 'id': did, 'machine': rec['machine'], 'label': self.app._label(rec['machine']), 'job': rec['job'],
+               'account': rec.get('account') or ACCOUNT_DEFAULT}
+        if rec.get('why'):
+            out['why'] = rec['why']
+        if rec.get('later'):
+            note = self.later.waiting(rec['later'])
+            out.update(later=rec['later'], state='queued' if rec['state'] == 'queued' else 'starting', job=None, **({'note': note} if note else {}))
         return out
 
-    @staticmethod
-    def _took(rec, j, now):
+    def _took(self, rec, j, now):
         """What a finished launch says goes into the task: the chat it started, or why it did not."""
         rec['machine'] = j.get('machine') if isinstance(j.get('machine'), str) else rec['machine']
         if j.get('state') == 'error':
             rec.update(state='failed', error=j.get('error') or "It didn't start.", done_at=now)
         elif j.get('state') == 'done' and j.get('sid'):
             rec.update(sid=j['sid'], url=j.get('url'), launched=rec.get('launched') or j.get('finished') or now)
+        elif j.get('state') == 'done' and isinstance(j.get('bg_id'), str) and j['bg_id']:
+            # started, and its computer could not say yet that it runs: "failed" would have it sent again and done twice
+            rec.update(bg_id=j['bg_id'], launched=rec.get('launched') or j.get('finished') or now,
+                       note=f"Checking that the chat started on {self.app._label(rec['machine'])}.")
+        elif j.get('state') == 'done':
+            self._unseen(rec, now)
+
+    def _unseen(self, rec, now):
+        rec.pop('note', None)
+        rec.update(state='failed', done_at=now, error=f"The chat was started on {self.app._label(rec['machine'])}, but it never "
+                   "showed up in the list there. It may still have run. Ask the user before you send the task again.")
+
+    def _find(self, rec, now):
+        """A launch nobody could check: the chat is the row on its computer with the launch's background id. The task fails
+        only once that computer has answered for UNSEEN_S without one; time it was away, or could not say, doesn't count."""
+        label = self.app._label(rec['machine'])
+        m = next((m for m in self.app.fleet.snapshot()['machines'] if m['name'] == rec['machine']), None) or {}
+        row = next((s for s in (m.get('sessions') or []) + (m.get('replaced') or []) if s.get('bg_id') == rec['bg_id']
+                    and isinstance(s.get('sid'), str) and SID_RE.fullmatch(s['sid'])), None)
+        if row:
+            for k in ('note', 'answered', 'without'):
+                rec.pop(k, None)
+            rec.update(sid=row['sid'], url=row.get('url'))
+            return
+        if not m.get('online') or m.get('agents_ok') is False:
+            rec.pop('answered', None)
+            rec['note'] = f"{label} isn't answering, so it's not clear yet whether the chat started."
+            return
+        rec['note'] = f'Checking that the chat started on {label}.'
+        at = m.get('as_of') or 0
+        if at > rec['launched'] and at != rec.get('answered'):
+            rec['without'] = rec.get('without', 0) + min(max(0, at - rec.get('answered', at)), UNSEEN_STEP)
+            rec['answered'] = at
+            if rec['without'] >= UNSEEN_S:
+                self._unseen(rec, now)
+
+    def queued(self, it):
+        """The queue moved a task along (later.py): it waits, its launch began, or it never will start."""
+        now = self.app.clock()
+        with self.lock:
+            rec = self.d.get(it['dispatch']) if self._open() else None
+            if rec is None or rec.get('sid'):
+                return
+            was = rec.get('state')
+            for k in ('error', 'done_at'):
+                rec.pop(k, None)
+            if it['state'] == 'waiting':
+                rec.update(state='queued', job=None)
+            elif it['state'] == 'starting':
+                rec.update(state='starting', job=it['job'], created=now)
+            elif it['state'] == 'started':
+                rec['state'] = 'starting'  # it may still say queued
+                self._took(rec, dict({k: it.get(k) for k in ('machine', 'sid', 'url', 'bg_id')}, state='done'), now)
+                if self._origin(it['dispatch'], rec):
+                    self._save_origins()
+            else:
+                rec.update(state='failed', done_at=now, error='It was cancelled before it started.' if it['state'] == 'cancelled'
+                           else it.get('error') or "It didn't start.")
+                if was == 'queued':
+                    rec['created'] = now  # kept from here on, however long it waited
+            self._save()
 
     def launched(self, jid, j):
         """The launch job ended (App._finish). Its outcome is kept with the task right away: jobs are forgotten after
         an hour, tasks are kept a week, and a check() that comes later than the job must still find the chat."""
         with self.lock:
+            if not self._open():
+                return  # _settle asks the job once the tasks are known
             hit = [(k, r) for k, r in self.d.items() if r.get('job') == jid and r.get('state') == 'starting' and not r.get('sid')]
             for did, rec in hit:
                 self._took(rec, j, self.app.clock())
                 if self._origin(did, rec):
                     self._save_origins()
             if hit:
+                self._save()
+
+    @staticmethod
+    def _launching(rec):
+        """Only its launch job can still say what became of it."""
+        return rec.get('state') == 'starting' and not rec.get('sid') and not rec.get('bg_id')
+
+    def _settle(self, now):
+        """Tasks still starting whose launch is over, or that no job stands for any more: a restart ends a launch
+        with nobody told (App._recover_jobs). One with a background id is past its launch: _find follows it, and it needs
+        no job."""
+        with self.lock:
+            open_ = {did: r.get('job') for did, r in self.d.items()
+                     if (self._launching(r) or r.get('state') == 'queued') and did not in self.arriving}
+            later = {did: self.d[did]['later'] for did in open_ if self.d[did].get('later')}
+        if not open_:
+            return
+        with self.app.jobs_lock:
+            jobs = {jid: dict(self.app.jobs.get(jid) or {}) for jid in open_.values()}
+        for did, lid in later.items():
+            if self.later.settle(lid):  # the queue has it, and says how it ends
+                del open_[did]
+        with self.lock:
+            told = False
+            for did, jid in open_.items():
+                rec, j = self.d.get(did), jobs[jid]
+                if not rec or not (self._launching(rec) or rec.get('state') == 'queued') or rec.get('job') != jid:
+                    continue
+                if j and j.get('state') not in ('done', 'error'):
+                    continue
+                self._took(rec, j or {'state': 'error', 'error': LOST}, now)
+                told = told or not self._launching(rec)
+                if self._origin(did, rec):
+                    self._save_origins()
+            if told:
                 self._save()
 
     # ---- origins: which chats a chat started, and who sent each
@@ -2219,11 +2604,14 @@ class Dispatch:
         self.o[k] = {'machine': src['machine'], 'sid': src.get('sid'), 'id': did, 'at': rec.get('created') or self.app.clock()}
         return True
 
-    def _save_origins(self):  # caller holds lock
+    def _origins(self):  # caller holds lock
         if len(self.o) > ORIGINS_KEEP:
             self.o = dict(sorted(self.o.items(), key=lambda kv: -(kv[1].get('at') or 0))[:ORIGINS_KEEP])
+        return self.o
+
+    def _save_origins(self):  # caller holds lock
         try:
-            jsave(self.origins_file, self.o)
+            self.omem.save(self._origins())
         except OSError:
             log('could not save origins.json')
 
@@ -2252,12 +2640,19 @@ class Dispatch:
 
     def origin(self, key):
         with self.lock:
+            self._open()
             origins = dict(self.o)
         return self._origin_of(origins, key, self._parents())[0]
 
     def adopt(self, key, on=True):
         """The person takes a sent task over as their own chat (on), or hands it back (off)."""
         with self.lock:
+            self._need()
+            self._adopt(key, on)
+        return on
+
+    def _adopt(self, key, on):  # caller holds lock
+        with self.omem.change(self._origins):
             rec = self.o.get(key) or {}
             if on:
                 self.o[key] = {'mine': True, 'at': self.app.clock(), 'was': rec.get('was') if rec.get('mine') else (rec or None)}
@@ -2266,8 +2661,6 @@ class Dispatch:
                     self.o[key] = rec['was']
                 else:
                     del self.o[key]
-            self._save_origins()
-        return on
 
     def mark(self, machines):
         """Every chat a chat sent gets `sent`: {machine, label, sid, title} of the sender, and for the task itself
@@ -2278,6 +2671,7 @@ class Dispatch:
         the machine alone. Only a real machine's label counts, so "Gift ideas (for Mum)" stays a person's chat."""
         parents = self._parents()
         with self.lock:
+            self._open()
             origins, tasks = dict(self.o), {k: dict(v) for k, v in self.d.items()}
         titles = {}
         for m in machines:
@@ -2308,9 +2702,60 @@ class Dispatch:
                     for a, b in (('done_at', 'done_at'), ('read_at', 'read_at'), ('stopped_at', 'stopped')):
                         if isinstance(t.get(b), (int, float)) and t[b] > 0:
                             out[a] = t[b]
-                    if t.get('state') == 'failed':
-                        out['failed'] = True
+                    if t.get('state') in ('failed', 'stopped'):
+                        out['failed'] = True  # either way it ended without a report
+                    if t.get('state') == 'asked':
+                        out.update(asked_at=t.get('asked_at'), question=t.get('question') or '')
                 s['sent'] = out
+
+    def surface(self, machines):
+        """A task's question goes to the chat that sent it. Once that chat can't take it (_persons), the task's row
+        says it waits, as one stopped at a prompt does: every list, count and app then has it need the person."""
+        with self.lock:
+            asked = {ck(r['machine'], r.get('sid')): r for did, r in self.d.items() if r.get('state') == 'asked'
+                     and (self.o.get(ck(r['machine'], r.get('sid'))) or {}).get('id') == did}
+        now = self.app.clock()
+        for m in machines if asked else ():
+            for s in m.get('sessions') or []:
+                r = asked.get(ck(m['name'], s.get('sid')))
+                if (r and s.get('status') == 'idle' and not s.get('held') and last_use(s) <= r.get('seen_use', 0)
+                        and self._persons(r, machines, now)):
+                    late = now - (r.get('asked_at') or now) > fleet_mod.PARKED
+                    s.update(status='waiting', activity='parked' if late else 'needs',
+                             needs=s.get('needs') or ' '.join((r.get('question') or '').split())[:300])
+
+    @staticmethod
+    def _persons(rec, machines, now):
+        """Is a task's question the person's to answer? Yes when the chat that sent it passed it on or is gone, or
+        when that chat sat idle for a while without reading it: nothing would ever wake it up to look."""
+        if rec.get('passed_on'):
+            return True
+        src = rec.get('from') or {}
+        m = next((m for m in machines if m['name'] == src.get('machine')), None)
+        if not src.get('sid') or m is None or not m.get('online'):
+            return True
+        if m.get('agents_ok') is False:
+            return False  # nobody knows what runs there now
+        row = next((s for s in m.get('sessions') or [] if s.get('sid') == src['sid']), None)
+        if row is None or row.get('status') not in LIVE:
+            return True
+        return (row['status'] == 'idle' and not rec.get('asked_read_at')
+                and now - max(rec.get('asked_at') or 0, last_use(row)) > ASK_GRACE)
+
+    def pass_on(self, did):
+        """The chat that sent the task can't answer its question: it goes to the person."""
+        with self.lock:
+            self._need()
+            rec = self.d.get(did)
+            if rec and rec.get('state') == 'asked':
+                with self.mem.change(self._held):
+                    rec['passed_on'] = self.app.clock()
+        if not rec:
+            raise self.HttpError(404, 'No task with that id. Ids are kept for a week.')
+        if rec.get('state') != 'asked':
+            raise self.HttpError(409, "This task isn't waiting for an answer.")
+        self.app.bump()
+        return {'ok': True}
 
     @staticmethod
     def _settled(origins, k, parents):
@@ -2338,14 +2783,23 @@ class Dispatch:
             return
         try:
             now = self.app.clock()
+            if not (self.ready() and self.app.jobs_open() and self.later.ready()):
+                return  # a task whose job or place in the queue isn't known now would look lost
+            self._settle(now)
             with self.lock:
-                todo = [(did, dict(r)) for did, r in self.d.items() if r.get('sid') and
-                        (r.get('state') in ('starting', 'working') or (r.get('state') == 'done' and 'stopped' not in r))]
+                if self.omem.dirty:
+                    self._save_origins()
+                todo = [(did, dict(r)) for did, r in self.d.items() if (r.get('sid') or r.get('bg_id')) and
+                        (r.get('state') in ('starting', 'working', 'asked', 'stopped') or (r.get('state') == 'done' and 'stopped' not in r))]
             todo.sort(key=lambda x: x[1].get('followed') or 0)
+            news = self.mem.dirty
             for did, rec in todo[:SENT_PER_PASS]:
+                was = dict(rec)
                 rec['followed'] = now
                 try:
-                    if rec['state'] != 'done':
+                    if not rec.get('sid'):
+                        self._find(rec, now)
+                    if rec.get('sid') and rec['state'] != 'done':
                         self._follow(rec, now, nudge=False)
                     if rec['state'] == 'done':
                         self._stop_done(rec, now)
@@ -2355,17 +2809,41 @@ class Dispatch:
                     cur = self.d.get(did)
                     if cur is None:
                         continue
+                    if self._read_elsewhere(rec, was, cur):
+                        continue
                     if cur.get('state') == 'done':  # a check() got there first: what it read stands
                         rec.update({k: cur[k] for k in ('state', 'report', 'note', 'done_at', 'read_at') if k in cur})
                         rec.pop('error', None)
+                    self._same_ask(rec, cur)
+                    if self._origin(did, rec):  # its chat was found just now
+                        self._save_origins()
                     self.d[did] = rec
+                    news = news or dict(cur, followed=now) != rec  # one that waits is looked at every pass: nothing new, no write
+                    if rec['state'] != cur.get('state') or rec.get('stopped') != cur.get('stopped'):
+                        self._save()  # a report or a stop, right away: the next task may take a while
+                        news = False
+            if news:  # the rest once a pass, not once a task
+                with self.lock:
                     self._save()
         finally:
             self.passing.release()
 
+    @staticmethod
+    def _read_elsewhere(rec, was, cur):
+        """This look couldn't read the report, and another one at the same time could: what that one read stands."""
+        return bool(rec.get('unread')) and any(cur.get(k) != was.get(k) for k in ('state', 'report', 'question'))
+
+    @staticmethod
+    def _same_ask(rec, cur):
+        """Two passes can follow one task at once: who read its question or passed it on holds in both."""
+        if rec.get('state') == cur.get('state') == 'asked' and rec.get('question') == cur.get('question'):
+            rec.update({k: cur[k] for k in ('asked_at', 'asked_read_at', 'passed_on') if k in cur})
+
     def _stop_done(self, rec, now):
         """Stop a finished task's process, unless someone has a use for it: it is open in a terminal or a tab, marked
-        Keep running, taken over by the person, working again, or waiting on a prompt. `stopped` on the task is when
+        Keep running or starred, taken over by the person, working again, waiting on a prompt, or has a scheduled task
+        (which lives only in the running chat). Its helper then has the last word: it alone sees that a chat is about
+        to wake up by itself. `stopped` on the task is when
         (0: there was nothing to stop, or it is left alone for good)."""
         name, sid = rec['machine'], rec['sid']
         m = next((m for m in self.app.fleet.snapshot()['machines'] if m['name'] == name), None)
@@ -2381,20 +2859,30 @@ class Dispatch:
         if row is None or row.get('status') not in LIVE or row.get('kind') != 'background' or mine:
             rec['stopped'] = 0  # gone, stopped already, open in a terminal, or the person's chat now
             return
-        if now - (rec.get('done_at') or now) < SENT_STOP_AFTER or row.get('status') != 'idle':
-            return
+        if now - (rec.get('done_at') or now) < SENT_STOP_AFTER or row.get('status') != 'idle' or row.get('state') == 'blocked':
+            return  # (blocked: it was used after its report, and asked something)
         if now - last_use(row) < SENT_STOP_AFTER:
             return  # used since it reported: someone is talking to it
         if self.app.guard.held(name, sid):
             return
         if self.reaper is not None:
-            if k in self.reaper.keep() or (name, row.get('bg_id')) in self.reaper.open_now():
-                return
-        if self.app.busy(name, sid)['live']:
+            if k in self.reaper.keep() or not self.reaper.open_sure() or (name, row.get('bg_id')) in self.reaper.open_now():
+                return  # (the hub does not say what is open: looked at again after the next poll)
+        if Reaper.spoken_for(dict(row, star=bool(self.stars and self.stars.starred(name, sid)))):
             return
+        if now < (rec.get('stop_after') or 0) or self.app.busy(name, sid)['live']:
+            return
+        req = {'verb': 'stop', 'sid': sid}
+        # (a helper never takes such a stop for a Codex chat, which has no schedules)
+        if 'stop_if_idle' in (m.get('features') or []) and row.get('agent') != 'codex':
+            req.update(if_idle=True, idle_s=SENT_STOP_AFTER)
         try:
-            self.app._call(name, {'verb': 'stop', 'sid': sid}, timeout=40)
+            self.app._call(name, req, timeout=60)
         except Exception as e:
+            if req.get('if_idle'):  # something in it isn't over: looked at again later, for as long as the task is kept
+                rec['stop_after'] = now + AUTO_RETRY
+                log(f'sent task {k}: left running after its report: {str(e)[:160]}')
+                return
             rec['stop_tries'] = (rec.get('stop_tries') or 0) + 1
             log(f'sent task {k}: could not stop it after its report: {str(e)[:160]}')
             if rec['stop_tries'] >= 3:
@@ -2413,33 +2901,57 @@ class Dispatch:
 
     def status(self, did):
         app = self.app
+        app.need_jobs()  # a task whose job isn't known now would look lost
+        self.later.need()
         with self.lock:
-            rec = dict(self.d.get(did) or {})
+            self._need()
+            rec, arriving = dict(self.d.get(did) or {}), did in self.arriving
+        if arriving:  # Auto may take a while to pick a computer. A 404 here would have it sent again
+            return {'ok': True, 'id': did, 'state': 'starting', 'note': 'It is still being sent.'}
         if not rec:
             raise self.HttpError(404, 'No task with that id. Ids are kept for a week.')
-        now = app.clock()
-        if rec['state'] not in ('done', 'failed'):
+        now, was = app.clock(), dict(rec)
+        if rec.get('later') and (rec['state'] == 'queued' or self._launching(rec)) and self.later.settle(rec['later']):
+            with self.lock:
+                rec = dict(self.d.get(did) or rec)
+            was = dict(rec)
+        if rec['state'] == 'queued':
+            rec['note'] = self.later.waiting(rec.get('later'))
+        elif rec['state'] not in ('done', 'failed'):
             with app.jobs_lock:
                 j = app.jobs.get(rec['job'])
                 if j:
                     j['watched'] = now  # the session that sent it is following along; no push for the launch
                     j = dict(j)
-            if j and not rec.get('sid'):
+            if j and not rec.get('sid') and not (rec.get('later') and j.get('unsent')):  # (that one goes back to the queue)
                 self._took(rec, j, now)
+            if rec.get('bg_id') and not rec.get('sid') and rec['state'] == 'starting':
+                self._find(rec, now)
+                if not rec.get('sid'):
+                    self._poll_soon(rec['machine'])
             if rec.get('sid') and rec['state'] not in ('done', 'failed'):
                 self._follow(rec, now)
-            elif not j and rec['state'] == 'starting':
-                rec.update(state='failed', error='Switchboard lost track of the launch. Check the list.', done_at=now)
+            elif not j and self._launching(rec) and not (rec.get('later') and self.later.settle(rec['later'])):
+                rec.update(state='failed', error=LOST, done_at=now)
             with self.lock:
-                if did in self.d:
-                    for k in ('stopped', 'stop_tries', 'followed'):  # what the pass after a poll wrote meanwhile
+                if did in self.d and self._read_elsewhere(rec, was, self.d[did]):
+                    rec = dict(self.d[did])
+                elif did in self.d and self.d[did].get('job') == rec['job']:  # (else it went back to the queue meanwhile)
+                    for k in ('stopped', 'stop_tries', 'stop_after', 'followed'):  # what the pass after a poll wrote meanwhile
                         if k in self.d[did]:
                             rec[k] = self.d[did][k]
                     if self._origin(did, rec):
                         self._save_origins()
+                    self._same_ask(rec, self.d[did])
                     self.d[did] = rec
                     self._save()
-        if rec['state'] == 'done' and not rec.get('read_at'):  # the sender has its report now
+        seen = bool(rec.get('asked_read_at'))
+        if rec['state'] == 'asked' and not seen:  # the sender has the question now
+            with self.lock:
+                if did in self.d:
+                    self.d[did]['asked_read_at'] = now
+                    self._save()
+        if rec['state'] in ('done', 'stopped') and not rec.get('read_at'):  # the sender has its report now
             rec['read_at'] = now
             with self.lock:
                 if did in self.d:
@@ -2447,12 +2959,27 @@ class Dispatch:
                     self._save()
         label = app._label(rec['machine'])
         out = {'ok': True, 'id': did, 'state': rec['state'], 'machine': rec['machine'], 'label': label, 'sid': rec.get('sid'),
-               'url': rec.get('url'), 'report': rec.get('report') if rec['state'] == 'done' else None,
+               'url': rec.get('url'), 'report': rec.get('report') if rec['state'] in ('done', 'asked', 'stopped') else None,
                'elapsed': int((rec.get('done_at') or now) - rec['created']), 'name': rec.get('name')}
         for k in ('error', 'note', 'why'):
             if rec.get(k):
                 out[k] = rec[k]
+        if rec['state'] == 'asked':
+            out.update(question=rec.get('question') or None, question_read=seen, asked=rec.get('asked'))
+            out['note'] = (f'Waiting for an answer or a permission on {label}. The user sees it in Needs you.' if rec.get('asked') != 'report' else
+                           f"It ended with a question and is still open on {label}. " +
+                           ('The user sees the question in Needs you.' if rec.get('passed_on') else
+                            "If you can't settle it, call check with pass_on and the user sees it in Needs you."))
         return out
+
+    def _ask(self, rec, now, kind, question, use):
+        """The task waits for an answer. The same question found again keeps who read it and since when it waits."""
+        if rec['state'] != 'asked' or (rec.get('question'), rec.get('asked')) != (question, kind):
+            for k in ASK_KEYS:
+                rec.pop(k, None)
+            rec['asked_at'] = now
+        rec.pop('unread', None)
+        rec.update(state='asked', asked=kind, question=question, seen_use=use)
 
     def _still_working(self, rec, row, now):
         """Its turn is over, but the work may not be: subagents and background commands it started can still run, and
@@ -2476,47 +3003,148 @@ class Dispatch:
             return None
         return b['summary'] or 'Its subagents or commands are still running.'
 
+    def _unlisted(self, rec, there):
+        """A task's chat that isn't in its machine's list. That alone says nothing: the machine may not have answered
+        since this server started, and a list leaves chats out. So the machine is asked about this one chat. Returns
+        a row to go on with once it says the chat is idle, waiting or stopped; None while it works or nobody knows. The
+        task fails only when the machine says it has no such chat."""
+        name, sid = rec['machine'], rec['sid']
+        away = f"{self.app._label(name)} isn't answering, so it's not clear yet how the task is going."
+        if not there:
+            rec['note'] = away
+            return None
+        try:
+            self.app._call(name, {'verb': 'report', 'sid': sid}, timeout=20)
+        except Exception as e:
+            if getattr(e, 'code', None) == 400 and NO_CHAT in str(e):
+                rec.update(state='failed', error=f'The chat isn\'t on {self.app._label(name)} anymore.', done_at=self.app.clock())
+            else:
+                rec['note'] = away
+            return None
+        b = self.app.busy(name, sid)
+        if b['live']:
+            if not b.get('unknown'):
+                self._going_on(rec)
+            rec['note'] = away if b.get('unknown') else b['summary'] or 'It is still working.'
+            return None
+        if b.get('status') not in ('idle', 'waiting', 'stopped'):  # an older helper: not live could be a chat at a prompt
+            rec['note'] = f"It isn't in {self.app._label(name)}'s list, so it's not clear yet how the task is going."
+            return None
+        return {'sid': sid, 'status': b['status'], 'state': b.get('state'), 'ctx': 1}
+
     def _follow(self, rec, now, nudge=True):
         """A launched chat: working until it is idle after a reply (or stopped); then its last message is the report.
         nudge: ask its machine again soon (a sender is waiting in check(); the pass after a poll just looks again)."""
         poll_soon = self._poll_soon if nudge else (lambda name: None)
-        row, blind = None, False
+        row, blind, there = None, False, False
         for m in self.app.fleet.snapshot()['machines']:
             if m['name'] == rec['machine']:
-                row = next((s for s in m['sessions'] if s.get('sid') == rec['sid']), None)
-                blind = m.get('agents_ok') is False
+                row = next((s for s in m['sessions'] + (m.get('replaced') or []) if s.get('sid') == rec['sid']), None)
+                blind, there = m.get('agents_ok') is False, bool(m.get('online'))
+        if rec['state'] in ('asked', 'stopped') and (blind or row is None and rec['state'] == 'stopped'):
+            return  # it said its last word, and nothing says otherwise
+        if (row and rec['state'] in ('asked', 'stopped') and row.get('status') not in ('busy', 'waiting')
+                and rec.get('asked') not in ('question', 'permission') and last_use(row) <= rec.get('seen_use', 0)):
+            return  # nothing new since: its report is not read again
         rec.pop('note', None)
-        rec['state'] = 'working'
+        if rec['state'] != 'asked':
+            rec['state'] = 'working'
         if blind:  # its machine could not say what runs: a row without a status is not a chat that stopped
             poll_soon(rec['machine'])
             return
         if row is None:
             if now - rec['launched'] > SHOW_LIST_S:
-                rec.update(state='failed', error=f'The chat isn\'t in {self.app._label(rec["machine"])}\'s list anymore.', done_at=now)
-            else:
-                poll_soon(rec['machine'])
-            return
+                row = self._unlisted(rec, there)
+            if row is None:
+                if rec['state'] == 'working':
+                    poll_soon(rec['machine'])
+                return
         status = row.get('status')
-        if status == 'waiting':
-            rec['note'] = f'Waiting for an answer or a permission on {self.app._label(rec["machine"])}.'
+        if status == 'waiting':  # at a prompt, in the middle of its turn
+            kind, words = prompt_question(row)
+            rec.pop('report', None)
+            self._ask(rec, now, kind, words, last_use(row))
+            poll_soon(rec['machine'])
+            return
         replied = (row.get('ctx') or 0) > 0
         if (status == 'idle' and replied) or (status not in LIVE and (replied or now - rec['launched'] > 60)):
             left = self._still_working(rec, row, now) if status == 'idle' else None
             if left:
+                self._going_on(rec)
                 rec['note'] = left
                 poll_soon(rec['machine'])
                 return
             rec.pop('blind', None)
-            rec.update(state='done', done_at=now)
+            if now < (rec.get('unread') or {}).get('again', 0):
+                rec['note'] = self._unread_note(rec)
+                return
             try:
                 r = self.app._call(rec['machine'], {'verb': 'report', 'sid': rec['sid']}, timeout=20)
-                rec['report'] = r.get('text') or ''
-                if not rec['report']:
-                    rec['note'] = 'It finished without writing a report.'
             except Exception as e:
-                rec.update(report='', note=f'Could not read its report: {str(e)[:160]}')
+                self._unread(rec, e, now)
+                return
+            rec.pop('unread', None)
+            rec['report'] = r.get('text') or ''
+            if not rec['report']:
+                rec['note'] = 'It finished without writing a report.'
+            self._ended(rec, row, r, now)
             return
+        self._going_on(rec)
         poll_soon(rec['machine'])
+
+    def _unread_note(self, rec):
+        return (f"Its turn is over, but its last message couldn't be read from {self.app._label(rec['machine'])} yet. "
+                "It may be done, or it may have asked something. Switchboard keeps trying.")
+
+    def _unread(self, rec, e, now):
+        """Its last message couldn't be read, so nobody knows if it finished or asked something. It stays open and is
+        read again, a little later each time. No answer is never the end of it. The task fails, and its chat is left
+        alone, only when its machine says it has no such chat, or answers with an error again and again."""
+        said_no = getattr(e, 'code', None) == 400  # the machine answered; anything else is no answer
+        u = rec.get('unread') or {}
+        tries, errors = u.get('tries', 0) + 1, u.get('errors', 0) + 1 if said_no else 0
+        if said_no and (NO_CHAT in str(e) or errors >= UNREAD_ERRORS):
+            rec.pop('unread', None)
+            rec.pop('report', None)
+            self._over(rec, 'failed', now)
+            rec['error'] = (f'Its chat could not be found on {self.app._label(rec["machine"])}, so its report could not be read.'
+                            if NO_CHAT in str(e) else f'Could not read its report: {str(e)[:160]} The chat may have finished. '
+                            'Ask the user to look at it before you send the task again.')
+            return
+        if rec['state'] != 'asked' or rec.get('asked') != 'report':  # the prompt it stood at is gone
+            self._going_on(rec)
+        rec['unread'] = {'tries': tries, 'errors': errors, 'again': now + min(UNREAD_WAIT * 2 ** min(tries - 1, 10), UNREAD_MAX)}
+        rec['note'] = self._unread_note(rec)
+
+    @staticmethod
+    def _going_on(rec):
+        rec['state'] = 'working'
+        for k in ASK_KEYS + ('report', 'done_at', 'read_at', 'unread'):
+            rec.pop(k, None)
+
+    def _ended(self, rec, row, r, now):
+        """The turn is over: it asked something, was stopped or failed on the way, or is done. r: its machine's
+        answer about the last message. `open` there: the turn never finished (an older helper does not say)."""
+        state, live, last = row.get('state'), row.get('status') in LIVE, r.get('end') or rec['report']
+        cut = not live and (r['open'] if isinstance(r.get('open'), bool) else state == 'stopped' and not closing_question(last))
+        if not live and state == 'failed':
+            self._over(rec, 'failed', now)
+            rec['error'] = rec['report'] or f'It ended with an error on {self.app._label(rec["machine"])}.'
+        elif cut:
+            self._over(rec, 'stopped', now)
+            rec.update(seen_use=last_use(row), note='It was stopped before it finished. The report is the last thing it wrote.')
+        elif (closing_question(last) or (live and state == 'blocked')  # blocked: Claude Code's own word for it
+              or (rec['state'] == 'asked' and rec.get('question') and last.strip().endswith(rec['question']))):
+            words = closing_question(last) or last.strip().rsplit('\n\n', 1)[-1][-QUESTION_MAX:]
+            self._ask(rec, now, 'report', words, last_use(row))
+        else:
+            self._over(rec, 'done', now)
+
+    @staticmethod
+    def _over(rec, state, now):
+        for k in ASK_KEYS:
+            rec.pop(k, None)
+        rec.update(state=state, done_at=now)
 
 
 # ---------------------------------------------------------------- v2: the session browser (every chat, every machine)
@@ -2551,10 +3179,34 @@ class Browse:
         self.app, self.threads = app, threads
         self.path = app.state_dir / 'browse_index.json'
         self.lock, self.busy = threading.Lock(), set()
-        self.idx = jload(self.path, {})  # machine -> {'rows': {sid: row}, 'since', 'at', 'error', 'partial'}
+        self.idx, self.mem = {}, durable.Memory(self.path, self._take)  # machine -> {'rows': {sid: row}, 'since', 'at', 'error', 'partial'}
+        self._dirty = self._fresh = False
+        self.mem.open()
+
+    def _take(self, d, status):
+        self.idx = {k: v for k, v in (d or {}).items() if isinstance(v, dict)}
+        if self.mem.late and self.mem.loaded and not self.app.options().get(OWN_CODEX):  # turned off while the file would not open
+            self._drop_own_codex()
+
+    def _drop_own_codex(self):
+        for name, v in list(self.idx.items()):
+            rows = {k: r for k, r in (v.get('rows') or {}).items() if not own_codex(r)}
+            if len(rows) != len(v.get('rows') or {}):
+                self.idx[name] = dict(v, rows=rows)
+                self._dirty = self._fresh = True
+
+    def _save(self):  # caller holds lock
+        self._dirty = True
+        try:
+            self.mem.save(self.idx, fresh=self._fresh)
+            self._dirty = self._fresh = False
+        except OSError as e:
+            log(f'the chat index is not saved yet: {e}')
 
     def refresh(self, name, force=False):
         with self.lock:
+            if not self.mem.open():
+                return False  # the computer is asked once the index is known
             cur = self.idx.get(name) or {}
             if name in self.busy or (not force and self.app.clock() - (cur.get('at') or 0) < BROWSE_EVERY and not cur.get('partial')):
                 return False
@@ -2562,15 +3214,24 @@ class Browse:
         try:
             r = self.app._call(name, {'verb': 'browse', 'since': cur.get('since') or 0}, timeout=60)
             with self.lock:
-                rows = dict((self.idx.get(name) or {}).get('rows') or {})
-                alive = r.get('all') or {}
+                old = self.idx.get(name) or {}
+                rows = dict(old.get('rows') or {})
+                alive = dict(r.get('all') or {})
+                if not self.app.options().get(OWN_CODEX):  # a computer that has not heard it was turned off
+                    for row in r.get('rows') or []:
+                        if isinstance(row, dict) and own_codex(row):
+                            alive.pop(row.get('sid'), None)
                 rows = {k: v for k, v in rows.items() if k in alive}
                 for row in r.get('rows') or []:
-                    if isinstance(row, dict) and isinstance(row.get('sid'), str):
+                    if isinstance(row, dict) and isinstance(row.get('sid'), str) and (row['sid'] in alive or not own_codex(row)):
                         rows[row['sid']] = fleet_mod.clean_times(row)
                 since = max([v.get('mtime') or 0 for v in rows.values()] + [0]) if not r.get('partial') else cur.get('since') or 0
-                self.idx[name] = {'rows': rows, 'since': since, 'at': self.app.clock(), 'error': None, 'partial': bool(r.get('partial'))}
-                jsave(self.path, self.idx)
+                if any(k not in rows for k in alive):  # chats it did not list before, older than the last ask (an update
+                    since = 0                          # that reads Codex's chats, a folder that came back): all of it again
+                new = {'rows': rows, 'since': since, 'at': self.app.clock(), 'error': None, 'partial': bool(r.get('partial'))}
+                self.idx[name] = new
+                if any(old.get(k) != new[k] for k in ('rows', 'since', 'partial')) or self._dirty:  # when it was asked is not news
+                    self._save()
             polled = {s.get('sid') for m in self.app.fleet.snapshot()['machines'] if m['name'] == name
                       for s in (m.get('sessions') or []) + (m.get('replaced') or [])}
             self.threads.observe([{'name': name, 'sessions': [dict(v, active=v.get('last'), how=v.get('replaced'))
@@ -2587,8 +3248,11 @@ class Browse:
     def refresh_all(self, force=False, wait=None):
         ts = []
         with self.lock:  # a machine removed in Settings: its index goes too
-            for name in [n for n in self.idx if n not in self.app.fleet.machines]:
+            gone = [n for n in self.idx if n not in self.app.fleet.machines] if self.mem.open() else []
+            for name in gone:
                 del self.idx[name]
+            if gone or self._dirty:
+                self._save()
         for m in self.app.fleet.snapshot()['machines']:
             if m.get('online') and 'browse' in (m.get('features') or []):
                 t = threading.Thread(target=self.refresh, args=(m['name'], force), daemon=True)
@@ -2597,6 +3261,14 @@ class Browse:
         end = time.time() + (wait or 0)
         for t in ts if wait else ():
             t.join(max(0, end - time.time()))
+
+    def forget_own_codex(self):
+        with self.lock:
+            if not self.mem.open():
+                return  # they are left out when the file opens (_take)
+            self._drop_own_codex()
+            if self._dirty:
+                self._save()
 
     def rows(self):
         """Every chat as one row, live state from the last poll laid over the index."""
@@ -2673,7 +3345,7 @@ class Browse:
             if (t_from and last < t_from) or (t_to and last > t_to):
                 return False
             if text:
-                hay = ' '.join(str(r.get(f) or '') for f in ('title', 'folder', 'first_prompt', 'last_prompt', 'label', 'model')).lower()
+                hay = nfc(' '.join(str(r.get(f) or '') for f in ('title', 'folder', 'first_prompt', 'last_prompt', 'label', 'model'))).lower()
                 return all(w in hay for w in text)
             return True
         found = [r for r in rows if keep(r)]
@@ -2707,10 +3379,121 @@ class Browse:
         page = found[offset:offset + limit]
         slim = ('machine', 'label', 'sid', 'title', 'folder', 'cwd', 'model', 'ctx', 'size', 'last', 'mtime', 'started', 'state', 'status',
                 'kind', 'bg_id', 'url', 'archived', 'first_prompt', 'last_prompt', 'history', 'history_count', 'replaced', 'handoff',
-                'sent', 'agent')
+                'sent', 'agent', 'account')
         return {'ok': True, 'total': len(found), 'offset': offset, 'rows': [{k: r.get(k) for k in slim if k in r} for r in page],
                 'facets': {'machines': [{'name': n, 'label': l} for n, l in facets['machines']], 'folders': facets['folders'],
                            'states': facets['states'], 'sent': facets['sent']}, 'index': status}
+
+
+# ---- search everything that was said
+SEARCH_WAIT = 8  # seconds a computer has to answer
+SEARCH_WHY = {'offline': '{} is off or out of reach.', 'old': 'Update Switchboard on {} to search its chats.',
+              'off': 'Search is turned off on {}.', 'error': '{} could not search its chats.'}
+
+
+class Search:
+    """What was typed and answered, in every chat. Each computer searches its own index (the helper's search verb);
+    this asks them all at once and puts the answers in order. No text of a chat is kept here."""
+
+    def __init__(self, app, browse, started):
+        self.app, self.browse, self.started = app, browse, started
+
+    def _ask(self, names, make):
+        """make(name)'s request to each computer, side by side: {name: answer, or why there is none}."""
+        snap = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
+
+        def one(name):
+            m = snap.get(name) or {}
+            if not m.get('online'):
+                return 'offline', None
+            if 'search' not in (m.get('features') or []):
+                return 'old', None
+            try:
+                r = self.app._call(name, make(name), timeout=SEARCH_WAIT)
+                return ('off' if r.get('off') else None), r
+            except Exception as e:
+                return 'error', str(e)[:200]
+        if not names:
+            return {}
+        with ThreadPoolExecutor(len(names)) as ex:
+            return dict(zip(names, ex.map(one, names)))
+
+    def _names(self, machine):
+        return [self.app._machine(machine)] if machine else list(self.app.fleet.order)
+
+    def _who(self, name):
+        return {'machine': name, 'label': self.app._label(name)}
+
+    def query(self, q):
+        """GET /api/search: q, machine, folder, agent, from, to, before (the last answer's `next`), limit."""
+        one = lambda k: (q.get(k) or [''])[0]
+        req = {'verb': 'search', 'q': one('q').strip(), 'agent': one('agent') or None, 'folder': one('folder')}
+        if not req['q']:
+            raise ValueError('Type a word to search for.')
+        if len(req['q']) > 400:
+            raise ValueError('That search is too long.')
+        if req['agent'] not in (None, 'claude', 'codex'):
+            raise ValueError('agent is claude or codex')
+        try:
+            at, *last = one('before').split(',', 2)  # time, chat, computer: more chats can have that same time
+            if last and not (len(last) == 2 and SID_RE.fullmatch(last[0])):
+                raise ValueError
+            for k, x in (('from', one('from')), ('to', one('to')), ('before', at)):
+                if x:
+                    req[k] = float(x)
+                    if not math.isfinite(req[k]):
+                        raise ValueError
+            limit = req['limit'] = max(1, min(100, int(one('limit') or 30)))
+        except ValueError:
+            raise ValueError("from, to and limit are numbers, and before is the last answer's next")
+        names = self._names(one('machine'))
+        rows = {r['key']: r for r in self.browse.rows()}
+        hide = self.started.hider()
+        skip = {}
+        for k, r in rows.items():
+            if hide(k, r):
+                skip.setdefault(r['machine'], []).append(r['sid'])
+        got = self._ask(names, lambda n: dict(req, skip=skip.get(n) or [], **({'after': last[0], 'same': n > last[1]} if last else {})))
+        chats, missing, reading, total, more = [], [], [], 0, False
+        for name, (why, r) in got.items():
+            if why:
+                missing.append(dict(self._who(name), why=why, text=SEARCH_WHY[why].format(self.app._label(name)),
+                                    **({'error': r} if why == 'error' else {})))
+                continue
+            total, more = total + (r.get('total') or 0), more or bool(r.get('more'))
+            if r.get('partial') or r.get('cut') or r.get('full'):
+                reading.append(dict(self._who(name), **{k: r[k] for k in ('partial', 'left', 'files', 'cut', 'full') if r.get(k)}))
+            for c in r.get('chats') or []:
+                if not isinstance(c, dict) or not isinstance(c.get('sid'), str) or not isinstance(c.get('last'), (int, float)):
+                    continue
+                k = ck(name, c['sid'])
+                row = rows.get(k)
+                if row is None and hide(k, None):  # a chat this server has not listed yet
+                    total -= 1
+                    continue
+                chats.append(dict(c, **self._who(name), key=k, **({f: row[f] for f in ('title', 'state', 'model') if row.get(f)} if row else {})))
+        chats.sort(key=lambda c: (-c['last'], c['sid'], c['machine']))
+        page = chats[:limit]
+        more = more or len(chats) > limit
+        return {'ok': True, 'chats': page, 'total': total, 'more': more,
+                'next': '{last!r},{sid},{machine}'.format(**page[-1]) if more and page else None,
+                'missing': missing, 'reading': reading}
+
+    def index(self, body=None):
+        """GET /api/search/index: how big each computer's index is. POST {machine, on}: off deletes it."""
+        if body is not None and not isinstance(body.get('on'), bool):
+            raise ValueError('on must be true or false')
+        if body is not None and not isinstance(body.get('machine'), str):
+            raise ValueError('name a computer')
+        req = {'verb': 'search_index', **({} if body is None else {'on': body['on']})}
+        got = self._ask(self._names(body['machine'] if body else None), lambda n: dict(req))
+        out = []
+        for name, (why, r) in got.items():
+            if why and body is not None:
+                raise ValueError(r if why == 'error' else SEARCH_WHY[why].format(self.app._label(name)))
+            out.append(dict(self._who(name), **({'why': why, 'text': SEARCH_WHY[why].format(self.app._label(name))} if why else
+                                                {k: r.get(k) for k in ('on', 'made', 'size', 'max', 'chats', 'messages')})))
+        return {'ok': True, 'machines': out}
 
 
 # ---- who started a chat
@@ -2724,9 +3507,10 @@ WAKE_TITLE = 'switchboard-wake'  # the helper's own promptless chat that wakes t
 
 def needs_person(s):
     """A chat Claude started surfaces only while it is stopped at a prompt that only the person can answer (a
-    permission, a question in the middle of a turn) or holds a message the person sent it. A question at the end
+    permission, a question in the middle of a turn), was when it stopped by itself, or holds a message the person sent it. A question at the end
     of its reply is for whoever started it, as with a task a chat sent (notes.py)."""
-    return bool(s.get('held')) or s.get('status') == 'waiting' or s.get('activity') == 'held'
+    return (bool(s.get('held')) or s.get('status') == 'waiting' or s.get('activity') == 'held'
+            or bool(s.get('at_prompt')) and s.get('activity') == 'needs')  # it stopped by itself at that prompt
 
 
 class Started:
@@ -2746,44 +3530,58 @@ class Started:
         self.app, self.threads, self.dispatch = app, threads, dispatch
         self.path = app.state_dir / 'started.json'
         self.lock = threading.Lock()
-        self.d = jload(self.path, {})
+        self.d, self.mem = {}, durable.Memory(self.path, self._take)
         self._dirty = False
+        self.mem.open()
 
     # ---- stored answers
-    def _save(self):  # caller holds lock
+    def _take(self, d, status):
+        self.d = {k: v for k, v in (d or {}).items() if isinstance(v, dict)}
+
+    def _kept_ones(self):  # caller holds lock
         if len(self.d) > STARTED_KEEP:
-            self.d = dict(sorted(self.d.items(), key=lambda kv: -((kv[1] or {}).get('at') or 0))[:STARTED_KEEP - 500])
-        self._dirty = False
+            self.d = dict(sorted(self.d.items(), key=lambda kv: -(kv[1].get('at') or 0))[:STARTED_KEEP - 500])
+        return self.d
+
+    def _save(self):  # caller holds lock
         try:
-            jsave(self.path, self.d)
+            self.mem.save(self._kept_ones())
+            self._dirty = False
         except OSError:
             log('could not save started.json')
 
     def put(self, k, by, src, why=None, save=True):
-        """Write an answer down. A guess never replaces a firmer one. True when something changed."""
-        if by not in STARTED_BY:
-            return False
+        """Write an answer down. A guess never replaces a firmer one. True when something changed. Dropped while
+        started.json would not open: it is worked out again at the next look, and flush() reads the jobs again."""
         with self.lock:
-            was = self.d.get(k) or {}
-            rank = lambda x: STARTED_FIRM.index(x) if x in STARTED_FIRM else len(STARTED_FIRM)
-            if rank(src) > rank(was.get('src')):
-                return False  # the person's word stands over a start request, and either over a guess
-            if was.get('by') == by and was.get('src') == src:
+            if by not in STARTED_BY or not self.mem.open() or not self._put(k, by, src, why):
                 return False
-            rec = {'by': by, 'src': src, 'at': self.app.clock()}
-            if why:
-                rec['why'] = str(why)[:40]
-            self.d[k] = rec
+            self._dirty = True
             if save:
                 self._save()
-            else:
-                self._dirty = True
+        return True
+
+    def _put(self, k, by, src, why=None):  # caller holds lock
+        was = self.d.get(k) or {}
+        rank = lambda x: STARTED_FIRM.index(x) if x in STARTED_FIRM else len(STARTED_FIRM)
+        if rank(src) > rank(was.get('src')):
+            return False  # the person's word stands over a start request, and either over a guess
+        if was.get('by') == by and was.get('src') == src:
+            return False
+        rec = {'by': by, 'src': src, 'at': self.app.clock()}
+        if why:
+            rec['why'] = str(why)[:40]
+        self.d[k] = rec
         return True
 
     def flush(self):
-        if self._dirty:
-            with self.lock:
+        with self.lock:
+            again = self.mem.open() and self.mem.late
+            self.mem.late = self.mem.late and not again
+            if self._dirty:
                 self._save()
+        if again:
+            self.backfill()  # what jobs said meanwhile
 
     def show_all(self):
         try:
@@ -2901,15 +3699,16 @@ class Started:
         if by not in STARTED_BY:
             raise ValueError('by is "you" or "claude"')
         parents = self.dispatch._parents()
-        seen, cur = set(), k
-        while cur not in seen:
-            seen.add(cur)
-            self.put(cur, by, 'mark', save=False)
-            up = parents.get(cur)
-            if not up or up[1] not in ORIGIN_LINKS:
-                break
-            cur = up[0]
-        self.flush()
+        with self.lock, self.mem.change(self._kept_ones):
+            seen, cur = set(), k
+            while cur not in seen:
+                seen.add(cur)
+                self._put(cur, by, 'mark')
+                up = parents.get(cur)
+                if not up or up[1] not in ORIGIN_LINKS:
+                    break
+                cur = up[0]
+        self._dirty = False
         return by
 
     # ---- the list the apps get
@@ -2951,25 +3750,47 @@ class Features:
 
     def __init__(self, app, cfg_dir, http_error):
         self.app, self.cfg_dir, self.HttpError = app, Path(cfg_dir), http_error
+        self._told = None  # told_since
         self.reaper = Reaper(app, self.cfg_dir / 'reaper.json')
         self.threads = Threads(app)
         self.auto = Auto(app, self.cfg_dir / 'caps.json', http_error)
         self.dispatch = Dispatch(app, self.auto, http_error)
-        self.dispatch.threads, self.dispatch.reaper = self.threads, self.reaper
+        self.later = later_mod.Later(app, http_error)
+        self.dispatch.threads, self.dispatch.reaper, self.dispatch.later = self.threads, self.reaper, self.later
+        self.later.dispatch = self.dispatch
         self.started = Started(app, self.threads, self.dispatch)
+        if hasattr(app.fleet, 'asked'):
+            app.fleet.asked = self.reaper.asked
         if hasattr(app.fleet, 'hider'):
             app.fleet.hider = self.started.hider  # the counts on the widgets and the top line leave hidden chats out
         self.browse = Browse(app, self.threads)
+        self.search = Search(app, self.browse, self.started)
         self.library = library_mod.Library(app, http_error)
-        self.stars = Stars(self.cfg_dir / 'stars.json', self.threads)
+        self.projects = projects_mod.Projects(app, self.cfg_dir, http_error)
+        self.stars = self.dispatch.stars = Stars(self.cfg_dir / 'stars.json', self.threads)
         self.groups = Groups(self.cfg_dir / 'groups.json', http_error)
         self.budget = budget_mod.Budget(app, self.cfg_dir, http_error)
+        self.changes = changes_mod.Changes(app, self.cfg_dir, http_error, lambda: self.started.hider())
+        if not app.options().get(OWN_CODEX):  # turned off just before the server stopped
+            self.forget_own_codex()
         self.budgets, self._http_error = {}, http_error  # each other Claude Code account's own budget (budget_for)
         if hasattr(app.fleet, 'budget_view'):
             app.fleet.budget_view = self.budget.agent_view  # every poll carries it to the agents' hooks
             app.fleet.budget_views = lambda ids: {a: self.budget_for(a).agent_view() for a in ids}
 
+    def forget_own_codex(self):
+        """setup_own_codex is off: what is kept here of the chats in the user's own ~/.codex goes, for every computer."""
+        for part in (self.browse, self.threads):
+            try:
+                part.forget_own_codex()
+            except Exception:
+                log('could not forget own Codex chats: ' + traceback.format_exc(limit=1))
+
     def after_poll(self):
+        try:  # first: a computer that came back gets its waiting work before anything slower runs
+            self.later.tick()
+        except Exception:
+            log('queue failed: ' + traceback.format_exc())
         try:
             self.threads.observe(self.app.fleet.snapshot()['machines'])
         except Exception:
@@ -2983,6 +3804,10 @@ class Features:
             self.auto.refresh(self.app.fleet.snapshot()['machines'])
         except Exception:
             log('caps failed: ' + traceback.format_exc())
+        try:
+            self.projects.refresh(self.app.fleet.snapshot()['machines'])
+        except Exception:
+            log('projects failed: ' + traceback.format_exc())
         try:
             self.browse.refresh_all()
         except Exception:
@@ -2998,13 +3823,17 @@ class Features:
             self.dispatch.after_poll()
         except Exception:
             log('sent tasks failed: ' + traceback.format_exc())
+        try:
+            self.changes.after_poll()
+        except Exception:
+            log('pull requests failed: ' + traceback.format_exc())
 
     def decorate(self, snap):
         for m in snap['machines']:  # the fleet's stored rows stay as the machines sent them
             m['replaced'] = [dict(r) for r in m.get('replaced') or []]
         # stars, groups and who sent a chat after threads: they follow a thread. Stars before the cleanup card: it
         # never offers a starred chat
-        for part in (self.threads, self.stars, self.reaper, self.auto, self.library, self.groups, self.budget, self.dispatch):
+        for part in (self.threads, self.stars, self.reaper, self.auto, self.projects, self.library, self.groups, self.budget, self.dispatch, self.later, self.changes):
             try:
                 part.decorate(snap)
             except Exception:
@@ -3017,6 +3846,8 @@ class Features:
             return self.library.get(path, query)
         if path in ('/api/cleanup', '/api/reaper'):
             return self.reaper.report()
+        if path == '/api/projects':
+            return self.projects.get(path, query)
         if path == '/api/groups':
             return {'ok': True, 'groups': self.groups.all()}
         if path == '/api/budget':
@@ -3035,6 +3866,12 @@ class Features:
             return {'ok': True, 'chats': [c for c in found if not hide(ck(c['machine'], c['sid']))][:40]}
         if path == '/api/caps':
             return self.auto.all()
+        if path in ('/api/search', '/api/search/index'):
+            self.browse.refresh_all()  # in the background: titles and who started each chat
+            try:
+                return self.search.query(query) if path == '/api/search' else self.search.index()
+            except ValueError as e:
+                raise self.HttpError(400, str(e))
         if path == '/api/browse':
             with self.browse.lock:  # a refresh writes it from its own thread
                 empty = not any(v.get('rows') for v in self.browse.idx.values())
@@ -3049,6 +3886,13 @@ class Features:
         m = re.fullmatch(r'/api/summary/([a-z0-9]+)/([0-9a-f-]{36})', path)
         if m:
             return self.app._call(self.app._machine(m.group(1)), {'verb': 'summary', 'sid': m.group(2)}, timeout=30)
+        if path.startswith(('/api/changes/', '/api/pr/')):
+            return self.changes.get(path, query)
+        if path == '/api/later':
+            return {'ok': True, 'items': self.later.all()}
+        m = re.fullmatch(r'/api/later/(q-[0-9a-f]{12})', path)
+        if m:
+            return self.later.get(m.group(1))
         m = re.fullmatch(r'/api/dispatch/(d-[0-9a-f]{12})', path)
         if m:
             return self.dispatch.status(m.group(1))
@@ -3064,8 +3908,15 @@ class Features:
             cm = body.get('chrome_machine') if isinstance(body.get('chrome_machine'), str) else None
             return self.auto.route(prompt, folder, rules_only=body.get('rules') is True, chrome=body.get('chrome') is True,
                                    chrome_machine=cm)
+        if path == '/api/later':
+            return self.later.post(body)
         if path == '/api/dispatch':
             return self.dispatch.start(body)
+        if path == '/api/pr':
+            return self.changes.open_pr(body)
+        m = re.fullmatch(r'/api/dispatch/(d-[0-9a-f]{12})/pass_on', path)
+        if m:
+            return self.dispatch.pass_on(m.group(1))
         if path == '/api/cleanup':
             return self.cleanup(body)
         if path == '/api/tabs':
@@ -3073,6 +3924,13 @@ class Features:
                 return {'ok': True, 'tabs': self.reaper.set_tabs(body.get('device'), body.get('tabs'))}
             except ValueError as e:
                 raise self.HttpError(400, str(e))
+        if path == '/api/search/index':
+            try:
+                return self.search.index(body)
+            except ValueError as e:
+                raise self.HttpError(400, str(e))
+        if path == '/api/projects':
+            return self.projects.post(path, body)
         if path == '/api/groups':
             return self.groups.op(body)
         if path == '/api/budget':
@@ -3188,8 +4046,12 @@ class Features:
             return dict(self.threads.thread(name, sid), ok=True)
         if verb == 'rename':
             name_ = body.get('name')
-            if not (isinstance(name_, str) and (name_ == '' or (NAME_RE.fullmatch(name_) and name_ == name_.strip()))):
-                raise self.HttpError(400, "A name may use letters, digits, spaces and . , : ' + # ( ) - _ (up to 64).")
+            if isinstance(name_, str):  # an app offers the title it shows
+                name_ = name_.removesuffix(chatnames.NOT_FOLLOWED)
+            why = None if name_ == '' else chatnames.name_wrong(name_) if isinstance(name_, str) else 'empty'
+            if why:
+                raise self.HttpError(400, chatnames.NAME_ERRORS[why])
+            name_ = nfc(name_)  # one way to write an accent, so a search finds it
             self.app.set_name(k, name_)
             try:  # the machine keeps it too (and writes it into a stopped chat's transcript)
                 self.app._call(name, {'verb': 'rename', 'sid': sid, 'name': name_}, timeout=20)
@@ -3204,6 +4066,14 @@ class Features:
                 self.threads.unlink(k)
             return dict(self.threads.thread(name, sid) or {'thread': sid, 'chats': []}, ok=True)
         raise self.HttpError(400, 'unknown action')
+
+    def told_since(self):
+        """Since when the queue and the sent tasks hear how jobs end: 0 is all along, None is not yet, because their files
+        won't open. Jobs are remembered until then, and an hour more."""
+        if self._told is None and self.dispatch._ready and self.later.mem.loaded:
+            late = self.dispatch.mem.late or self.dispatch.omem.late or self.later.mem.late
+            self._told = self.app.clock() if late else 0
+        return self._told
 
     def job_done(self, job, jid=None):
         """A server job finished: a fresh, resume or continue links the new chat to the one it came from, and the new
@@ -3220,14 +4090,16 @@ class Features:
             log('job_done failed: ' + traceback.format_exc())
         try:
             kind, plan = job.get('kind'), job.get('plan') or {}
-            if job.get('state') != 'done' or not job.get('sid') or kind not in ('fresh', 'resume', 'continue', 'relaunch', 'compact'):
+            if job.get('state') != 'done' or not job.get('sid') or kind not in ('fresh', 'resume', 'continue', 'relaunch', 'message', 'compact'):
                 return
             if kind == 'continue':
                 old = ck(plan.get('src'), plan.get('sid'))
+                threading.Thread(target=self.projects.moved, daemon=True,
+                                 args=(plan.get('src'), plan.get('src_folder'), plan.get('dst'), plan.get('folder'))).start()
             else:
                 old = ck(job['machine'], (plan.get('req') or {}).get('sid'))
             new = ck(job['machine'], job['sid'])
-            self.threads.record(new, old, {'fresh': 'fresh', 'resume': 'resumed', 'relaunch': 'resumed', 'continue': 'continued',
+            self.threads.record(new, old, {'fresh': 'fresh', 'resume': 'resumed', 'relaunch': 'resumed', 'message': 'resumed', 'continue': 'continued',
                                            'compact': 'compacted'}[kind])
         except Exception:
             log('job_done failed: ' + traceback.format_exc())

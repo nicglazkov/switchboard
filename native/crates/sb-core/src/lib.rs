@@ -10,6 +10,7 @@
 //!   computer the server. `cache`: the on-disk snapshot and folder trees. `durable`: files that survive a power
 //!   cut, and what is done with one that cannot be read.
 //! - `keys`: paired devices, pairing codes, joining a home, and the node's control API on this computer.
+//! - `quiet`: starting another program without a window.
 //! - `term`: terminals: the /api/term ticket, the WebSocket to the hub, and the bytes each key sends.
 //! - `Core`: a small facade over all of it with owned inputs and outputs, no generics and no callbacks, so
 //!   UniFFI can wrap it for SwiftUI and Compose later (see native/STACK.md).
@@ -32,11 +33,13 @@ pub mod hostsetup;
 pub mod jobs;
 pub mod keys;
 pub mod links;
+pub mod linuxname;
 pub mod live;
 pub mod model;
 pub mod names;
 pub mod net;
 pub mod places;
+pub mod quiet;
 pub mod search;
 pub mod servers;
 pub mod term;
@@ -216,6 +219,11 @@ impl Core {
     /// The devices paired with the home computer.
     pub fn keys_devices(&self) -> Result<Vec<keys::Device>, CoreError> {
         self.client.keys_devices()
+    }
+
+    /// ... and the names of the computers that were removed and that the hub has not forgotten yet.
+    pub fn keys_devices_and_removing(&self) -> Result<(Vec<keys::Device>, Vec<String>), CoreError> {
+        self.client.keys_devices_and_removing()
     }
 
     /// Turns one device's key off.
@@ -617,6 +625,27 @@ impl Core {
         self.client.prefs()
     }
 
+    pub fn options(&self) -> Result<api::ApiSetupOptions, CoreError> {
+        self.client.options()
+    }
+
+    pub fn answer_options(&self, keep: bool) -> Result<(), CoreError> {
+        self.client.answer_options(keep)
+    }
+
+    pub fn seen_options(&self) -> Result<(), CoreError> {
+        self.client.seen_options()
+    }
+
+    /// The optional settings of the server at `base` (hostsetup::Choices).
+    pub fn setup_options(&self, base: &str) -> Result<api::ApiSetupOptions, CoreError> {
+        self.client.setup_options(base)
+    }
+
+    pub fn save_setup_options(&self, base: &str, body: &serde_json::Value) -> Result<api::ApiSetupOptions, CoreError> {
+        self.client.save_setup_options(base, body)
+    }
+
     /// The model picker's list from the server; None when it has none (an older server, or offline).
     pub fn models(&self) -> Option<api::ApiModels> {
         self.client.models().ok().filter(|m| !m.models.is_empty())
@@ -726,3 +755,7 @@ impl Core {
         term::ws::connect(term::ws_url(&ticket.ws, cols, rows, history), self.ua.clone())
     }
 }
+
+#[cfg(test)]
+#[path = "../../../testdir.rs"]
+mod testdir;

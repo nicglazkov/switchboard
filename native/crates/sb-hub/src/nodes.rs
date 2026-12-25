@@ -429,8 +429,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sbnodes-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::testdir::path(&format!("sbnodes-{name}"));
         d.join("nodes.json")
     }
 

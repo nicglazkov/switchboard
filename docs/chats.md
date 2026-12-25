@@ -77,6 +77,9 @@ and on its terminal's bar.
 | Permissions, Claude in Chrome, computer use and other flags | Read when Claude Code starts, so the chat relaunches and carries on with its history. |
 | A worktree | Can't change. It is set when a chat starts. |
 
+A relaunch can wait until Claude finishes. If you change something else in the meantime, the chat still relaunches
+once, with your latest choices. It goes on waiting if Switchboard restarts.
+
 ## Names
 
 A new chat is named from the first few words of its first message. With **Name new chats** turned on in

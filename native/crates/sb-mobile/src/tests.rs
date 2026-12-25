@@ -25,13 +25,7 @@ const LONG: Duration = Duration::from_secs(20);
 
 /// A new empty folder for one test.
 pub(crate) fn scratch(tag: &str) -> PathBuf {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "sb-mobile-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = crate::testdir::path(&format!("sb-mobile-{tag}"));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -322,8 +316,17 @@ impl HomeSide {
             device(laptop.id, "Laptop", Kind::Computer, Some("laptop"), laptop.ep.addrs()),
             device(phone.parse().unwrap(), "Sam's iPhone", Kind::Phone, None, vec![]),
         ];
-        let body =
-            Body { home: self.key_id, home_name: "Studio".into(), epoch: 1, seq, at: unix_now(), relay: None, devices };
+        let body = Body {
+            home: self.key_id,
+            home_name: "Studio".into(),
+            restore: None,
+            epoch: 1,
+            turn: 0,
+            seq,
+            at: unix_now(),
+            relay: None,
+            devices,
+        };
         let envelope = roster::sign(&DeviceKey::from_bytes(self.key), body).unwrap().envelope.clone();
         *self.list.lock().unwrap() = Some(envelope.clone());
         envelope
@@ -628,7 +631,9 @@ fn with_home_away_the_same_ports_show_the_other_computers_and_home_takes_over_ag
     // and the phone's secret went to no other computer
     let asked = laptop.asked.lock().unwrap().clone();
     assert!(asked.iter().any(|h| h.starts_with("GET /own/v1/board ")), "{asked:?}");
-    assert!(asked.iter().any(|h| h.starts_with("POST /own/v1/roster ")), "the two compared their lists: {asked:?}");
+    // (they hold the same one, so none is sent)
+    assert!(asked.iter().any(|h| h.starts_with("GET /own/v1/roster ")), "the two compared their lists: {asked:?}");
+    assert!(!asked.iter().any(|h| h.starts_with("POST /own/v1/roster ")), "{asked:?}");
     assert!(asked.iter().all(|h| !h.to_ascii_lowercase().contains("x-switchboard-gate")), "{asked:?}");
 
     // The app is closed and opened with the home computer still away: the list is in the data folder.
@@ -659,6 +664,29 @@ fn with_home_away_the_same_ports_show_the_other_computers_and_home_takes_over_ag
     for pair in all.windows(2) {
         assert!(pair[0].differs(&pair[1]), "told the same thing twice: {pair:?}");
     }
+    drop(laptop.rt);
+}
+
+#[test]
+fn a_computer_with_an_older_list_is_sent_the_newer_one() {
+    // (it answers as releases before this one do: the list it holds to a GET, and it takes a newer one by POST)
+    let home = home();
+    let phone = phone_away_after(Duration::from_millis(400));
+    let info = phone.pair_at(&home.link(), "Pixel", home.addrs()).expect("pairing");
+    let laptop = laptop(home.key_id);
+    assert!(laptop.cache.offer(&home.sign(&laptop, &phone.device_id(), 2), unix_now()).unwrap());
+    // the list changes while the laptop is away from home, and only the phone hears of it
+    let newer = home.sign(&laptop, &phone.device_id(), 3);
+    phone.start(info).unwrap();
+    until("the phone holds the newer list", || phone.dir.join("roster.json").exists());
+    assert_eq!(laptop.cache.get().unwrap().body.seq, 2);
+
+    home.stop();
+    until("the laptop has the newer list", || laptop.cache.get().unwrap().envelope == newer);
+    let asked = laptop.asked.lock().unwrap().clone();
+    let lists: Vec<_> = asked.iter().filter_map(|h| h.split_once(" /own/v1/roster ").map(|(how, _)| how)).collect();
+    assert_eq!(lists[..2], ["GET", "POST"], "{asked:?}");
+    until("its chats are showing", || phone.status().line == "Home is away. Showing chats from Laptop.");
     drop(laptop.rt);
 }
 

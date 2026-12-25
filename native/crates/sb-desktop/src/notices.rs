@@ -119,8 +119,9 @@ impl BoardView {
         }
         let t = c.t;
         let cx = c.cx;
+        let optional = self.optional_row(c);
         let rows = self.tray_rows(c);
-        let n = rows.len();
+        let n = rows.len() + usize::from(optional.is_some());
         let clear_armed = self.ignore_armed.as_deref() == Some("all");
         let head = div()
             .pl(px(16.))
@@ -134,7 +135,7 @@ impl BoardView {
             .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(t.ink).child("Notices"))
             .child(div().text_size(px(12.)).text_color(t.faint).child(n.to_string()))
             .child(ui::spacer())
-            .when(n > 0, |d| {
+            .when(!rows.is_empty(), |d| {
                 d.child(if clear_armed {
                     ui::line_btn(&t, "tray-clear-yes", 26.)
                         .px(px(10.))
@@ -179,7 +180,7 @@ impl BoardView {
             .py(px(6.))
             .flex()
             .flex_col();
-        if rows.is_empty() {
+        if n == 0 {
             list = list.child(
                 div()
                     .px(px(16.))
@@ -189,6 +190,7 @@ impl BoardView {
                     .child("Nothing here. What you close in the corner waits here until you ignore it."),
             );
         }
+        list = list.children(optional);
         for r in rows {
             list = list.child(self.tray_row(c, r));
         }

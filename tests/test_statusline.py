@@ -1,4 +1,4 @@
-import json, re, tempfile, unittest
+import json, os, re, tempfile, unittest
 from pathlib import Path
 from tests.helpers import fresh_sb
 
@@ -48,6 +48,29 @@ class StatusTest(unittest.TestCase):
         (p / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
         return str(p)
 
+    def test_the_branch_of_a_worktree_or_submodule_is_its_own(self):
+        top = Path(self.tmp) / 'trees'
+        repo = top / 'repo'
+
+        def head(d, ref):
+            d.mkdir(parents=True)
+            (d / 'HEAD').write_text(f'{ref}\n')
+
+        def link(folder, to):
+            (folder / 'src').mkdir(parents=True)
+            (folder / '.git').write_text(f'gitdir: {to}\n')
+            return str(folder / 'src')
+        head(repo / '.git', 'ref: refs/heads/main')
+        head(repo / '.git' / 'worktrees' / 'w', 'ref: refs/heads/fix-login')
+        head(repo / '.git' / 'worktrees' / 'side', 'ref: refs/heads/beside')
+        head(repo / '.git' / 'modules' / 'lib', '0123456789abcdef')
+        inside = link(repo / '.claude' / 'worktrees' / 'w', repo / '.git' / 'worktrees' / 'w')
+        self.assertEqual(self.sb._git_branch(inside), 'fix-login')
+        self.assertEqual(self.sb._git_branch(link(top / 'side', '../repo/.git/worktrees/side')), 'beside')
+        self.assertEqual(self.sb._git_branch(link(repo / 'lib', '../.git/modules/lib')), '0123456')
+        self.assertEqual(self.sb._git_branch(str(repo)), 'main')
+        self.assertIsNone(self.sb._git_branch(link(repo / 'broken', '../gone')))  # never the branch of the repo around it
+
     def seen_limits(self):
         """Another session's state file, for what a brand-new session shows."""
         (self.sb.paths()['state'] / 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.json').write_text(json.dumps(
@@ -80,7 +103,7 @@ class StatusTest(unittest.TestCase):
                 self.assertRegex(first, r'│ ●{3,6} │', label)                        # the cache
                 self.assertRegex(first, r'│ 5h ?. ?\d+% ', label)
                 self.assertRegex(first, r'│ wk ?. ?\d+% ', label)
-                self.assertRegex(first, r'[ /]proj main $', label)                    # folder and branch stay put
+                self.assertRegex(first, r'[ %s]proj main $' % re.escape(os.sep), label)  # folder and branch stay put
                 if advice:
                     self.assertIn('\x1b[48;2;224;162;58m', rows[1], label)           # amber advice row
                     self.assertLessEqual(len(strip(rows[1])), cols - 4, label)
@@ -92,9 +115,9 @@ class StatusTest(unittest.TestCase):
         self.assertIn('40k/300k', wide)
         self.assertIn('●●●●●●', wide)
         self.assertRegex(wide, r'5h ▁ 6% \S+ │ wk ▄ 49% \S+')                    # reset times when there is room
-        self.assertIn('/proj main', wide)                                            # the whole path
+        self.assertIn(os.sep + 'proj main', wide)  # the whole path
         self.assertIn('warm 30m', narrow)
-        self.assertNotIn('/proj', narrow)
+        self.assertNotIn(os.sep + 'proj', narrow)
 
     def test_new_session_shows_placeholders_and_the_limits_last_seen(self):
         self.seen_limits()

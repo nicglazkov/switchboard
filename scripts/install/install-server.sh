@@ -16,7 +16,9 @@
 #   --hub-binary PATH   use this switchboard-hub instead of building one
 #   --node-dir DIR      a folder with switchboard-node-mac, switchboard-node-linux and switchboard-node.exe
 #   --no-hub            skip the hub (no terminals, no linked computers; computers are reached over ssh)
-#   --no-service        don't register services; start plain background processes
+#   --no-service        don't start Switchboard when you log in: plain background processes. What an earlier install
+#                       set to start with the computer is turned off (--standby does that too). Updates keep it that way
+#   --service           start it when you log in again, after --no-service
 #   --no-start          install only
 #   --standby           install the parts a home computer needs and start nothing, now or when the computer
 #                       starts: this computer can then take over as the home computer (on the home computer:
@@ -26,7 +28,10 @@
 #                       that it also starts with the computer.
 #   --no-setup          don't run first-run setup at the end
 #   --no-link           don't link this computer to its own server (see below)
-#   --keys              turn keys on, and print a code and a link for the next computer (see below)
+#   --keys              turn keys on, and print a code and a link for the next computer (see below). "Keys only"
+#                       stays as it is: this never opens the ports again
+#   --set SETTING=on    turn an optional setting on (or =off), again for each one. They're all off on a new install,
+#                       and an update leaves them as they are. The names: switchboard setup --options
 #   --yes               don't ask anything (setup is skipped unless it was given its own answers)
 #   --uninstall         stop and remove everything this put in place (settings and history are kept)
 #   --plain             plain output, the same as when it goes to a file or another program
@@ -60,18 +65,23 @@ DL="$SHARE/downloads/node"
 LOGF="$SHARE/logs/install.log"
 
 HUB_BIN="" NODE_DIR="" NO_HUB=0 NO_SERVICE=0 NO_START=0 NO_SETUP=0 NO_LINK=0 YES=0 UNINSTALL=0 PLAIN=0 KEYS=0
-STANDBY=0
+STANDBY=0 SETS="" SERVICE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --hub-binary) HUB_BIN="$2"; shift ;;
     --node-dir) NODE_DIR="$2"; shift ;;
     --no-hub) NO_HUB=1 ;;
     --no-service) NO_SERVICE=1 ;;
+    --service) SERVICE=1 ;;
     --no-start) NO_START=1 ;;
     --standby) STANDBY=1 NO_START=1 NO_SERVICE=1 NO_LINK=1 NO_SETUP=1 ;;
     --no-setup) NO_SETUP=1 ;;
     --no-link) NO_LINK=1 ;;
     --keys) KEYS=1 ;;
+    --set)
+      case "${2:-}" in *=on|*=off) SETS="$SETS${SETS:+,}$2" ;;
+        *) echo "install-server.sh: --set takes setting=on or setting=off" >&2; exit 2 ;; esac
+      shift ;;
     --yes|-y) YES=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --plain) PLAIN=1 ;;
@@ -80,6 +90,10 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+if [ -n "$SETS" ] && [ "$NO_START" = 1 ]; then
+  echo "install-server.sh: --set needs the server running, so it can't go with --no-start or --standby" >&2; exit 2
+fi
 
 # ---------------------------------------------------------------- how it looks
 # FANCY: a terminal that can take colors. Everything else gets exactly the plain lines below.
@@ -152,6 +166,7 @@ spin_start() {  # $1 = what the step is doing
   [ "${#label}" -gt "$max" ] && label="${label:0:$((max - 3))}..."
   cursor off
   (
+    exec 9>&-  # (see one_at_a_time)
     trap 'exit 0' TERM
     i=0
     while :; do
@@ -198,37 +213,97 @@ CUR="" DIE_MSG="" STEP_N=0 STEP_TOTAL=0 T0=0 LOG_MARK=0
 # An update keeps the server and hub it replaces (app.old, switchboard-hub.old) until the new server has answered.
 # If anything after the swap fails, they are put back, and started again if this run had stopped them: a failed
 # update leaves the server that was working, not the new files with nothing running.
-SWAPPED=0 STOPPED=0 PUT_BACK=0 SAID_BACK=0 PY_NEW=0
+# SWAPPED: 0 nothing to go back to, 1 the new server hasn't answered, 2 it has, and what was kept is being removed.
+SWAPPED=0 STOPPED=0 WAS_UP=0 PUT_BACK=0 SAID_BACK=0 PY_NEW=0 WENT_OFF="" BY_HAND_WAS=0 UNIT_BACK=0 IN_PLACE=0 RESTART=0 FINISHED=0
 BACK_NOTE="The server that was here before was put back."
+NOT_BACK_NOTE="The server that was here before could not be put back as a whole. Its files are kept in $(tilde "$SHARE"). Run this again to put it back."
+
+# Ctrl-C, a closed window or lost ssh (HUP) and TERM all end the install the same way, and reach the command that is
+# running too. The first one ends it. What then has to be done to the end is done with all three ignored, by the commands
+# it runs too (`switchboard start` gives the parts the usual ones back). Not with a trap that starts over: in the bash of
+# a Mac (3.2), Ctrl-C that ends a command in a loop ends the script there. A closed window or a pipe nobody reads also
+# makes printing fail, so nothing that has to be done may hang on that.
+ENDING=0
+caught() {  # $1 = the exit code for it
+  [ "$ENDING" = 0 ] || return 0
+  ENDING=1
+  exit "$1"
+}
+to_the_end() { ENDING=1; trap '' HUP INT TERM; "$@"; }
+
 put_back() {
   [ "$SWAPPED" = 1 ] || return 0
-  SWAPPED=0
+  to_the_end put_back_all
+  SWAPPED=0 PUT_BACK=2
+  if is_back; then PUT_BACK=1; fi
+}
+is_back() {
+  local f
+  [ ! -e "$SHARE/app.old" ] && [ -f "$APP/server/server.py" ] && [ ! -e "$SHARE/python.old" ] || return 1
+  [ ! -e "$BIN/switchboard-hub.old" ] && [ ! -e "$HUB_UNIT.old" ] || return 1
+  for f in $WENT_OFF; do [ -f "$SVC_DIR/$f" ] || return 1; done
+}
+# A folder's .old goes back in its place. Each move looks first at what is there: mv puts a folder inside one that exists.
+folder_back() {  # $1 = the folder
+  if [ -d "$1.old" ]; then
+    if [ -e "$1" ]; then
+      rm -rf "$1.bad"
+      [ -e "$1.bad" ] || mv "$1" "$1.bad"
+    fi
+    [ -e "$1" ] || mv "$1.old" "$1"
+  fi
+  [ -e "$1.old" ] || [ ! -e "$1" ] || rm -rf "$1.bad"
+}
+put_back_all() {
   {
     [ "$STOPPED" = 1 ] && "$BIN/switchboard" stop
-    if [ -d "$SHARE/app.old" ]; then
-      rm -rf "$SHARE/app.bad"
-      [ -d "$APP" ] && mv "$APP" "$SHARE/app.bad"
-      mv "$SHARE/app.old" "$APP" && rm -rf "$SHARE/app.bad"
-    fi
     [ -f "$BIN/switchboard-hub.old" ] && mv -f "$BIN/switchboard-hub.old" "$BIN/switchboard-hub"
+    if [ -f "$HUB_UNIT.old" ]; then UNIT_BACK=1; mv -f "$HUB_UNIT.old" "$HUB_UNIT"; fi
+    [ "$UNIT_BACK" = 0 ] || [ "$MODE" != systemd ] || { systemctl --user daemon-reload; systemctl --user enable switchboard-hub; }
     # The Python the old server ran with goes back too. With none kept, the new one stays: the services name it.
-    if [ -d "$SHARE/python.old" ]; then
-      rm -rf "$SHARE/python.bad"
-      [ -d "$SHARE/python" ] && mv "$SHARE/python" "$SHARE/python.bad"
-      mv "$SHARE/python.old" "$SHARE/python" && rm -rf "$SHARE/python.bad"
-    fi
-    [ "$STOPPED" = 1 ] && [ "$NO_START" = 0 ] && "$BIN/switchboard" start
+    folder_back "$SHARE/python"
+    for f in $WENT_OFF; do  # (the service files --no-service took away: see services_off)
+      [ -f "$SVC_DIR/$f" ] || mv -f "$SVC_OFF/$f" "$SVC_DIR/$f"  # (it may not have got to that one)
+      [ "$OSN" = mac ] || { systemctl --user daemon-reload; systemctl --user enable "${f%.service}"; }
+    done
+    if [ "$BY_HAND_WAS" = 1 ]; then : >"$BY_HAND"; else rm -f "$BY_HAND"; fi
+    # Last, because app.old says that this isn't finished: a run killed before it is put right by selfupdate.py.
+    folder_back "$APP"
+    # (--standby and --no-start start nothing new, but a server that was running runs again)
+    [ "$STOPPED" = 1 ] && { [ "$NO_START" = 0 ] || [ "$WAS_UP" = 1 ]; } && start_parts
   } >/dev/null 2>&1 || true
-  PUT_BACK=1
 }
+# The only place where app.old is deleted: the new server has answered, or none was to be started.
 keep_new() {
+  IN_PLACE=1
+  [ "$SWAPPED" = 0 ] || SWAPPED=2
+  # app.old goes in one move, so there is never half a server to go back to
+  if [ -d "$SHARE/app.old" ]; then rm -rf "$SHARE/app.gone"; [ -e "$SHARE/app.gone" ] || mv "$SHARE/app.old" "$SHARE/app.gone" || true; fi
+  rm -rf "$SHARE/app.gone" "$SHARE/app.old" "$BIN/switchboard-hub.old" "$HUB_UNIT.old" "$SHARE/python.old" "$SHARE"/app.bad* "$SHARE"/python.bad*
   SWAPPED=0
-  rm -rf "$SHARE/app.old" "$BIN/switchboard-hub.old" "$SHARE/python.old"
+}
+# Starts the parts. launchd refuses one that was told to stop and isn't gone yet, for longer than `start` waits.
+start_parts() {
+  local said rc=0
+  if [ "$OSN" != mac ]; then "$BIN/switchboard" start 9>&-; return; fi
+  said=$("$BIN/switchboard" start 2>&1 9>&-) || rc=$?
+  case "$said" in *"could not start"*) "$BIN/switchboard" start --missing 9>&- ;; *) return "$rc" ;; esac
+}
+start_again() { start_parts >/dev/null 2>&1 || true; }
+# What this computer has now, for an install that didn't get to its end ("" when nothing was swapped).
+now_here() {
+  [ "$SAID_BACK" = 0 ] || return 0
+  if [ "$PUT_BACK" = 1 ]; then printf '%s' "$BACK_NOTE"
+  elif [ "$PUT_BACK" = 2 ]; then printf '%s' "$NOT_BACK_NOTE"
+  elif [ "$IN_PLACE" = 0 ]; then :
+  elif [ "$NO_START" = 1 ]; then printf 'The new version is in place.'
+  else printf 'The new server is in place and runs.'; fi
 }
 
 die() {
   put_back
-  if [ "$PUT_BACK" = 1 ] && [ "$SAID_BACK" = 0 ]; then SAID_BACK=1; set -- "$* $BACK_NOTE"; fi
+  local note; note=$(now_here)
+  [ -z "$note" ] || { SAID_BACK=1; set -- "$* $note"; }
   if [ "$FANCY" = 1 ]; then
     DIE_MSG="$*"
     [ -n "$CUR" ] || printf '\n  %s%s%s  %s\n\n' "$RED" "$G_BAD" "$R" "$*" >&2
@@ -254,14 +329,20 @@ run_step() {  # $1 = plain title, $2 = title on a terminal, $3 = what the spinne
   CUR=""
 }
 
-on_exit() {
-  local rc=$?
-  if [ "$rc" = 0 ]; then keep_new; else put_back; fi
+on_exit() {  # $1 = the exit code
+  local rc=$1 note=""
+  set +e  # (printing may fail)
+  if [ "$FINISHED" = 0 ]; then
+    if [ "$SWAPPED" = 1 ]; then put_back; [ "$rc" != 0 ] || rc=1
+    elif [ "$SWAPPED" = 2 ]; then to_the_end keep_new; fi
+    [ "$RESTART" = 0 ] || to_the_end start_again
+    [ "$rc" = 0 ] || note=$(now_here)
+  fi
   [ "$PY_NEW" = 0 ] || rm -rf "$SHARE/python.new"
   [ -z "${PY_TMP:-}" ] || rm -rf "$PY_TMP"
   if [ "$FANCY" = 0 ]; then
     # (a step that stopped by itself, not through die, which says this in its own line)
-    if [ "$PUT_BACK" = 1 ] && [ "$SAID_BACK" = 0 ]; then printf 'install-server.sh: stopped before it finished. %s\n' "$BACK_NOTE" >&2; fi
+    [ -z "$note" ] || printf 'install-server.sh: stopped before it finished. %s\n' "$note" >&2
     exit "$rc"
   fi
   spin_stop
@@ -269,20 +350,55 @@ on_exit() {
     local el; el=$(fmt_ms $(($(now_ms) - T0)))
     step_line "$RED" "$G_BAD" "$(fit "$CUR")" "$el"
     [ -n "$DIE_MSG" ] && printf '           %s\n' "$DIE_MSG" >&3
-    if [ "$PUT_BACK" = 1 ] && [ "$SAID_BACK" = 0 ]; then printf '           %s\n' "$BACK_NOTE" >&3; fi
-    if [ "$rc" = 130 ]; then
-      printf '           Stopped.\n' >&3
-    elif [ -s "$LOGF" ] && [ "$(wc -l <"$LOGF" | tr -d ' ')" -gt "$LOG_MARK" ]; then
+    [ -z "$note" ] || printf '           %s\n' "$note" >&3
+    case "$rc" in 129|130|143) printf '           Stopped.\n' >&3; LOG_MARK="" ;; esac
+    if [ -n "$LOG_MARK" ] && [ -s "$LOGF" ] && [ "$(wc -l <"$LOGF" | tr -d ' ')" -gt "$LOG_MARK" ]; then
       printf '\n           %sLast lines of its output:%s\n' "$D" "$R" >&3
       tail -n +"$((LOG_MARK + 1))" "$LOGF" | grep -v '^$' | tail -n 12 | cut -c 1-$((WIDTH - 13)) |
         while IFS= read -r l; do printf '           %s%s %s%s\n' "$D" "$BX_V" "$l" "$R"; done >&3
     fi
     printf '\n           Full log: %s\n\n' "$(tilde "$LOGF")" >&3
+  elif [ -n "$note" ]; then
+    printf '\n  %s%s%s  Stopped before it finished. %s\n\n' "$RED" "$G_BAD" "$R" "$note" >&3
   fi
   exit "$rc"
 }
-trap on_exit EXIT
-trap 'exit 130' INT TERM
+trap 'RC=$? ENDING=1; on_exit "$RC"' EXIT
+trap 'caught 129' HUP
+trap 'caught 130' INT
+trap 'caught 143' TERM
+trap : PIPE  # (a print that fails is an error like any other; what this starts gets the usual one)
+
+# One install at a time, by hand or by an update (selfupdate.py, which takes this lock first and hands it over here). It
+# is held by file 9, so the system frees it when this script is gone, however it ended. What it starts and leaves
+# running must not keep it: that gets 9>&-. The file itself stays. Macs have no flock command, but they have Perl.
+one_at_a_time() {
+  local rc=0 why="" fd="${SWITCHBOARD_LOCK_FD:-}"
+  unset SWITCHBOARD_LOCK_FD
+  case "$fd" in
+    9) ;;
+    ''|*[!0-9]*) if ! { mkdir -p "$SHARE" && : >>"$SHARE/install.lock"; } 2>/dev/null; then
+        die "could not write in $(tilde "$SHARE"), so nothing was changed. Check that the disk isn't full and that the folder is yours."
+      fi
+      exec 9>>"$SHARE/install.lock" ;;
+    *) eval "exec 9>&$fd $fd>&-" ;;
+  esac
+  # (1 is only "somebody has it". A computer that can't lock files at all still gets its server.)
+  if command -v flock >/dev/null; then why=$(flock -n 9 2>&1) || rc=$?
+  else why=$(perl -MErrno=EWOULDBLOCK -e 'open(F, ">&=9") && flock(F, 6) and exit 0; exit 1 if $! == EWOULDBLOCK; print "$!"; exit 2' 2>&1) || rc=$?; fi
+  [ "$rc" != 1 ] || die "An update is already running on this computer. If it never ends, restart the home computer."
+  [ "$rc" = 0 ] || say "This computer could not lock a file (${why:-error $rc}). Don't start another install or update until this one ends."
+  # An install that was killed left the old server in app.old. It goes back first: nobody knows if the new one works.
+  [ -d "$SHARE/app.old" ] || return 0
+  # It is started too, so that it runs if this install ends before it has stopped anything itself.
+  [ "$NO_START" = 1 ] || STOPPED=1
+  SWAPPED=1
+  # (Stopped here, the install ends, and on_exit does all of it. In a shell of its own: bash 3.2 would otherwise still
+  # have its output turned off when it says so.)
+  ( put_back_all ) || true
+  SWAPPED=0
+  STOPPED=0 UNIT_BACK=0
+}
 
 VERSION=""
 if [ -f "$REPO/VERSION" ]; then VERSION=$(head -n 1 "$REPO/VERSION")
@@ -305,10 +421,25 @@ case "$OS" in
 esac
 
 has_systemd() { [ "$OSN" = linux ] && command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; }
+# Someone who turned starting at login off keeps it off through updates, which run this with no flags for it.
+BY_HAND="$SHARE/no-service"
+if [ "$SERVICE" = 1 ]; then NO_SERVICE=0; elif [ -f "$BY_HAND" ]; then NO_SERVICE=1; fi
+[ -f "$BY_HAND" ] && BY_HAND_WAS=1
+# What starts the server with the computer, and where --no-service and --standby put it (gone with run/ on uninstall).
+SVC_OFF="$SHARE/run/services-off"
+if [ "$OSN" = mac ]; then
+  SVC_DIR="$HOME/Library/LaunchAgents" SVC_FILES="com.switchboard.server.plist com.switchboard.hub.plist com.switchboard.downloads.plist"
+else
+  SVC_DIR="$HOME/.config/systemd/user" SVC_FILES="switchboard.service switchboard-hub.service switchboard-downloads.service"
+fi
 MODE=plain
 if [ "$NO_SERVICE" = 0 ]; then
   if [ "$OSN" = mac ]; then MODE=launchd; elif has_systemd; then MODE=systemd; fi
 fi
+HUB_UNIT="$HOME/.config/systemd/user/switchboard-hub.service"
+[ "$OSN" != mac ] || HUB_UNIT="$HOME/Library/LaunchAgents/com.switchboard.hub.plist"
+
+[ "$UNINSTALL" = 1 ] || one_at_a_time
 
 if [ "$FANCY" = 1 ]; then
   mkdir -p "$(dirname "$LOGF")"
@@ -358,30 +489,99 @@ node_lines() {  # what became of the node, one line each
        printf '%s\n' "was left as it is. To remove that too, run: switchboard-node uninstall" ;;
   esac
 }
-uninstall() {
-  [ -x "$BIN/switchboard" ] && "$BIN/switchboard" stop >/dev/null 2>&1 || true
-  if [ "$OSN" = mac ]; then
-    for p in server hub downloads; do
-      launchctl bootout "gui/$(id -u)/com.switchboard.$p" 2>/dev/null || true
-      rm -f "$HOME/Library/LaunchAgents/com.switchboard.$p.plist"
-    done
-  elif command -v systemctl >/dev/null; then
-    for u in switchboard switchboard-hub switchboard-downloads; do
-      systemctl --user disable --now "$u" >/dev/null 2>&1 || true
-      rm -f "$HOME/.config/systemd/user/$u.service"
-    done
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
+# What this leaves, from the same list as `switchboard uninstall` (server/leftovers.py), one line each. It only
+# looks. Read before anything is removed, while Switchboard's own Python is still here to read it with.
+STAYS=""
+stays() {
+  local py="$SHARE/python/bin/python3" tool="$REPO/server/leftovers.py" out node=""
+  [ ! -x "$BIN/switchboard-node" ] || node=--node  # (what becomes of its own files is said with it)
+  [ -x "$py" ] || py=$(command -v python3 || true)
+  [ -f "$tool" ] || tool="$APP/server/leftovers.py"
+  if [ -n "$py" ] && out=$("$py" "$tool" sweep --server-only $node --os "$OSN" 2>/dev/null) && [ "${out##*$'\n'}" = ok ]; then
+    STAYS=$(printf '%s\n' "$out" | sed -n "s/^left$(printf '\t')//p")
+  else
+    STAYS="$(tilde "$CFG")  settings and keys"$'\n'"$(tilde "$SHARE")  history and logs"$'\n'"Not every place could be checked: that needs Python 3."
   fi
+  if [ -d "$SHARE/python" ] && [ -f "$HOME/.claude/switchboard/sb.py" ]; then
+    STAYS="$STAYS${STAYS:+$'\n'}$(tilde "$SHARE/python")  Switchboard's own Python, which the helper still uses"
+  fi
+}
+# The Linux desktop app was once saved under the name of the switchboard command. It is a compiled program that holds
+# its own name for downloads; the command is a script.
+is_app() { [ -f "$1" ] && [ "$(head -c 2 "$1" | tr -d '\0')" != '#!' ] && LC_ALL=C grep -aq 'SwitchboardDesktop/' "$1"; }
+is_program() { [ -f "$1" ] && [ "$(head -c 4 "$1" | tr -d '\0')" = $'\177ELF' ]; }
+# Such an app goes to its own name (as it does by itself, sb-core linuxname.rs), before the command takes this one.
+app_aside() {
+  local old="$BIN/switchboard" new="$BIN/switchboard-app" menu="$HOME/.local/share/applications/switchboard.desktop"
+  local was="$old|switchboard"
+  [ "$OSN" = linux ] || return 0
+  # (a disk that takes capitals and small letters for the same: the app may be called Switchboard, and is this file)
+  if [ "$BIN/Switchboard" -ef "$old" ]; then was="$BIN/[Ss]witchboard|[Ss]witchboard"; fi
+  if ! is_app "$old"; then  # another program (an app from before October 12 cannot be told from one) is never lost
+    is_program "$old" || return 0
+    new="$BIN/switchboard-before"
+    if [ -e "$new" ] || [ -L "$new" ]; then
+      die "a program is at $(tilde "$old"), where the switchboard command goes, and $(tilde "$new") is taken. Move one of them, then run this again."
+    fi
+    mv "$old" "$new"
+    say "A program that was at $(tilde "$old") is now $(tilde "$new")"
+  elif is_app "$new"; then
+    rm -f "$old"
+  elif [ -e "$new" ] || [ -L "$new" ]; then
+    die "the desktop app is at $(tilde "$old"), where the switchboard command goes, and $(tilde "$new") is taken. Move one of them, then run this again."
+  else
+    if [ -L "$old" ]; then ln -s "$(readlink -f "$old")" "$new" && rm -f "$old"  # (it is kept somewhere else, and stays there)
+    else mv "$old" "$new"; fi
+    say "The desktop app is now $(tilde "$new")"
+  fi
+  ! is_app "$old.old" || rm -f "$old.old"  # (the copy an update of the app kept: going back would land on the command)
+  [ -f "$menu" ] || return 0
+  if sed -E "s#^Exec=($was)([[:space:]]|\$)#Exec=$new\2#" "$menu" > "$menu.new"; then
+    cat "$menu.new" > "$menu"
+  fi
+  rm -f "$menu.new"
+}
+uninstall() {
+  stays
+  local ctl="$BIN/switchboard"
+  if is_app "$ctl" || is_program "$ctl"; then ctl=""; fi  # (the app, its link or another program: not this server's to run or remove)
+  [ -n "$ctl" ] && [ -x "$ctl" ] && "$BIN/switchboard" stop >/dev/null 2>&1 || true
+  drop_services
+  rm -f "$SHARE/no-service"
   node_part
   # Switchboard's own Python goes too, unless the helper for Claude Code is still here and runs with it.
   [ -f "$HOME/.claude/switchboard/sb.py" ] || rm -rf "$SHARE/python" "$SHARE/python.old"
-  rm -rf "$APP" "$SHARE/app.old" "$SHARE/downloads" "$SHARE/run" "$BIN/switchboard-hub" "$BIN/switchboard-hub.old" "$BIN/switchboard"
+  rm -rf "$APP" "$SHARE/app.old" "$SHARE/downloads" "$SHARE/run" "$SHARE/update" "$SHARE/env" "$SHARE/env.new" "$SHARE/uninstall" "$SHARE/install.lock" "$BIN/switchboard-hub" "$BIN/switchboard-hub.old" ${ctl:+"$ctl"}
+  # (what an update that was killed can leave)
+  rm -rf "$SHARE/app.new" "$SHARE/app.gone" "$SHARE"/app.bad* "$SHARE"/python.bad* "$SHARE/python.new" "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
 }
+# Takes away what starts the parts at login. Only the files in this home folder: with none here there's nothing to do.
+drop_services() {
+  local p u
+  for p in server hub downloads; do
+    rm -f "$HOME/Library/LaunchAgents/com.switchboard.$p.plist".{old,new}  # (left by an install that was killed)
+    [ -f "$HOME/Library/LaunchAgents/com.switchboard.$p.plist" ] || continue
+    launchctl bootout "gui/$(id -u)/com.switchboard.$p" 2>/dev/null || true
+    rm -f "$HOME/Library/LaunchAgents/com.switchboard.$p.plist"
+  done
+  for u in switchboard switchboard-hub switchboard-downloads; do
+    rm -f "$HOME/.config/systemd/user/$u.service".{old,new}
+    [ -f "$HOME/.config/systemd/user/$u.service" ] || continue
+    systemctl --user disable --now "$u" >/dev/null 2>&1 || true
+    rm -f "$HOME/.config/systemd/user/$u.service"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  done
+}
+
 if [ "$UNINSTALL" = 1 ]; then
   if [ "$FANCY" = 0 ]; then
     uninstall
-    say "Switchboard is removed from this computer. Your settings ($CFG) and history ($SHARE) are still there;"
-    say "delete those two folders too if you don't want them."
+    say "Switchboard is removed from this computer."
+    if [ -n "$STAYS" ]; then
+      say "Left on this computer:"
+      printf '%s\n' "$STAYS" | sed 's/^/  /'
+      say "Settings and history are kept in case you install it again."
+    fi
     node_lines
     exit 0
   fi
@@ -389,10 +589,10 @@ if [ "$UNINSTALL" = 1 ]; then
   STEP_TOTAL=1
   printf '\n' >&3
   run_step "Removing Switchboard" "Removed the server, hub, downloads and services" "Stopping and removing Switchboard" uninstall
-  printf '\n  Your settings and history are kept, in case you install it again:\n' >&3
-  printf '    %s%-29s%s %ssettings%s\n' "$ACC" "$(tilde "$CFG")" "$R" "$D" "$R" >&3
-  printf '    %s%-29s%s %shistory and logs%s\n' "$ACC" "$(tilde "$SHARE")" "$R" "$D" "$R" >&3
-  printf '  %sDelete those two folders too if you do not want them.%s\n\n' "$D" "$R" >&3
+  if [ -n "$STAYS" ]; then
+    printf '\n  Left on this computer. Settings and history are kept in case you install it again:\n' >&3
+    printf '%s\n\n' "$STAYS" | sed 's/^./    &/' >&3
+  fi
   [ "$NODE_GONE" = 0 ] || { node_lines | sed 's/^/  /'; printf '\n'; } >&3
   exit 0
 fi
@@ -436,7 +636,7 @@ own_python() {  # $1 = the folder it is in (the kit's python/)
     [ "$got" = "$pin" ] || { rm -rf "$PY_OWN.new"; PY_NEW=0; die "the kit's Python (python-$KIND.tar.gz) does not match its SHA-256. Nothing was installed."; }
     tar -xzf "$arc" -C "$PY_OWN.new" --strip-components 1 2>/dev/null || { rm -rf "$PY_OWN.new"; PY_NEW=0; PY_NOTE="the kit's Python did not unpack"; return 1; }
   else
-    cp -R "$tree/." "$PY_OWN.new/"
+    cp -R "$tree/." "$PY_OWN.new/" || { rm -rf "$PY_OWN.new"; PY_NEW=0; PY_NOTE="the kit's Python could not be copied"; return 1; }
   fi
   printf '%s\n' "$pin" > "$PY_OWN.new/.pin"
   if ! py_runs "$PY_OWN.new/bin/python3"; then
@@ -649,6 +849,8 @@ s_server() {
   mkdir -p "$NEW/agent" "$NEW/install"
   cp -R "$REPO/server" "$NEW/server"
   find "$NEW/server" -name '__pycache__' -prune -exec rm -rf {} +
+  # The key updates are checked with (serverctl.py). A copy that brings none keeps the one that is here.
+  if [ ! -f "$NEW/server/update.pub" ] && [ -f "$APP/server/update.pub" ]; then cp "$APP/server/update.pub" "$NEW/server/update.pub"; fi
   cp "$REPO/agent/sb.py" "$NEW/agent/sb.py"
   cp "$HERE/setup.py" "$NEW/install/setup.py"
   # The terminal schemes the server checks a saved scheme against (server.py SCHEMES_JSON): without it every save
@@ -657,12 +859,16 @@ s_server() {
   mkdir -p "$NEW/$(dirname "$SCH")"
   cp "$REPO/$SCH" "$NEW/$SCH"
   # What Settings > Server shows as this server's version (serverctl.py).
-  if [ -f "$REPO/VERSION" ]; then cp "$REPO/VERSION" "$NEW/VERSION"; elif [ -n "$VERSION" ]; then printf '%s\n' "$VERSION" > "$NEW/VERSION"; fi
-  # A run that was killed between the two moves below left no server, only app.old: that one goes back first.
-  if [ ! -d "$APP" ] && [ -d "$SHARE/app.old" ]; then mv "$SHARE/app.old" "$APP"; fi
-  rm -rf "$SHARE/app.old" "$BIN/switchboard-hub.old"
+  if [ -f "$REPO/VERSION" ]; then cp "$REPO/VERSION" "$NEW/VERSION"; elif [ -n "$VERSION" ]; then
+    printf '%s\n' "$VERSION" > "$NEW/VERSION"
+    local code; code=$("$PY" -B "$NEW/server/serverctl.py" codeprint "$NEW" 2>/dev/null || true)
+    [ -z "$code" ] || printf 'code %s\n' "$code" >> "$NEW/VERSION"
+  fi
+  [ ! -d "$SHARE/app.old" ] || die "the server from before is still in $(tilde "$SHARE/app.old") and could not be put back, so nothing was changed."
+  rm -rf "$BIN/switchboard-hub.old" "$HUB_UNIT.old"
+  [ ! -d "$PY_OWN" ] || rm -rf "$PY_OWN.old"
   # The old server stays as app.old until the new one has answered (see put_back).
-  if [ -d "$APP" ]; then mv "$APP" "$SHARE/app.old"; SWAPPED=1; fi
+  if [ -d "$APP" ]; then SWAPPED=1; mv "$APP" "$SHARE/app.old"; fi
   mv "$NEW" "$APP"
   # Switchboard's own Python goes in with the server. The one it replaces stays as python.old until the new server
   # has answered (see put_back).
@@ -674,15 +880,21 @@ s_server() {
     PY="$PY_OWN/bin/python3"
     say "Python in $PY_OWN"
   fi
-  install -m 755 "$HERE/switchboard" "$BIN/switchboard"
-  printf 'export SWITCHBOARD_TZ=%s\n' "$TZNAME" > "$SHARE/env"
+  app_aside
+  # (each file a part or a repair needs is written beside its place and moved in, so a run that is killed leaves no half.
+  # Two commands, not "a && b": set -e lets a failed a go by, and a full disk has to end the run.)
+  install -m 755 "$HERE/switchboard" "$BIN/switchboard.new"
+  mv -f "$BIN/switchboard.new" "$BIN/switchboard"
+  # (other settings somebody put in this file stay)
+  { grep -v '^export SWITCHBOARD_TZ=' "$SHARE/env" 2>/dev/null || true; printf 'export SWITCHBOARD_TZ=%s\n' "$TZNAME"; } > "$SHARE/env.new"
+  mv -f "$SHARE/env.new" "$SHARE/env"
   say "Server in $APP"
   detail "$(tilde "$APP")"
 }
 
 # ---------------------------------------------------------------- the hub and the nodes
 build() {  # $1 = crate; prints the path of the binary it built
-  ( cd "$REPO/native" && "$CARGO" build --release --locked -q -p "$1" >&2 ) || return 1
+  ( cd "$REPO/native" && "$CARGO" build --release --locked -q -p "$1" >&2 9>&- ) || return 1
   echo "$REPO/native/target/release/$2"
 }
 s_hub() {
@@ -695,10 +907,16 @@ s_hub() {
     [ -f "$HUB_BIN" ] || die "there is no hub at $HUB_BIN."
     "$HUB_BIN" --version >/dev/null 2>&1 || die "$HUB_BIN does not run on this computer (is it built for another system?)."
     install -m 755 "$HUB_BIN" "$BIN/switchboard-hub.new"
-    if [ "$SWAPPED" = 1 ] && [ -f "$BIN/switchboard-hub" ]; then cp -p "$BIN/switchboard-hub" "$BIN/switchboard-hub.old"; fi
+    if [ "$SWAPPED" = 1 ] && [ -f "$BIN/switchboard-hub" ]; then
+      cp -p "$BIN/switchboard-hub" "$BIN/switchboard-hub.old.new"
+      mv -f "$BIN/switchboard-hub.old.new" "$BIN/switchboard-hub.old"
+    fi
     mv -f "$BIN/switchboard-hub.new" "$BIN/switchboard-hub"
     say "Hub: $("$BIN/switchboard-hub" --version)"
     detail "$("$BIN/switchboard-hub" --version), terminals and linking with a code"
+  elif [ -x "$BIN/switchboard-hub" ]; then
+    say "This copy has no hub, so the one that is installed stays as it is. To remove it, use --no-hub."
+    detail "The one that is installed stays"
   else
     NO_HUB=1
     say "Rust is not installed, so the hub can't be built here, and there is no ready-made one."
@@ -731,7 +949,8 @@ s_downloads() {
     k=$(basename "$d")
     [ -x "${d}bin/python3" ] && [ ! -f "$SHARE/downloads/python.new/python-$k.tar.gz" ] || continue
     rm -rf "$SHARE/downloads/python.tmp"; mkdir -p "$SHARE/downloads/python.tmp"
-    cp -R "${d%/}" "$SHARE/downloads/python.tmp/python" && tar -czf "$SHARE/downloads/python.new/python-$k.tar.gz" -C "$SHARE/downloads/python.tmp" python
+    cp -R "${d%/}" "$SHARE/downloads/python.tmp/python"
+    tar -czf "$SHARE/downloads/python.new/python-$k.tar.gz" -C "$SHARE/downloads/python.tmp" python
     rm -rf "$SHARE/downloads/python.tmp"
   done
   pys=$(cd "$SHARE/downloads/python.new" && ls python-*.tar.gz 2>/dev/null | tr '\n' ' ' || true)
@@ -781,32 +1000,116 @@ unit_cmd() {  # $1 = the words, with | between them
 }
 unit_path() { printf '%s\n' "$1" | sed 's/%/%%/g'; }
 
+# What starts when you log in, and how to turn it off. Said before it's set up, and again at the end.
+login_words() {
+  if [ "$MODE" = plain ]; then echo "The server doesn't start by itself. After a restart, run: switchboard start"
+  else
+    echo "The server starts when you log in, because your other computers and phones need it."
+    echo "To turn that off, install again with --no-service."
+  fi
+}
+
+# Where an earlier install's hub was told to listen, if its service file says: this writes that file again, and a hub
+# kept to one address must not come back on every one, also when --no-service or --service changes what starts it.
+# Background processes have it in env.
+hub_listen() {
+  local v="" d
+  for d in "$SVC_DIR" env "$SVC_OFF"; do
+    [ -z "$v" ] || break
+    if [ "$d" = env ]; then
+      v=$(sed -n 's/^export SWITCHBOARD_HUB_LISTEN=//p' "$SHARE/env" 2>/dev/null | tr -d "\"'" | tail -n 1 || true)
+    elif [ "$OSN" = mac ]; then
+      v=$("$PY" -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb"))["EnvironmentVariables"]["SWITCHBOARD_HUB_LISTEN"])' \
+            "$d/com.switchboard.hub.plist" 2>/dev/null || true)
+    else
+      v=$(sed -n 's/^Environment="\{0,1\}SWITCHBOARD_HUB_LISTEN=\([^" ]*\).*/\1/p' "$d/switchboard-hub.service" 2>/dev/null | tail -n 1 || true)
+    fi
+  done
+  case "$v" in *[!0-9a-fA-F.:\[\]]*) ;; *) printf '%s' "$v" ;; esac
+}
+
+# Stops a service whose file was taken away before, and it no longer starts with the computer. (The link by hand too:
+# systemctl may not turn off what has no file any more.)
+unit_off() {
+  systemctl --user stop "$1" >/dev/null 2>&1 || true
+  systemctl --user disable --now "$1" >/dev/null 2>&1 || true
+  rm -f "$HOME/.config/systemd/user/default.target.wants/${1:?}.service"
+}
+
+# --no-service and --standby: an earlier install's services would start the server again with the computer. Their
+# files are kept, for where the hub listens and for put_back; the next install that has services writes new ones.
+services_off() {  # $1 = where the hub listened
+  local f
+  for f in $SVC_FILES; do
+    [ -f "$SVC_DIR/$f" ] || continue
+    [ "$OSN" != mac ] || launchctl bootout "gui/$(id -u)/${f%.plist}" 2>/dev/null || true
+    WENT_OFF="$WENT_OFF $f"  # (first, so that put_back turns it on again wherever this stops)
+    mkdir -p "$SVC_OFF" && mv -f "$SVC_DIR/$f" "$SVC_OFF/$f" || die "could not turn off $SVC_DIR/$f, which starts Switchboard with this computer."
+    [ "$OSN" = mac ] || unit_off "${f%.service}"
+  done
+  [ -n "$WENT_OFF" ] || return 0
+  [ "$OSN" = mac ] || systemctl --user daemon-reload >/dev/null 2>&1 || true
+  # The switchboard command reads env where the services had this in their own files.
+  if [ "$1" != 0.0.0.0:8132 ] || grep -q '^export SWITCHBOARD_HUB_LISTEN=' "$SHARE/env" 2>/dev/null; then
+    { grep -v '^export SWITCHBOARD_HUB_LISTEN=' "$SHARE/env" 2>/dev/null || true; printf 'export SWITCHBOARD_HUB_LISTEN=%s\n' "$1"; } > "$SHARE/env.new"
+    mv -f "$SHARE/env.new" "$SHARE/env"
+  fi
+  say "Switchboard no longer starts with this computer."
+}
+
+ANSWER_URL="${SWITCHBOARD_INSTALL_CHECK_URL:-http://127.0.0.1:8130/api/summary}"
+answers() { "$PY" -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2).close()' "$ANSWER_URL" 2>/dev/null; }
+
+# With --no-hub, a hub from an earlier install goes: the server takes that file for "this home has a hub", and one
+# that never answers looks like a hub that is down. Until the new server has answered it is kept as .old (put_back).
+hub_out() {
+  [ "$NO_HUB" = 1 ] && [ -e "$BIN/switchboard-hub" ] || return 0
+  if [ "$SWAPPED" = 1 ]; then mv -f "$BIN/switchboard-hub" "$BIN/switchboard-hub.old"
+  else rm -f "$BIN/switchboard-hub"; fi
+  say "The hub that was here is stopped and removed (--no-hub). Computers that were linked with a code can be added again over ssh."
+  detail "The hub that was here is removed"
+}
+hub_unit_out() {
+  if [ "$SWAPPED" = 1 ] && [ -f "$HUB_UNIT" ]; then mv -f "$HUB_UNIT" "$HUB_UNIT.old"
+  else rm -f "$HUB_UNIT"; fi
+}
+
 s_services() {
+  if answers; then WAS_UP=1; fi
   STOPPED=1
+  local listen; listen=$(hub_listen); listen=${listen:-0.0.0.0:8132}
   "$BIN/switchboard" stop >/dev/null 2>&1 || true
+  hub_out
+  if [ "$STANDBY" = 0 ]; then
+    if [ "$NO_SERVICE" = 1 ]; then : >"$BY_HAND"; else rm -f "$BY_HAND"; fi
+  fi
   PARTS="server downloads"; [ "$NO_HUB" = 0 ] && PARTS="server hub downloads"
   if [ "$MODE" = systemd ]; then
     U="$HOME/.config/systemd/user"; mkdir -p "$U"
     for p in server hub downloads; do
       n=switchboard; [ "$p" = server ] || n="switchboard-$p"
-      if ! echo "$PARTS" | grep -qw "$p"; then systemctl --user disable --now "$n" >/dev/null 2>&1 || true; rm -f "$U/$n.service"; continue; fi
+      if ! echo "$PARTS" | grep -qw "$p"; then hub_unit_out; unit_off "$n"; continue; fi  # (in this order: put_back goes by the .old file)
       {
         printf '[Unit]\nDescription=%s\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n' "$(desc_of "$p")"
         printf 'WorkingDirectory=%s\nExecStart=%s\nEnvironment=SWITCHBOARD_TZ=%s\n' "$(unit_path "$APP")" "$(unit_cmd "$(exec_of "$p")")" "$TZNAME"
-        [ "$p" = hub ] && printf 'Environment=SWITCHBOARD_HUB_LISTEN=0.0.0.0:8132\n'
+        # (settings of one's own, kept outside this file, which every update writes again; the "-": it may not be there)
+        [ "$p" = server ] && printf 'EnvironmentFile=-%s\n' "$(unit_path "$CFG/server.env")"
+        [ "$p" = hub ] && printf 'Environment=SWITCHBOARD_HUB_LISTEN=%s\n' "$listen"
         printf 'Restart=always\nRestartSec=3\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n'
-      } > "$U/$n.service"
+      } > "$U/$n.service.new"
+      mv -f "$U/$n.service.new" "$U/$n.service"
     done
     systemctl --user daemon-reload
     for p in $PARTS; do n=switchboard; [ "$p" = server ] || n="switchboard-$p"; systemctl --user enable "$n" >/dev/null 2>&1; done
     detail "$(for p in $PARTS; do n=switchboard; [ "$p" = server ] || n="switchboard-$p"; printf '%s ' "$n"; done | sed 's/ $//; s/ /, /g'), in systemctl --user"
+    rm -rf "${SHARE:?}/run/services-off"
   elif [ "$MODE" = launchd ]; then
     LA="$HOME/Library/LaunchAgents"; LOGS="$HOME/Library/Logs/Switchboard"; mkdir -p "$LA" "$LOGS"
     for p in server hub downloads; do
       f="$LA/com.switchboard.$p.plist"
-      if ! echo "$PARTS" | grep -qw "$p"; then launchctl bootout "gui/$(id -u)/com.switchboard.$p" 2>/dev/null || true; rm -f "$f"; continue; fi
+      if ! echo "$PARTS" | grep -qw "$p"; then launchctl bootout "gui/$(id -u)/com.switchboard.$p" 2>/dev/null || true; hub_unit_out; continue; fi
       args=$(exec_of "$p" | tr '|' '\n' | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's#.*#    <string>&</string>#')
-      cat > "$f" <<EOF
+      cat > "$f.new" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -816,7 +1119,7 @@ $args
   </array>
   <key>WorkingDirectory</key><string>$(xml "$APP")</string>
   <key>EnvironmentVariables</key><dict>
-    <key>SWITCHBOARD_TZ</key><string>$(xml "$TZNAME")</string>
+    <key>SWITCHBOARD_TZ</key><string>$(xml "$TZNAME")</string>$([ "$p" != hub ] || printf '\n    <key>SWITCHBOARD_HUB_LISTEN</key><string>%s</string>' "$listen")
     <key>PATH</key><string>$(xml "$BIN"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
   <key>RunAtLoad</key><true/>
@@ -825,31 +1128,35 @@ $args
   <key>StandardErrorPath</key><string>$(xml "$LOGS/$p.log")</string>
 </dict></plist>
 EOF
+      mv -f "$f.new" "$f"
     done
     detail "com.switchboard.* in ~/Library/LaunchAgents"
+    rm -rf "${SHARE:?}/run/services-off"
   else
+    [ "$NO_SERVICE" = 0 ] || services_off "$listen"
     detail "Started and stopped by the switchboard command"
   fi
 }
 
 ok=""
 # (the two settings are for this script's own tests)
-ANSWER_URL="${SWITCHBOARD_INSTALL_CHECK_URL:-http://127.0.0.1:8130/api/summary}"
 ANSWER_WAIT="${SWITCHBOARD_INSTALL_WAIT:-60}"
 case "$ANSWER_WAIT" in ''|*[!0-9]*) ANSWER_WAIT=60 ;; esac
 s_start() {
-  "$BIN/switchboard" start >/dev/null
+  start_parts >/dev/null
 
   # The server answers within a few seconds of starting. An update waits a good while before it gives the new one
   # up, since giving up puts the old one back.
   for _ in $(seq 1 "$ANSWER_WAIT"); do
-    if "$PY" -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2).close()' "$ANSWER_URL" 2>/dev/null; then ok=1; break; fi
+    if answers; then ok=1; break; fi
     sleep 1
   done
   "$BIN/switchboard" status
   # On a terminal a failure shows the end of this step's output, so put the server's own last lines there.
   [ -n "$ok" ] || [ "$FANCY" = 0 ] || "$BIN/switchboard" logs 8 2>&1 | grep -v '^== ' || true
   if [ -z "$ok" ] && [ "$SWAPPED" = 1 ]; then
+    put_back
+    [ "$PUT_BACK" = 1 ] || die "the new server did not start. See: switchboard logs."
     SAID_BACK=1
     die "the new server did not start, so the one that was here before was put back and started again. See: switchboard logs"
   fi
@@ -867,7 +1174,7 @@ s_start() {
 link_maybe() { [ "$NO_LINK" = 0 ] && [ "$NO_HUB" = 0 ] && [ "$NO_START" = 0 ] && [ ! -f "${SWITCHBOARD_NODE_CONFIG:-$CFG/node.json}" ]; }
 s_link() {
   local said rc=0
-  said=$("$BIN/switchboard" link --first 2>&1) || rc=$?
+  said=$("$BIN/switchboard" link --first 2>&1 9>&-) || rc=$?
   case "$rc" in
     0) say "This computer is linked to its own server, so its chats show on the board."
        detail "Linked to its own server, so its chats show on the board" ;;
@@ -889,8 +1196,17 @@ s_link() {
 keys_maybe() { [ "$KEYS" = 1 ] && [ "$NO_START" = 0 ]; }
 KEYS_CODE=""
 s_keys() {
-  local said rc=0
-  said=$("$BIN/switchboard" keys on 2>&1) || rc=$?
+  local said="" rc=0
+  if [ "$("$PY" "$APP/server/keys.py" mode 2>/dev/null || true)" = only ]; then
+    # `keys on` would open the ports again, which --keys on an update was not asked to do
+    say "Keys only is on here and stays on. --keys would have opened the ports to the network again."
+    say "To open them, run: switchboard keys on"
+    warn "Keys only stays on. To open the ports: switchboard keys on"
+  else
+    RESTART=1  # (it stops the server and starts it: if this ends in between, on_exit starts it)
+    said=$("$BIN/switchboard" keys on 2>&1 9>&-) || rc=$?
+    RESTART=0
+  fi
   if [ "$rc" != 0 ]; then
     say "Keys could not be turned on:"
     printf '%s\n' "$said" | sed 's/^/  /'
@@ -899,10 +1215,10 @@ s_keys() {
     warn "To turn them on: switchboard keys on"
     return 0
   fi
-  say "Keys are on: other computers can join this home computer with a code or a link."
-  detail "Keys are on: computers join with a code or a link"
+  [ -z "$said" ] || say "Keys are on: other computers can join this home computer with a code or a link."
+  [ -z "$said" ] || detail "Keys are on: computers join with a code or a link"
   rc=0
-  KEYS_CODE=$("$BIN/switchboard" code 2>&1) || rc=$?
+  KEYS_CODE=$("$BIN/switchboard" code 2>&1 9>&-) || rc=$?
   if [ "$rc" != 0 ]; then
     say "A code for the next computer could not be made:"
     printf '%s\n' "$KEYS_CODE" | sed 's/^/  /'
@@ -919,11 +1235,30 @@ keys_next() {  # what to do on the next computer, with the code and the link (ea
   say "On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: --pair <the code or the link>"
 }
 
+# ---------------------------------------------------------------- optional settings (--set)
+# It never fails the install: the server runs either way, and what didn't work is said.
+sets_maybe() { [ -n "$SETS" ]; }
+s_sets() {
+  local said rc=0
+  RESTART=1  # (as in s_keys)
+  said=$("$PY" "$APP/install/setup.py" --set "$SETS" 2>&1 9>&-) || rc=$?
+  RESTART=0
+  printf '%s\n' "$said"
+  if [ "$rc" = 0 ]; then detail "Set: $SETS"
+  else
+    say "None of the optional settings changed. To see their names, run: switchboard setup --options"
+    warn "Not set: $(printf '%s\n' "$said" | tail -n 1)"
+    warn "To see their names: switchboard setup --options"
+  fi
+}
+
 # ---------------------------------------------------------------- the steps
+[ "$STANDBY" = 1 ] || login_words | while IFS= read -r l; do if [ "$FANCY" = 1 ]; then printf '  %s\n' "$l" >&3; else say "$l"; fi; done
 if [ "$FANCY" = 1 ]; then
   STEP_TOTAL=3; [ "$NO_HUB" = 0 ] && STEP_TOTAL=4; [ "$NO_START" = 0 ] && STEP_TOTAL=$((STEP_TOTAL + 1))
   link_maybe && STEP_TOTAL=$((STEP_TOTAL + 1))
   keys_maybe && STEP_TOTAL=$((STEP_TOTAL + 1))
+  sets_maybe && STEP_TOTAL=$((STEP_TOTAL + 1))
   section "Installing"
   case "$HUB_SRC" in build) hub_says="Building the hub with Rust (a few minutes the first time)" ;; *) hub_says="Putting the hub in place" ;; esac
   case "$MODE" in systemd) svc="systemd user services" ;; launchd) svc="LaunchAgents" ;; *) svc="background processes" ;; esac
@@ -937,6 +1272,7 @@ run_step "Downloads for Add a machine" "Downloads for Add a computer" "Getting t
 if [ "$FANCY" = 0 ]; then
   step "Running it ($MODE)"
   s_services
+  [ "$NO_START" = 0 ] || keep_new
   if [ "$STANDBY" = 1 ]; then
     say "Installed as a standby: nothing runs. This computer can take over as the home computer."
     say "On the home computer, run: switchboard-node home move <this computer>"
@@ -949,12 +1285,19 @@ if [ "$FANCY" = 0 ]; then
   s_start
   if link_maybe; then step "This computer"; s_link; fi
   if keys_maybe; then step "Keys"; s_keys; fi
+  if sets_maybe; then step "Optional settings"; s_sets; fi
 else
   run_step "Running it ($MODE)" "Set up as $svc" "Setting up $svc" s_services
   [ "$NO_START" = 1 ] || run_step "Starting" "Started" "Starting Switchboard and waiting for it to answer" s_start
   if link_maybe; then run_step "This computer" "This computer" "Linking this computer to its own server" s_link; fi
   if keys_maybe; then run_step "Keys" "Keys" "Turning keys on" s_keys; fi
+  if sets_maybe; then run_step "Optional settings" "Optional settings" "Saving the optional settings" s_sets; fi
 fi
+
+# The install is done. Setup waits for answers, and another update may run meanwhile.
+keep_new
+FINISHED=1
+exec 9>&-
 
 # ---------------------------------------------------------------- first-run setup
 SETUP_RAN=0
@@ -966,12 +1309,17 @@ if [ "$NO_START" = 0 ] && [ "$NO_SETUP" = 0 ] && [ "$YES" = 0 ] && [ -t 0 ]; the
   else
     step "First-run setup"
     "$PY" "$APP/install/setup.py" || say "Setup stopped. Run it again any time with: switchboard setup"
+    SETUP_RAN=1
   fi
 elif [ "$FANCY" = 0 ]; then
   say ""
-  say "Next: run 'switchboard setup' to pick the server's address and add your computers."
+  say "Next: run 'switchboard setup' to pick the server's address, add your computers and choose the optional settings."
 fi
-[ "$FANCY" = 1 ] || exit 0
+# Someone is watching but setup didn't run: say once which optional settings this version brought (all off).
+if [ "$NO_START" = 0 ] && [ "$SETUP_RAN" = 0 ] && [ -t 1 ]; then
+  "$PY" "$APP/install/setup.py" --new-options 2>/dev/null || true
+fi
+if [ "$FANCY" = 0 ]; then say ""; login_words; exit 0; fi
 
 # ---------------------------------------------------------------- the summary (terminal only)
 # Addresses: the one picked in setup first, then this machine on the network, its name, and Tailscale.
@@ -1058,14 +1406,17 @@ else
   cl "   address in Settings, Server."
 fi
 cl ""
+cl "${B}When you log in$R"
+while IFS= read -r l; do cl "   $l"; done <<<"$(login_words)"
+cl ""
 cl "${B}Everyday commands$R"
 cl "   ${ACC}switchboard status$R    ${D}is everything running?$R"
 cl "   ${ACC}switchboard logs$R      ${D}the last lines of each part's log$R"
 cl "   ${ACC}switchboard stop$R      ${D}stop it; switchboard start runs it again$R"
 if [ "$SETUP_RAN" = 0 ]; then
-  cl "   ${ACC}switchboard setup$R     next: pick the address, add your computers"
+  cl "   ${ACC}switchboard setup$R     next: the address, computers, optional settings"
 else
-  cl "   ${ACC}switchboard setup$R     ${D}change the address, computers and folders$R"
+  cl "   ${ACC}switchboard setup$R     ${D}change the address, computers, folders and settings$R"
 fi
 case ":$PATH:" in *":$BIN:"*) ;; *)
   cl ""

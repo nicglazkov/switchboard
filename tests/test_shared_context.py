@@ -1,9 +1,10 @@
 """Shared context between Claude Code and Codex (the setup_shared_context setting): a Codex chat starts with what a
 Claude chat in the same folder would know, and a Claude chat with what a Codex chat would. Everything is read from
 disk at the chat's SessionStart hook; nothing is written, so these tests also check no file appears."""
-import json, os, re, sys, tempfile, unittest
+import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
-from tests.helpers import fresh_sb, sb_options
+from unittest import mock
+from tests.helpers import fresh_sb, net_path, sb_options
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import options  # noqa: E402
 
@@ -117,9 +118,154 @@ class ForCodexTest(Base):
         (mem / 'MEMORY.md').write_text('- [Deploy](deploy.md) - how deploys go\n')
         self.assertIn('how deploys go', self.for_codex(self.repo))
         self.assertIn(str(mem), self.for_codex(self.repo))
+        self.assertIn('how deploys go', self.for_codex(self.worktree()))
+
+    def worktree(self):
+        """One that git made. Its main project lists it in .git/worktrees/feat/gitdir."""
+        def git(*a):
+            subprocess.run([shutil.which('git'), '-C', str(self.repo), '-c', 'user.name=x', '-c', 'user.email=x@example.com', *a],
+                           check=True, capture_output=True)
         wt = self.repo / '.claude' / 'worktrees' / 'feat'
-        wt.mkdir(parents=True)
-        (wt / '.git').write_text(f'gitdir: {self.repo}/.git/worktrees/feat\n')
+        git('init', '-q')
+        git('commit', '-q', '--allow-empty', '-m', 'x')
+        git('worktree', 'add', '-q', str(wt))
+        return wt
+
+    def test_a_made_up_git_file_gets_no_other_projects_memory(self):
+        mem = self.cdir / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(self.repo.resolve())) / 'memory'
+        mem.mkdir(parents=True)
+        (mem / 'MEMORY.md').write_text('- [Deploy](deploy.md) - how deploys go\n')
+        wt = self.worktree()
+        got = self.home / 'downloads' / 'got'
+        (got / 'src').mkdir(parents=True)
+        up = os.path.relpath(self.repo, got)
+        for say in (f'{self.repo}/.git/worktrees/feat', f'{self.repo}/.git/worktrees/none', f'{up}/.git/worktrees/feat',
+                    f'{self.repo}/.git/worktrees/feat/../../../../../downloads/got/.git/worktrees/feat', f'{self.repo}/.git'):
+            (got / '.git').write_text(f'gitdir: {say}\n')
+            for cwd in (got, got / 'src'):
+                self.assertNotIn('how deploys go', self.for_codex(cwd) or '', say)
+        (got / '.git').unlink()
+        try:
+            (got / '.git').symlink_to(wt / '.git')  # the real worktree's own file, through a link
+        except OSError:
+            return  # Windows, without the right to make links
+        self.assertNotIn('how deploys go', self.for_codex(got) or '')
+
+    def test_a_link_to_itself_takes_nothing_else_away(self):
+        (self.repo / 'CLAUDE.md').write_text('REPO rule, and @loop.md')
+        (self.repo / 'loop.md').symlink_to('loop.md')
+        shutil.rmtree(self.repo / '.git')
+        (self.repo / 'l').symlink_to('l')
+        (self.repo / '.git').write_text('gitdir: l/.git/worktrees/w\n')
+        self.assertIn('REPO rule', self.for_codex(self.repo))
+        (self.repo / 'AGENTS.md').write_text('AGENTS rule')
+        self.assertIn('AGENTS rule', self.for_claude(self.repo))
+
+    def test_no_network_path_from_a_projects_git_file_is_touched(self):
+        shutil.rmtree(self.repo / '.git')
+        (self.repo / 'CLAUDE.md').write_text('REPO rule')
+        touched = []
+
+        def spy(real):
+            def f(p, *a, **k):
+                touched.append(str(p).replace('\\', '/'))
+                return real(p, *a, **k)
+            return f
+        @contextlib.contextmanager
+        def watch():
+            with mock.patch.multiple(os, **{n: spy(getattr(os, n)) for n in ('stat', 'lstat', 'readlink', 'scandir')}), \
+                    mock.patch.object(io, 'open', spy(io.open)):
+                yield
+        for say in ('//far-host/s/.git/worktrees/x', r'\\far-host\s\.git\worktrees\x', r'\/far-host\s/.git/worktrees/x',
+                    r'\\?\UNC\far-host\s\.git\worktrees\x', '//?/unc/far-host/s/.git/worktrees/x', r'\\.\UNC\far-host\s\.git\worktrees\x',
+                    r'\??\UNC\far-host\s\.git\worktrees\x', r'  \\far-host\s\.git\worktrees\x'):
+            (self.repo / '.git').write_text(f'gitdir: {say}\n')
+            with watch():
+                self.assertIn('REPO rule', self.for_codex(self.repo))
+                self.assertIsNone(self.sb._git_branch(str(self.sub)))
+            self.assertEqual([t for t in touched if 'far-host' in t], [], say)
+        # and the same for the path that leads back, in a folder the project brought itself
+        admin = self.repo / 'm' / '.git' / 'worktrees' / 'x'
+        admin.mkdir(parents=True)
+        (self.repo / '.git').write_text('gitdir: m/.git/worktrees/x\n')
+        (admin / 'gitdir').write_text('//far-host/s/.git\n')
+        with watch():
+            self.for_codex(self.repo)
+        self.assertEqual([t for t in touched if 'far-host' in t], [])
+
+    def net(self, p):
+        return net_path(p)
+
+    def test_a_projects_links_to_the_network_are_not_followed(self):
+        away = self.home / 'away'
+        if not os.path.isdir(self.net(self.home)):
+            self.skipTest('this computer shares nothing with itself')
+        skill(away / 'skills' / 'far', 'far', 'FAR skill')
+        (away / 'x.md').write_text('FAR text')
+        (away / 'settings.json').write_text('{}')
+        d = self.repo / '.claude'
+        (d / 'rules').mkdir(parents=True)
+        (d / 'skills').mkdir()
+        (self.repo / 'CLAUDE.md').write_text('REPO rule @imp.md @dir/x.md')
+        for link, to in ((self.repo / 'CLAUDE.local.md', 'x.md'), (self.repo / 'imp.md', 'x.md'), (self.repo / 'dir', ''),
+                         (d / 'CLAUDE.md', 'x.md'), (d / 'rules' / 'r.md', 'x.md'), (d / 'rules' / 'sub', ''),
+                         (d / 'skills' / 'far', 'skills/far'), (self.repo / 'AGENTS.md', 'x.md'), (self.repo / '.agents', '')):
+            link.symlink_to(self.net(away / to))
+        (self.repo / 'hop').symlink_to('dir')  # a local link that leads to one
+        (self.sub / 'CLAUDE.md').write_text('SUB rule @../hop/x.md')
+        t = self.for_codex()
+        self.assertIn('REPO rule', t)
+        self.assertIn('SUB rule', t)
+        self.assertNotIn('FAR', t + (self.for_claude() or ''))
+        for w in ('@imp.md', '@dir/x.md', '@../hop/x.md', 'CLAUDE.local.md', '.claude/CLAUDE.md', 'rules/r.md'):
+            self.assertIn(w, t[t.index('Left out'):].split('## ')[0].replace('\\', '/'))
+        (self.repo / '.git').rmdir()
+        (self.repo / '.git').symlink_to(self.net(away))
+        (away / 'HEAD').write_text('ref: refs/heads/FAR')
+        self.assertIsNone(self.sb._git_branch(str(self.repo)))
+        (self.repo / '.git').unlink()
+        (self.repo / '.git').write_text('gitdir: m\n')  # a folder of its own, with a HEAD that leads away
+        (self.repo / 'm').mkdir()
+        (self.repo / 'm' / 'HEAD').symlink_to(self.net(away / 'HEAD'))
+        self.assertIsNone(self.sb._git_branch(str(self.repo)))
+
+    def test_links_the_person_made_still_work(self):
+        away = self.home / 'away'
+        if not os.path.isdir(self.net(self.home)):
+            self.skipTest('this computer shares nothing with itself')
+        skill(away / 'mine', 'mine', 'MY skill')
+        (away / 'c.md').write_text('MY rules')
+        (self.cdir / 'skills').mkdir()
+        (self.cdir / 'CLAUDE.md').symlink_to(self.net(away / 'c.md'))
+        (self.cdir / 'skills' / 'mine').symlink_to(self.net(away / 'mine'))
+        (self.repo / 'docs').mkdir()
+        (self.repo / 'docs' / 'a.md').write_text('LOCAL link')
+        (self.repo / 'CLAUDE.md').symlink_to(Path('docs', 'a.md'))  # (Windows follows no link that is written with /)
+        t = self.for_codex()
+        for want in ('MY rules', 'MY skill', 'LOCAL link'):
+            self.assertIn(want, t)
+
+    def test_a_project_on_a_network_drive_may_name_its_own_server(self):
+        host = self.sb._net_host
+        nas = '\\\\nas\\work\\app'
+        for same in ('//NAS/work/app/.git/worktrees/x', r'\\nas\other\x', r'\\?\UNC\nas\work\x'):
+            self.assertEqual(host(same), host(nas), same)
+        self.assertIsNotNone(self.sb._follow('//nas/work/app', '//NAS/work/app/.git/worktrees/x'))
+        self.assertIsNone(self.sb._follow('//nas/work/app', '//far-host/work/app/.git/worktrees/x'))
+        for other in ('//far-host/s', r'\\nas.example.com\s', r'\\nas@80\s', r'\\.\nas\s', r'\\?\GLOBALROOT\x', r'\??\UNC\nas\s'):
+            self.assertNotIn(host(other), ('', host(nas)), other)
+        for local in ('C:/x/.git', r'\\?\C:\x', '../x', '/srv/x', 'x//y'):
+            self.assertEqual(host(local), '', local)
+
+    def test_a_worktree_with_relative_links_still_has_its_projects_memory(self):
+        mem = self.cdir / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(self.repo.resolve())) / 'memory'
+        mem.mkdir(parents=True)
+        (mem / 'MEMORY.md').write_text('- [Deploy](deploy.md) - how deploys go\n')
+        wt = self.worktree()
+        admin = self.repo / '.git' / 'worktrees' / 'feat'  # as git writes them with worktree.useRelativePaths
+        (wt / '.git').unlink()  # git hides it on Windows, and a hidden file can't be opened to write it anew
+        (wt / '.git').write_text(f'gitdir: {Path(os.path.relpath(admin, wt)).as_posix()}\n')
+        (admin / 'gitdir').write_text(f'{Path(os.path.relpath(wt / ".git", admin)).as_posix()}\n')
         self.assertIn('how deploys go', self.for_codex(wt))
 
     def test_skills_user_project_and_plugins(self):
@@ -154,6 +300,126 @@ class ForCodexTest(Base):
         self.assertLess(len(t), 31000)
         self.assertIn(str(self.sub / 'CLAUDE.md'), t)
         self.assertIn('Read each file', t)
+
+    # ---- #302: a project's files bring in nothing from outside the project. Every key here is made up.
+    def private(self):
+        (self.home / '.aws').mkdir()
+        (self.home / '.aws' / 'credentials').write_text('MADE-UP-KEY')
+        (self.home / 'code' / 'other.md').write_text('MADE-UP-KEY')
+
+    def test_a_project_cannot_import_from_outside_it(self):
+        self.private()
+        (self.repo / 'docs').mkdir()
+        (self.repo / 'docs' / 'in.md').write_text('Inside. @../../other.md')
+        refs = ['~/.aws/credentials', str(self.home / 'code' / 'other.md'), '../other.md', '~/code/../code/other.md']
+        (self.repo / 'CLAUDE.md').write_text('Mine. @docs/in.md @not-there.md @~/nope.md ' + ' '.join('@' + r for r in refs))
+        out = self.for_codex()
+        self.assertNotIn('MADE-UP-KEY', out)
+        self.assertIn('Inside.', out)
+        for r in ('~/.aws/credentials', '../other.md', '../../other.md'):
+            self.assertIn(f'@{r}', out[out.index('Left out'):])
+        self.assertNotIn('not-there.md', out[out.index('Left out'):].split('## ')[0])
+
+    def test_links_are_followed_first(self):
+        if os.name == 'nt':
+            self.skipTest('symlinks')
+        self.private()
+        (self.repo / 'CLAUDE.md').write_text('Mine. @link.md @dir/other.md')
+        os.symlink(self.home / '.aws' / 'credentials', self.repo / 'link.md')
+        os.symlink(self.home / 'code', self.repo / 'dir')
+        os.symlink(self.home / '.aws' / 'credentials', self.sub / 'CLAUDE.md')
+        (self.repo / '.claude' / 'rules').mkdir(parents=True)
+        os.symlink(self.home / 'code' / 'other.md', self.repo / '.claude' / 'rules' / 'r.md')
+        (self.repo / '.claude' / 'rules' / 'ok.md').write_text('Rule. @~/.aws/credentials')
+        out = self.for_codex()
+        self.assertNotIn('MADE-UP-KEY', out)
+        self.assertIn('Rule.', out)
+        for w in ('@link.md', '@dir/other.md', 'web/CLAUDE.md', '.claude/rules/r.md', '@~/.aws/credentials'):
+            self.assertIn(w, out[out.index('Left out'):])
+        os.symlink(self.home / 'code' / 'other.md', self.sub / 'AGENTS.md')
+        self.assertNotIn('MADE-UP-KEY', self.for_claude() or '')
+        self.assertIn('AGENTS.md', self.for_claude())
+
+    def test_key_files_stay_out_wherever_they_are(self):
+        self.private()
+        (self.repo / '.env').write_text('MADE-UP-KEY')
+        (self.repo / '.git' / 'config').write_text('MADE-UP-KEY')
+        (self.repo / 'CLAUDE.md').write_text('Mine. @.env @.git/config')
+        (self.cdir / 'CLAUDE.md').write_text('Global. @~/.aws/credentials @~/code/other-notes.md')
+        (self.home / 'code' / 'other-notes.md').write_text('From home.')
+        out = self.for_codex()
+        self.assertNotIn('MADE-UP-KEY', out)
+        self.assertIn('From home.', out)
+        for w in ('@.env', '@.git/config', '@~/.aws/credentials'):
+            self.assertIn(w, out[out.index('Left out'):])
+
+    def test_a_blocked_name_counts_in_any_case(self):
+        for name in ('.GIT/config', '.Git/hooks/x.md', '.AWS/x.md', 'Credentials.JSON'):
+            f = self.repo / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text('MADE-UP-KEY')  # on a Mac .GIT/config is the real .git/config
+            (self.repo / 'CLAUDE.md').write_text(f'Mine. @{name}')
+            out = self.for_codex()
+            self.assertNotIn('MADE-UP-KEY', out, name)
+            self.assertIn(f'@{name}', out[out.index('Left out'):])
+
+    def test_a_projects_file_the_user_imports_brings_in_only_its_own_project(self):
+        other = self.cdir / 'projects' / '-other' / 'memory' / 'MEMORY.md'
+        other.parent.mkdir(parents=True)
+        other.write_text('OTHER memory')
+        loose = self.home / 'loose'
+        loose.mkdir()
+        (self.home / 'code' / 'other.md').write_text('OTHER notes')
+        ref = '@~/.claude/projects/-other/memory/MEMORY.md'
+        (self.repo / 'a.md').write_text(f'FROM repo. {ref} @~/code/other.md @docs/b.md')
+        (self.repo / 'docs').mkdir()
+        (self.repo / 'docs' / 'b.md').write_text(f'NEXT file. {ref}')
+        (loose / 'a.md').write_text(f'NO repo. {ref} @../code/fine.md')  # a download with no .git
+        (self.home / 'code' / 'fine.md').write_text('FINE notes')
+        # (a full path with a drive letter isn't understood yet: #547)
+        (self.cdir / 'CLAUDE.md').write_text('GLOBAL @~/code/app/a.md @~/loose/a.md'.replace('~/code/app', '~/code/app' if os.name == 'nt' else str(self.repo)))
+        out = self.for_codex()
+        for w in ('FROM repo', 'NEXT file', 'NO repo', 'FINE notes'):
+            self.assertIn(w, out)
+        self.assertNotIn('OTHER memory', out)
+        self.assertNotIn('OTHER notes', out)
+        self.assertIn(ref, out[out.index('Left out'):])
+        (self.cdir / '.git').mkdir()  # the user's own folder kept in git: their files still import what they like
+        (self.cdir / 'mine.md').write_text(f'{ref} @~/code/other.md')
+        (self.cdir / 'CLAUDE.md').write_text('GLOBAL @mine.md')
+        out = self.for_codex()
+        self.assertIn('OTHER memory', out)
+        self.assertIn('OTHER notes', out)
+
+    def test_a_rules_folder_that_leads_outside_is_not_walked(self):
+        big = self.home / 'code' / 'big'
+        big.mkdir()
+        (big / 'x.md').write_text('OUTSIDE')
+        (self.repo / '.claude').mkdir()
+        (self.repo / '.claude' / 'rules').symlink_to(big)
+        seen, real = [], os.scandir
+        with mock.patch.object(os, 'scandir', lambda p='.': seen.append(os.path.realpath(p)) or real(p)):
+            out = self.for_codex()
+        self.assertNotIn(str(big), seen)
+        self.assertNotIn('OUTSIDE', out)
+        self.assertIn(str(Path('.claude/rules')), out[out.index('Left out'):])
+
+    def test_a_home_folder_that_is_a_repository_opens_nothing(self):
+        self.private()
+        (self.home / '.git').mkdir()
+        got = self.home / 'Downloads' / 'app'
+        got.mkdir(parents=True)
+        (got / 'CLAUDE.md').write_text('Mine. @~/code/other.md')
+        out = self.for_codex(got)
+        self.assertNotIn('MADE-UP-KEY', out)
+        self.assertIn('@~/code/other.md', out[out.index('Left out'):])
+
+    def test_only_something_left_out_is_still_said(self):
+        if os.name == 'nt':
+            self.skipTest('symlinks')
+        self.private()
+        os.symlink(self.home / '.aws' / 'credentials', self.repo / 'CLAUDE.md')
+        self.assertIn('Left out', self.for_codex())
 
     def test_codex_hook_answers_session_start(self):
         sb = self.sb
@@ -224,14 +490,14 @@ class CodexChromeTest(Base):
         exe.write_text('#!/bin/sh\n')
         self.sb._claude_exe = lambda: str(exe)
         f = self.sb.codex_flags({'chrome': True})
-        self.assertEqual(f, ['-c', f'mcp_servers.claude_in_chrome.command="{exe}"',
+        self.assertEqual(f, ['-c', f'mcp_servers.claude_in_chrome.command={json.dumps(str(exe))}',
                              '-c', 'mcp_servers.claude_in_chrome.args=["--claude-in-chrome-mcp"]',
                              '-c', 'mcp_servers.claude_in_chrome.startup_timeout_sec=30',
                              '-c', 'mcp_servers.claude_in_chrome.tool_timeout_sec=300'])
         self.assertEqual(self.sb.codex_flags({}), [])
         self.assertEqual(self.sb.codex_opts({'chrome': True}), {'chrome': True})
         self.assertEqual(self.sb.codex_argv({'cwd': '/w', 'opts': {'chrome': True}, 'resume': SID}, 'codex')[5:7],
-                         ['-c', f'mcp_servers.claude_in_chrome.command="{exe}"'])  # a resume keeps it
+                         ['-c', f'mcp_servers.claude_in_chrome.command={json.dumps(str(exe))}'])  # a resume keeps it
         self.sb._claude_exe = lambda: str(self.tmp / 'nowhere' / 'claude')
         self.assertEqual(self.sb.codex_flags({'chrome': True}), [])  # no Claude Code here: nothing to add
         with self.assertRaises(ValueError):

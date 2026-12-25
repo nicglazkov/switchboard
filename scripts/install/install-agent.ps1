@@ -35,7 +35,16 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest is many times slower with its progress bar
 
 function Say([string]$m) { Write-Host $m }
+# Runs a block with programs in it. Windows PowerShell 5 takes what a program prints as an error, and `2>` catches, for an
+# error of this script, and stops at it; not in here.
+function Quietly([scriptblock]$do) { $ErrorActionPreference = 'Continue'; & $do }
 function Die([string]$m) { Write-Host "install-agent: $m" -ForegroundColor Red; throw "install-agent: $m" }
+# What OpenSSH opens here, '' when nothing is set. (From the 64-bit registry, also when this PowerShell is a 32-bit one.)
+function SshShell {
+    try { $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey('SOFTWARE\OpenSSH') } catch { $k = $null }
+    if ($k) { return [string]$k.GetValue('DefaultShell') }
+    return ''
+}
 
 if ($Server -and $Server -notmatch '^[A-Za-z0-9][A-Za-z0-9.:_-]*$|^\[[0-9A-Fa-f:.]+\]$') { Die '-Server takes an address or a name, like 10.0.0.5 or studio.local' }
 if ($Code -and $Code -notmatch '^[A-Za-z0-9-]{4,20}$') { Die '-Code takes the code shown in Add a computer' }
@@ -57,7 +66,7 @@ New-Item -ItemType Directory -Force $Tmp | Out-Null
 # replaced because a program still runs from it, the one that is here stays.
 $OwnPy = Join-Path (Join-Path $env:LOCALAPPDATA 'Switchboard') 'python'
 function PyRuns([string]$exe) {
-    try { & $exe -c 'import sys, ssl, hashlib; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>$null | Out-Null; return ($LASTEXITCODE -eq 0) } catch { return $false }
+    try { Quietly { & $exe -c 'import sys, ssl, hashlib; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>$null | Out-Null }; return ($LASTEXITCODE -eq 0) } catch { return $false }
 }
 function OwnPython([string]$archive, [string]$pin) {
     $exe = Join-Path $OwnPy 'python.exe'
@@ -70,7 +79,7 @@ function OwnPython([string]$archive, [string]$pin) {
     $new = "$OwnPy.new"
     Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $new | Out-Null
-    & tar.exe -xzf $archive -C $new --strip-components 1 2>$null | Out-Null
+    Quietly { & tar.exe -xzf $archive -C $new --strip-components 1 2>$null | Out-Null }
     if ($LASTEXITCODE -ne 0 -or -not (PyRuns (Join-Path $new 'python.exe'))) {
         Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue
         if ($has) { return $exe }
@@ -118,9 +127,11 @@ foreach ($c in @('python', 'py')) {
     $cmd = Get-Command $c -ErrorAction SilentlyContinue
     if (-not $cmd) { continue }
     $args0 = @(); if ($c -eq 'py') { $args0 = @('-3') }
-    try { $v = & $cmd.Source @args0 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>$null } catch { $v = $null }
-    if ($v -and [version]$v -ge [version]'3.9') {
-        $Py = (& $cmd.Source @args0 -c 'import sys; print(sys.executable)').Trim()
+    # (no double quotes in it: Windows PowerShell drops them)
+    try { $v = Quietly { & $cmd.Source @args0 -c 'import sys; print(sys.version_info[0] * 100 + sys.version_info[1])' 2>$null } } catch { $v = $null }
+    if ("$v" -match '^\d+$' -and [int]"$v" -ge 309) {
+        # (as base64: a path with letters outside plain English comes back wrong through a pipe)
+        $Py = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((& $cmd.Source @args0 -c 'import base64, sys; print(base64.b64encode(sys.executable.encode()).decode())').Trim()))
         break
     }
 }
@@ -214,17 +225,39 @@ try {
     if ($SshKey) {
         if ($SshKey -notmatch '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-\S+) [A-Za-z0-9+/=]+( \S+)?$') { Die '-SshKey takes a public key line (ssh-ed25519 ...), pasted exactly' }
         $body = ($SshKey -split ' ')[1]
-        $line = "command=`"$($Py -replace '\\', '/') $($SbPath -replace '\\', '/') rpc`",no-port-forwarding,no-agent-forwarding,no-X11-forwarding $SshKey"
+        # What OpenSSH opens for the line reads the two paths: cmd, unless DefaultShell says another. A name with one of
+        # these signs in it is refused. It could run as a command if that setting changes, and cmd can't be told to leave
+        # a % alone. (\" is a quote inside the ones around the whole command. PowerShell needs an & before a quoted program.)
+        $opens = SshShell
+        $posh = $opens -match '(powershell|pwsh)(\.exe)?$'
+        $bash = $opens -and -not $posh -and $opens -notmatch 'cmd(\.exe)?$'
+        $paths = @($Py, $SbPath | ForEach-Object { $_ -replace '\\', '/' })
+        foreach ($p in $paths) {
+            if ($p -match '[$`%"\u201C-\u201E]' -or ($bash -and $p -match '[\u2018-\u201B]')) {
+                Die "-SshKey can't be used here, because of the $($Matches[0]) in $p. The key was not added. Linking with a code works: run this with -Code in place of -SshKey."
+            }
+        }
+        $quoted = @($paths | Where-Object { $_ -notmatch '^[\w:/.~-]+$' }).Count -gt 0
+        $run = @(foreach ($p in $paths) {
+            if (-not $quoted) { $p }
+            elseif ($posh) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($p) + "'" }
+            elseif ($bash) { "'" + ($p -replace "'", "'\''") + "'" }
+            else { "\`"$p\`"" }
+        })
+        if ($posh -and $quoted) { $run = @('&') + $run }
+        $line = "command=`"$($run -join ' ') rpc`",no-port-forwarding,no-agent-forwarding,no-X11-forwarding $SshKey"
         # Windows' OpenSSH reads an administrator's keys from one shared file, and only an administrator can write it.
         $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
                  ((whoami /groups) -match 'S-1-5-32-544')
         $file = if ($admin) { Join-Path $env:ProgramData 'ssh\administrators_authorized_keys' } else { Join-Path $HOME '.ssh\authorized_keys' }
         try {
             New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
-            $keep = @(); if (Test-Path $file) { $keep = @(Get-Content $file | Where-Object { $_ -notmatch [regex]::Escape($body) }) }
-            Set-Content -Path $file -Value (@($keep) + $line) -Encoding ascii
+            $keep = @(); if (Test-Path $file) { $keep = @(Get-Content $file -Encoding UTF8 | Where-Object { $_ -notmatch [regex]::Escape($body) }) }
+            # (sshd reads UTF-8, with no mark at the start: the line has this person's folder in it)
+            [IO.File]::WriteAllLines($file, [string[]](@($keep) + $line), (New-Object Text.UTF8Encoding $false))
             if ($admin) { icacls $file /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null }
             Say 'The server can now reach the agent here over ssh (and nothing else).'
+            if ($quoted) { Say "This is for the program that OpenSSH opens now. If you change OpenSSH's DefaultShell later, run this again." }
         } catch {
             Say "Could not write $file ($($_.Exception.Message))."
             Say 'This account is an administrator, so the key goes in that shared file: run this again in PowerShell opened with "Run as administrator".'

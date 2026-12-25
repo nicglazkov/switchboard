@@ -1,0 +1,295 @@
+"""A chat's branch, what changed there, and its pull request (#168).
+
+The computer the chat is on does the reading (agent/sb.py: change_list, change_diff, pull_request), with its own git and
+its own GitHub sign-in. This side passes the questions on, a few at a time, remembers the pull request of each branch
+so a chat's row can show it, looks again now and then while it is open, and says which chats share one checkout."""
+import json, re, threading, time, traceback
+from pathlib import Path
+
+import durable
+from fleet import log
+
+FEATURE = 'changes'
+LIVE = ('idle', 'busy', 'waiting')
+AT_ONCE, WAIT_S = 2, 10          # questions one computer works on together, and how long another waits for its turn
+PR_FRESH = 30                    # seconds an answer about a pull request stands for whoever asks next
+PR_EVERY, PR_RUNNING = 300, 90   # how often an open one is looked at again; and one whose checks are running
+PR_ROUND, PR_KEEP, PR_DAYS = 4, 300, 30
+CHAT_RECENT = 86400              # only for branches a chat used in the last day
+SHARED_MAX = 8
+SID = r'[0-9a-f-]{36}'
+CHECKOUT_RE = re.compile(r'[0-9a-f]{12}')
+PR_URL_RE = re.compile(r'https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/pull/(\d+)')
+PR_SEEN = {'github': 200, 'from': 500, 'branch': 250, 'base': 200, 'head': 64, 'account': 100}  # = agent/sb.py PR_SEEN, and how long each may be
+
+
+def git_of(s):
+    """{branch} a row's chat last said it was on, or None. The computer's list never looks into a chat's folder: on a Mac
+    that could bring up a permission window with nobody asking for anything."""
+    g = s.get('git') if isinstance(s, dict) else None
+    b = g.get('branch') if isinstance(g, dict) else None
+    return {'branch': b[:250]} if isinstance(b, str) and b else None
+
+
+def small(pr):
+    """What a chat's row says of a pull request: without the single checks."""
+    c = pr.get('checks') if isinstance(pr.get('checks'), dict) else {}
+    return {'number': pr.get('number'), 'url': pr.get('url'), 'title': pr.get('title'), 'state': pr.get('state'), 'draft': pr.get('draft') is True,
+            'review': pr.get('review'), 'conflicts': pr.get('conflicts') is True, 'checks': c.get('state') or 'unknown'}
+
+
+class Changes:
+    def __init__(self, app, cfg_dir, http_error, hider=None, clock=time.time):
+        self.app, self.path, self.HttpError, self.clock = app, Path(cfg_dir) / 'pull_requests.json', http_error, clock
+        self.hider = hider or (lambda: lambda k, s=None: False)
+        self.lock, self.slots, self.opening = threading.Lock(), {}, set()
+        self.answers = {}  # {(computer, chat): (when, answer)}, for PR_FRESH
+        self.looking = False
+        self.prs, self.mem = {}, durable.Memory(self.path, self._take)
+        self.mem.open()
+
+    def _take(self, d, status):
+        self.prs = {k: v for k, v in (d or {}).items() if self._good(v)}
+
+    @staticmethod
+    def _good(v):
+        return isinstance(v, dict) and isinstance(v.get('pr'), dict) and isinstance(v.get('at'), (int, float))
+
+    # ---- asking a computer
+    def _ask(self, name, req, timeout=40):
+        st = self.app.fleet.state.get(name) or {}
+        if FEATURE not in (st.get('features') or []):
+            raise self.HttpError(409, f'Update Switchboard on {self.app._label(name)} to see code changes there.')
+        with self.lock:
+            slot = self.slots.setdefault(name, threading.BoundedSemaphore(AT_ONCE))
+        if not slot.acquire(timeout=WAIT_S):
+            raise self.HttpError(503, f'{self.app._label(name)} is still reading other changes. Try again in a moment.')
+        try:
+            return self.app._call(name, req, timeout=timeout)
+        finally:
+            slot.release()
+
+    def _row(self, name, sid):
+        with self.app.fleet.lock:
+            for s in (self.app.fleet.state.get(name) or {}).get('sessions') or []:
+                if s.get('sid') == sid:
+                    return dict(s)
+        return {}
+
+    def _known(self, name, s):
+        """(key, what is remembered) of the pull request of a row's branch, or (None, None). Its folder has to be one
+        that was in that checkout when someone looked."""
+        g = git_of(s)
+        if g and s.get('cwd'):
+            for k, r in list(self.prs.items()):
+                if k.startswith(name + '/') and r.get('branch') == g['branch'] and s['cwd'] in (r.get('folders') or ()):
+                    return k, r
+        return None, None
+
+    def _folders(self, name):
+        """The folders of a computer's running chats, for it to say which are in the checkout it is asked about."""
+        with self.app.fleet.lock:
+            rows = list((self.app.fleet.state.get(name) or {}).get('sessions') or [])
+        return sorted({s['cwd'] for s in rows if s.get('status') in LIVE and isinstance(s.get('cwd'), str) and s['cwd']})[:200]
+
+    # ---- routes
+    def get(self, path, query):
+        q = lambda k: (query.get(k) or [''])[0]
+        m = re.fullmatch(rf'/api/pr/([a-z0-9]+)/({SID})', path)
+        if m:
+            return self.pr(self.app._machine(m.group(1)), m.group(2), fresh=q('fresh') == '1')
+        m = re.fullmatch(rf'/api/changes/([a-z0-9]+)/({SID})(/file)?', path)
+        if not m:
+            return None
+        name, sid = self.app._machine(m.group(1)), m.group(2)
+        req = {'verb': 'changes', 'sid': sid}
+        scope = q('scope') or 'all'
+        if scope not in ('all', 'uncommitted'):
+            raise self.HttpError(400, 'scope is "all" or "uncommitted"')
+        req['scope'] = scope
+        known = self._known(name, self._row(name, sid))[1]
+        if known and known['pr'].get('state') == 'open' and known['pr'].get('base'):
+            req['base'] = known['pr']['base']  # compared with the branch its pull request goes into
+        if m.group(3):
+            if not 0 < len(q('path')) <= 4096 or len(q('old')) > 4096:
+                raise self.HttpError(400, 'Say which file.')
+            req.update(verb='change_diff', path=q('path'))
+            if q('old'):
+                req['old'] = q('old')
+            return self._ask(name, req)
+        r = dict(self._ask(name, dict(req, folders=self._folders(name))))
+        if r.get('repo'):
+            r['shared'] = self.shared_view(name, sid, r.pop('folders', None))
+        return r
+
+    def pr(self, name, sid, fresh=False):
+        key = (name, sid)
+        with self.lock:
+            kept = self.answers.get(key)
+        if kept and not fresh and 0 <= self.clock() - kept[0] < PR_FRESH:
+            return kept[1]
+        r = dict(self._ask(name, {'verb': 'pr', 'sid': sid, 'folders': self._folders(name)}))
+        self._learn(name, r)
+        r.pop('folders', None)
+        with self.lock:
+            now = self.clock()
+            self.answers = {k: v for k, v in self.answers.items() if 0 <= now - v[0] < PR_FRESH}
+            self.answers[key] = (now, r)
+        return r
+
+    def open_pr(self, body):
+        """POST /api/pr {machine, sid, title, body, draft, partial, sent} and all of PR_SEEN, as the person was shown it:
+        the computer opens nothing when any of it is different by now."""
+        name, sid = self.app._machine(body), body.get('sid')
+        if not isinstance(sid, str) or not re.fullmatch(SID, sid):
+            raise self.HttpError(400, 'bad session id')
+        req = {'verb': 'pr_open', 'sid': sid}
+        for k, most in (('title', 256), ('body', 60_000), ('sent', 64), *PR_SEEN.items()):
+            v = body.get(k)
+            if v is not None and (not isinstance(v, str) or len(v) > most):
+                raise self.HttpError(400, f'{k} is text, up to {most} characters')
+            if v:
+                req[k] = v
+        if not (req.get('title') or '').strip():
+            raise self.HttpError(400, 'Give the pull request a title.')
+        if any(k not in req for k in PR_SEEN):
+            raise self.HttpError(400, 'Look at the pull request first: where it goes has to be shown before it is opened.')
+        for k in ('draft', 'partial'):
+            if body.get(k) is True:
+                req[k] = True
+        req['folders'] = self._folders(name)
+        key = (name, req['github'], req['from'])
+        with self.lock:
+            if key in self.opening:
+                raise self.HttpError(409, 'That pull request is already being opened.')
+            self.opening.add(key)
+        try:
+            r = dict(self._ask(name, req, timeout=60))
+        except self.HttpError as e:
+            if getattr(e, 'maybe_delivered', False):
+                raise self.HttpError(502, f'{e} The pull request may be open anyway: look again before you try once more.')
+            raise
+        finally:
+            with self.lock:
+                self.opening.discard(key)
+                self.answers = {k: v for k, v in self.answers.items() if k[0] != name}
+        if r.get('need'):  # push: the branch or its newest commits are not on GitHub. look: not what the person saw anymore
+            raise self.HttpError(409, r.get('text') or 'Push the branch first.', {k: r[k] for k in ('need', 'pushed') if k in r})
+        self._learn(name, r)
+        r.pop('folders', None)
+        return r
+
+    # ---- what is remembered of each branch's pull request
+    def _learn(self, name, r):
+        """Keep what a computer said of a branch's pull request. "None" counts only when GitHub was really asked."""
+        key, pr = r.get('checkout'), r.get('pr')
+        if not r.get('repo', True) or not isinstance(key, str) or not CHECKOUT_RE.fullmatch(key) or not isinstance(r.get('branch'), str):
+            return
+        key, now = f'{name}/{key}', self.clock()
+        good = isinstance(pr, dict) and isinstance(pr.get('number'), int) and isinstance(pr.get('url'), str) and PR_URL_RE.fullmatch(pr['url'])
+        if not good and r.get('gh', 'ok') != 'ok':
+            return
+        with self.lock:
+            if not self.mem.open():
+                return  # dropped: the computer is asked again the next time someone looks
+            was = self.prs.get(key)
+            if good:
+                self.prs[key] = {'branch': r['branch'], 'pr': dict(small(pr), base=pr.get('base')), 'at': now, 'folders': [
+                    f for f in r.get('folders') or [] if isinstance(f, str)][:50]}
+            elif was and was.get('branch') == r['branch']:
+                del self.prs[key]
+            same = all((self.prs.get(key) or {}).get(k) == (was or {}).get(k) for k in ('pr', 'branch', 'folders'))
+            old = [k for k, v in self.prs.items() if now - v['at'] > PR_DAYS * 86400]
+            old += sorted(self.prs, key=lambda k: self.prs[k]['at'])[:max(0, len(self.prs) - PR_KEEP)]
+            for k in old:
+                self.prs.pop(k, None)
+            if same and not old and not self.mem.dirty:
+                return
+            try:
+                self.mem.save(self.prs)
+            except OSError as e:
+                log(f'pull requests not saved: {e}')
+        change = getattr(self.app.fleet, 'on_change', None)
+        if change and not same:
+            change(name)  # the open pages look again
+
+    def due(self, now):
+        """The chats to ask about again: one for each open pull request whose last look is old enough, oldest first."""
+        out = {}
+        with self.app.fleet.lock:
+            rows = [(n, dict(s)) for n, st in self.app.fleet.state.items() if st.get('online') and FEATURE in (st.get('features') or [])
+                    for s in st.get('sessions') or []]
+        for n, s in rows:
+            k, r = self._known(n, s)
+            if not r or r['pr'].get('state') != 'open' or not isinstance(s.get('sid'), str):
+                continue
+            seen = max(r['at'], r.get('tried') or 0)
+            if now - (s.get('active') or s.get('mtime') or 0) > CHAT_RECENT and s.get('status') not in LIVE:
+                continue
+            if now - seen >= (PR_RUNNING if r['pr'].get('checks') == 'running' else PR_EVERY):
+                out.setdefault(k, (seen, n, s['sid']))
+        return [(k, n, sid) for k, (_, n, sid) in sorted(out.items(), key=lambda x: x[1][0])[:PR_ROUND]]
+
+    def after_poll(self):
+        """Look again at the open pull requests, on a thread of its own: a slow GitHub holds no poll up. By number, so
+        the computer opens nothing in the chat's folder."""
+        with self.lock:
+            if self.looking or not self.mem.open() or not self.prs:
+                return
+        now = self.clock()
+        todo = self.due(now)
+        if not todo:
+            return
+        self.looking = True
+
+        def run():
+            try:
+                for key, name, sid in todo:
+                    with self.lock:
+                        was = self.prs.get(key)
+                        m = PR_URL_RE.fullmatch(was['pr'].get('url') or '') if was else None
+                        if not m:
+                            continue
+                        was['tried'] = now
+                    try:
+                        r = self._ask(name, {'verb': 'pr_again', 'sid': sid, 'github': m.group(1), 'number': int(m.group(2))})
+                        if r.get('pr') and self.prs.get(key) is was:  # (else someone looked meanwhile and knows better)
+                            self._learn(name, dict(r, checkout=key.split('/', 1)[1], branch=was['branch'], folders=was.get('folders')))
+                    except self.HttpError:
+                        pass  # asked again next time
+            except Exception:
+                log('pull requests: ' + traceback.format_exc(limit=2))
+            finally:
+                self.looking = False
+        threading.Thread(target=run, daemon=True).start()
+
+    # ---- the board
+    def shared_view(self, name, sid, folders):
+        """The other running chats in the checkout whose folders the computer named, hidden ones too: their changes mix
+        all the same. One the board leaves out is counted and not named."""
+        hide, out = self.hider(), []
+        with self.app.fleet.lock:
+            rows = [dict(s) for s in (self.app.fleet.state.get(name) or {}).get('sessions') or []]
+        for s in rows:
+            if s.get('status') in LIVE and isinstance(s.get('sid'), str) and s['sid'] != sid and s.get('cwd') in (folders or ()):
+                hidden = hide(f'{name}/{s["sid"]}', s)
+                out.append({'hidden': True} if hidden else {'sid': s['sid'], 'title': s.get('title'), 'status': s.get('status')})
+        return out[:SHARED_MAX]
+
+    def decorate(self, snap):
+        """`git` on a row: {branch}, with `shared` (how many other running chats have the same folder) and `pr`, when known."""
+        with self.app.fleet.lock:
+            live = [(n, s.get('cwd'), s.get('sid')) for n, st in self.app.fleet.state.items() for s in st.get('sessions') or [] if s.get('status') in LIVE]
+        for m in snap['machines']:
+            for s in m.get('sessions') or []:
+                g = git_of(s)
+                if not g:
+                    s.pop('git', None)
+                    continue
+                n = sum(1 for name, cwd, sid in live if name == m['name'] and cwd and cwd == s.get('cwd') and sid != s.get('sid'))
+                if n and s.get('status') in LIVE:
+                    g['shared'] = n
+                known = self._known(m['name'], s)[1]
+                if known:
+                    g['pr'] = {k: v for k, v in known['pr'].items() if k != 'base'}
+                s['git'] = g

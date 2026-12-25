@@ -436,13 +436,7 @@ mod tests {
     const ZEROS: [u8; 439] = [0; 439];
 
     fn scratch(tag: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let d = std::env::temp_dir().join(format!(
-            "sb-durable-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&d);
+        let d = crate::testdir::path(&format!("sb-durable-{tag}"));
         fs::create_dir_all(&d).unwrap();
         d
     }

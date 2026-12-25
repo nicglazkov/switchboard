@@ -69,7 +69,7 @@ One line per judgment call, newest last. Older history lives with the private wo
 - 2026-10-17: Windows exes link the C runtime statically (`native/.cargo/config.toml`, `+crt-static` for the MSVC targets), so the installer never has to check for or fetch the Visual C++ Redistributable; `windows-build.ps1` fails a build whose exes import `vcruntime140.dll` or `msvcp140.dll`.
 - 2026-10-17: The Windows download is one `Switchboard-Setup-<version>.exe`: the installer exe with the app's files appended (`sb-install/src/pack.rs`), not an MSI or a self-extracting zip, so the same GPUI screens and flow as the Mac run with no other tool. The reader finds the files before an Authenticode signature, so signing later needs no change.
 - 2026-10-17: The Windows install is per user with no admin rights: `%LOCALAPPDATA%\Programs\Switchboard` and HKCU only, the same place and registry hive per-user installers of other apps use, so the Mac rule "never ask for an admin password" holds.
-- 2026-10-17: The uninstaller stays in the app's folder as `Uninstall Switchboard.exe` (the plain installer, nothing attached). Opening it means uninstalling that copy. To remove its own folder it moves its exe to the temp folder first and leaves a hidden `cmd` (CREATE_NO_WINDOW) that waits two seconds and deletes it.
+- 2026-10-17: The uninstaller stays in the app's folder as `Uninstall Switchboard.exe` (the plain installer, nothing attached). Opening it means uninstalling that copy. To remove its own folder it leaves that folder, deletes everything else in it, then moves its exe to the temp folder and leaves a hidden `cmd` (CREATE_NO_WINDOW) that waits two seconds and deletes it (#348: until 2026-12-25 it moved its exe first, so a removal that failed left a Settings entry that opened nothing).
 - 2026-10-17: A running Switchboard is found by its exe's path inside the install folder and asked to quit by posting WM_CLOSE to its windows, the same as clicking close; TerminateProcess only after the user agrees (or `--force-quit`).
 - 2026-10-17: The installer reads the installed and the new version from the exe's version resource and never runs either exe, so checking a copy can never open the app's window.
 - 2026-10-17: Windows offers a desktop shortcut and "Open at login" (an HKCU Run value) as its two choices, both off; the Start menu shortcut and the Settings > Apps entry are always made, because Windows has no other way to find or uninstall a per-user app. They are rewritten on every update, the choices only on the first install.
@@ -364,4 +364,227 @@ usage that will expire unused protects nothing.
   (it needs Claude Code's sign-in from the keychain, so not over ssh). A Codex chat started with `chrome` gets it as
   an MCP server through `-c mcp_servers.claude_in_chrome.*` on that run's command line, so the account's
   config.toml stays as it was. The New sheet's existing Claude in Chrome switch drives it for both agents.
-
+- 2026-12-24: A question stays in Needs you until someone answers it, dismisses it or it's a day old, even after the
+  chat goes cold. This replaces the rule from December 1, which dropped the questions people missed while away. Built
+  the same day (#157). Cold is said beside the question, with what the answer costs. A chat that Switchboard put to
+  sleep follows the same rule by the age of its question.
+- 2026-12-24: An app that is paired sends its device id with every push token, and removing the device deletes its
+  tokens (#160). The server also checks the paired list before each push, because a device can be removed on the
+  command line without the server. An error or an empty list never counts as a removal, since a node that couldn't
+  read its list used to answer with an empty one. So the last phone, removed on the command line, keeps its tokens
+  until another device is paired or it's removed in Settings. A removed phone may still reach the server by address, so its id and tokens are
+  remembered (as hashes) and refused until it is paired again. A token from an app that sends no id can't be tied to
+  a phone. It keeps working and is listed so it can be removed by hand.
+- 2026-12-24: The server decides when a chat's question is news (`server/alerts.py`, #158), so every device agrees. A
+  question is sent once it has waited 10 seconds and its computer has confirmed it. It is told from the next one by
+  when Claude last replied, and a restart repeats nothing. A chat "finished" when a turn of five minutes or more ends.
+- 2026-12-24: Quiet hours are back, for all phone notifications. This replaces the note from October 19 that left them
+  to iOS Focus. A question that still waits is sent when they end. Everything else from those hours is only in the app.
+- 2026-12-24: Two permissions in one reply have the same last reply time. A prompt that can be answered from
+  the apps has an id, and that decides. Otherwise the second is news when Claude Code's own line for it differs and
+  either the chat stopped waiting in between or its transcript got a new entry (`last_ts`), which is where the answer to
+  the first one goes. No change to the helper was needed. A card Claude writes about a question only updates the text of
+  the open alert.
+- 2026-12-24: Hiding text leaves the words out of the push itself, because the server can't know if a phone is locked.
+  The link then has `-` in place of the computer's name. Until the iPhone app can find a chat by its ID alone, a tap
+  only opens the app. The app doesn't show the setting yet either, so both can come together.
+- 2026-12-24: An answered or dismissed alert is taken off phones with a silent push, only to apps that said they can
+  (`can: ["clear"]`). The push gateway has a new kind for it, `clear`. A gateway from before refuses it, and the alert
+  then stays on the phone until it's opened or swiped away.
+- 2026-12-24: The project will run a relay and a notification service, so people can reach home without a VPN and get
+  phone alerts without their own Apple key. Neither can read chats, and people can still use their own relay. Not running yet.
+- 2026-12-24: What Switchboard keeps outside its programs is one list, `server/leftovers.py`, that every uninstall
+  reads. `--purge` only removes names on it: people keep files of their own in `~/.config/switchboard`. "Nothing is
+  left" is only printed when that list was gone through to the end. Saved keys get a question of their own. A check that
+  could not be made never counts as "nothing there": what it was about is kept and named, with why. A backup of the home
+  computer stays with `--purge` too and is named, because it's what someone needs when they regret the uninstall.
+- 2026-12-24: Code changes and pull requests are read by the helper on the chat's own computer, inside `agent/sb.py`: every
+  installer ships that one file, so a second one would be missing on computers set up earlier. A project's own git
+  settings can start programs or name files on other computers, so git gets a small `.git` folder of ours and never sees
+  the project's. A link or a pipe in the project's `.git` stops the reading. Large files kept with Git LFS can
+  therefore show as changed when only their date did. Switchboard opens pull requests but never pushes, since a push
+  writes to the project and runs its hooks. The chat does that.
+  Both repositories are sent by GitHub's own id, because one owner can have a repository and its fork. When the
+  repository, the branch or the commit isn't certain, there is no button and the app says why.
+- 2026-12-24: The regular list of chats never opens anything in a chat's folder. A Mac without permission for Documents or
+  Desktop would show its permission window for it. A chat's branch comes from what the chat itself wrote, and the
+  folder is read only when a person opens the chat's changes.
+- 2026-12-24: Which folders are the same project (`projects.py`, #220). A copy's own git remote `origin` decides. SSH and
+  HTTPS forms, ports, sign-ins and capitals are taken off first. So a fork is a project of its own, and so is another repo
+  with the same name. A folder without an origin is its own project on each computer, until the user joins it with another
+  or a chat moves between two folders with the same name. A folder with another project's name is only suggested. Every
+  join can be undone, and what was taken apart is never joined again by itself, also when both get the same origin, and
+  also for a copy that leaves such a project: only the user joins it again. When it isn't sure, it keeps them apart,
+  because a wrong join is worse than a missing one: only the user can put two origins in one project. The helper sends a
+  hash of the origin and a short name to show, so the address and any token in it stay on that computer. A project's id comes from its key and stays when a folder gets its first origin. An origin that
+  changes makes another project, because it may be a fork now. That goes for a joined folder and a split-off one too, and
+  the project it left says which folder went, its new origin and when, until the user joins them again or says they are
+  not the same.
+- 2026-12-25: Switchboard never starts git by itself, and `tests/test_git_calls.py` fails when it does. A project's own
+  settings can name programs that git runs, and a downloaded folder brings them along. The look for projects every 15
+  minutes reads only a few plain files (`.git`, `HEAD`, `config`, and `gitdir` and `commondir` in a worktree). So it can't
+  know a copy's commit, or what's uncommitted or unpushed, and no screen may say or suggest that copies match or are saved.
+  Moving work (#224) has to ask git for that when the user moves it.
+  The one exception: it does when someone opens a chat's changes or its pull request, through `_Git` only (#168).
+- 2026-12-24: Looking for projects never opens a folder macOS asks about (Desktop, Documents, Downloads, Library, other
+  drives and so on) by itself, unless the person put the Claude folder there. A project in one isn't listed.
+- 2026-12-24: The server's, hub's and downloads' log files stop at 4 MB, with 3 old ones (#255, `server/logfile.py`). On a
+  Mac launchd keeps each file open, so the server copies the text out and empties the file, which can lose a line written
+  in that instant. On Windows cmd.exe would write on at the old place, so each part's output goes through a small Python
+  program that writes the log. A change to the hub alone wouldn't have covered the other two. If that program ends on its
+  own, the part writes the log itself from then on (`SWITCHBOARD_LOG` says where). Nothing stops because a line can't be
+  written.
+- 2026-12-24: A Codex run's record holds the session bus address (`DBUS_SESSION_BUS_ADDRESS`), and the run wrapper sets it
+  before it reads the key (#300). tmux passes on only what its server started with, so its environment can't be used, and
+  the address isn't secret. The key itself still goes only from the Secret Service into Codex.
+- 2026-12-24: The server checks the release signature itself before it updates, which replaces the last part of the note
+  from November 21. Python has no Ed25519, so `server/ed25519.py` does it in about 100 lines and is tested with the
+  vectors of RFC 8032. The signed Rust hub could have done it, but a server can run without one. The public key is in the
+  kit (`server/update.pub`, one key to a line, so a new key can be sent out before the old one goes). The first install
+  still trusts HTTPS and the `.sha256` file, since a key that came with the same download would prove nothing.
+- 2026-12-24: A chat name can be in any language, with emoji and punctuation. Line breaks, characters that show nothing
+  and marks that turn the direction of text around are refused, because they can make one name look like another. The
+  limit is 64 characters as people count them. The rule is in `server/chatnames.py`, `agent/sb.py` and sb-core's
+  `names.rs`, and all three are tested with `tests/fixtures/chat_names.json`.
+- 2026-12-24: One Codex run can hold several chats, since `/new` and `/resume` stay in the same terminal (#303). Its
+  record follows the chat that is open now. The one before gets a record of its own that has ended, with its name and
+  options. Only SessionStart and a prompt move a run to another chat, so a late hook from the old one can't.
+- 2026-12-24: A run belongs to the Codex process it started (#303). A chat can start a second Codex, for example with
+  `codex exec`, which runs hooks too and inherits the run's id. The run's own is the only Codex between the hook and the
+  run's wrapper process (#464), and hooks from any other Codex change nothing. Volta's launcher
+  is also named codex and stays running above the real one, so it isn't counted. When the run's own can't be told, the
+  chat stays on the board, under the stand-in id if it has none yet. The helper sends the reason as `status_note` with the
+  plain title. The server adds "(status not followed)" to the title only in its answer to the apps, and takes it off a
+  new name, so nothing kept has it. The second Codex gets no row on the board. Codex tells the shells it
+  starts which chat they're in (`CODEX_THREAD_ID`), and that's checked first. If nobody can tell whose hook it is, the
+  run stays where it is.
+- 2026-12-24: A Codex chat in the user's own terminal counts as gone only when that's certain: the computer restarted
+  since its last hook, or its program's pid is gone or belongs to a newer program (#303) or one that isn't Codex (#464). Codex's shared background
+  server can hold many chats under one pid, so a new chat ends the one before only when the program has a terminal.
+- 2026-12-24: What a Codex chat's file and an account's names file said is kept in `state/codex/info.json` and
+  `names.json`, by time and size, and read again only when those change (#305). Only chats that are shown are read.
+- 2026-12-24: A Codex chat with no message yet has a row under a stand-in id made from its run id, marked `unsent`
+  (#304), which replaces "no row" from December 16. It isn't ended by itself: a missing id can also mean its hooks
+  didn't run, so it doesn't prove that the chat is unused. The server remembers nothing under a stand-in id.
+- 2026-12-24: `codex app-server` gets its own process group, and the whole group is ended after each use and after a
+  failed start (#304). npm's `codex` starts the real program, so ending only the first left the second running. A small
+  shell process beside it ends the group when the helper itself is killed, which the link program does after a timeout.
+- 2026-12-24: A Codex chat whose last run in Switchboard has ended counts as open in the user's own terminal only while its
+  own Codex is seen running there (#410). When that can't be told, it stays stopped and can be resumed. It keeps the name
+  and options of the run, which the tidy leaves alone while the chat is open.
+- 2026-12-24: The helper's hourly tidy also removes what goes by age alone (#333, #268): attached files 7 days after the
+  last one of that day, notes for a new chat 7 days after they were written or used, stop notes after 60 days, and held
+  messages of closed terminals and prompt files of killed runs after a day. A note stays while a queued start or a running
+  Claude Code names it, and all of them stay when the running programs can't be listed.
+- 2026-12-24: `switchboard-node` limits its own log to 4 MB with one older part, by emptying the file it writes to. This
+  replaces the October 16 note that left it for later. It only does that for the log paths Switchboard sets up.
+- 2026-12-24: A server's version is the one its files had when it started. `VERSION` carries a SHA-256 of the server's Python files and `sb.py`, and a server whose files don't match it says it can't tell, with the reason in `version_note` of `GET /api/server`. `native/Cargo.toml` counts only in a git checkout, because a copied folder can hold files of two versions (#247). `mode` stays `checkout` for a copy that systemd runs, since it still can't update itself. Only its log comes from the journal.
+- 2026-12-24: A script empties a folder on another computer only when the folder is new or has the `.switchboard-build`
+  file the scripts put there. Old build folders get that file by hand, because nothing else proves a script made them.
+- 2026-12-24: The export to the public repository copies a commit, never the files on disk, and a file the leak check
+  can't read stops it.
+- 2026-12-24: The Linux app is `~/.local/bin/switchboard-app`, because `switchboard` there is the server's command (#445).
+  An app at the old name moves itself, only when that file is the very program that runs, and leaves a link. The
+  server's installer moves one too, but only a compiled program that has the app's download name in it. Any other
+  program there is moved to `switchboard-before`. An update that waited for the app to quit replaces only the app.
+- 2026-12-24: Only a `prefs.json` from before the opt-in settings turns them on. With no `prefs.json` they start off,
+  whatever other files there are, because the server is new or the file was lost. The check from October 16 took any file
+  in the state folder, and the server's own first files came before it, so every new install since 0.8.5 started with the
+  settings on (#276). Servers that already ran keep what they have: `prefs.json` can't tell a choice from the bug.
+- 2026-12-24: `opt_in_answered` in `prefs.json` says the opt-in settings started off, so what's on was chosen. The one-time
+  question for people who installed earlier (#276) skips servers that have it, and its answer is saved there too.
+- 2026-12-24: People who already installed are asked once, in the apps, if they want to keep these settings on. The owner
+  chose this over leaving them on or turning them off for everyone. The first answer from any device counts. Closing the
+  question, saving other settings and running setup again don't. The server has the words, so every app says the same.
+- 2026-12-24: Setup asks about every optional setting, and they all start off, phone notifications included (#316).
+  The words are in `server/options.py` and nowhere else. Choices are saved together at the end, so quitting halfway
+  changes nothing. A setting added later is off everywhere and is mentioned once (`options_seen`). The home computer's
+  server starts at login without a question, because the other devices need it. Setup says so first and at the end, with
+  `--no-service` to turn it off, which updates keep. There are no automatic updates to ask about.
+- 2026-12-24: Setup's picture is drawn by its own crate with wgpu, away from the window, and handed to the app as images
+  (#315). The text, switches and fields stay real controls, so the keyboard and screen readers work. It draws only while
+  something moves, and still pictures take over when it can't.
+  The words are in `server/options.py` and nowhere else. They name everything a setting sends, and
+  `tests/test_options_sends.py` builds each request to check that. Choices are saved together at the end, so quitting
+  halfway changes nothing. A setting added later is off everywhere and is mentioned once (`options_seen`). The home
+  computer's server starts at login without a question, because the other devices need it. Setup says so first and at
+  the end, with `--no-service` to turn it off, which updates keep. There are no automatic updates to ask about.
+- 2026-12-25: Setup's first picture may take a second on Windows, so a still picture fills in after 0.3 seconds (#315). It
+  is painted where the drawn one will have the same islands, and that one comes in over it. The search for the graphics chip starts before the window opens and is done once.
+- 2026-12-24: A Codex chat counts as stopped once tmux says its session is gone and the Codex program under it has ended
+  (#430). A Codex that outlives its terminal gets SIGTERM after 3 seconds and SIGKILL 2 seconds later. While tmux still
+  has the session, nothing is signalled and the stop is reported as failed. The run remembers what a failed stop left, so
+  the next try checks those programs too. One is signalled only when its number, start time and command still match, and the same goes for the wrapper it is looked for under. Without a readable list of processes nothing is ended, so it can be tried again.
+- 2026-12-24: A hidden Codex chat comes back when it is started or gets a message again (#430). Its end doesn't count,
+  because that is written down after the request to hide it.
+- 2026-12-24: What's asked of a chat while it works adds up to one start of it: changed settings, messages and a move. The
+  newest value wins only for the same setting. Before, the newest request replaced the one that waited, and a message and
+  a relaunch each resumed the chat. Compacting doesn't add up with these, so it's refused until they're done.
+- 2026-12-24: Whatever the helper reads from a project goes through `read_plain` (or `plain_text` and `plain_json`) in
+  `sb.py`, and every folder list through `entry_is_dir` or `walk_plain` (#466). A downloaded project can hold a link to a
+  file with no end, a pipe or a link to another computer. So only normal files are opened, up to a limit, and each link is
+  read before it's followed. `tests/test_project_reads.py` tries all of them in each place: a new place gets a row there.
+- 2026-12-24: Codex chats are read from Codex's own files (#174), in the folders of the Codex accounts. The user's own
+  `~/.codex` is read only with **Show chats from your own Codex** (`setup_own_codex`) on. It starts off on every server,
+  because the docs promised that folder is never used. Codex's tools get Claude's tool names, so the apps draw both the
+  same way. `codex exec` runs and subagents stay out of History, like Claude's. Codex writes no price, so none is shown.
+  Files Codex compressed (`.jsonl.zst`) are skipped: Python's own library can't read them before 3.14, and Codex has it
+  off by default.
+- 2026-12-24: Installing with `--no-hub` removes a hub that's already there (#446). A copy that just has no hub in it, run
+  without that flag, leaves the installed one alone, as on Windows.
+- 2026-12-24: Searching what was said (#169) uses one SQLite file with full-text search on each computer, from Python's own
+  library. The server asks every computer at once and keeps no text. The index holds what was typed and answered, not tool
+  output, which is most of a chat file and mostly noise. It's only
+  made by a search, and only a search adds to it, so a computer nobody searches does no extra work.
+- 2026-12-24: The search index takes at most 512 MB on the disk, with SQLite's side files counted (#169). It fills to 75%.
+  Then the chats that were used longest ago go, down to 65%, and stay out until it's under 45%, so nothing is read over
+  and over. It stops reading when the disk has under 1 GB free.
+- 2026-12-24: A deleted chat isn't found from that moment on: every result is checked against the chat files (#169). A
+  process of its own then takes the words out of the file. The server's regular look starts it, at most every 30 seconds,
+  so nobody has to search first. SQLite's `secure_delete` isn't enough for that. The full-text table keeps deleted words
+  until its parts are merged, and rows that SQLite moved between pages can leave a copy behind. So the full-text table is
+  merged into one part and the messages are copied into a fresh table, a piece at a time. FTS5's own `secure-delete`
+  needs SQLite 3.42 and doesn't cover the moved rows.
+  A cleanup leaves a mark on the disk before the first word goes, and takes it away once it's done. If the mark is still
+  there at the next start, the cleanup was stopped halfway, and the full-text table is made again from the messages:
+  merging alone left up to 63 words behind in a few of several thousand kills. A damaged index is deleted at the regular look too.
+  Two limits: a chat file rewritten in place keeps its old words in the index until the next search (they aren't shown),
+  and a helper too old to know search never cleans the file.
+  Measured on the home server with 16,310 made-up chats, 40 messages each: never above 408 MB; 0.05 to 0.26 s a search,
+  without starting the helper; 32 s to read the first 6,000 chats; 4 s to take one deleted chat out of a 306 MB file.
+- 2026-12-25: Google's models come through Antigravity CLI over the Agent Client Protocol (#95), not Gemini CLI. The client,
+  `AcpClient` in `sb.py`, knows only the protocol, so other agents can use it (#170). It offers the agent no files and no
+  terminals, never signs in for the user, and never answers yes by itself.
+- 2026-12-25: An Antigravity chat has a keeper, a process of its own that runs the agent (#95). It's plainly detached, with no
+  tmux: there is no terminal to show, and on Linux the link program's unit already leaves what it started running (#440). A
+  quiet keeper ends itself and the next message starts one, so nobody sees a chat start or stop. A message that didn't go out
+  is never sent later by itself. The setting, `acp_chats`, is off, and no server can turn it on yet.
+- 2026-12-25: An Antigravity question is an answer card only when someone can see it, and it has a yes only when all of it can be read
+  (#95). The keeper compares folder, tool and input again at the moment it answers. After a day without an answer it stops the turn.
+- 2026-12-25: The server's updater checks that it belongs to the server installed here before it does anything: its state
+  folder must be the default one, or the one named in `server.env` or `env`, and the services must run from its own home
+  folder. systemd and launchd go by the user and not by `HOME`, so a made-up home alone doesn't keep a test away from the
+  real services (#476). `switchboard start` still restarts what runs, and only `--missing` leaves it alone.
+- 2026-12-25: One install or update of the server at a time (#538): `install.lock` is held by an open file, so the system
+  frees it however the installer ends, and no old lock can block the next one. The updater takes it first and hands it to
+  the installer. Macs have no `flock` command, so there Perl takes it. An installer that finds `app.old` puts that server
+  back before anything else. It can't tell whether the newer one ever worked, so if that one did and the next install
+  fails, the older one runs again. The updater leaves `app.old` for it when the running server isn't the version in `app`.
+- 2026-12-25: `app.old` is deleted in one place only, once the new server has answered (or none was to be started). However
+  an install ends before that (Ctrl-C, TERM, a closed window, lost ssh, a print that fails), the old server goes back, and the
+  text goes by what is then in place. Without systemd or launchd, each part runs in a session of its own, so stopping an
+  install from the terminal doesn't stop the parts it has started. What has to be done to the end ignores the signals and
+  isn't started over by a trap: in a Mac's bash (3.2), Ctrl-C that ends a command in a loop ends the script. A disk that can't
+  lock files gets a notice and no lock (#538).
+- 2026-12-25: A file that is there and won't open is never written over, also not with what its older `.bak` held and also
+  not when the user asked for the save (`durable.put`, #555). The change is refused and says so. A store the server keeps in
+  memory (`durable.Memory`) isn't loaded until its file opens: it is tried again before every use, and then the file is
+  the store and nothing from memory is mixed in. We first took in the rows the memory lacked at the next save, and older
+  rows then won over newer ones and removed ones came back. Until it opens, changes are refused, and what the server
+  notes by itself waits or is dropped. A change that can't be saved later on is taken back and said. No restart needed.
+  For the files in the 2026-11-21 entry the `.bak` now gets the new contents first and the file after that, so at every
+  moment one of the two is whole, and at the end what was taken out is in neither.
+- 2026-12-25: On a disk that takes capitals and small letters for the same (a Mac's, and some Linux uses), the Linux app's
+  `~/.config/Switchboard` and `~/.local/share/Switchboard` are the server's own folders. The uninstall asks the disk and then
+  removes only the files it knows. Whatever asks for it, a folder that holds `home-backup`, or has the server's settings or
+  history in it, is never removed whole, and one that can't be told apart is kept and named.

@@ -111,6 +111,10 @@ A phone is joined to one home computer at a time.
 The phone forgets the home computer. The home computer still lists the phone. To take it off that list too, open
 **Settings**, select **Devices** on the home computer, and select **Remove** beside the phone's name.
 
+Removing the phone there also stops its notifications, its widgets' updates and its Live Activities. It can't
+sign up for them again until you pair it again. An older app doesn't say which phone it is, so its notifications
+go on until you update the app.
+
 ## Connect by address instead
 
 **Connect by address** stays in both apps, at the bottom of **Join your home computer** and of **Settings**,

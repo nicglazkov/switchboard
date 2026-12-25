@@ -6,12 +6,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/hosts.sh
+. scripts/remote-dir.sh
 sb_hosts SB_MAC_BUILD_HOST
 H=$SB_MAC_BUILD_HOST
 REMOTE=${SB_REMOTE:-src/switchboard-native}  # SB_REMOTE: a separate build dir per worktree
 OUT=${1:-/tmp/sb-shots}
-ssh -q $H "mkdir -p $REMOTE"
-rsync -a --delete --exclude target --exclude dist ./ ../branding.toml $H:$REMOTE/
+sb_take_dir "$H" "$REMOTE" SB_REMOTE
+rsync -a --delete --exclude "/$SB_DIR_MARK" --exclude target --exclude dist ./ ../branding.toml $H:$REMOTE/
 ssh -q $H "export PATH=\$HOME/.cargo/bin:\$PATH; cd $REMOTE && MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --locked -q --profile shots -p sb-desktop --features shots --target x86_64-apple-darwin 2>&1 | grep -E '^(error|warning: unused)' -A6 | head -60; test -x target/x86_64-apple-darwin/shots/Switchboard"
 APP="$OUT/SwitchboardShots.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

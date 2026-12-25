@@ -1,9 +1,10 @@
 """cloud/fixes: one test per finding fixed from docs/cloud/reports/cloud-e2e-tests.md and cloud-security-review.md
 (see docs/cloud/reports/cloud-fixes.md)."""
-import http.client, json, os, socket, sys, threading, time, unittest
+import http.client, json, os, shutil, socket, subprocess, sys, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
+from tests.helpers import curl_sent
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import tests.test_auto as ta  # noqa: E402
@@ -84,13 +85,13 @@ class AutoSlowClaudeTest(unittest.TestCase):
 
     def test_one_deadline_for_the_whole_ask(self):
         app = self.make(fake=SlowClaudeFake())
-        with mock.patch.object(ta.features, 'ASK_TIMEOUT', 0.6):
-            t0 = time.time()
+        with mock.patch.object(ta.features, 'ASK_TIMEOUT', 1.5):  # (with less than 1 s left nobody is asked)
             r = app.post('/api/route', {'prompt': 'Fix the iOS widget'})
-            took = time.time() - t0
         self.assertEqual(r['by'], 'rules')
-        self.assertLess(took, 1.2)
-        self.assertLessEqual(sum(q['timeout'] for _, q in self.f.verbs('ask')), 0.6 + 0.05)
+        # (each ask took all the time it was given, so this is how long they held it up)
+        asked = [q['timeout'] for _, q in self.f.verbs('ask')]
+        self.assertTrue(asked)
+        self.assertLessEqual(sum(asked), 1.5 + 0.05)
 
 
 
@@ -263,7 +264,7 @@ class PairFromTheServerItselfTest(unittest.TestCase):
     setUp, pair = PairDownloadsTest.setUp, PairDownloadsTest.pair
 
     def test_a_loopback_host_uses_an_address_of_the_server(self):
-        for host in ('127.0.0.1:8130', 'localhost:8130', '[::1]:8130'):
+        for host in ('127.0.0.1:8130', 'localhost:8130', '[::1]:8130', '0.0.0.0:8130', '[::]:8130', '[::ffff:127.0.0.1]:8130', 'LOCALHOST:8130'):
             r = tn.nodes.pair(host, hub=self.hub.url, cfg_dir=self.cfg,
                               origins=['http://127.0.0.1:8130', 'http://studio.tail1234.ts.net:8130', 'http://10.0.0.5:8130'])
             self.assertEqual(r['pair'], 'switchboard-node pair studio.tail1234.ts.net:8132 K7M2QX')
@@ -337,10 +338,11 @@ class DotFoldersTest(AgentCase):
 class TrailingDotTest(AgentCase):
     """Security M3: on Windows a trailing dot slipped past the secret-file filter ("server.pem." opens server.pem)."""
     def test_a_trailing_dot_is_refused_and_listed_closed(self):
+        (self.root / 'proj' / 'server.pem.').write_text('x')  # Windows drops the dot and makes server.pem
         self.assertFalse(self.files(folder='proj', name='server.pem.')['ok'])
-        (self.root / 'proj' / 'server.pem.').write_text('x')  # a name Linux allows: listed, never opened
+        there = 'server.pem' if os.name == 'nt' else 'server.pem.'
         r = self.files(folder='proj')
-        self.assertEqual([f['open'] for f in r['files'] if f['name'] == 'server.pem.'], [False])
+        self.assertEqual([f['open'] for f in r['files'] if f['name'] == there], [False])
 
 
 
@@ -398,24 +400,170 @@ class SlowClientTest(unittest.TestCase):
 
 
 class ApnsTokenNotInArgvTest(unittest.TestCase):
-    """Security L10: the APNs JWT was on curl's command line, readable by any local user through ps."""
-    def test_the_token_goes_on_stdin(self):
+    """Security L10: the APNs JWT was on curl's command line, readable by any local user through ps. So were a push's
+    words, its address and the phone's token in it (#317)."""
+    def make(self):
         import apns
         a = apns.Apns.__new__(apns.Apns)
         a.topic, a.sandbox, a.clock = 'com.example.sb', True, lambda: 1_800_000_000
         a.jwt = lambda: 'SECRET.JWT.SIG'
-        runs = []
+        return a
+
+    def test_the_command_line_says_nothing(self):
+        a, runs = self.make(), []
 
         class R:
             stdout, stderr = '\n200', ''
         a.runner = lambda args, **k: runs.append((args, k.get('input'))) or R()
-        a.push('ab' * 32, 'T', 'B', '/')
+        a.push('ab' * 32, 'SECRET title', 'SECRET body', '/s/SECRET', collapse='held-SECRET')
         a.push_widgets('ab' * 32)
-        a.push_activity('ab' * 32, {})
+        a.push_activity('ab' * 32, {'step': 'SECRET'})
+        self.assertEqual(len(runs), 3)
         for args, stdin in runs:
-            self.assertFalse([x for x in args if 'SECRET' in x])
-            self.assertIn('@-', args)
-            self.assertEqual(stdin, 'authorization: bearer SECRET.JWT.SIG\n')
+            self.assertEqual(args[0], 'curl')
+            for word in ('SECRET', 'ab' * 32, 'push.apple.com', 'com.example.sb'):
+                self.assertNotIn(word, ' '.join(args))
+            heads, _, to = curl_sent(stdin)
+            self.assertIn('authorization: bearer SECRET.JWT.SIG', heads)
+            self.assertEqual(to, 'https://api.sandbox.push.apple.com/3/device/' + 'ab' * 32)
+
+    def test_a_timeout_does_not_put_it_in_the_log(self):
+        a = self.make()
+
+        def slow(args, **k):
+            raise subprocess.TimeoutExpired(args, 20)
+        a.runner = slow
+        status, words = a.push('ab' * 32, 'SECRET title', 'B', '/')
+        self.assertEqual(status, 0)
+        self.assertNotIn('SECRET', words)
+        self.assertNotIn('ab' * 32, words)
+
+    @unittest.skipUnless(os.name == 'nt' or shutil.which('curl') and 'HTTP2' in subprocess.run(['curl', '--version'], capture_output=True, text=True).stdout, 'no curl with HTTP/2 here')
+    def test_what_really_sends_it_sends_it_whole(self):  # curl, or Windows' own client
+        import apns
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        got = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                got.append((self.path, self.headers, json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"reason":"BadDeviceToken"}')
+        srv = HTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        a, words = self.make(), 'Quote " back\\slash \\n 100% # tab\t line\nend \u00e9 \U0001f600'
+        a.runner = subprocess.run
+        a._host = lambda sandbox=None: f'http://127.0.0.1:{srv.server_port}'
+        self.assertEqual(a.push('ab' * 32, words, words, '/s/x', collapse='held-1'), (400, '{"reason":"BadDeviceToken"}'))
+        path, heads, body = got[0]
+        self.assertEqual(path, '/3/device/' + 'ab' * 32)
+        self.assertEqual(body['aps']['alert'], {'title': words, 'body': words})
+        self.assertEqual((heads['authorization'], heads['apns-collapse-id'], heads['apns-push-type']), ('bearer SECRET.JWT.SIG', 'held-1', 'alert'))
+
+    def windows(self, **fail):
+        """winhttp.py with a stand-in for Windows' library: (sender, calls)."""
+        import ctypes
+        import winhttp
+        calls, n = [], iter(range(1, 99))
+
+        class Lib:
+            def __getattr__(self, name):
+                def call(*a):
+                    calls.append((name, a))
+                    if name in fail:
+                        return 0
+                    if name == 'WinHttpQueryHeaders':
+                        a[3]._obj.value = 403
+                    if name == 'WinHttpReadData':
+                        said = b'' if sum(c[0] == name for c in calls) > 1 else b'{"reason":"InvalidProviderToken"}'
+                        a[1][:len(said)], a[3]._obj.value = said, len(said)
+                    return next(n) if name in ('WinHttpOpen', 'WinHttpConnect', 'WinHttpOpenRequest') else 1
+                return call
+        for m in (mock.patch.object(winhttp, '_lib', Lib()), mock.patch.object(ctypes, 'get_last_error', lambda: next(iter(fail.values()), 0), create=True)):
+            m.start()
+            self.addCleanup(m.stop)
+        a = self.make()
+        a._run = a._windows
+        return a, calls
+
+    def test_on_windows_its_own_client_sends_it(self):
+        a, calls = self.windows()
+        self.assertEqual(a.push('ab' * 32, 'Title \u00e9', 'Body', '/s/x', collapse='held-1'), (403, '{"reason":"InvalidProviderToken"}'))
+        said = {name: args for name, args in calls}
+        self.assertEqual(said['WinHttpConnect'][1:3], ('api.sandbox.push.apple.com', 443))
+        self.assertEqual((said['WinHttpOpenRequest'][1:3], said['WinHttpOpenRequest'][-1]), (('POST', '/3/device/' + 'ab' * 32), 0x800000))
+        heads, body = said['WinHttpSendRequest'][1].split('\r\n'), said['WinHttpSendRequest'][3]
+        self.assertEqual(heads[0], 'authorization: bearer SECRET.JWT.SIG')
+        self.assertIn('apns-collapse-id: held-1', heads)
+        self.assertEqual(json.loads(body)['aps']['alert'], {'title': 'Title \u00e9', 'body': 'Body'})
+        options = lambda: [(args[1], args[2] and args[2]._obj.value) for name, args in calls if name == 'WinHttpSetOption']  # noqa: E731
+        # HTTP/2, never on to another address with the token, and no certificate of ours (Apple asks for one, and takes none)
+        self.assertEqual(options(), [(133, 1), (63, 7), (47, None)])
+        self.assertEqual([args[1:] for name, args in calls if name == 'WinHttpSetOption'][-1], (47, None, 0))
+        names = [name for name, _ in calls]
+        self.assertLess(max(i for i, n in enumerate(names) if n == 'WinHttpSetOption'), names.index('WinHttpSendRequest'))
+        self.assertEqual(sorted(args[0] for name, args in calls if name == 'WinHttpCloseHandle'), [1, 2, 3])
+        with self.assertRaises(ValueError) as e:  # a header can't bring another one
+            a.push('ab' * 32, 'T', 'B', '/', collapse='x\r\nSECRET: 1')
+        self.assertNotIn('SECRET', str(e.exception))
+        calls.clear()
+        a._host = lambda sandbox=None: 'http://127.0.0.1:9'  # Windows refuses that option without https
+        a.push('ab' * 32, 'T', 'B', '/')
+        self.assertEqual(options(), [(133, 1), (63, 7)])
+
+    def test_an_answer_that_only_trickles_in_on_windows_is_given_up(self):
+        import winhttp
+        a, calls = self.windows()
+        real, now = winhttp._lib, [0]
+
+        class Slow:
+            def __getattr__(self, name):
+                def call(*args):
+                    got = getattr(real, name)(*args)
+                    if name == 'WinHttpReadData':  # each read is in time, and there is always one more
+                        args[3]._obj.value, now[0] = 1, now[0] + 9
+                    return got
+                return call
+        with mock.patch.object(winhttp, '_lib', Slow()), mock.patch.object(winhttp, 'time', mock.Mock(monotonic=lambda: now[0])):
+            self.assertEqual(a.push('ab' * 32, 'T', 'B', '/'), (0, 'it took too long'))
+        names = [name for name, _ in calls]
+        self.assertEqual((names.count('WinHttpReadData'), names.count('WinHttpCloseHandle')), (3, 3))
+
+    def test_a_failure_on_windows_says_what_and_no_secret(self):
+        import apns
+        for name, n, words in (('WinHttpSendRequest', 12007, 'the address was not found'), ('WinHttpReceiveResponse', 12002, 'it took too long'),
+                               ('WinHttpSendRequest', 12175, 'a secure connection could not be made'),
+                               ('WinHttpConnect', 5, 'Windows error 5')):
+            with self.subTest(name):
+                a, calls = self.windows(**{name: n})
+                self.assertEqual(a.push('ab' * 32, 'SECRET title', 'B', '/'), (0, words))
+                self.assertEqual(sum(c[0] == 'WinHttpCloseHandle' for c in calls), 1 if name == 'WinHttpConnect' else 3)
+                self.assertIn(f'could not be reached from the home computer. ({words})', apns.why(0, words))
+
+    def test_a_computer_that_cannot_send_says_so(self):
+        import apns
+        import winhttp
+        said = lambda out, code=0: lambda *a, **k: subprocess.CompletedProcess(a, code, out, '')  # noqa: E731
+        with mock.patch.object(apns.os, 'name', 'posix'):
+            self.assertIsNone(apns.cannot_send(said('curl 8.7\nFeatures: HSTS HTTP2 IPv6\n')))
+            self.assertIn("can't do HTTP/2", apns.cannot_send(said('curl 8.7\nFeatures: HSTS IPv6\n')))
+            self.assertIn('curl is missing', apns.cannot_send(mock.Mock(side_effect=FileNotFoundError)))
+            self.assertIsNone(apns.cannot_send(mock.Mock(side_effect=subprocess.TimeoutExpired('curl', 10))))
+        self.windows()
+        self.assertIsNone(winhttp.problem())
+        self.windows(WinHttpSetOption=12009)
+        self.assertIn('Windows 10 version 1607', winhttp.problem())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows')
+    def test_this_windows_can_send(self):
+        import apns
+        self.assertIsNone(apns.cannot_send())
 
 
 

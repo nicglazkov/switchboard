@@ -5,9 +5,10 @@ format, hooks docs) and from a signed-out run of Codex 0.178.0; nothing here eve
 
 The rules that never bend are tested too: no sign-in file is read, no key leaves the keychain except into the one codex
 it is for, and no account is picked by usage."""
-import datetime, io, json, os, sys, tempfile, threading, unittest
+import datetime, io, json, os, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest import mock
 from tests.helpers import fresh_sb
 from tests.test_library import FakeKeys
 from tests.test_rpc import NOW
@@ -130,6 +131,9 @@ class CodexBase(unittest.TestCase):
         exe.parent.mkdir()
         exe.write_text(FAKE_CODEX.replace('/usr/bin/env python3', sys.executable))
         exe.chmod(0o755)
+        if os.name == 'nt':  # Windows starts no script by its first line
+            exe = exe.with_name('codex.cmd')
+            exe.write_text(f'@"{sys.executable}" "%~dp0codex" %*\n')
         tmux = self.tmp / 'bin' / 'tmux'
         tmux.write_text('#!/bin/sh\nexit 0\n')
         tmux.chmod(0o755)
@@ -167,11 +171,15 @@ class RegistryTest(CodexBase):
         self.assertEqual(a['home'], str(self.home / '.codex-personal'))
         h = self.chome('personal')
         self.assertTrue(h.is_dir())
-        self.assertEqual(oct(h.stat().st_mode & 0o777), '0o700')
+        if not self.sb.IS_WIN:
+            self.assertEqual(oct(h.stat().st_mode & 0o777), '0o700')
         cfg = (h / 'config.toml').read_text()
         self.assertIn('cli_auth_credentials_store = "file"', cfg)
         self.assertNotIn('model_provider', cfg)
         self.assertTrue(cfg.startswith(self.sb.CODEX_MARK_A))  # before any table: a top-level key
+        if self.sb.IS_WIN:  # no Codex chats there yet, so no hooks to run
+            self.assertFalse((h / 'hooks.json').exists())
+            return
         hooks = json.loads((h / 'hooks.json').read_text())['hooks']
         self.assertEqual(set(hooks), set(self.sb.CODEX_HOOK_EVENTS))
         for ev, groups in hooks.items():
@@ -180,6 +188,8 @@ class RegistryTest(CodexBase):
             self.assertEqual(h0['timeout'], 3 if ev in ('Interrupt', 'SessionEnd') else 10)
 
     def test_its_hooks_are_trusted_and_nothing_else(self):
+        if self.sb.IS_WIN:
+            self.skipTest('Codex chats run on macOS and Linux')
         h = self.home / '.codex-personal'
         h.mkdir()
         (h / 'hooks.json').write_text(json.dumps({'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': 'echo mine'}]}]}}))
@@ -320,6 +330,7 @@ class FindCodexTest(CodexBase):
         c = self.put('.local/share/mise/installs/node/21.7.1/bin/codex')
         self.assertEqual(self.sb._codex_node_installs(self.home), [a, b, c])
 
+    @unittest.skipIf(os.name == 'nt', 'looks for the names npm gives it on macOS and Linux')
     def test_found_without_path_and_its_node_goes_first(self):
         exe = self.put('.nvm/versions/node/v24.19.0/bin/codex')
         os.environ.pop('SB_CODEX_EXE')
@@ -336,6 +347,7 @@ class FindCodexTest(CodexBase):
         finally:
             os.environ['PATH'] = saved
 
+    @unittest.skipIf(os.name == 'nt', 'shell scripts')
     def test_an_install_that_does_not_run_is_passed_over(self):
         if any(Path(p).is_file() for p in ('/opt/homebrew/bin/codex', '/usr/local/bin/codex')):
             self.skipTest('this computer has a codex in a fixed place, which is tried first')
@@ -358,13 +370,13 @@ class FindCodexTest(CodexBase):
 
     def test_not_installed_error_goes_once_installed(self):
         a = self.add('Work')
-        os.environ['SB_CODEX_EXE'] = str(self.tmp / 'nope')
+        codex, os.environ['SB_CODEX_EXE'] = os.environ['SB_CODEX_EXE'], str(self.tmp / 'nope')
 
         def missing():
             raise ValueError(self.sb.CODEX_MISSING)
         self.sb.refresh_account(NOW, asker=missing, account=a['id'])  # tried while Codex was missing
         self.assertEqual(self.sb.account_view(a['id'])['error'], self.sb.CODEX_MISSING)
-        os.environ['SB_CODEX_EXE'] = str(self.tmp / 'bin' / 'codex')  # now installed
+        os.environ['SB_CODEX_EXE'] = codex  # now installed
         wire = {'usage': self.sb.account_view(a['id'])}
         extra = self.sb.codex_wire_extra(self.sb.any_account(a['id']), wire)
         self.assertTrue(extra['installed'])
@@ -437,7 +449,8 @@ class SecretsTest(CodexBase):
         tok = self.sb.account_login({'account': 'personal'}, time.time(), 'login')['token']
         got = {}
         rc = self.sb.run_term(f'term {tok}', isatty=lambda: True,
-                              execve=lambda exe, argv, env: got.update(argv=argv, env=env))
+                              execve=lambda exe, argv, env: got.update(argv=argv, env=env),
+                              run=lambda argv, env, cwd: got.update(argv=argv, env=env) or subprocess.CompletedProcess(argv, 0))  # Windows
         self.assertEqual(rc, 0)
         self.assertEqual(got['argv'][1:], ['login'])
         self.assertEqual(got['env']['CODEX_HOME'], str(self.chome('personal')))
@@ -514,7 +527,7 @@ class UsageTest(CodexBase):
         self.assertTrue(r['ok'])
         self.assertEqual(spawned, ['personal'])
         self.assertIn('codex', r['features'])
-        self.assertEqual(r['versions']['codex'], '0.178.0')
+        self.assertEqual(r['versions']['codex'], None if self.sb.IS_WIN else '0.178.0')
 
     def test_the_usage_verb_answers_for_a_codex_account(self):
         self.add()
@@ -549,7 +562,16 @@ def rollout(path, sid, cwd, prompt='Fix the tests', rl=None, done=True, model='g
 
 
 class ChatsTest(CodexBase):
+    def test_windows_says_it_has_none(self):
+        self.add()
+        with mock.patch.object(self.sb, 'IS_WIN', True), self.assertRaises(ValueError) as e:
+            self.sb.codex_start({'verb': 'start', 'agent': 'codex', 'folder': 'proj', 'prompt': 'x'}, NOW, runner=self.run)
+        self.assertEqual(str(e.exception), 'Codex chats run on macOS and Linux for now.')
+        self.assertEqual(self.run.calls, [])
+
     def start(self, signed_in=True, **kw):
+        if self.sb.IS_WIN:
+            self.skipTest('Codex chats run on macOS and Linux')
         self.sb.codex_alive = lambda runner=None: self.run.alive
         for a in self.sb.codex_accounts() if signed_in else ():
             (Path(a['home']) / 'signed-in-marker').write_text('')
@@ -586,6 +608,21 @@ class ChatsTest(CodexBase):
         self.assertIn('set -g prefix None', conf)
         self.assertIn('set -g status off', conf)
         self.assertIn('set -g mouse on', conf.splitlines())
+
+    def test_a_start_with_the_servers_job_id_can_be_asked_about_while_it_starts(self):
+        self.add()
+        job, run, seen = {'verb': 'job', 'id': '0123456789ab'}, self.run, []
+
+        def slow(argv, **kw):
+            if 'new-session' in argv:
+                seen.append(self.sb.rpc(job, NOW, agents=[]).get('state'))
+            return run(argv, **kw)
+        self.run = slow
+        self.run.alive = run.alive
+        self.assertEqual(self.start(job='0123456789ab')['job'], '0123456789ab')
+        self.assertEqual((seen, self.sb.rpc(job, NOW, agents=[])['state']), (['running'], 'done'))
+        with self.assertRaises(ValueError):
+            self.start(job='../../x')
 
     def test_a_folder_outside_the_claude_folder_is_asked_about_first(self):
         self.add()
@@ -632,8 +669,10 @@ class ChatsTest(CodexBase):
         self.assertEqual(self.sb.codex_run_get(run)['status'], 'stopped')
         self.assertNotIn(SECRET, (self.tmp / 'sbhome' / 'state' / 'codex' / 'runs' / f'{run}.json').read_text())
 
+    hook_env = {}
+
     def hook(self, ev, run=None, home=None, **kw):
-        env = {'CODEX_HOME': str(home or self.chome('personal'))}
+        env = dict({'CODEX_HOME': str(home or self.chome('personal'))}, **self.hook_env)
         if run:
             env['SB_CODEX_RUN'] = run
         inp = dict({'session_id': SID_X, 'hook_event_name': ev, 'cwd': str(self.root / 'proj'), 'model': 'gpt-5.5-codex',
@@ -661,6 +700,18 @@ class ChatsTest(CodexBase):
         me = type('M', (), {'busy': lambda self, *a: b, '_stays_up': staticmethod(lambda b: False)})()
         r = server.App.busy_need(me, 'm', SID_X, None, server.BUSY_THEN['stop'])
         self.assertEqual(r['error'], 'Codex is still replying. Stop it when Codex finishes, or now, which cuts the reply off.')
+
+    def test_the_cap_is_for_chats_that_are_not_running(self):
+        self.add()
+        cap, runs = self.sb.CODEX_LIST_MAX, self.sb.codex_state() / 'runs'
+        runs.mkdir(parents=True, exist_ok=True)
+        for i in range(cap + 5):  # the oldest one runs, and the newest are past the cap by themselves
+            run, sid = f'{i:020x}', f'{i:08x}-0000-0000-0000-000000000000'
+            (runs / f'{run}.json').write_text(json.dumps({'run': run, 'sid': sid, 'account': 'personal', 'status': 'idle' if not i else 'stopped',
+                                                          'created': NOW - 9000 + i, 'cwd': str(self.root / 'proj')}))
+        rows = self.sb.codex_rows(NOW, alive={'0' * 20})
+        self.assertEqual((len(rows), rows[-1]['bg_id'], rows[-1]['status'], rows[-1]['title']), (cap + 1, '0' * 20, 'idle', 'Codex chat'))
+        self.assertEqual(len(self.sb.codex_rows(NOW, alive=set())), cap)
 
     def test_hooks_say_what_a_chat_is_doing(self):
         self.add()
@@ -812,6 +863,698 @@ class ChatsTest(CodexBase):
         self.assertEqual(self.pings, [])  # a held prompt is not news
         self.assertIsNone(self.sb.budget_status(NOW, account='default', fetch=lambda: None))  # another account is not held
 
+    def test_new_in_the_terminal_keeps_the_chat_before(self):
+        self.add()
+        r = self.start(name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.hook('SessionStart', run)
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.hook('SessionStart', run, session_id=SID_Y)  # /new, and its first message
+        self.hook('UserPromptSubmit', run, prompt='y', session_id=SID_Y)
+        self.hook('Stop', run)  # a late word about the one before changes nothing
+        rows = {x['sid']: x for x in self.sb.codex_rows(NOW, alive={run})}
+        self.assertEqual({k: (x['status'], x['title']) for k, x in rows.items()},
+                         {SID_X: ('stopped', 'Tests'), SID_Y: ('busy', 'Codex chat')})
+        self.assertEqual(rows[SID_Y]['bg_id'], run)
+        r2 = self.sb.rpc_codex('resume', {'sid': SID_X}, NOW + 5, self.sb.codex_find(SID_X), runner=self.run)
+        new = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r2["job"]}.result.json').read_text())
+        self.assertEqual(self.sb.codex_argv(self.sb.codex_run_get(new['bg_id']), 'codex')[-2:], ['--', SID_X])
+        self.assertTrue({run, new['bg_id']} <= self.run.alive)
+
+    def under(self, *codex, wrapper=500):
+        """From now on a hook runs under these codex programs, nearest first, all in one run's terminal: under its
+        wrapper (500), or not (wrapper=1), as for one that was detached from it."""
+        for x in self.sb.codex_runs():
+            self.sb.codex_run_update(x['run'], {'pid': 500, 'pid_cmd': 'python3'})
+        table, up = {500: {'ppid': 1, 'name': 'python3', 'tty': 'pts/1', 'age': 9, 'mb': 1}}, os.getpid()
+        for pid in codex:
+            table[up] = {'ppid': pid - 1, 'name': 'python3', 'tty': '?', 'age': 1, 'mb': 1} if up == os.getpid() else \
+                {'ppid': pid - 1, 'name': 'codex', 'tty': 'pts/1', 'age': 1, 'mb': 1}
+            table[pid - 1] = {'ppid': pid, 'name': 'sh', 'tty': '?', 'age': 1, 'mb': 1}
+            up = pid
+        table[up] = {'ppid': wrapper, 'name': 'codex', 'tty': 'pts/1', 'age': 1, 'mb': 1}
+        self.sb.claude_procs = lambda: table
+
+    def inside(self, run):
+        """A second Codex, started inside the chat: `codex exec` runs hooks too, and has the chat's environment."""
+        for ev in ('SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'Stop', 'SessionEnd'):
+            self.hook(ev, run, prompt='sub', session_id=SID_Y, tool_name='Bash', tool_input={'command': 'ls'})
+
+    def test_a_codex_started_inside_a_chat_does_not_take_its_run(self):
+        for why, env in (('Codex tells its shells which chat they are in', {'CODEX_THREAD_ID': SID_X}), ('an older one does not', {})):
+            with self.subTest(why):
+                self.setUp()
+                self.add()
+                r = self.start(name='Tests')
+                run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+                self.under(4000)
+                self.hook('SessionStart', run)
+                self.hook('UserPromptSubmit', run, prompt='x')
+                before, self.pings = self.sb.codex_run_get(run), []
+                self.under(5000, 4000)
+                self.hook_env = env
+                self.inside(run)
+                self.assertEqual(self.sb.codex_run_get(run), before)
+                self.assertEqual(self.pings, [], 'nor does the server hear of it')
+                self.under(4000)
+                self.hook_env = {}
+                rows = self.sb.codex_rows(NOW, alive={run})
+                self.assertEqual([(x['sid'], x['status'], x['title']) for x in rows], [(SID_X, 'busy', 'Tests')])
+                self.hook('PermissionRequest', run, tool_name='Bash', tool_input={'command': 'npm install'})
+                self.assertEqual(self.sb.codex_rows(NOW, alive={run})[0]['status'], 'waiting')
+                self.sb.rpc_codex('resume', {'sid': SID_X}, NOW + 5, self.sb.codex_find(SID_X), runner=self.run)
+                self.assertEqual(self.run.alive, {run}, 'it runs, so Resume starts no second copy')
+                self.assertNotEqual(self.sb.rpc_codex('stop', {'sid': SID_X}, NOW + 5, self.sb.codex_find(SID_X), runner=self.run).get('note'),
+                                    'not running')
+                self.assertNotIn(run, self.run.alive)
+
+    def test_a_codex_inside_that_is_heard_first(self):
+        # `!codex exec` before the first message: the chat has no id yet, and must not get the other one's.
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.under(5000, 4000)
+        self.hook_env = {'CODEX_THREAD_ID': SID_X}
+        self.inside(run)
+        self.assertIsNone(self.sb.codex_run_get(run).get('sid'))
+        self.under(4000)
+        self.hook_env = {}
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.assertEqual(self.sb.codex_run_get(run)['sid'], SID_X)
+
+    def test_only_the_codex_right_under_the_wrapper_is_the_runs_own(self):
+        # None of these is told which chat it is in (CODEX_THREAD_ID), as with an older Codex.
+        for why, where in (('inside the one of the run, which has not spoken yet', dict(codex=(5000, 4000))),
+                           ('detached, and the one of the run was never found', dict(codex=(5000,), wrapper=1))):
+            with self.subTest(why):
+                self.setUp()
+                self.add()
+                r = self.start(name='Tests')
+                run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+                self.under(*where['codex'], wrapper=where.get('wrapper', 500))
+                before, self.pings = self.sb.codex_run_get(run), []
+                self.inside(run)
+                self.assertEqual(self.sb.codex_run_get(run), dict(before, unclear=True))
+                self.assertEqual(self.pings, [])
+                self.under(4000)
+                self.hook('UserPromptSubmit', run, prompt='x')
+                self.assertEqual(self.sb.codex_run_get(run)['sid'], SID_X)
+                self.assertEqual([(x['sid'], x['title']) for x in self.sb.codex_rows(NOW, alive={run})], [(SID_X, 'Tests')])
+
+    def test_the_ways_codex_is_installed(self):
+        """What stands between the wrapper and a hook, topmost first. npm's codex is a Node script (#!/usr/bin/env node)
+        that turns into the native codex, or with an older Node starts it (@openai/codex 0.180.0, bin/codex.js). Volta's
+        is a program of its own that goes by the name codex and stays (volta-core/src/run/executor.rs)."""
+        for why, shim, chain in (('npm', False, ['codex']), ('npm, older Node', False, ['node', '/x/vendor/bin/codex']),
+                                 ('npm, Node names itself so on Linux', False, ['MainThread', 'codex']),
+                                 ('Volta', True, ['codex', 'codex']), ('Volta, older Node', True, ['/x/.volta/bin/codex', 'node', 'codex'])):
+            with self.subTest(why):
+                self.setUp()
+                self.add()
+                r = self.start()
+                run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+                exe, prog = self.tmp / 'inst' / 'codex', self.tmp / 'inst' / ('volta-shim' if shim else 'codex.js')
+                exe.parent.mkdir(exist_ok=True)
+                prog.write_text('')
+                exe.unlink(missing_ok=True)
+                exe.symlink_to(prog)
+                self.sb.codex_exe = lambda: str(exe)
+                self.sb.claude_procs = lambda: {os.getpid(): {'ppid': 1, 'name': 'python3', 'age': 1}}
+
+                def under(names):  # the wrapper is this program's own number in codex_run_main, so give it another here
+                    table = {500: {'ppid': 1, 'name': 'python3', 'age': 9}}
+                    for n, name in enumerate(names):
+                        table[501 + n] = {'ppid': 500 + n, 'name': name, 'age': 8, 'tty': 'pts/1'}
+                    table[os.getpid()] = {'ppid': 500 + len(names), 'name': 'python3', 'age': 1}
+                    self.sb.claude_procs = lambda: table
+
+                def codex(*a, **k):
+                    self.sb.codex_run_update(run, {'pid': 500})
+                    under(chain + ['sh'] + chain)  # one inside, heard first
+                    self.hook('UserPromptSubmit', run, prompt='sub', session_id=SID_Y)
+                    self.assertIsNone(self.sb.codex_run_get(run).get('sid'))
+                    under(chain)
+                    self.hook('UserPromptSubmit', run, prompt='x')
+                    self.assertEqual(self.sb.codex_run_get(run).get('sid'), SID_X)
+                    return subprocess.CompletedProcess(a, 0)
+                self.assertEqual(self.sb.codex_run_main(run, io.StringIO(), codex), 0)
+
+    def test_a_chat_whose_codex_cannot_be_told_stays_on_the_board(self):
+        """A launcher of the user's own that is named codex and stays: which of the two is the chat's is not known."""
+        self.add()
+        logs = []
+        self.sb.log = logs.append
+        r = self.start(name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.assertEqual(self.sb.codex_rows(NOW, alive={run}), [], 'nothing has been heard of it yet')
+        self.under(5000, 4000)
+        for ev in ('SessionStart', 'UserPromptSubmit', 'Stop'):
+            self.hook(ev, run, prompt='x')
+        row, = self.sb.codex_rows(NOW, alive={run})
+        self.assertRegex(row['sid'], self.sb.SID_RE)
+        self.assertEqual((row['bg_id'], row['status'], row['title'], row['agent'], row['cwd']),
+                         (run, 'idle', 'Tests', 'codex', self.sb.codex_run_get(run)['cwd']))
+        self.assertIn('more than one program named codex', row['status_note'])
+        self.assertEqual(len([x for x in logs if 'is not followed' in x]), 1, 'said once')
+        self.assertEqual(self.sb.codex_rows(NOW + 90, alive={run})[0]['sid'], row['sid'])
+
+        do = lambda verb, **k: self.sb.rpc_codex(verb, dict(k, sid=row['sid']), NOW + 5, self.sb.codex_find(row['sid']), runner=self.run)
+        do('rename', name='Garden')
+        self.assertEqual(self.sb.codex_rows(NOW, alive={run})[0]['title'], 'Garden')
+        self.assertTrue(do('resume')['ok'], 'it runs: its terminal opens')
+        self.assertEqual(self.run.alive, {run})
+        for k in ({'fork': True}, {'relaunch': True}):
+            with self.assertRaisesRegex(ValueError, "doesn't know this chat's id"):
+                do('resume', **k)
+        self.assertEqual(self.run.alive, {run}, 'nothing was ended for it')
+        self.assertTrue(do('stop')['ok'])
+        self.assertEqual(self.run.alive, set())
+        self.sb.codex_run_update(run, {'status': 'stopped', 'ended': NOW + 5})
+        row, = self.sb.codex_rows(NOW + 90, alive=set())
+        self.assertEqual((row['status'], row['title'], row.get('status_note')), ('stopped', 'Garden', None))
+        with self.assertRaisesRegex(ValueError, "doesn't know this chat's id"):
+            do('resume')
+        do('dismiss')
+        self.assertEqual(self.sb.codex_rows(NOW + 90, alive=set()), [])
+
+    def served(self, run):
+        """The real server on the real helper's list and renames: (server, the chat as an app gets it, names sent)."""
+        renames = []
+
+        def machine(target, req, timeout):
+            if req['verb'] == 'list':
+                return {'ok': True, 'sessions': json.loads(json.dumps(self.sb.codex_rows(NOW, alive={run})))}
+            if req['verb'] == 'rename':
+                renames.append(req['name'])
+                self.sb.need_name(req['name'])
+                return self.sb.rpc_codex('rename', req, NOW, self.sb.codex_find(req['sid']), runner=self.run)
+            return {'ok': True}
+        state = Path(mkdtemp())
+        fl = fleet.Fleet([{'name': 'desk', 'label': 'Desk', 'target': 'me@x', 'os': 'linux'}], machine, clock=lambda: NOW)
+        app = server.App(fl, state_dir=state, web_dir=state, clock=lambda: NOW, cfg_dir=Path(mkdtemp()), pusher=lambda *a: None)
+        app._refresh_soon = lambda *a, **k: None
+
+        def shown():
+            fl.poll()
+            app.feat.threads.observe(fl.snapshot()['machines'])
+            app._name_tries.clear()  # a minute later
+            s, = app.get('/api/sessions')['machines'][0]['sessions']
+            for t in [t for t in threading.enumerate() if t.name.endswith('(go)')]:
+                t.join(5)
+            return s
+        return app, shown, renames
+
+    def test_the_server_and_the_note_in_a_title(self):
+        """Apps read the note after the title, and nothing kept has it."""
+        self.add()
+        r = self.start(name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        app, shown, renames = self.served(run)
+        self.under(5000, 4000)
+        self.inside(run)
+        s = shown()
+        self.assertEqual(s['title'], 'Tests (status not followed)')
+        with self.subTest('inside the server'):
+            self.assertEqual([x['title'] for x in app.sessions()['machines'][0]['sessions']], ['Tests'])
+        long = 'Garden ' + 'x' * 43
+        for name, want in (('Garden', 'Garden'), ('Garden (status not followed)', 'Garden'), (long + ' (status not followed)', long)):
+            with self.subTest(name=name):
+                app.post('/api/action', {'machine': 'desk', 'sid': s['sid'], 'verb': 'rename', 'name': name})
+                n = len(renames)
+                self.assertEqual([shown()['title'] for _ in range(3)], [want + ' (status not followed)'] * 3)
+                self.assertEqual((renames[-1], len(renames) - n, app.names()), (want, 0, {}), 'sent once, and let go')
+        self.under(4000)
+        self.hook('UserPromptSubmit', run, prompt='x')
+        s = shown()
+        with self.subTest('followed again'):
+            self.assertEqual((s['sid'], s['title'], s.get('status_note')), (SID_X, long, None))
+        with self.subTest('This continues...'):
+            self.assertEqual([(c['sid'], c['title']) for c in app.feat.threads.search()], [(SID_X, long)])
+
+    def test_a_resumed_chat_renamed_while_not_followed(self):
+        self.add()
+        r = self.start(name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.sb.codex_run_update(run, {'sid': SID_X, 'resume': SID_X})
+        app, shown, _ = self.served(run)
+        self.under(5000, 4000)
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.assertEqual(shown()['title'], 'Tests (status not followed)')
+        self.assertEqual([c['title'] for c in app.feat.threads.search()], ['Tests'])
+        app.post('/api/action', {'machine': 'desk', 'sid': SID_X, 'verb': 'rename', 'name': 'Garden (status not followed)'})
+        self.under(4000)
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.assertEqual([shown()['title'] for _ in range(2)], ['Garden'] * 2, 'followed again, so no note')
+
+    def test_a_chat_is_followed_again_once_its_codex_is_known(self):
+        self.add()
+        r = self.start(name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.under(5000, 4000)
+        self.inside(run)
+        self.assertTrue(self.sb.codex_rows(NOW, alive={run})[0]['status_note'])
+        self.under(4000)
+        self.hook('UserPromptSubmit', run, prompt='x')
+        row, = self.sb.codex_rows(NOW, alive={run})
+        self.assertEqual((row['sid'], row['title'], row['status'], row.get('status_note')), (SID_X, 'Tests', 'busy', None))
+
+    def test_a_resumed_chat_whose_codex_cannot_be_told_says_so(self):
+        self.add()
+        r = self.start(name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.sb.codex_run_update(run, {'sid': SID_X, 'resume': SID_X})
+        self.under(5000, 4000)
+        self.hook('UserPromptSubmit', run, prompt='x')
+        row, = self.sb.codex_rows(NOW, alive={run})
+        self.assertEqual((row['sid'], row['title'], row['status']), (SID_X, 'Tests', 'idle'))
+        self.assertTrue(row['status_note'])
+
+    def test_a_shim_that_turned_into_codex_is_not_left_out(self):
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.sb.codex_run_update(run, {'shim': True})
+        self.under(4000)
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.assertEqual(self.sb.codex_run_get(run).get('sid'), SID_X)
+
+    def test_new_is_followed_after_codex_came_back_with_another_number(self):
+        self.add()
+        r = self.start(name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.under(4000)
+        self.hook('SessionStart', run)
+        self.under(4500)  # it restarted itself, under the same wrapper
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.hook('SessionStart', run, session_id=SID_Y)
+        self.assertEqual({x['sid']: (x['status'], x['title']) for x in self.sb.codex_rows(NOW, alive={run})},
+                         {SID_X: ('stopped', 'Tests'), SID_Y: ('idle', 'Codex chat')})
+
+    def test_a_wrappers_number_that_is_another_programs_says_nothing(self):
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.under(4000)
+        self.sb.claude_procs()[500]['name'] = 'zsh'
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.assertIsNone(self.sb.codex_run_get(run).get('sid'))
+
+    def test_a_codex_inside_that_carries_on_the_same_chat(self):
+        self.add()  # `codex exec resume <this chat>`: its end is not the end of the chat
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.under(4000)
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.under(5000, 4000)
+        self.hook_env = {'CODEX_THREAD_ID': SID_X}
+        self.hook('SessionEnd', run)
+        self.assertEqual(self.sb.codex_run_get(run)['status'], 'busy')
+
+    def test_new_moves_the_run_when_the_program_is_its_own(self):
+        self.add()
+        r = self.start(name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.under(4000)
+        self.hook('SessionStart', run)
+        look = self.sb.claude_procs
+        self.sb.claude_procs = dict  # nobody can say whose hook this is: the run stays, and the next one is asked again
+        self.hook('SessionStart', run, session_id=SID_Y)
+        self.assertEqual(self.sb.codex_run_get(run)['sid'], SID_X)
+        self.sb.claude_procs = look
+        self.hook('UserPromptSubmit', run, prompt='y', session_id=SID_Y)
+        rows = {x['sid']: (x['status'], x['title']) for x in self.sb.codex_rows(NOW, alive={run})}
+        self.assertEqual(rows, {SID_X: ('stopped', 'Tests'), SID_Y: ('busy', 'Codex chat')})
+
+    def test_a_chat_starts_without_another_codexs_name_for_it(self):
+        self.assertNotIn('CODEX_THREAD_ID', self.sb.codex_env_home(None, base={'CODEX_THREAD_ID': SID_X, 'PATH': '/usr/bin'}))
+
+    def test_going_back_to_a_chat_in_the_same_terminal(self):
+        self.add()
+        r = self.start(name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.hook('SessionStart', run)
+        self.hook('SessionStart', run, session_id=SID_Y)
+        self.hook('SessionStart', run)  # /resume of the first
+        rows = {x['sid']: x for x in self.sb.codex_rows(NOW, alive={run})}
+        self.assertEqual({k: (x['status'], x['title']) for k, x in rows.items()},
+                         {SID_X: ('idle', 'Tests'), SID_Y: ('stopped', 'Codex chat')})
+        self.assertEqual((rows[SID_X]['bg_id'], self.sb.codex_find(SID_X)['run']), (run, run))
+
+    def procs(self, **pids):
+        """What ps says: this process, and p<pid>=age in seconds."""
+        out = {int(k[1:]): {'ppid': 1, 'name': 'codex', 'age': v, 'mb': 1, 'tty': 'pts/1'} for k, v in pids.items()}
+        out[os.getpid()] = {'ppid': 1, 'name': 'python3', 'age': 5, 'mb': 1, 'tty': '?'}
+        return out
+
+    def test_a_terminal_chat_whose_program_is_gone_is_stopped(self):
+        self.add()
+        ran = {'pid': 4000, 'tty': True}
+        self.sb.codex_program = lambda: dict(ran)
+        for procs, up, want in ((self.procs(p4000=30), 9e6, 'busy'), ({}, 9e6, 'busy'), (None, 9e6, 'busy'),  # no answer is no news
+                                (self.procs(), 9e6, 'stopped'),            # killed
+                                (self.procs(p4000=30), 9e6, 'stopped')):   # and it stays that way
+            if want == 'busy':
+                self.hook('SessionStart')
+                self.hook('UserPromptSubmit', prompt='hi')
+            rows = self.sb.codex_rows(NOW + 20, alive=set(), procs=procs, up=up)
+            self.assertEqual(rows[0]['status'], want)
+        self.hook('UserPromptSubmit', prompt='hi')
+        self.assertEqual(self.sb.codex_rows(NOW + 900, alive=set(), procs=self.procs(p4000=100), up=9e6)[0]['status'], 'stopped')  # its pid is another's
+        self.hook('UserPromptSubmit', prompt='hi')
+        taken = self.procs(p4000=5)
+        taken[4000]['name'] = 'vim'  # another program has its number within the minute
+        self.assertEqual(self.sb.codex_rows(NOW + 20, alive=set(), procs=taken, up=9e6)[0]['status'], 'stopped')
+        ran['pid'] = None
+        self.hook('UserPromptSubmit', prompt='hi')
+        self.assertEqual(self.sb.codex_rows(NOW + 900, alive=set(), procs=self.procs(), up=9e6)[0]['status'], 'busy')  # not known
+        self.assertEqual(self.sb.codex_rows(NOW + 900, alive=set(), procs=self.procs(), up=300)[0]['status'], 'stopped')  # a restart
+
+    def test_a_terminal_chat_whose_program_is_gone_can_be_resumed(self):
+        self.add()
+        (self.chome('personal') / 'signed-in-marker').write_text('')
+        self.sb.codex_program = lambda: {'pid': 4000, 'tty': True}
+        self.sb.uptime_s = lambda: 9e6
+        self.hook('UserPromptSubmit', prompt='hi')
+        self.sb.claude_procs = lambda: self.procs(p4000=30)
+        for verb, err in (('resume', ValueError), ('stop', self.sb.RpcError)):
+            with self.assertRaises(err):
+                self.sb.rpc_codex(verb, {'sid': SID_X}, NOW + 20, self.sb.codex_find(SID_X), runner=self.run)
+        self.sb.claude_procs = self.procs
+        self.assertEqual(self.sb.rpc_codex('stop', {'sid': SID_X}, NOW + 20, self.sb.codex_find(SID_X), runner=self.run)['note'], 'not running')
+        self.assertTrue(self.sb.rpc_codex('resume', {'sid': SID_X}, NOW + 20, self.sb.codex_find(SID_X), runner=self.run)['ok'])
+
+    def test_a_chat_that_ran_here_and_is_open_in_a_terminal_now(self):
+        """Resumed by Switchboard, ended, then opened again with `codex resume` in the user's own terminal."""
+        self.add()
+        (self.chome('personal') / 'signed-in-marker').write_text('')
+        self.sb.codex_program = lambda: {'pid': 4000, 'tty': True}
+        self.sb.uptime_s = lambda: 9e6
+        self.sb.claude_procs = lambda: self.procs(p4000=30)
+        self.hook('UserPromptSubmit', prompt='hi')  # a terminal chat first
+        self.hook('SessionEnd')
+        find = lambda at: self.sb.codex_find(SID_X, at)
+        rpc = lambda verb, at, **kw: self.sb.rpc_codex(verb, dict({'sid': SID_X}, **kw), at, find(at), runner=self.run)
+        rows = lambda at: [(x['sid'], x['kind'], x['status']) for x in self.sb.codex_rows(at, alive=set(self.run.alive), procs=self.sb.claude_procs(), up=9e6)]
+        rpc('rename', NOW, name='my chat')
+        rpc('resume', NOW)
+        run = next(iter(self.run.alive))
+        self.sb.codex_run_update(run, {'created': NOW, 'pid': 500})
+        there = self.sb.claude_procs
+        self.under(4000)
+        self.hook('UserPromptSubmit', run, prompt='more')
+        self.sb.claude_procs = there
+        self.assertEqual(rows(NOW + 1), [(SID_X, 'background', 'busy')])
+        rpc('stop', NOW + 2)
+        self.sb.codex_run_update(run, {'ended': NOW - 1})
+        self.assertEqual(rows(NOW + 3), [(SID_X, 'background', 'stopped')])
+
+        self.hook('SessionStart')
+        self.assertEqual(rows(NOW + 4), [(SID_X, 'interactive', 'idle')])
+        self.hook('UserPromptSubmit', prompt='and more')
+        row = self.sb.codex_rows(NOW + 4, alive=set(), procs=self.sb.claude_procs(), up=9e6)[0]
+        self.assertEqual((row['status'], row['title'], row['bg_id']), ('busy', 'my chat', None))
+        started = len([c for c in self.run.calls if 'new-session' in c[0]])
+        for verb, kw in (('resume', {}), ('resume', {'relaunch': True}), ('stop', {})):
+            with self.assertRaisesRegex(Exception, 'open in a terminal'):
+                rpc(verb, NOW + 5, **kw)
+        self.assertEqual(len([c for c in self.run.calls if 'new-session' in c[0]]), started, 'no second Codex on the chat')
+        rpc('rename', NOW + 5, name='better name')
+        self.assertEqual(find(NOW + 5)['name'], 'better name')
+
+        # its terminal closes: said by Codex, or seen because its program is gone
+        for close in (lambda: self.hook('SessionEnd'), lambda: setattr(self.sb, 'claude_procs', self.procs)):
+            self.hook('UserPromptSubmit', prompt='hi')
+            self.assertEqual(rows(NOW + 6), [(SID_X, 'interactive', 'busy')])
+            close()
+            self.assertEqual(rows(NOW + 7), [(SID_X, 'background', 'stopped')])
+            self.assertEqual((find(NOW + 7)['run'], find(NOW + 7)['name']), (run, 'better name'))
+        self.assertTrue(rpc('resume', NOW + 8)['ok'])
+        self.assertEqual(rows(NOW + 9)[0][1:], ('background', 'idle'))
+
+    def test_only_a_codex_that_runs_there_makes_an_ended_chat_open(self):
+        """Anything else, also when nobody can tell, leaves the chat stopped, so that it can be resumed."""
+        self.add()
+        (self.chome('personal') / 'signed-in-marker').write_text('')
+        self.sb.uptime_s = lambda: 9e6
+        self.sb._jput(self.sb._codex_run_path('a' * 20), {'run': 'a' * 20, 'sid': SID_X, 'account': 'personal', 'cwd': str(self.tmp),
+                                                         'created': NOW - 90, 'ended': NOW - 50, 'status': 'stopped', 'name': 'mine'})
+        here = self.procs(p4000=30)
+        other = {**here, 4000: dict(here[4000], name='vim')}
+        for what, ran, procs, is_open in (
+                ('open there', {'pid': 4000, 'tty': True}, here, True),
+                ("Codex's shared background server", {'pid': 4000, 'tty': False}, here, False),
+                ('a program nobody could name', {'pid': None, 'tty': False}, here, False),
+                ('another program with its number', {'pid': 4000, 'tty': True}, other, False),
+                ('no list of programs', {'pid': 4000, 'tty': True}, None, False)):
+            with self.subTest(what):
+                self.sb.codex_program = lambda: dict(ran)
+                self.sb.claude_procs = lambda: procs
+                self.hook('SessionStart')
+                self.hook('Stop')
+                row, = self.sb.codex_rows(NOW + 5, alive=set(), procs=procs, up=9e6)
+                self.assertEqual((row['kind'], row['status']), ('interactive', 'idle') if is_open else ('background', 'stopped'))
+                self.assertEqual(row['title'], 'mine')
+                rec = self.sb.codex_find(SID_X, NOW + 5)
+                if is_open:
+                    with self.assertRaisesRegex(ValueError, 'open in a terminal'):
+                        self.sb.rpc_codex('resume', {'sid': SID_X}, NOW + 5, rec, runner=self.run)
+                else:
+                    self.assertIsNone(rec.get('ext'))
+        self.assertTrue(self.sb.rpc_codex('resume', {'sid': SID_X}, NOW + 5, rec, runner=self.run)['ok'])
+
+    def test_the_tidy_keeps_the_name_of_a_chat_that_is_open_in_a_terminal(self):
+        self.add()
+        self.sb.uptime_s = lambda: 9e7
+        self.sb.codex_program = lambda: {'pid': 4000, 'tty': True}
+        run = self.sb._codex_run_path('a' * 20)
+        self.sb._jput(run, {'run': 'a' * 20, 'sid': SID_X, 'account': 'personal', 'created': NOW - 90, 'ended': NOW - 50, 'status': 'stopped', 'name': 'mine'})
+        self.hook('SessionStart')
+        late, here = NOW + 40 * 86400, self.procs(p4000=40 * 86400 + 30)
+        for procs in (here, None):
+            self.sb.claude_procs = lambda: procs
+            self.sb.codex_prune(late)
+        row, = self.sb.codex_rows(late, alive=set(), procs=here, up=9e7)
+        self.assertEqual((row['title'], row['status']), ('mine', 'idle'))
+        self.sb.claude_procs = self.procs  # closed
+        self.sb.codex_prune(late)
+        self.assertFalse(run.exists())
+
+    def test_new_in_the_users_own_terminal(self):
+        self.add()
+        ran = {'pid': 4000, 'tty': True}
+        self.sb.codex_program = lambda: dict(ran)
+        self.hook('UserPromptSubmit', prompt='hi')
+        self.hook('SessionStart', session_id=SID_Y)
+        self.assertEqual({x['sid']: x['status'] for x in self.sb.codex_rows(NOW, alive=set())}, {SID_X: 'stopped', SID_Y: 'idle'})
+        ran['tty'] = False  # Codex's background server holds many chats: another one starting says nothing
+        self.hook('UserPromptSubmit', prompt='hi')
+        self.hook('SessionStart', session_id=SID_Y)
+        self.assertEqual({x['sid']: x['status'] for x in self.sb.codex_rows(NOW, alive=set())}, {SID_X: 'busy', SID_Y: 'idle'})
+
+    def test_the_codex_a_hook_runs_under(self):
+        table = {9: {'ppid': 8, 'name': 'python3', 'tty': '?'}, 8: {'ppid': 7, 'name': '/bin/sh', 'tty': '?'},
+                 7: {'ppid': 6, 'name': '/opt/x/codex', 'tty': 'ttys001'}, 6: {'ppid': 1, 'name': 'node', 'tty': 'ttys001'}}
+        self.assertEqual(self.sb.codex_program(table, 9), {'pid': 7, 'tty': True})
+        table[7]['tty'] = '??'
+        self.assertEqual(self.sb.codex_program(table, 9), {'pid': 7, 'tty': False})
+        self.assertEqual(self.sb.codex_program({9: table[9]}, 9), {'pid': None, 'tty': False})
+
+    def test_a_tmux_that_does_not_answer_changes_nothing(self):
+        self.add()
+        ask = self.sb.codex_alive
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.under(4000)  # its wrapper is 500
+        self.hook('UserPromptSubmit', run, prompt='x')
+        calls = []
+
+        def slow(argv, **kw):
+            calls.append(argv)
+            raise self.sb.subprocess.TimeoutExpired('tmux', 10)
+        self.sb.codex_alive = lambda runner=None: ask(slow)
+        row = self.sb.codex_rows(NOW + 900)[0]
+        self.assertEqual((row['sid'], row['status']), (SID_X, 'busy'))
+        self.assertFalse(self.sb.codex_run_get(run).get('ended'))
+        self.assertEqual(self.sb.codex_pids(), {500})  # the reaper still keeps it
+        for verb in ('stop', 'dismiss', 'resume'):
+            with self.assertRaises(self.sb.RpcError):
+                self.sb.rpc_codex(verb, {'sid': SID_X, 'relaunch': verb == 'resume'}, NOW, self.sb.codex_find(SID_X))
+        h = self.chome('personal')
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.account_remove({'account': 'personal', 'delete': True}, NOW)
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.codex_start({'folder': 'proj', 'account': 'personal'}, NOW, wait_sid=0)
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.codex_budget_stop('personal')
+        self.assertTrue(h.is_dir() and self.sb.codex_accounts())
+        self.assertEqual({a for c in calls for a in c if a.endswith('-session') or a.endswith('-sessions')}, {'list-sessions'})
+        self.assertEqual(len(self.sb.codex_runs()), 1)
+
+    def test_what_tmux_says_when_nothing_runs(self):
+        def said(rc, err, out=''):
+            class R:
+                returncode, stdout, stderr = rc, out, err
+            return self.sb.codex_alive(lambda *a, **k: R())
+        for err in ('no server running on /x/tmux.sock', 'error connecting to /x/tmux.sock (No such file or directory)'):
+            self.assertEqual(self.sb.sure_codex(said(1, err)), set())
+        self.assertEqual(self.sb.sure_codex(said(0, '', 'sb-' + 'a' * 20 + '\nother\n')), {'a' * 20})
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.sure_codex(said(1, 'error connecting to /x/tmux.sock (Permission denied)'))
+
+    def test_a_stop_tmux_did_not_do_is_not_written_down(self):
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.hook('UserPromptSubmit', run, prompt='x')
+
+        def slow(argv, **kw):
+            raise self.sb.subprocess.TimeoutExpired('tmux', 10)
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.rpc_codex('stop', {'sid': SID_X}, NOW, self.sb.codex_find(SID_X), runner=slow)
+        out = self.sb.codex_budget_stop('personal', runner=slow)
+        self.assertEqual((out['stopped'], [f['bg_id'] for f in out['failed']]), ([], [run]))
+        self.assertEqual(self.sb.codex_run_get(run)['status'], 'busy')
+
+    def test_a_run_whose_tmux_is_gone_ends_and_goes_after_a_month(self):
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.sb.codex_rows(NOW + 30, alive=set())  # one that was started a moment ago may not have its tmux yet
+        self.assertFalse(self.sb.codex_run_get(run).get('ended'))
+        self.sb.codex_rows(NOW + 90, alive=set())
+        rec = self.sb.codex_run_get(run)
+        self.assertEqual((rec['status'], rec['ended']), ('stopped', NOW))
+        self.sb.codex_prune(NOW + 29 * 86400)
+        self.assertTrue(self.sb.codex_run_get(run))
+        self.sb.codex_prune(NOW + 31 * 86400)
+        self.assertIsNone(self.sb.codex_run_get(run))
+
+    def test_a_list_reads_only_what_changed(self):
+        self.add()
+        h, runs = self.chome('personal'), self.sb.codex_state() / 'runs'
+        for i in range(150):
+            run, sid = f'{i:020x}', f'{i:08x}-0000-0000-0000-000000000000'
+            tp = rollout(h / 'sessions' / f'rollout-{sid}.jsonl', sid, str(self.root / 'proj'))
+            os.utime(tp, (NOW - 9000 + i, NOW - 9000 + i))
+            (runs / f'{run}.json').write_text(json.dumps({'run': run, 'sid': sid, 'account': 'personal', 'status': 'stopped', 'ended': NOW - 9000 + i,
+                                                          'created': NOW - 9000 + i, 'cwd': str(self.root / 'proj'), 'transcript': tp}))
+        idx = h / 'session_index.jsonl'
+        idx.write_text(json.dumps({'id': f'{149:08x}-0000-0000-0000-000000000000', 'thread_name': 'Flaky test fix'}) + '\n')
+
+        def reads():
+            n = len(_opened)
+            rows = self.sb.codex_rows(NOW, alive=set())
+            got = [Path(p).name for p in _opened[n:]]
+            return rows, sum(p.startswith('rollout-') for p in got), got.count(idx.name)
+        first, chats, names = reads()
+        self.assertEqual((len(first), chats, names), (60, 60, 1))  # the 90 that aren't shown are not read
+        self.assertEqual((first[0]['title'], first[1]['title']), ('Flaky test fix', 'Fix the tests'))
+        self.assertEqual(reads(), (first, 0, 0))
+        with open(h / 'sessions' / f'rollout-{first[5]["sid"]}.jsonl', 'a') as f:
+            f.write(json.dumps({'timestamp': '2026-12-17T01:40:00.000Z', 'type': 'turn_context', 'payload': {'model': 'gpt-6'}}) + '\n')
+        rows, chats, names = reads()
+        self.assertEqual((chats, names), (1, 0))
+        self.assertEqual(next(x for x in rows if x['sid'] == first[5]['sid'])['model'], 'gpt-6')
+        with open(idx, 'a') as f:
+            f.write(json.dumps({'id': first[1]['sid'], 'thread_name': 'Second'}) + '\n')
+        rows, chats, names = reads()
+        self.assertEqual((chats, names, next(x for x in rows if x['sid'] == first[1]['sid'])['title']), (0, 1, 'Second'))
+
+    def test_a_chat_with_no_message_is_on_the_board_and_can_be_stopped(self):
+        self.add()
+        r = self.start(prompt='')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        rows = self.sb.codex_rows(NOW, alive={run})
+        self.assertEqual([(x['bg_id'], x['title'], x['status'], x['kind'], x['unsent']) for x in rows],
+                         [(run, 'New Codex chat', 'idle', 'background', True)])
+        sid = rows[0]['sid']
+        self.assertTrue(self.sb.SID_RE.fullmatch(sid))
+        self.assertTrue(self.sb.rpc_codex('resume', {'sid': sid}, NOW, self.sb.codex_find(sid), runner=self.run)['ok'])  # it runs
+        self.assertEqual(self.run.alive, {run})
+        for req in ({'relaunch': True}, {'fork': True}):
+            with self.assertRaises(ValueError):  # Codex has nothing under that id
+                self.sb.rpc_codex('resume', dict(req, sid=sid), NOW, self.sb.codex_find(sid), runner=self.run)
+        self.sb.rpc_codex('rename', {'sid': sid, 'name': 'Tests'}, NOW, self.sb.codex_find(sid), runner=self.run)
+        self.assertEqual(self.sb.codex_rows(NOW, alive={run})[0]['title'], 'Tests')
+        self.assertTrue(self.sb.rpc_codex('stop', {'sid': sid}, NOW, self.sb.codex_find(sid), runner=self.run)['ok'])
+        self.assertTrue(self.sb.codex_run_get(run)['ended'])
+        self.assertEqual(self.sb.codex_rows(NOW, alive=set()), [])  # nothing was said in it, so nothing is kept
+
+    def test_the_first_message_gives_it_its_own_id(self):
+        self.add()
+        r = self.start(prompt='', name='Tests')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        sid = self.sb.codex_rows(NOW, alive={run})[0]['sid']
+        self.hook('SessionStart', run)
+        row, = self.sb.codex_rows(NOW, alive={run})
+        self.assertEqual((row['sid'], row['title'], row['bg_id'], row.get('unsent')), (SID_X, 'Tests', run, None))
+        self.assertEqual(self.sb.codex_find(sid)['sid'], SID_X)  # an app that still has the old one gets the chat
+
+    def test_a_name_given_before_the_first_message_stays_and_can_be_cleared(self):
+        self.add()
+        r = self.start(prompt='')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        title = lambda: self.sb.codex_rows(NOW, alive={run})[0]['title']
+        rename = lambda sid, name: self.assertTrue(self.sb.rpc({'verb': 'rename', 'sid': sid, 'name': name}, NOW, agents=[])['ok'])
+        old = self.sb.codex_rows(NOW, alive={run})[0]['sid']
+        rename(old, 'Tests')
+        rename(old, '')
+        self.assertEqual(title(), 'New Codex chat')
+        rename(old, 'Tests')
+        self.hook('SessionStart', run)
+        self.assertEqual((self.sb.codex_rows(NOW, alive={run})[0]['sid'], title()), (SID_X, 'Tests'))
+        rename(old, 'Later')  # an app that still has the old id
+        self.assertEqual(title(), 'Later')
+        rename(SID_X, '')
+        self.assertEqual(title(), 'Codex chat')
+
+    def test_the_first_id_of_a_chat_that_is_open_in_a_terminal_now(self):
+        self.add()
+        (self.chome('personal') / 'signed-in-marker').write_text('')
+        self.sb.codex_program = lambda: {'pid': 4000, 'tty': True}
+        self.sb.uptime_s = lambda: 9e6
+        self.sb.claude_procs = lambda: self.procs(p4000=30)
+        r = self.start(prompt='')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        old = self.sb.codex_rows(NOW, alive={run})[0]['sid']
+        self.hook('SessionStart', run)
+        self.run.alive.clear()
+        self.sb.codex_run_update(run, {'ended': NOW - 1, 'status': 'stopped'})
+        self.hook('SessionStart')  # opened again in the user's own terminal
+        started = len([c for c in self.run.calls if 'new-session' in c[0]])
+        for sid in (SID_X, old):  # an app may still have the old one
+            with self.subTest(sid), self.assertRaisesRegex(ValueError, 'open in a terminal'):
+                self.sb.rpc_codex('resume', {'sid': sid}, NOW + 5, self.sb.codex_find(sid, NOW + 5), runner=self.run)
+        self.assertEqual(len([c for c in self.run.calls if 'new-session' in c[0]]), started, 'no second Codex on the chat')
+
+    def test_the_first_id_stays_with_its_chat_after_new(self):
+        self.add()
+        r = self.start(prompt='')
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        old = self.sb.codex_rows(NOW, alive={run})[0]['sid']
+        sid_z = SID_X[:-1] + ('0' if SID_X[-1] != '0' else '1')
+        for sid in (SID_X, SID_Y, sid_z):  # the first message, then /new twice
+            self.hook('SessionStart', run, session_id=sid)
+        self.assertTrue(self.sb.rpc({'verb': 'rename', 'sid': old, 'name': 'First'}, NOW, agents=[])['ok'])
+        self.assertEqual({x['sid']: x['title'] for x in self.sb.codex_rows(NOW, alive={run})},
+                         {SID_X: 'First', SID_Y: 'Codex chat', sid_z: 'Codex chat'})
+
+    def test_a_start_with_a_message_waits_a_moment_for_its_id(self):
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.assertEqual(self.sb.codex_rows(NOW + 5, alive={run}), [])
+        self.assertEqual(self.sb.codex_rows(NOW + 30, alive={run})[0]['title'], 'Fix the tests')
+
+    def test_the_server_keeps_no_history_of_a_stand_in(self):
+        t = features.Threads.__new__(features.Threads)
+        t.lock, t.chats, t._version, t._dirty, t.mem = threading.RLock(), {}, 0, False, type('M', (), {'open': lambda self: True})()
+        t.app = type('A', (), {'clock': staticmethod(lambda: NOW)})()
+        row = {'sid': SID_X, 'title': 'New Codex chat', 'active': NOW, 'started': NOW}
+        t.observe([{'name': 'desk', 'sessions': [dict(row, unsent=True), dict(row, sid=SID_Y)]}], save=False)
+        self.assertEqual(list(t.chats), [f'desk/{SID_Y}'])
+
     def test_verbs_on_a_codex_chat(self):
         self.add()
         r = self.start()
@@ -838,6 +1581,212 @@ class ChatsTest(CodexBase):
         self.assertEqual(rec2['name'], 'Tests')
         rows = self.sb.codex_rows(NOW + 10, alive=self.run.alive)
         self.assertEqual([r['bg_id'] for r in rows], [new['bg_id']])  # one row a chat: its newest run
+
+    def running(self):
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.hook('UserPromptSubmit', run, prompt='x')
+        self.sb.CODEX_STOP_STEPS = (0.2, 5, 0.2)
+        return run
+
+    def test_a_chat_tmux_did_not_end_is_not_stopped_or_hidden(self):
+        """kill-session said yes and the session is still there."""
+        run = self.running()
+        hidden = self.sb.paths()['state'] / 'dismissed.json'
+        ask, real = [], self.run
+
+        def stays(argv, **kw):
+            ask.append(argv)
+            r = real(argv, **kw)
+            real.alive.add(run)
+            return r
+        for verb, kw in (('stop', {}), ('dismiss', {}), ('resume', {'relaunch': True})):
+            with self.assertRaisesRegex(self.sb.RpcError, "Couldn't confirm that this Codex chat stopped"):
+                self.sb.rpc_codex(verb, dict({'sid': SID_X}, **kw), NOW, self.sb.codex_find(SID_X), runner=stays)
+            self.assertFalse(self.sb.codex_run_get(run).get('ended'), verb)
+            self.assertNotIn(SID_X, self.sb._jdict(hidden), verb)
+        self.assertFalse([x for x in ask if 'new-session' in x])
+        out = self.sb.codex_budget_stop('personal', runner=stays)
+        self.assertEqual((out['stopped'], [x['bg_id'] for x in out['failed']]), ([], [run]))
+        self.assertTrue(self.sb.rpc_codex('dismiss', {'sid': SID_X}, NOW, self.sb.codex_find(SID_X), runner=self.run)['ok'])
+        self.assertIn(SID_X, self.sb._jdict(hidden))
+        self.assertTrue(self.sb.codex_run_get(run)['ended'])
+
+    def test_a_dismissed_chat_is_hidden_after_its_stop(self):
+        self.running()
+        hidden, seen, real = self.sb.paths()['state'] / 'dismissed.json', [], self.run
+
+        def look(argv, **kw):
+            if 'kill-session' in argv:
+                seen.append(SID_X in self.sb._jdict(hidden))
+            return real(argv, **kw)
+        self.sb.rpc_codex('dismiss', {'sid': SID_X}, NOW, self.sb.codex_find(SID_X), runner=look)
+        self.assertEqual((seen, SID_X in self.sb._jdict(hidden)), ([False], True))
+
+    def test_a_codex_that_outlives_its_terminal_is_ended_too(self):
+        run = self.running()
+        self.sb.codex_run_update(run, {'pid': 500})
+        p, other = (subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']) for _ in range(2))
+        t = threading.Thread(target=p.wait, daemon=True)
+        t.start()
+        try:
+            self.sb.claude_procs = lambda: {500: {'ppid': 1, 'name': 'python3', 'age': 9}, os.getpid(): {'ppid': 1, 'name': 'python3', 'age': 9},
+                                            p.pid: {'ppid': 500, 'name': '/opt/x/codex', 'age': 9},
+                                            other.pid: {'ppid': 1, 'name': '/opt/x/codex', 'age': 9}}  # not this chat's
+            self.assertTrue(self.sb.rpc_codex('stop', {'sid': SID_X}, NOW, self.sb.codex_find(SID_X), runner=self.run)['ok'])
+            t.join(5)
+            self.assertIsNotNone(p.returncode)
+            self.assertIsNone(other.poll())
+        finally:
+            for q in (p, other):
+                if q.returncode is None:
+                    q.kill()
+            other.wait()
+
+    def shown(self, at=NOW + 60):
+        return [r['sid'] for r in self.sb.codex_rows(at, alive=set(self.run.alive), procs=self.procs(p4000=30), up=9e6)]
+
+    def test_a_hidden_chat_is_off_the_list_until_it_is_used_again(self):
+        run = self.running()
+        rpc = lambda verb, at: self.sb.rpc_codex(verb, {'sid': SID_X}, at, self.sb.codex_find(SID_X), runner=self.run)
+        self.assertEqual(self.shown(), [SID_X])
+        rpc('dismiss', NOW + 1)  # while it replies; its end is written down after the request
+        self.sb.codex_run_update(run, {'ended': NOW + 7, 'hook_at': NOW + 7})
+        self.assertEqual(self.shown(), [])
+        self.assertTrue(rpc('resume', NOW + 100)['ok'])
+        self.assertEqual(self.shown(NOW + 101), [SID_X])
+        rpc('dismiss', NOW + 102)
+        self.assertEqual(self.shown(NOW + 200), [])
+
+    def test_a_hidden_chat_of_a_terminal_comes_back_with_its_next_message(self):
+        self.add()
+        self.sb.codex_program = lambda: {'pid': 4000, 'tty': True}
+        for busy in (True, False):
+            self.hook('UserPromptSubmit', prompt='hi')
+            if not busy:
+                self.hook('Stop')
+            self.sb.rpc_codex('dismiss', {'sid': SID_X}, NOW + 1, self.sb.codex_find(SID_X), runner=self.run)
+            self.assertEqual(self.shown(), [])
+            ext = self.sb._codex_ext_path(SID_X)
+            self.sb._jput(ext, dict(self.sb._jget(ext), status='idle', hook_at=NOW + 5))  # that turn's end
+            self.assertEqual(self.shown(), [])
+            self.sb._jput(ext, dict(self.sb._jget(ext), status='busy', hook_at=NOW + 9, prompt_at=NOW + 9))
+            self.assertEqual(self.shown(), [SID_X])
+            ext.unlink()
+
+    def test_a_codex_left_over_from_a_failed_stop_is_checked_again(self):
+        """tmux's session is gone and Codex is not: the next try must not take tmux's word for it."""
+        run = self.running()
+        self.sb.codex_run_update(run, {'pid': 500})
+        self.sb.CODEX_STOP_STEPS = (0.1, 0.1, 0.1)
+        there, told = {4000}, []
+        real = self.sb._pid_alive
+        self.sb._pid_alive = lambda p: p in there if p in (500, 4000) else real(p)
+        up = self.procs(p500=30, p4000=30)
+        up[500]['name'], up[4000]['ppid'] = 'python3', 500
+        self.sb.claude_procs = lambda: up
+        kill = os.kill
+        self.sb.os.kill = lambda p, sig: told.append(p) if p in (500, 4000) else kill(p, sig)
+        self.addCleanup(setattr, self.sb.os, 'kill', kill)
+        rpc = lambda verb, **kw: self.sb.rpc_codex(verb, dict({'sid': SID_X}, **kw), NOW + 1, self.sb.codex_find(SID_X), runner=self.run)
+        hidden = self.sb.paths()['state'] / 'dismissed.json'
+        for verb, kw in (('dismiss', {}), ('dismiss', {}), ('stop', {}), ('resume', {}), ('resume', {'relaunch': True})):
+            with self.assertRaisesRegex(self.sb.RpcError, "Couldn't confirm that this Codex chat stopped"):
+                rpc(verb, **kw)
+            up.pop(500, None)  # the wrapper went with the session
+            up[4000]['ppid'] = 1
+            self.assertFalse(self.run.alive)
+            self.assertNotIn(SID_X, self.sb._jdict(hidden))
+            row, = self.sb.codex_rows(NOW + 90, alive=set(), procs=up, up=9e6)
+            self.assertEqual(row['status'], 'busy')
+        self.assertEqual(set(told), {4000})
+        self.assertEqual(self.sb.codex_attach(self.sb.codex_run_get(run), execve=self.fail, runner=self.run), self.sb.TERM_LEFT)
+
+        up[4000]['name'] = 'vim'  # Codex ended, and its number is another program's now
+        told.clear()
+        self.assertTrue(rpc('dismiss')['ok'])
+        self.assertEqual((told, SID_X in self.sb._jdict(hidden)), ([], True))
+
+    def test_a_stop_never_signals_another_program_with_that_number(self):
+        """The number of a Codex that ended can be given to something else, also to another chat's Codex, at any moment."""
+        kill, real, told = os.kill, self.sb._pid_alive, []
+        self.sb._pid_alive = lambda p: p == 4000 or p != 500 and real(p)
+        self.sb.os.kill = lambda p, sig: told.append(p) if p in (500, 4000) else kill(p, sig)
+        self.addCleanup(setattr, self.sb.os, 'kill', kill)
+        run = self.running()
+        self.sb.CODEX_STOP_STEPS = (0.1, 0.1, 0.1)
+        mine = {'ppid': 1, 'name': '/opt/x/codex', 'age': 30}
+        wrapper = {500: {'ppid': 1, 'name': 'python3', 'age': 40}, os.getpid(): {'ppid': 1, 'name': 'python3', 'age': 9}}
+        for what, now_there, signalled in (('the same one', mine, True),
+                                           ('started later', dict(mine, age=5), False),
+                                           ('another codex', dict(mine, name='/opt/y/codex'), False),
+                                           ('another program', dict(mine, name='vim'), False),
+                                           ('nobody can say', None, False)):
+            with self.subTest(what):
+                told.clear()
+                self.run.alive.add(run)
+                self.sb.codex_run_update(run, {'pid': 500, 'ended': None, 'status': 'busy', 'left': None})
+                lists = [{**wrapper, 4000: dict(mine, ppid=500)}]  # when it is asked to stop, and from then on
+                after = {**wrapper, 4000: now_there} if now_there else {}
+                self.sb.claude_procs = lambda: lists.pop() if lists else after
+                self.sb.codex_stop_run(run, self.run)
+                self.assertEqual(set(told), {4000} if signalled else set())
+
+    def test_the_wrappers_number_given_to_another_program_ends_nothing_there(self):
+        """After its session is gone, or with another start or command, that number can be the user's own shell."""
+        kill, real, told = os.kill, self.sb._pid_alive, []
+        self.sb._pid_alive = lambda p: p == 4000 or p != 500 and real(p)
+        self.sb.os.kill = lambda p, sig: told.append(p) if p in (500, 4000) else kill(p, sig)
+        self.addCleanup(setattr, self.sb.os, 'kill', kill)
+        run = self.running()
+        self.sb.CODEX_STOP_STEPS = (0.1, 0.1, 0.1)
+        start = self.sb.time.time() - 40
+        here = {500: {'ppid': 1, 'name': '/bin/zsh', 'age': 40}, 4000: {'ppid': 500, 'name': 'codex', 'age': 30},
+                os.getpid(): {'ppid': 1, 'name': 'python3', 'age': 9}}
+        self.sb.claude_procs = lambda: here
+        for what, session, rec, sure in (
+                ('the session is gone', False, {}, True),
+                ('the session is gone, and it looks the same', False, {'pid_at': start, 'pid_cmd': '/bin/zsh'}, True),
+                ('another start', True, {'pid_at': start - 60, 'pid_cmd': '/bin/zsh'}, False),
+                ('another command', True, {'pid_at': start, 'pid_cmd': 'python3'}, False)):
+            with self.subTest(what):
+                told.clear()
+                self.run.alive = {run} if session else set()
+                self.sb.codex_run_update(run, {'pid': 500, 'pid_at': None, 'pid_cmd': None, 'ended': None, 'left': None, **rec})
+                self.assertEqual(self.sb.codex_stop_run(run, self.run), sure)
+                self.assertEqual((told, bool(self.run.alive)), ([], session))  # not sure whose it is: nothing is ended
+        self.run.alive = {run}
+        self.sb.codex_run_update(run, {'pid': 500, 'pid_at': start, 'pid_cmd': '/bin/zsh', 'ended': None})
+        self.sb.codex_stop_run(run, self.run)
+        self.assertEqual(set(told), {4000})  # the wrapper it is: its codex is told to end
+
+    def test_a_run_writes_down_which_program_its_wrapper_is(self):
+        run = self.running()
+        self.sb.claude_procs = lambda: {os.getpid(): {'ppid': 1, 'name': '/x/python3', 'age': 7}}
+
+        class Ended:
+            returncode = 0
+        at = self.sb.time.time() - 7
+        self.sb.codex_run_main(run, out=io.StringIO(), run_proc=lambda *a, **kw: Ended())
+        r = self.sb.codex_run_get(run)
+        self.assertEqual((r['pid'], r['pid_cmd']), (os.getpid(), '/x/python3'))
+        self.assertAlmostEqual(r['pid_at'], at, delta=3)
+
+    def test_a_stop_is_not_confirmed_without_a_list_of_programs(self):
+        run = self.running()
+        self.sb.codex_run_update(run, {'pid': 500})
+
+        def fails():
+            raise OSError('ps')
+        for procs in (fails, dict, lambda: {500: {'ppid': 1, 'name': 'python3', 'age': 9}}):
+            self.sb.claude_procs = procs
+            for verb in ('stop', 'dismiss'):
+                with self.assertRaisesRegex(self.sb.RpcError, "Couldn't confirm that this Codex chat stopped"):
+                    self.sb.rpc_codex(verb, {'sid': SID_X}, NOW + 1, self.sb.codex_find(SID_X), runner=self.run)
+            self.assertEqual((self.shown(), self.run.alive), ([SID_X], {run}))  # still running, so it can be tried again
+        self.sb.claude_procs = self.procs
+        self.assertTrue(self.sb.rpc_codex('stop', {'sid': SID_X}, NOW + 1, self.sb.codex_find(SID_X), runner=self.run)['ok'])
 
     def test_fork_starts_codex_fork_and_leaves_the_chat_as_it_was(self):
         self.add()
@@ -989,6 +1938,83 @@ class AppServerTest(unittest.TestCase):
                 self.assertEqual(e.exception.code, -32600)
         finally:
             os.environ.pop('SB_CODEX_EXE', None)
+
+    @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
+    def test_one_that_hangs_goes_when_the_helper_is_killed(self):
+        """The link program ends a helper that takes too long, and a killed helper can't clean up after itself."""
+        d = Path(mkdtemp())
+        exe = d / 'codex'
+        exe.write_text(f'#!{sys.executable}\nimport os, subprocess, sys, time\n'
+                       'p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+                       f'open({str(d / "t")!r}, "w").write(f"{{os.getpid()}} {{p.pid}}")\n'
+                       f'os.replace({str(d / "t")!r}, {str(d / "pids")!r})\n'
+                       'time.sleep(120)\n')
+        exe.chmod(0o755)
+        sb = fresh_sb(Path(mkdtemp()))
+        env = dict(os.environ, SB_HOME=mkdtemp(), PYTHONDONTWRITEBYTECODE='1')
+        helper = sb.subprocess.Popen([sys.executable, '-c', f'import sys; sys.path.insert(0, {str(Path(sb.__file__).parent)!r}); import sb\n'
+                                      f'with sb.CodexAppServer({mkdtemp()!r}, timeout=60, exe={str(exe)!r}): pass'], env=env)
+
+        def runs(pid):
+            out = sb.subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+            return bool(out) and not out.startswith('Z')
+        pids = []
+        try:
+            end = time.time() + 20
+            while not (d / 'pids').exists() and time.time() < end:
+                time.sleep(0.05)
+            pids = [int(x) for x in (d / 'pids').read_text().split()]
+            time.sleep(0.3)
+            self.assertEqual([runs(p) for p in pids], [True, True])
+            helper.kill()
+            helper.wait(10)
+            end = time.time() + 5
+            while any(map(runs, pids)) and time.time() < end:
+                time.sleep(0.05)
+            self.assertEqual([runs(p) for p in pids], [False, False])
+        finally:
+            helper.kill()
+            helper.wait(10)
+            for p in pids:
+                if runs(p):
+                    os.kill(p, 9)
+
+    @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
+    def test_one_that_hangs_while_it_starts_is_ended_with_what_it_started(self):
+        """npm's codex is a small program that starts the real one, so both have to go."""
+        sb = fresh_sb(Path(mkdtemp()))
+        d = Path(mkdtemp())
+        script = d / 'hangs.py'
+        script.write_text('import os, subprocess, sys, time\n'
+                          f'p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+                          f'open({str(d / "t")!r}, "w").write(f"{{os.getpid()}} {{p.pid}}")\n'
+                          f'os.replace({str(d / "t")!r}, {str(d / "pids")!r})\n'
+                          'time.sleep(120)\n')
+
+        def popen(argv, **kw):
+            p = sb.subprocess.Popen([sys.executable, str(script)], **kw)
+            end = time.time() + 20
+            while not (d / 'pids').exists() and time.time() < end:
+                time.sleep(0.05)
+            return p
+
+        def runs(pid):  # a program that ended and nobody has collected yet does not count
+            out = sb.subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+            return bool(out) and not out.startswith('Z')
+        pids = []
+        try:
+            with self.assertRaises(sb.subprocess.TimeoutExpired):
+                with sb.CodexAppServer(Path(mkdtemp()), popen=popen, timeout=0.5, exe='codex'):
+                    pass
+            pids = [int(x) for x in (d / 'pids').read_text().split()]
+            end = time.time() + 5
+            while any(map(runs, pids)) and time.time() < end:
+                time.sleep(0.05)
+            self.assertEqual([runs(p) for p in pids], [False, False])
+        finally:
+            for p in pids:
+                if runs(p):
+                    os.kill(p, 9)
 
 
 # ---- the server

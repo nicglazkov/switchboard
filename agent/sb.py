@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Switchboard machine agent: status line, hooks, handoffs, installer. Stdlib only."""
 import datetime as _dt
+import errno
+import io
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -99,7 +102,7 @@ def _read_tail_lines(path, nbytes=TAIL_BYTES):
 
 
 def transcript_stats(path, nbytes=TAIL_BYTES):
-    out = {'last_prompt': None, 'ctx_tokens': 0, 'last_assistant_ts': None, 'model': None, 'title': None, 'cwd': None, 'bridge': None,
+    out = {'last_prompt': None, 'ctx_tokens': 0, 'last_assistant_ts': None, 'model': None, 'title': None, 'cwd': None, 'branch': None, 'bridge': None,
            'custom_title': None, 'entrypoint': None, 'effort': None, 'speed': None, 'perm': None, 'chrome_used': False,
            'chrome_loaded': None, 'mcp_ts': None, 'ultra': None, 'compacted_ts': None, 'last_ts': None, 'archived_ts': None,
            'cache_ts': None, 'cache_ttl': None, 'chrome_ver': None, 'signin': None}
@@ -155,6 +158,7 @@ def transcript_stats(path, nbytes=TAIL_BYTES):
             out['bridge'] = d.get('bridgeSessionId') or out['bridge']
         if d.get('cwd'):
             out['cwd'] = d['cwd']
+            out['branch'] = d['gitBranch'][:250] if isinstance(d.get('gitBranch'), str) and d['gitBranch'] != 'HEAD' else None
         if d.get('entrypoint'):
             out['entrypoint'] = d['entrypoint']
         if d.get('type') == 'system' and d.get('subtype') == 'compact_boundary':
@@ -224,16 +228,15 @@ def _is_real_user(d):
 # the middle of what was typed. It is the user's own message (about one in thirteen of them, and the longest), so it
 # is never taken for one of the records Claude Code writes itself, which also start with a tag.
 PASTE_TAG_RE = re.compile(r'(</?pasted_content(?:\s[^>]*)?>)')
-PASTE_START_RE = re.compile(r'\s*<pasted_content[\s>]')
 PASTE_KEEP = 6_000  # characters of one paste that go on to the summary: its start and its end, the middle left out
 
 
 def typed_text(s):
     """What the person wrote in one user message, pasted text included and its wrapper tags gone. '' for the records
     Claude Code writes under the user's name: task notifications, slash commands and their output, messages from
-    other agents (they start with a tag)."""
+    other agents (is_injected). HTML or JSX at the start is the person's own."""
     s = (s or '').strip()
-    if s.startswith('<') and not PASTE_START_RE.match(s):
+    if is_injected(s):
         return ''
     if '<pasted_content' not in s:
         return s
@@ -315,6 +318,7 @@ def render_condensed(c):
     return '\n'.join(parts)
 
 # ---------------------------------------------------------------- Handoff
+import contextlib
 import shutil
 import subprocess
 
@@ -523,6 +527,24 @@ def _swap(tmp, p):
             time.sleep(0.005)
 
 
+def _patient(fn, *args, **kw):
+    """fn(*args). Windows refuses to open, look at or copy a file for the instant another program replaces or renames it,
+    so there it is tried again as in _swap."""
+    end = time.monotonic() + 2.0
+    while True:
+        try:
+            return fn(*args, **kw)
+        except PermissionError:
+            if not IS_WIN or time.monotonic() >= end:
+                raise
+            time.sleep(0.005)
+
+
+def _read_busy(p):
+    """p's text. For where "can't be read" must not pass for "isn't there"."""
+    return _patient(p.read_text, encoding='utf-8')
+
+
 def _replace(tmp, p):
     """_swap, and no temp file left behind when it fails."""
     try:
@@ -573,16 +595,45 @@ def _jput_text(p, text):
     _write_then_replace(p, text.encode('utf-8'))
 
 
+GIT_ORPHAN_AGE = 600
 TMP_ORPHAN_AGE = 3600  # a write takes milliseconds: an hour-old temp file has no writer
+
+
+SECRET_TMP_RE = re.compile(r'(?:\.secrets|secrets\.json\.bak)\.(\d+)\.\d+\.tmp')
+
+
+def sweep_secret_tmp(d):
+    """Temp files of the secrets file in folder d whose writer is gone. They hold secrets, so they don't wait an hour.
+    They stay while neither the file nor its copy is whole."""
+    gone, p = 0, Path(d) / 'secrets.json'
+    if _jgood(p) is None and _jgood(p.with_name(p.name + '.bak')) is None:
+        return 0
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+    for n in names:
+        m = SECRET_TMP_RE.fullmatch(n)
+        if m and not _pid_alive(m.group(1)):
+            try:
+                (Path(d) / n).unlink()
+                gone += 1
+            except OSError:
+                pass
+    return gone
 
 
 def sweep_tmp(now=None):
     """Temp files of writers that died before the rename (a kill, a power cut) are never used again: remove them."""
-    now, gone = now or time.time(), 0
+    try:
+        FileSecrets().mend()
+    except OSError as e:
+        log(f'secrets file: {type(e).__name__}')
+    now, gone = now or time.time(), sweep_secret_tmp(SB_HOME)
     pq = paths_q()
-    for d in (paths()['state'], paths()['handoffs'], pq['queue'], pq['seeds'], SB_HOME):
+    for d in (paths()['state'], paths()['handoffs'], pq['queue'], pq['seeds'], SB_HOME, lib_root()):
         try:
-            names = [n for n in os.listdir(d) if n.endswith('.tmp')]
+            names = [n for n in os.listdir(d) if n.endswith('.tmp') and not SECRET_TMP_RE.fullmatch(n)]
         except OSError:
             continue
         for n in names:
@@ -593,6 +644,24 @@ def sweep_tmp(now=None):
                     gone += 1
             except OSError:
                 pass
+    return gone + sweep_git(now)
+
+
+def sweep_git(now=None):
+    """The git folders of ours (rpc_changes) that a killed helper left in the temp folder. An answer takes under a minute."""
+    now, gone, me = now or time.time(), 0, getattr(os, 'getuid', lambda: None)()
+    try:
+        left = [d for d in Path(tempfile.gettempdir()).iterdir() if d.name.startswith('sb-git-')]
+    except OSError:
+        return 0
+    for d in left:
+        try:
+            st = os.lstat(d)
+            if stat.S_ISDIR(st.st_mode) and me in (None, st.st_uid) and now - st.st_mtime > GIT_ORPHAN_AGE:
+                shutil.rmtree(d, ignore_errors=True)
+                gone += 1
+        except OSError:
+            pass
     return gone
 
 
@@ -665,7 +734,11 @@ def lock_take(p, now, ttl, mine=True):
                 cur = _lock_read(p)  # again, now that no other taker can be here
                 if cur is not None and _lock_live(cur, now, ttl):
                     return False
-                _jput_text(p, body)
+                try:
+                    _jput_text(p, body)
+                except OSError:
+                    p.unlink()  # no space to put a name on it: a dead claim left here is waited for by everyone
+                    continue
                 return True
             except OSError:
                 return False
@@ -676,8 +749,15 @@ def lock_take(p, now, ttl, mine=True):
                     pass
         except OSError:
             return False
-        with os.fdopen(fd, 'w') as f:
-            f.write(body)
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.write(body)
+        except OSError:  # a full disk makes the file and cannot fill it: left there, it looked like somebody's claim
+            try:
+                p.unlink()
+            except OSError:
+                pass
+            return False
         return True
     return False
 
@@ -711,26 +791,57 @@ def lock_drop(p):
             return
 
 
-UPDATE_LOCK_TTL, UPDATE_LOCK_WAIT = 10, 1.0
+UPDATE_LOCK_TTL = 10
+UPDATE_LOCK_WAIT = UPDATE_LOCK_TTL + 5  # longer than a claim lasts, so one nobody frees is taken over, not ignored
+HOOK_LOCK_WAIT, HOOK_LOCK_WAIT_SHORT = 4.0, 1.0  # Claude Code and Codex stop most hooks at 10 s, a few of Codex's at 3
+LIST_LOCK_WAIT = 3.0  # the server gives a list 15 s in all, and without an answer calls the computer offline
+_hook_wait = None  # in a hook or a list: the seconds it may still spend waiting for claims, all files together
+_list_pass = False  # in a list: a change whose claim is not to be had is left out, the next list makes it (held.skip)
+
+
+def hook_lock_wait(secs):
+    """This process is a hook: it waits `secs` for claims in all, then goes ahead without them."""
+    global _hook_wait
+    _hook_wait = secs
 
 
 class held:
     """`with held(p):` holds the claim file beside p (p.lock) while a read-change-write of p runs, so a hook and a
-    list that change the same file at the same moment both keep their change. A claim that cannot be had within
-    `wait` seconds is not waited for any longer (a hook must never hang): the block runs anyway, as it did before
-    there was a lock."""
+    list that change the same file at the same moment both keep their change. The wait outlasts a claim, because
+    going ahead without one loses the other writer's change (a slow disk takes seconds to save). Only a hook, which
+    must never hang, gives up sooner (hook_lock_wait) and runs the block anyway. A list gives up sooner too, and
+    makes no change without the claim (`skip`)."""
 
-    def __init__(self, p, wait=UPDATE_LOCK_WAIT):
-        self.lock, self.wait, self.got = p.with_name(p.name + '.lock'), wait, False
+    def __init__(self, p):
+        self.lock, self.got = p.with_name(p.name + '.lock'), False
+        self.skip = False
 
     def __enter__(self):
-        deadline = time.time() + self.wait
+        global _hook_wait
+        start = time.monotonic()
+        free = 0  # looks in a row that found no claim there and still got none
+        seen, deadline = start, start + (UPDATE_LOCK_WAIT if _hook_wait is None else _hook_wait)
         while True:
             try:
                 self.got = lock_take(self.lock, time.time(), UPDATE_LOCK_TTL)
             except OSError:
                 self.got = False
-            if self.got or time.time() >= deadline:
+            t = time.monotonic()
+            if not self.got and os.path.lexists(self.lock):
+                seen, free = t, 0
+            else:
+                free += 1
+            # (a second with no claim there and none to be had: the folder cannot be written, so there is nobody to wait for)
+            # One such look is not enough: the holder may have finished between the try and the look, however long ago.
+            if self.got or free != 1 and (t >= deadline or t - seen > 1):
+                if _hook_wait is not None:
+                    _hook_wait = max(0.0, _hook_wait - (time.monotonic() - start))
+                self.skip = _list_pass and not self.got
+                if self.skip:
+                    log_once(f'claim:{self.lock.name}', f'{self.lock.name}: not to be had, so the list left its change for the next one')
+                elif not self.got:
+                    log(f'{self.lock.name}: still held by another process, so this change was made without it' if t - seen <= 1 else
+                        f'{self.lock.name}: could not be made, so this change was made without it')
                 return self
             # Short: a writer that frees the claim and wants it again takes it back within a millisecond, and on
             # Windows, where a sleep is coarse, a waiter that looked every 10 ms could miss every gap for a second.
@@ -742,12 +853,18 @@ class held:
         return False
 
 
-def locked_update(p, change, wait=UPDATE_LOCK_WAIT):
+def locked_update(p, change):
     """Read the JSON object in p, let change(d) return what to write (None: leave the file alone) and write it, all
-    under the file's claim (see held). Returns what change returned."""
+    under the file's claim (see held). Returns what change returned, None also when a list had to leave it out."""
     if _READ_ONLY:
         return None
-    with held(p, wait):
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)  # the claim lives there too
+    except OSError:
+        pass  # said by the write below
+    with held(p) as h:
+        if h.skip:
+            return None
         d = _jsafe(p)  # a damaged file goes back to its last good copy, not to {}
         if _unopened(p):
             return None  # there and it would not open: left alone, and the change is not made from "nothing"
@@ -1237,10 +1354,20 @@ def _dur(sec):
 def _git_branch(cwd):
     p = Path(cwd or '.')
     for d in [p, *p.parents]:
-        head = d / '.git' / 'HEAD'
-        if head.is_file():
-            ref = head.read_text(encoding='utf-8', errors='ignore').strip()
-            return ref.rsplit('/', 1)[-1] if ref.startswith('ref:') else ref[:7]
+        if not os.path.lexists(d / '.git'):
+            continue
+        try:  # the project wrote these paths: _follow never lets one lead to another server
+            at = Path(os.path.realpath(d))
+            git = _follow(at, '.git')
+            if git is not None and not git.is_dir():  # a worktree or a submodule: the file says where its own .git folder is
+                m = re.match(r'gitdir:\s*(.+)', plain_text(git, errors='ignore') or '')
+                git = _follow(at, m.group(1).strip()) if m else None
+            ref = (plain_text(git / 'HEAD', errors='ignore') or '').strip() if git is not None else ''
+            if not ref:
+                return None
+        except (OSError, ValueError):
+            return None  # never the branch of a repo further up
+        return ref.rsplit('/', 1)[-1] if ref.startswith('ref:') else ref[:7]
     return None
 
 
@@ -1390,6 +1517,10 @@ def _strip(data, now, compact_window):
         five, five_at = _sl_num(k.get('five_hour')), _sl_num(k.get('five_hour_reset'))
         week, week_at = _sl_num(k.get('seven_day')), _sl_num(k.get('seven_day_reset'))
         seen = five is not None or week is not None
+    else:
+        k = chat_limits(d.get('session_id'), {'five_hour': five, 'five_hour_reset': five_at, 'seven_day': week, 'seven_day_reset': week_at},
+                        chat_account(d.get('transcript_path')), now)
+        five, five_at, week, week_at = (k.get(x) for x in ('five_hour', 'five_hour_reset', 'seven_day', 'seven_day_reset'))
     # An idle chat keeps the numbers of its last reply: once their window has reset they are not true any more.
     five = 0.0 if five is not None and five_at and five_at <= now else five
     week = 0.0 if week is not None and week_at and week_at <= now else week
@@ -1611,14 +1742,21 @@ def cache_left(exp, now):
 # wake-ups, [SYSTEM NOTIFICATION...]. Nobody is at the keyboard for those, and holding one strands the session: the
 # notification is dropped and the session waits forever (2026-10-12: an overnight orchestrator lost four reports).
 # Some arrive under one plain line first ("Another Claude session sent a message:"), so that line may come before.
-INJECTED_RE = re.compile(r'\s*(?:Another [^\n<]{1,60} sent a message:[ \t]*\n\s*)?(?:<[A-Za-z][\w:.-]*[\s>/]|<<|\[SYSTEM NOTIFICATION|\[Subagent hand-back\])')
+# Only the tags Claude Code is known to write count (names read from 2.1.358): any tag used to, so a message that
+# began with <div> met neither the limit nor the guard and was missing from the summary. Add a new one here.
+CLAUDE_TAGS = ('task-notification', 'agent-message', 'cross-session-message', 'teammate-message', 'system-reminder',
+               'command-name', 'command-message', 'command-args', 'local-command-stdout', 'local-command-stderr',
+               'local-command-caveat', 'bash-input', 'bash-stdout', 'bash-stderr', 'user-memory-input',
+               'user-prompt-submit-hook', 'mcp-resource-update', 'mcp-polling-update', 'remote-review',
+               'webhook-payload', 'ide_opened_file', 'ide_selection', 'wake', 'relay', 'system-note',
+               'skill-watcher-idle-wake', 'artifact-room-event')
+INJECTED_RE = re.compile(r'\s*(?:Another [^\n<]{1,60} sent a message:[ \t]*\n\s*)?(?:<(?:' + '|'.join(CLAUDE_TAGS) +
+                         r')[\s>/]|<channel\s+source=|<<autonomous-loop|\[SYSTEM NOTIFICATION|\[Subagent hand-back\])')
 
 
 def is_injected(prompt):
     """Claude Code wrote this prompt itself. Never a message that starts with pasted text: that tag wraps what the
-    user pasted (see typed_text), and it used to pass the guard and the budget unheld."""
-    if PASTE_START_RE.match(prompt or ''):
-        return False
+    user pasted (see typed_text)."""
     return bool(INJECTED_RE.match(prompt or ''))
 
 
@@ -1728,15 +1866,57 @@ def _task_roots():
     return roots
 
 
+AGENT_DEPTH = 8  # folders under subagents/ that are looked in: a workflow keeps its agents in workflows/<run>/
+
+
+def _files_under(d, depth=AGENT_DEPTH):
+    """Every file under a folder, as os.DirEntry. Links to other folders are not followed."""
+    try:
+        with os.scandir(d) as it:
+            found = list(it)
+    except OSError:
+        return
+    for e in found:
+        try:
+            is_dir = e.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        if not is_dir:
+            yield e
+        elif depth > 0:
+            yield from _files_under(e.path, depth - 1)
+
+
+def _agent_files(d):
+    """The subagent transcripts under a chat's subagents folder, at any depth. In the folders below it only files
+    named agent-<id>.jsonl count: a workflow keeps a journal of its own beside its agents."""
+    return [Path(e.path) for e in _files_under(d)
+            if e.name.endswith('.jsonl') and (e.name.startswith('agent-') or os.path.dirname(e.path) == str(d))]
+
+
+def _agent_id(f):
+    return f.stem[len('agent-'):] if f.stem.startswith('agent-') else f.stem
+
+
+def _job_of(sid):
+    """The job id of a background chat, from the jobs' own files (~/.claude/jobs/<id>/state.json), for a hook, which is
+    only told the session's id. None for a chat that is no background job."""
+    for _, c, _ in account_folders():
+        for f in (c / 'jobs').glob('*/state.json'):
+            if _jdict(f).get('sessionId') == sid:
+                return f.parent.name
+    return None
+
+
 def children_active_ts(sid, bg_id=None):
     """Newest write by the session's own subagents or background commands (0 when none). While they work the session
     is busy, not idle, even though its own transcript is quiet."""
     newest = 0.0
     try:
         for d in _task_dirs(sid, bg_id):
-            for f in d.iterdir():
+            for e in _files_under(d):
                 try:
-                    newest = max(newest, f.stat().st_mtime)
+                    newest = max(newest, e.stat().st_mtime)
                 except OSError:
                     pass
     except OSError:
@@ -1752,7 +1932,7 @@ CHILD_LIVE = 90  # a subagent or command output written this recently is still w
 REPLY_LIVE = 15 * 60  # an unfinished turn older than this is a dead one, not a reply in progress
 LASTING_CMD = 30 * 60  # a background command still running this long after Claude's turn ended is one that stays up
 PENDING_KEEP = 6 * 3600  # a result older than this that never reached the chat is not waited for
-TAIL_BYTES = 2_000_000
+TAIL_LINES_BYTES = 2_000_000
 SHELLS = {'bash', 'zsh', 'sh', 'fish', 'dash', 'cmd', 'powershell', 'pwsh'}
 
 
@@ -1762,7 +1942,7 @@ def _is_shell(name):
     return (base[:-4] if base.endswith('.exe') else base) in SHELLS
 
 
-def _tail_lines(path, size=TAIL_BYTES):
+def _tail_lines(path, size=TAIL_LINES_BYTES):
     try:
         with open(path, 'rb') as f:
             f.seek(0, 2)
@@ -1777,9 +1957,9 @@ def _tail_lines(path, size=TAIL_BYTES):
     return raw, lines
 
 
-def _turn_open(lines):
+def _turn_open(lines, unsure=False):
     """True when the last turn of the main chat has not finished: Claude's last message asked for a tool, or the
-    newest entry is a prompt or a tool result Claude has not answered yet."""
+    newest entry is a prompt or a tool result Claude has not answered yet. `unsure` when no line says."""
     for line in reversed(lines):
         try:
             d = json.loads(line)
@@ -1796,7 +1976,7 @@ def _turn_open(lines):
         t = _text_of(c).lstrip()
         # an interrupted turn, or a slash command Claude Code ran itself (/model, /clear): nobody answers those
         return not t.startswith(('[Request interrupted', '<command-name>', '<local-command', '<command-message>'))
-    return False
+    return unsure
 
 
 TAIL_READ = 96_000   # bytes of the transcript a waiting chat's tail is read from
@@ -1873,6 +2053,89 @@ def _subagent_label(f):
     return 'subagent'
 
 
+HANDBACK = 'SubagentHandback'  # the call a subagent ends with: its report is the call's `message`
+
+
+def _agent_tail(lines):
+    """How a subagent's transcript ends: {how, result, error, tokens, model, last}. how: 'finished', 'failed' (an
+    error from the API ended it), 'stopped' (somebody interrupted it), 'open' (a call or an answer is still due) or
+    None when no message was found. tokens: what its last reply read and wrote, the number Claude Code shows."""
+    out = {'how': None, 'result': None, 'error': None, 'tokens': None, 'model': None, 'last': None}
+    waits = set()  # calls whose result is the last thing in it
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or d.get('type') not in ('user', 'assistant') or d.get('isMeta'):
+            continue
+        m = _msg(d)
+        c = m.get('content')
+        blocks = [b for b in c if isinstance(b, dict)] if isinstance(c, list) else []
+        if out['last'] is None and isinstance(d.get('timestamp'), str):
+            out['last'] = _ts(d['timestamp'])
+        if d['type'] == 'user':
+            if out['how'] is None:
+                waits = {b.get('tool_use_id') for b in blocks if b.get('type') == 'tool_result'}
+                cut = not waits and _text_of(c).lstrip().startswith('[Request interrupted')
+                out['how'] = 'stopped' if cut else 'open'
+            continue
+        if d.get('isApiErrorMessage'):
+            if out['how'] is None:
+                out.update(how='failed', error=_text_of(c).strip())
+            continue
+        u = m.get('usage')
+        if out['tokens'] is None and isinstance(u, dict):
+            out['tokens'] = sum(v for v in (u.get(k) for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens',
+                                                               'output_tokens')) if isinstance(v, int) and not isinstance(v, bool))
+        if out['model'] is None and isinstance(m.get('model'), str) and not m['model'].startswith('<'):
+            out['model'] = m['model']
+        calls = [b for b in blocks if b.get('type') == 'tool_use']
+        back = next((b for b in calls if b.get('name') == HANDBACK), None)
+        if out['how'] is None:
+            out['how'] = 'open' if (calls and not back) or m.get('stop_reason') is None and not back else 'finished'
+        elif back and back.get('id') in waits:
+            out['how'] = 'finished'
+        waits = set()
+        if out['how'] == 'finished' and out['result'] is None:
+            said = back['input'].get('message') if back and isinstance(back.get('input'), dict) else None
+            out['result'] = (said if isinstance(said, str) else _text_of(c)).strip() or None
+        if out['tokens'] is not None and out['model'] and (out['result'] or out['how'] != 'finished'):
+            break
+    if waits:
+        out['how'] = None  # the call that last result belongs to is further up: these lines can't say
+    return out
+
+
+def _agent_end(f):
+    """_agent_tail of a file, read from its end only: a little, and more when its last message is longer than that."""
+    got = _agent_tail([])
+    for size in (TAIL_READ, TAIL_BYTES):
+        raw, lines = _tail_lines(f, size)
+        got = _agent_tail(lines)
+        if got['how'] and (got['result'] or got['how'] != 'finished') or len(raw) < size:
+            break
+    return got
+
+
+def _chat_since(a, procs, now):
+    """Since when the chat's own process has run, or None when none is known to run. What a subagent of it wrote
+    after that, it wrote for this process. Windows does not say how old a process is: the last 15 minutes then."""
+    p = (procs or {}).get((a or {}).get('pid'))
+    if not p:
+        return None
+    age = p.get('age')
+    return now - (age if isinstance(age, (int, float)) and age > 0 else REPLY_LIVE)
+
+
+def _agent_quiet(f, ident, mt, now, since, raw=b''):
+    """True when a subagent that wrote nothing for a while is still at work: the chat's process it wrote under still
+    runs, its transcript stops in the middle of a call, and nothing says it ended."""
+    if since is None or mt < since or now - mt > PENDING_KEEP or f'<task-id>{ident}</task-id>'.encode() in raw:
+        return False
+    return _jdict(f.with_name(f.stem + '.meta.json')).get('finished') is not True and _agent_end(f)['how'] == 'open'
+
+
 def busy_report(sid, now, agents=None, procs=None, transcript=None, detail=None):
     """What would be cut off if this chat were restarted or stopped now:
     {live, subagents: [label], commands: [label], replying, pending: [label], summary}.
@@ -1890,6 +2153,8 @@ def busy_report(sid, now, agents=None, procs=None, transcript=None, detail=None)
         t_mtime = Path(tp).stat().st_mtime if tp else 0
     except OSError:
         t_mtime = 0
+    a = _agent_for(sid, agents or [])
+    since = _chat_since(a, procs, now)
     seen, whole = set(), {}
 
     def launched(ident):  # Claude Code names a background command's id when it starts it; a foreground call's spill
@@ -1900,14 +2165,15 @@ def busy_report(sid, now, agents=None, procs=None, transcript=None, detail=None)
             except OSError:
                 whole[ident] = ident.encode() in raw
         return whole[ident]
-    for d in sorted(_task_dirs(sid), key=lambda d: d.name != 'subagents'):  # subagents first: their output file
-        sub = d.name == 'subagents'                                           # under tasks/ is the same transcript
+    dirs = _task_dirs(sid, a.get('id') if a else None)
+    for d in sorted(dirs, key=lambda d: d.name != 'subagents'):  # subagents first: their output file
+        sub = d.name == 'subagents'                              # under tasks/ is the same transcript
         try:
-            files = [f for f in d.iterdir() if f.suffix == ('.jsonl' if sub else '.output')]
+            files = _agent_files(d) if sub else [f for f in d.iterdir() if f.suffix == '.output']
         except OSError:
             continue
         for f in files:
-            ident = f.stem[len('agent-'):] if sub and f.stem.startswith('agent-') else f.stem
+            ident = _agent_id(f) if sub else f.stem
             if ident in seen:
                 continue
             seen.add(ident)
@@ -1918,11 +2184,14 @@ def busy_report(sid, now, agents=None, procs=None, transcript=None, detail=None)
             label = _subagent_label(f) if sub else 'background command'
             if now - mt <= CHILD_LIVE:
                 (subs if sub else cmds).append(label)
+            elif sub and _agent_quiet(f, ident, mt, now, since, raw):
+                subs.append(label)  # nothing written for a while, but it is in the middle of a long call
+            elif sub and (f.parent != d or _jdict(f.with_name(f.stem + '.meta.json')).get('parentAgentId')):
+                continue  # its result goes to the agent or workflow that started it, never to the chat
             elif mt > t_mtime and now - mt <= PENDING_KEEP and f'<task-id>{ident}</task-id>'.encode() not in raw \
                     and (sub or launched(ident)):
                 # finished after the chat last wrote anything, and no task notification for it reached the chat
                 pending.append(label)
-    a = _agent_for(sid, agents or [])
     for x in agents or []:  # subagents Claude Code lists as their own agents (when it does)
         if sid in (x.get('parentSessionId'), x.get('parent_session_id'), x.get('parent')) and \
                 x.get('status') not in (None, 'stopped') and x.get('state') not in ('done', 'failed'):
@@ -1981,9 +2250,13 @@ def busy_summary(subs, cmds, replying, pending, lasting_s=None):
     return s[0].upper() + s[1:] + '.'
 
 
+# /model, /plugin:skill or /some/folder:skill. A path (/photos/shot.png, /src/app.py:42) or a // comment is a message.
+SLASH_RE = re.compile(r'/(?:[\w:-]+|[\w-]+(?:/[\w-]+)+:[A-Za-z][\w:-]*)(?:\s|$)')
+
+
 def guard_decision(prompt, ctx, cold, held, has_pass, now):
     p = (prompt or '').strip()
-    if p.startswith('/'):
+    if SLASH_RE.match(p):
         return {'action': 'allow'}
     if p.lower() == 'fresh':
         return {'action': 'fresh'}
@@ -2021,11 +2294,14 @@ def _jput(p, obj, keep=False):
     if keep:
         if _unopened(p):
             raise OSError(f'{p.name} could not be opened, so it is not written over')
-        _jkeep(p)
+        if str(p) not in _DAMAGED:  # (still there when it could not be put aside: the good copy stays)
+            _jkeep(p)
     _write_then_replace(p, json.dumps(obj).encode('utf-8'))
+    _DAMAGED.discard(str(p))
 
 
 BAD_KEEP = 3  # damaged copies of one file that are kept (<name>.bad-<time>), the same as the server's durable.py
+_DAMAGED = set()  # files whose own contents were no good the last time _jsafe read them: it answered with the copy or {}
 _UNOPENED = set()  # files _jsafe found there and could not open: not damaged, and not to be written over
 
 
@@ -2049,29 +2325,41 @@ def _jobject(d, ok=None):
 def _jkeep(p, copy=False):
     """Keep p as <name>.bak when it holds a JSON object. A hard link where the disk has them (p is replaced right
     after, never changed in place, so the link keeps the old contents), else a copy with the same mode. copy: always
-    a copy, for a .bak made after the write, which a link would tie to the file it is there to stand in for."""
+    a copy, for a .bak made after the write, which a link would tie to the file it is there to stand in for. Made
+    beside it and then renamed, so one that fails half way leaves the copy from before. Whether the copy was made: a
+    file that must not leave its old contents behind asks (FileSecrets)."""
+    made = False
     try:
-        if _jgood(p) is None:
-            return  # nothing there, or damaged: the copy from before stays
-        bak = p.with_name(p.name + '.bak')
-        try:
-            bak.unlink()
-        except FileNotFoundError:
-            pass
+        raw = p.read_bytes()
+        if _jobject(json.loads(raw.decode('utf-8'))) is None:
+            return False  # damaged: the copy from before stays
+    except (OSError, ValueError):
+        return False
+    bak = p.with_name(p.name + '.bak')
+    tmp = p.with_name(f'{bak.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    try:
+        tmp.unlink(missing_ok=True)
         try:
             if copy:
                 raise OSError('a copy was asked for')
-            os.link(p, bak)
+            os.link(p, tmp)
         except OSError:
-            fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), os.stat(p).st_mode & 0o777)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), os.stat(p).st_mode & 0o777)
             with os.fdopen(fd, 'wb') as f:
-                f.write(p.read_bytes())
+                f.write(raw)
                 _to_disk(f)
+        _replace(tmp, bak)
+        made = True
     except OSError:
         pass
+    try:
+        tmp.unlink(missing_ok=True)  # (a rename onto another name of the same file leaves it)
+    except OSError:
+        pass
+    return made
 
 
-def _jsafe(p, ok=None):
+def _jsafe(p, ok=None, copy=False):
     """For a file that is read, changed and written back (names, the library's index, secrets): its JSON object, and
     never "nothing" for a file that is there and cannot be read. That used to be read as {} and the next write put
     one entry over the whole list. The damaged file is renamed <name>.bad-<time> (the newest BAD_KEEP are kept) and
@@ -2081,36 +2369,60 @@ def _jsafe(p, ok=None):
     Damaged means its contents: not JSON, or not what the file holds. A file that is there and will not open (no
     permission, too many open files, another program holding it) says nothing about its contents, so it is left
     where it is. The caller still gets {}, and _unopened(p) is true until it reads again: _jput will not write to
-    it, and a caller with more than one file to change asks first."""
+    it, and a caller with more than one file to change asks first. The same while p is damaged or missing and its copy
+    is there and will not open: that copy may be the last good one, so p stays where it is until the copy opens.
+
+    copy: a missing p is answered from its copy also when nothing was put aside (secrets)."""
+    _DAMAGED.discard(str(p))
+    _UNOPENED.discard(str(p))
+    raw, d = None, None
     try:
         raw = p.read_bytes()
-    except FileNotFoundError:
-        _UNOPENED.discard(str(p))
-        return {}
-    except OSError as e:
-        _UNOPENED.add(str(p))
-        log(f'{p.name} could not be opened ({e.__class__.__name__}): it is left as it is and not written over')
-        return {}
-    _UNOPENED.discard(str(p))
-    try:
         d = _jobject(json.loads(raw.decode('utf-8')), ok)
-    except ValueError:
-        d = None
+    except (FileNotFoundError, ValueError):
+        pass
+    except OSError as e:
+        return _jshut(p, p, e)
     if d is not None:
         return d
+    try:
+        good = _jobject(json.loads(p.with_name(p.name + '.bak').read_bytes().decode('utf-8')), ok)
+    except (FileNotFoundError, ValueError):
+        good = None
+    except OSError as e:
+        return _jshut(p, p.with_name(p.name + '.bak'), e)
+    if raw is None:
+        if good is None or not (copy or _jbads(p)):
+            return {}
+        _DAMAGED.add(str(p))  # put aside before, and nothing was written since
+        return good
+    _DAMAGED.add(str(p))
     if not raw and ok is None and not p.with_name(p.name + '.bak').exists():
         return {}  # made empty and never written: nothing was lost
     kept = p.with_name(f'{p.name}.bad-{time.strftime("%Y%m%d-%H%M%S")}')
     try:
         os.replace(p, kept)
-        old = sorted(n for n in os.listdir(p.parent) if n.startswith(p.name + '.bad-'))
-        for n in old[:-BAD_KEEP]:
+        for n in _jbads(p)[:-BAD_KEEP]:
             (p.parent / n).unlink()
     except OSError:
         pass
-    d = _jgood(p.with_name(p.name + '.bak'), ok)
-    log(f'{p.name} could not be read: kept as {kept.name}, ' + ('and its last good copy is used' if d is not None else 'and it starts empty'))
-    return d if d is not None else {}
+    log(f'{p.name} could not be read: kept as {kept.name}, ' + ('and its last good copy is used' if good is not None else 'and it starts empty'))
+    return good if good is not None else {}
+
+
+def _jbads(p):
+    """The names of the damaged files that were put aside for p, oldest first."""
+    try:
+        return sorted(n for n in os.listdir(p.parent) if n.startswith(p.name + '.bad-'))
+    except OSError:
+        return []
+
+
+def _jshut(p, f, e):
+    """f (p itself or its copy) is there and will not open: what p holds is not known now (_unopened)."""
+    _UNOPENED.add(str(p))
+    log(f'{f.name} could not be opened ({e.__class__.__name__}): {p.name} is left as it is and not written over')
+    return {}
 
 
 def held_get(sid):
@@ -2131,14 +2443,20 @@ def held_clear(sid):
 CARRY_TTL = 30 * 60  # the server waits up to 15 minutes for the reply to end before it relaunches
 
 
-def carry_set(sid, prompt, now):
+def carry_set(sid, prompt, now, off=None):
     """What a chat is told when it comes back from a relaunch it asked for itself (the computer_use tool). Kept here,
-    on the chat's own machine, so a server that predates it still relaunches the chat and the message still arrives."""
-    _jput(paths()['state'] / f'{sid}.carry.json', {'prompt': prompt, 'ts': now})
+    on the chat's own machine, so a server that predates it still relaunches the chat and the message still arrives.
+    `off` is what it is told instead when computer use turns out not to be on for its folder."""
+    _jput(paths()['state'] / f'{sid}.carry.json', dict({'prompt': prompt, 'ts': now}, **({'off': off} if off else {})))
 
 
 def carry_take(sid, now):
     """That message, once: None when there is none or it is older than CARRY_TTL."""
+    return (carry_rec(sid, now) or {}).get('prompt')
+
+
+def carry_rec(sid, now):
+    """The same as {prompt, off?}."""
     p = paths()['state'] / f'{sid}.carry.json'
     rec = _jget(p)
     try:
@@ -2147,7 +2465,7 @@ def carry_take(sid, now):
         pass
     if not isinstance(rec, dict) or not isinstance(rec.get('prompt'), str) or not isinstance(rec.get('ts'), (int, float)):
         return None
-    return rec['prompt'] if 0 <= now - rec['ts'] <= CARRY_TTL else None
+    return {k: rec[k] for k in ('prompt', 'off') if isinstance(rec.get(k), str)} if 0 <= now - rec['ts'] <= CARRY_TTL else None
 
 
 def pass_take(sid, now):
@@ -2186,13 +2504,8 @@ def pending_discard_session(sid):
                 pass
 
 
-def pending_take(pid, now):
-    p = paths()['pending'] / f'{pid}.json'
-    rec = _jget(p)
-    try:
-        p.unlink()
-    except OSError:
-        pass
+def pending_get(pid, now):
+    rec = _jget(paths()['pending'] / f'{pid}.json')
     if not rec or now - rec.get('ts', 0) > PENDING_TTL:
         return None
     return rec
@@ -2263,10 +2576,117 @@ MACHINE_RE = re.compile(r'[a-z0-9]{1,32}')
 SERVER_URL_RE = re.compile(r'https?://[A-Za-z0-9.:\[\]%-]{1,200}')
 
 
+# agent_conf's answer while the file can't be read and this process never read it. `unread` also stays in a file that was
+# written anew after damage, until the server's next check-in says the limits again (remember_identity).
+CONF_UNREAD = {'roam': False, 'unread': True}
+CONF_WAIT, CONF_WAIT_AGAIN = 1.0, 10.0  # seconds a refusal first waits for the file, and until one waits again
+_conf_last = {}  # path -> what this process last read there or wrote
+_conf_why = {'error': None, 'waited': None}  # what the last failed read said; when a refusal last waited for nothing
+
+
+def _conf_traces(p):
+    """Whether a missing agent.json was there before. Yes as well when the folder can't be looked into."""
+    try:
+        return any(n == p.name + '.bak' or n.startswith(p.name + '.bad-') for n in os.listdir(p.parent))
+    except OSError as e:
+        return not isinstance(e, FileNotFoundError)
+
+
+def _conf_read():
+    """The JSON object in agent.json, {} when there is no such file, None when it is there and can't be read. One that
+    was put aside and not written anew yet (_jsafe) is there too: only a computer with no trace of one never had it."""
+    p = SB_HOME / 'agent.json'
+    try:
+        d = json.loads(p.read_text(encoding='utf-8'))
+        if not isinstance(d, dict):
+            raise ValueError('not an object')
+    except FileNotFoundError as e:
+        if _conf_traces(p):
+            _conf_why['error'] = e
+            return None
+        _conf_last.pop(str(p), None)
+        return {}
+    except (OSError, ValueError) as e:
+        _conf_why['error'] = e
+        return None
+    _conf_why['error'] = None
+    _conf_last[str(p)] = d
+    return d
+
+
 def agent_conf():
-    """What the server told this machine about itself (agent.json): its name, its folder, where to report."""
-    d = _jget(SB_HOME / 'agent.json')
-    return d if isinstance(d, dict) else {}
+    """What the server told this machine about itself (agent.json): its name, its folder, where to report; and the
+    places added here. {} only when there is no such file. One that is there and can't be read (busy, no permission,
+    damaged) may hold a limit someone set, so the last values this process knows count, else CONF_UNREAD: no roaming,
+    no options, no places, and machine_root refuses."""
+    d = _conf_read()
+    return d if d is not None else _conf_last.get(str(SB_HOME / 'agent.json'), CONF_UNREAD)
+
+
+def agent_conf_update(change):
+    """locked_update for agent.json. After damage it starts from the last good copy, or from what this process knows,
+    with the limits on the strict side until the server's next check-in (CONF_UNREAD). The copy beside it is of what
+    was just written, not of the file before: a place that was removed, or a limit, is never undone by it."""
+    p = SB_HOME / 'agent.json'
+    if _READ_ONLY:
+        return None
+
+    bak = p.with_name(p.name + '.bak')
+
+    def step(d):  # d: what _jsafe just read. The file is not read a second time: that could fail, and say otherwise
+        if str(p) not in _DAMAGED and (d or p.exists() or not _conf_traces(p)):
+            return change(d)
+        try:
+            copy = _jobject(json.loads(bak.read_text(encoding='utf-8')))
+        except (FileNotFoundError, ValueError):
+            copy = None
+        except OSError:
+            return None  # the copy is there and won't open: nothing is written from "nothing", the next try may read it
+        base = dict(copy or _conf_last.get(str(p)) or {}, **CONF_UNREAD)
+        new = change(base)
+        return new if new is not None else base
+    new = locked_update(p, step)
+    if new is not None:
+        _conf_last[str(p)] = new
+    with held(p) as h:
+        if not h.skip:
+            _jkeep(p, copy=True)
+    return new
+
+
+def _conf_wait():
+    """agent_conf, for a caller that has to refuse without it: a file another program holds is mostly free again within
+    a second."""
+    c, end = agent_conf(), time.monotonic() + CONF_WAIT
+    if c.get('unread') and _conf_why['waited'] and time.monotonic() - _conf_why['waited'] < CONF_WAIT_AGAIN:
+        return c
+    while c.get('unread') and isinstance(_conf_why['error'], OSError) and time.monotonic() < end:  # (damage doesn't pass)
+        time.sleep(0.05)
+        c = agent_conf()
+    _conf_why['waited'] = time.monotonic() if c.get('unread') else None
+    return c
+
+
+def conf_problem(at='there'):
+    """Why agent.json can't be read, and what helps."""
+    p, e = shown_path(SB_HOME / 'agent.json'), _conf_why['error']
+    if e is None or isinstance(e, (ValueError, FileNotFoundError)):
+        return (f"Switchboard's settings file {at} was damaged ({p}). It's put right when the server next checks in, as long as "
+                "the disk isn't full. Try again in a minute.")
+    if isinstance(e, PermissionError) and not IS_WIN:
+        return f"Switchboard has no permission to read its settings file {at} ({p}). Give the user it runs as permission to read it."
+    return (f"Switchboard's settings file {at} can't be opened right now ({p}). Try again in a moment. If this goes on, another "
+            "program holds the file, or Switchboard has no permission to read it.")
+
+
+def conf_unread():
+    return ValueError("That computer's folders and limits aren't known right now, so no chat can start there. " + conf_problem())
+
+
+def conf_known():
+    """Refuses while nobody can say what this computer's limits are."""
+    if _conf_wait().get('unread'):
+        raise conf_unread()
 
 
 def remember_identity(req):
@@ -2295,14 +2715,26 @@ def remember_identity(req):
         want['options'] = {k: req['options'].get(k) is True for k in OPTION_KEYS}
         # where long chats compact, beside its switch; a server that names none (an older one) means 300k
         want['compact_at'] = compact_ok(req.get('compact_at'))
-    cur = agent_conf()
-    new = dict(cur, **want)
-    if new != cur:
+    cur = _conf_read()
+    if cur is None or cur.get('unread') or dict(cur, **want) != cur or (cur and _jgood(SB_HOME / 'agent.json.bak') != cur):
+        cur = None
+
+        def change(d):
+            nonlocal cur
+            cur = d
+            new = dict({k: v for k, v in d.items() if k != 'unread'}, **want)
+            return new if new != d else None
         try:
-            SB_HOME.mkdir(parents=True, exist_ok=True)
-            _jput(SB_HOME / 'agent.json', new)
+            agent_conf_update(change)
         except OSError:
             pass
+        if cur is None:
+            return  # it can't be read right now, and the person's own places are in it: the next check-in tries again
+        if 'options' in want and (cur.get('options') or {}).get(OWN_CODEX_KEY) and not want['options'][OWN_CODEX_KEY]:
+            try:
+                codex_own_forget()
+            except Exception:
+                log(f'own Codex chats: {traceback.format_exc(limit=2)}')
         setup_keys = [k for k in OPTION_KEYS if k.startswith('setup_')]
         if 'options' in want and ({k: (cur.get('options') or {}).get(k) for k in setup_keys} !=
                                   {k: want['options'][k] for k in setup_keys}
@@ -2319,12 +2751,13 @@ def remember_identity(req):
 
 # The opt-in settings, as the server sends them with every poll. Until the first poll says, all are off.
 OPTION_KEYS = ('ai_ask_cards', 'ai_chat_names', 'ai_auto_machine', 'ai_stop_check', 'setup_subagent_rule',
-               'setup_explore_agent', 'setup_compact_window', 'setup_shared_context')
+               'setup_explore_agent', 'setup_compact_window', 'setup_shared_context', 'setup_own_codex')
 
 
 def option(key):
     """Whether the user turned this opt-in setting on (Settings on the server)."""
-    return (agent_conf().get('options') or {}).get(key) is True
+    c = agent_conf()
+    return not c.get('unread') and (c.get('options') or {}).get(key) is True
 
 
 def machine_name():
@@ -2636,12 +3069,11 @@ def budget_notice_due(sid, b):
 
 def budget_notice_sent(sid, b):
     p = paths()['state'] / 'budget_seen.json'
-    seen = _jget(p)
-    seen = {k: v for k, v in (seen if isinstance(seen, dict) else {}).items() if v == b['day']}  # only today's
+    seen = {k: v for k, v in _jsafe(p).items() if v == b['day']}  # only today's
     seen[sid] = b['day']
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        _jput(p, seen)
+        _jput(p, seen, keep=True)  # (keep: not over a file that would not open)
     except OSError:
         pass
 
@@ -2716,7 +3148,9 @@ def _fresh_context(handoff_text, held_prompt, path=None, extra=''):
            "session's transcript and includes the user's standing instructions verbatim; follow them.\n\n")
     tail = ''
     if held_prompt:
-        tail = f'\n\nThe user\'s message that was held when the old session went cold:\n"""{held_prompt[:3000]}"""\nTreat it as their current request.'
+        long = _held_file(held_prompt) if len(held_prompt) > SAID_INLINE else None
+        tail = _said_context(held_prompt, long) if long else \
+            f'\n\nThe user\'s message that was held when the old session went cold:\n"""{held_prompt}"""\nTreat it as their current request.'
     tail += extra
     if len(pre) + len(handoff_text) + len(tail) <= INJECT_MAX or not path:
         return pre + handoff_text + tail
@@ -2732,6 +3166,10 @@ def _fresh_context(handoff_text, held_prompt, path=None, extra=''):
 def handle_hook(inp, now, claude_pid, spawn=None, notify=None, budget=None):
     """One hook. A typed prompt first meets the usage budget (budget_gate: the hard limit blocks it), then the
     guard; the over-budget line joins whatever comes out."""
+    try:
+        gate_moved(inp)
+    except Exception:
+        log(f'asks: {traceback.format_exc(limit=2)}')
     block, b = budget_gate(inp, now, budget)
     if block:
         return block
@@ -2804,7 +3242,7 @@ def _handle_hook(inp, now, claude_pid, spawn=None, notify=None):
         if note is not None:
             stats = transcript_stats(tp)
             cold = is_cold({}, stats, now, _jdict(paths()['state'] / TTL_FILE).get(sid))
-            if cold and now - children_active_ts(sid) >= GUARD_IDLE:  # any size: the notice is shown either way
+            if cold and now - children_active_ts(sid, _job_of(sid)) >= GUARD_IDLE:  # any size: the notice is shown either way
                 log(f'guard: kept a restart notice from running a turn in cold chat {sid[:8]} ({stats["ctx_tokens"]} tokens)')
                 return {'decision': 'block', 'reason': note or 'A background helper of this chat stopped when the chat restarted.'}
     if ev == 'UserPromptSubmit' and sid and tp and (is_injected(inp.get('prompt')) or inp.get('agent_id')):
@@ -2823,7 +3261,7 @@ def _handle_hook(inp, now, claude_pid, spawn=None, notify=None):
             state = {}  # compacted since the status line last rendered: its size is from before
         ctx = max(stats['ctx_tokens'], state.get('ctx_tokens') or 0)
         cold = is_cold(state, stats, now, _jdict(paths()['state'] / TTL_FILE).get(sid))
-        if cold and ctx >= GUARD_CTX and now - children_active_ts(sid) < GUARD_IDLE:
+        if cold and ctx >= GUARD_CTX and now - children_active_ts(sid, _job_of(sid)) < GUARD_IDLE:
             cold = False  # its subagents or background commands wrote within the hour: working, not idle
         held = held_get(sid)
         prompt = inp.get('prompt') or ''
@@ -2886,12 +3324,12 @@ def _handle_hook(inp, now, claude_pid, spawn=None, notify=None):
             except OSError:
                 return None
         if src == 'clear' and claude_pid:
-            rec = pending_take(claude_pid, now)
+            rec = pending_get(claude_pid, now)
             if not rec:
+                pending_discard(claude_pid)
                 return None
             if sid and rec.get('session_id') != sid:
                 mark_replaced(rec['session_id'], 'fresh', now, {'machine': machine_name(), 'sid': sid})
-            held_clear(rec['session_id'])  # delivered here; never again from the app's Start fresh
             notify({'event': 'guard_answer', 'machine': machine_name(), 'session_id': rec['session_id'], 'ts': now})
             hp = handoff_path(rec['session_id'])
             if rec.get('transcript_path') and os.path.isfile(rec['transcript_path']):  # written now that Start fresh was picked
@@ -2908,7 +3346,10 @@ def _handle_hook(inp, now, claude_pid, spawn=None, notify=None):
                               f'before answering, check whether that file exists now and Read it if so. Until it does, '
                               f'the previous transcript is at {rec["transcript_path"]}; grep it for details instead '
                               f'of reading it whole.)'), None
-            return _ctx_out('SessionStart', _fresh_context(text, rec.get('held'), path))
+            out = _ctx_out('SessionStart', _fresh_context(text, rec.get('held'), path))
+            pending_discard(claude_pid)  # only now: a hook that failed or ran out of time leaves the message to send
+            held_clear(rec['session_id'])  # delivered here; never again from the app's Start fresh
+            return out
         return None
     if ev == 'Stop' and sid:
         return None  # status line already records cache expiry; kept as an explicit no-op for Plan 2
@@ -2928,8 +3369,612 @@ def _handle_hook(inp, now, claude_pid, spawn=None, notify=None):
     return None
 
 
+# ---------------------------------------------------------------- Answering a prompt without its terminal
+# Spec docs/specs/2026-12-24-feature-push/answering.md (#159). Claude Code runs `sb.py hook-ask` for each prompt; that
+# process writes the request down, waits, and prints the answer someone gave in Switchboard. What it prints can only
+# answer its own prompt. Printing nothing decides nothing: the prompt stays with the person in the terminal, and that is
+# what happens whenever anything here is unclear.
+#
+# One request is up to six files in state/asks, each written once and never changed: <id>.json (the request),
+# <sid>.<id>.open (it waits), <id>.answer.json (an answer on its way), <id>.taken.json (the answer the waiting process
+# took; who gave it), <id>.done.json (the chat went on with it), <id>.closed.json (it ended without one). Making a file
+# and renaming it each have one winner, so an answer goes in once however many devices send one.
+GATE_HOLD = 24 * 3600    # a request waits a day, then the prompt is the terminal's alone
+GATE_TIMEOUT = GATE_HOLD + 300  # what Claude Code gives the hook: longer, so the hook always ends by itself
+GATE_TICK = 0.25
+GATE_SHOWN = 10.0        # by now Claude Code must say the chat is waiting; if not, the hook may be in the prompt's way
+GATE_AGAIN = 30.0        # and it is asked again this often: a prompt answered in the terminal doesn't end the hook
+GATE_TAKE = 5.0          # an answer nobody took by now is taken back
+GATE_SURE = 5.0          # how long the chat has to show that its prompt took the answer
+GATE_FRESH = 30.0        # the waiting process refuses an older answer (left over from before a sleep)
+GATE_TEXT = 20_000       # characters of input shown; past it nobody has seen the whole of it, so it cannot be allowed
+GATE_SAY = 4_000         # characters of a message with a no, or of a typed answer
+GATE_KEEP = 30 * 86400   # who answered what
+GATE_PAST = 20
+GATE_CLAUDE = (2, 1, 358)  # the first Claude Code seen to show its own prompt while the hook waits; older ones are left alone
+# letters and marks that draw nothing: Hangul and Khmer fillers, braille blank, joiner, variation selectors
+GATE_BLANK_RE = re.compile('[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]')
+GATE_ID_RE = re.compile(r'q-[0-9a-f]{32}')
+GATE_TITLES = {'Bash': 'Run a command', 'PowerShell': 'Run a command', 'Edit': 'Change a file', 'MultiEdit': 'Change a file',
+               'NotebookEdit': 'Change a notebook', 'Write': 'Write a file', 'Read': 'Read a file',
+               'WebFetch': 'Open a web page', 'WebSearch': 'Search the web'}
+GATE_CHOICES = {'permission': ['allow', 'deny'], 'plan': ['approve', 'keep'], 'question': ['answer']}
+GATE_GONE = "That isn't open anymore, so nothing was sent."
+GATE_BUSY = "That computer can't read this prompt right now, so nothing was sent. Try again in a moment."
+
+
+def gate_on():
+    """Off unless this computer has the file answer.on in Switchboard's folder. The hook is in Claude Code's settings
+    only while it is on (merge_settings), so turning it on or off takes an `sb.py install` too."""
+    return (SB_HOME / 'answer.on').is_file()
+
+
+def gate_knows(version):
+    return tuple(int(x) for x in (version or '0').split('.')) >= GATE_CLAUDE
+
+
+def _gate_version(tp):
+    """The Claude Code a chat runs, as its transcript says (it may be older than the one installed now)."""
+    for line in reversed(_tail_lines(tp)[1] if tp else []):
+        if b'"version"' in line:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and isinstance(d.get('version'), str) and _ver(d['version']):
+                return _ver(d['version'])
+    return claude_version()
+
+
+def _gate_dir():
+    d = paths()['state'] / 'asks'
+    if not _READ_ONLY:
+        d.mkdir(mode=0o700, exist_ok=True)
+    return d
+
+
+def _gate_file(qid, what=''):
+    return _gate_dir() / f'{qid}{what}.json'
+
+
+def _gate_put(p, obj):
+    """Write p once: False when it is there already (or could not be made). It appears whole or not at all."""
+    if _READ_ONLY:
+        return False
+    tmp = p.with_name(f'{p.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp')
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as f:
+            f.write(json.dumps(obj))
+        if IS_WIN:
+            os.rename(tmp, p)  # fails there when p exists
+        else:
+            os.link(tmp, p)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _gate_read(p):
+    """The JSON object in one of these files, {} when there is none. OSError when it is there and can't be read."""
+    try:
+        d = json.loads(_read_busy(p))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _gate_get(p):
+    try:
+        return _gate_read(p)
+    except OSError:
+        return {}
+
+
+def _gate_rm(p):
+    if not _READ_ONLY:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def gate_digest(tool, inp):
+    return hashlib.sha256(json.dumps([tool, inp], sort_keys=True).encode('ascii')).hexdigest()
+
+
+def _gate_hidden(text):
+    """Characters that don't show, look like a plain space or change the reading order."""
+    import unicodedata
+    return any(c not in '\n\t ' and (unicodedata.category(c) in ('Cc', 'Cf', 'Co', 'Cs', 'Zl', 'Zp', 'Zs') or GATE_BLANK_RE.match(c))
+               for c in text)
+
+
+def _gate_line(card, text, rest=False):
+    """The request's one line. `more` when it is not all of it: something was cut or changed, or (rest) left out."""
+    line = ' '.join(re.sub(r'[\r\n]+', ' \u23ce ', text[:400].strip()).split())
+    card['line'] = line if len(line) <= 160 and len(text) <= 400 else line[:159] + '\u2026'
+    if rest or card['line'] != text.strip():
+        card['more'] = True
+
+
+def gate_card(tool, inp):
+    """What a prompt asks, for a person to read: {kind, title, line, detail, choices, ...}. None when it has a shape
+    this version does not know, or could not be answered exactly."""
+    if tool == 'AskUserQuestion':
+        qs, out = inp.get('questions'), []
+        if not isinstance(qs, list) or not 1 <= len(qs) <= 10:
+            return None
+        for q in qs:
+            opts = q.get('options') if isinstance(q, dict) else None
+            if not isinstance(opts, list) or not opts or not isinstance(q.get('question'), str) or not q['question'].strip() \
+                    or not isinstance(q.get('multiSelect', False), bool) \
+                    or not all(isinstance(o, dict) and isinstance(o.get('label'), str) and o['label'].strip() for o in opts):
+                return None
+            say = lambda v: v if isinstance(v, str) else ''
+            out.append({'question': q['question'], 'header': say(q.get('header')), 'multi': q.get('multiSelect', False),
+                        'options': [{'label': o['label'], 'description': say(o.get('description'))} for o in opts]})
+            if len({o['label'] for o in opts}) != len(opts):
+                return None
+        if len({q['question'] for q in out}) != len(out):
+            return None  # the answers go back by the question's text: two the same could not be told apart
+        text = json.dumps(out, ensure_ascii=False)
+        if len(text) > GATE_TEXT:
+            return None
+        card = {'kind': 'question', 'title': 'Claude has a question' if len(out) == 1 else f'Claude has {len(out)} questions',
+                'detail': [], 'questions': out}
+        _gate_line(card, out[0]['question'], rest=True)  # the options are not in it
+        shown = '\n'.join(s for q in out for s in [q['question'], q['header']] + [x for o in q['options'] for x in o.values()])
+    elif tool == 'ExitPlanMode':
+        shown = inp.get('plan')
+        if not isinstance(shown, str) or not shown.strip() or len(shown) > GATE_TEXT:
+            return None
+        card = {'kind': 'plan', 'title': 'Claude has a plan', 'detail': [{'name': 'plan', 'value': shown}]}
+        _gate_line(card, shown.strip().lstrip('# '))
+    else:
+        m = re.fullmatch(r'mcp__(.+?)__(.+)', tool)
+        detail, left, cut = [], GATE_TEXT, False
+        for k, v in inp.items():
+            v = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, indent=1)
+            cut = cut or len(v) > left
+            detail.append({'name': k, 'value': v[:max(0, left)]})
+            left -= len(v)
+        # the input that says it best, for a tool we know; any other tool's inputs are all named
+        lead = next((k for k in ('command', 'file_path', 'notebook_path', 'url', 'path', 'query', 'pattern')
+                     if tool in GATE_TITLES and isinstance(inp.get(k), str)), None)
+        card = {'kind': 'permission', 'title': GATE_TITLES.get(tool) or (f'Use {m.group(2)} ({m.group(1)})' if m else f'Use {tool}'),
+                'detail': detail}
+        _gate_line(card, inp[lead] if lead else ', '.join(f'{d["name"]}: {d["value"]}' for d in detail),
+                   rest=cut or bool(lead and set(inp) - {lead, 'description', 'timeout'}))
+        if cut:
+            card['cut'] = True
+        shown = '\n'.join([tool] + [x for d in detail for x in d.values()])
+    if _gate_hidden(shown):
+        card['hidden'] = True
+    card['choices'] = ['deny'] if card.get('cut') else list(GATE_CHOICES[card['kind']])
+    return card
+
+
+def gate_choice(rec, req):
+    """What someone answered, checked against what this request offers: {choice, message?, answers?}. ValueError when it
+    does not fit."""
+    choice, say, answers = req.get('choice'), req.get('message'), req.get('answers')
+    if not isinstance(choice, str) or choice not in rec['choices'] + ['interrupt']:
+        raise ValueError("That isn't one of the choices for this.")
+    out = {'choice': choice}
+    if say not in (None, ''):
+        if choice not in ('deny', 'keep') or not isinstance(say, str) or len(say) > GATE_SAY:
+            raise ValueError('A message only goes with a no, and has to be short.')
+        out['message'] = say
+    if choice != 'answer':
+        if answers is not None:
+            raise ValueError("That isn't a question.")
+        return out
+    qs = rec['questions']
+    if not isinstance(answers, list) or len(answers) != len(qs):
+        raise ValueError('Every question needs an answer.')
+    out['answers'] = []
+    for q, a in zip(qs, answers):
+        pick, text = (a.get('pick') or [], a.get('text') or '') if isinstance(a, dict) else (None, None)
+        if not isinstance(pick, list) or not isinstance(text, str) or len(text) > GATE_SAY \
+                or not all(type(i) is int and 0 <= i < len(q['options']) for i in pick) or len(set(pick)) != len(pick):
+            raise ValueError("An answer doesn't fit its question.")
+        n = len(pick) + bool(text.strip())
+        if not n or (n > 1 and not q['multi']):
+            raise ValueError('Every question needs an answer.' if not n else 'That question takes one answer.')
+        out['answers'].append({'pick': sorted(pick), 'text': text.strip()})
+    return out
+
+
+def gate_output(inp, rec, ans):
+    """The hook's answer for the prompt this process holds. None (the prompt stays) unless the answer names this
+    request, this chat and this very input."""
+    tool, ti = inp.get('tool_name'), inp.get('tool_input')
+    if not isinstance(ans, dict) or ans.get('id') != rec['id'] or ans.get('sid') != inp.get('session_id') \
+            or ans.get('digest') != rec['digest'] or gate_digest(tool, ti) != rec['digest']:
+        return None
+    try:
+        got = gate_choice(rec, ans)
+    except ValueError:
+        return None
+    c, d = got['choice'], None
+    if c == 'allow' and rec['kind'] == 'permission':
+        d = {'behavior': 'allow'}
+    elif c == 'approve' and rec['kind'] == 'plan':
+        f = ti.get('planFilePath')
+        if f:  # Claude reads the plan from this file later: only what was shown may be approved
+            try:
+                if Path(f).read_text(encoding='utf-8').strip() != ti['plan'].strip():
+                    return None
+            except (OSError, ValueError, TypeError):
+                return None
+        d = {'behavior': 'allow', 'updatedInput': ti}
+    elif c == 'answer' and rec['kind'] == 'question':
+        said = {q['question']: ', '.join([q['options'][i]['label'] for i in a['pick']] + ([a['text']] if a['text'] else []))
+                for q, a in zip(rec['questions'], got['answers'])}
+        d = {'behavior': 'allow', 'updatedInput': dict(ti, answers=said)}
+    elif c in ('deny', 'keep'):
+        d = {'behavior': 'deny', 'message': got.get('message') or ('The user wants to keep planning.' if c == 'keep' else 'The user said no.')}
+    elif c == 'interrupt':
+        d = {'behavior': 'deny', 'message': 'The user stopped this turn.', 'interrupt': True}
+    return d and {'hookSpecificOutput': {'hookEventName': 'PermissionRequest', 'decision': d}}
+
+
+def gate_waiting(sid, agents):
+    """Whether Claude Code says this background chat is asking something now. None: it could not be asked."""
+    rows = [a for a in agents if a.get('sessionId') == sid]
+    if not rows and not agents_known(agents):
+        return None
+    return bool(rows) and all(a.get('kind') == 'background' and a.get('status') == 'waiting' for a in rows)
+
+
+def gate_open(inp, now, agents):
+    """Write one prompt down as a request, or None when it is not one Switchboard may answer. agents: a function."""
+    sid, tool, ti = inp.get('session_id'), inp.get('tool_name'), inp.get('tool_input')
+    if not gate_on() or os.environ.get('SB_INTERNAL') or inp.get('hook_event_name') != 'PermissionRequest' or inp.get('agent_id') \
+            or inp.get('permission_mode') == 'dontAsk' or not os.environ.get('CLAUDE_JOB_DIR') \
+            or not (isinstance(sid, str) and SID_RE.fullmatch(sid)) or not (isinstance(tool, str) and tool) or not isinstance(ti, dict):
+        return None
+    tp = inp.get('transcript_path') if isinstance(inp.get('transcript_path'), str) else ''
+    if not gate_knows(_gate_version(tp)):
+        return None
+    rows = [a for a in agents() if a.get('sessionId') == sid]
+    if not rows or not all(a.get('kind') == 'background' for a in rows):
+        return None  # someone's own terminal, or a run inside a chat: never held
+    card = gate_card(tool, ti)
+    if not card:
+        return None
+    digest = gate_digest(tool, ti)
+    rec = dict(card, v=1, id=f'q-{os.urandom(16).hex()}', sid=sid, agent=AGENT_CLAUDE, tool=tool, asked=now,
+               expires=now + GATE_HOLD, pid=os.getpid(), digest=digest, tp=tp, had=sorted(_gate_results(tp, digest)))
+    mark = _gate_dir() / f'{sid}.{rec["id"]}.open'
+    if not _gate_put(_gate_file(rec['id']), rec) or not _gate_put(mark, {}):
+        return None
+    return rec
+
+
+def gate_close(rec, why):
+    """It ended without an answer. Never over one that was taken."""
+    if not _gate_file(rec['id'], '.taken').exists():
+        _gate_put(_gate_file(rec['id'], '.closed'), {'why': why, 'at': time.time()})
+    _gate_rm(_gate_dir() / f'{rec["sid"]}.{rec["id"]}.open')
+
+
+def _gate_results(tp, digest):
+    """The ids of calls just like this one that already have a result in the transcript."""
+    ids, done = set(), set()
+    for line in _tail_lines(tp)[1] if tp else ():
+        if b'tool_use' not in line and b'tool_result' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        m = d.get('message') if isinstance(d, dict) else None
+        for b in (m.get('content') if isinstance(m, dict) and isinstance(m.get('content'), list) else ()):
+            if isinstance(b, dict) and b.get('type') == 'tool_use' and gate_digest(b.get('name'), b.get('input')) == digest:
+                ids.add(str(b.get('id')))
+            elif isinstance(b, dict) and b.get('type') == 'tool_result':
+                done.add(str(b.get('tool_use_id')))
+    return ids & done
+
+
+def gate_hook(inp, clock=time.time, sleep=time.sleep, agents=None, ping=None):
+    """One prompt, from asked to answered. Returns what the hook prints, or None."""
+    tp = inp.get('transcript_path') if isinstance(inp.get('transcript_path'), str) else ''
+    agents = agents or (lambda: _account_agents(chat_account(tp)))
+    parent = os.getppid()
+    rec = gate_open(inp, clock(), agents)
+    if not rec:
+        return None
+    why, qid, claude, shown = 'error', rec['id'], None, False
+    ans_p, took_p = _gate_file(qid, '.answer'), _gate_file(qid, '.taken')
+    try:
+        (ping or (lambda: hook_ping({'hook_event_name': 'Notification', 'notification_type': 'permission_prompt',
+                                     'session_id': rec['sid'], 'transcript_path': tp}, None, clock())))()
+        size = lambda: os.path.getsize(tp) if tp and os.path.isfile(tp) else 0
+        seen = -1
+        try:  # Claude Code starts a hook through a shell, which stays when Claude Code goes: watch that one itself
+            claude = find_claude_pid(os.getpid(), process_table())
+        except Exception:
+            log(f'{qid}: could not look for its Claude Code: {traceback.format_exc(limit=2)}')
+        look, tries = clock() + GATE_SHOWN, 0
+        while clock() < rec['expires']:
+            if _gate_file(qid, '.closed').exists():
+                return None
+            if ans_p.exists():
+                ans = _gate_get(ans_p)
+                at = ans.get('at')
+                if not isinstance(at, (int, float)) or not -GATE_FRESH <= clock() - at <= GATE_FRESH:
+                    _gate_rm(ans_p)  # from before this computer slept: whoever sent it was told it did not go in
+                else:
+                    out = gate_output(inp, rec, ans)
+                    if out is None:
+                        why = 'mismatch'
+                        log(f'answer refused by {qid}: it does not fit the prompt')
+                        return None
+                    try:
+                        os.rename(ans_p, took_p)
+                    except OSError:
+                        continue  # taken back this moment
+                    if _gate_get(took_p) != ans:
+                        log(f'answer refused by {qid}: it changed on its way')
+                        return None
+                    log(f'{qid} answered: {ans["choice"]}')
+                    return out
+            if (not IS_WIN and os.getppid() != parent) or (claude and not _pid_alive(claude)):
+                why = 'ended'
+                return None
+            n = size()
+            if n != seen:
+                seen = n
+                if _gate_results(tp, rec['digest']) - set(rec['had']):
+                    why = 'terminal'
+                    return None
+            if clock() >= look:
+                says = gate_waiting(rec['sid'], agents())
+                if says or (shown and says is None):  # (it could not be asked: that changes nothing)
+                    shown, tries, look = True, 0, clock() + GATE_AGAIN
+                else:
+                    tries, look = tries + 1, clock() + GATE_SHOWN / 2
+                    if tries >= 2:
+                        why = 'not waiting'
+                        log(f'{qid} let go: Claude Code does not say the chat is waiting')
+                        return None
+            sleep(GATE_TICK)
+        why = 'expired'
+        return None
+    finally:
+        gate_close(rec, why)
+        _gate_rm(ans_p)
+
+
+def gate_opens(now, sid=None, busy=None):
+    """The requests that wait now, oldest first (of one chat). One whose process is gone, or whose day is over, is closed.
+    One that can't be read right now stays open: its id goes into `busy`. Its day is over by its mark's own time."""
+    out = []
+    try:
+        marks = list(_gate_dir().glob(f'{sid or "*"}.q-*.open'))
+    except OSError:
+        return out
+    for m in marks:
+        try:
+            rec = _gate_read(_gate_file(m.name.split('.')[1]))
+            over = rec and any(_there(_gate_file(rec.get('id'), x)) for x in ('.taken', '.closed'))
+        except OSError:
+            try:
+                if now - m.stat().st_mtime > GATE_HOLD:
+                    _gate_rm(m)
+                    continue
+            except OSError:
+                pass
+            if busy is not None:
+                busy.append(m.name.split('.')[1])
+            continue
+        if not rec.get('id') or rec.get('sid') != m.name.split('.')[0] or over:
+            _gate_rm(m)
+        elif rec.get('agent') == AGENT_AGY:  # its keeper closes it, also when the day is over
+            if not _acp_asks(rec):
+                gate_close(rec, 'ended')
+            elif now < rec['expires']:
+                out.append(rec)
+        elif now >= rec['expires'] or not _pid_alive(rec['pid']):
+            gate_close(rec, 'expired' if now >= rec['expires'] else 'ended')
+        else:
+            out.append(rec)
+    return sorted(out, key=lambda r: r['asked'])
+
+
+def gate_moved(inp):
+    """The chat went on (a prompt, the end of a turn, a new start): nothing it asked before is open any more."""
+    if inp.get('hook_event_name') in ('UserPromptSubmit', 'Stop', 'SessionStart', 'SessionEnd') and not inp.get('agent_id') \
+            and not os.environ.get('SB_INTERNAL') and isinstance(inp.get('session_id'), str) \
+            and SID_RE.fullmatch(inp['session_id']) and not is_injected(inp.get('prompt') or ''):
+        for rec in gate_opens(time.time(), inp['session_id']):
+            gate_close(rec, 'moved on')
+
+
+def gate_short(rec):
+    """A request as the list has it. A yes is offered only where the line is all there is to read."""
+    out = {k: rec[k] for k in ('id', 'kind', 'tool', 'title', 'line', 'more', 'hidden', 'cut', 'choices', 'asked', 'expires') if k in rec}
+    if rec.get('more') or rec.get('hidden'):
+        out['choices'] = [c for c in rec['choices'] if c not in ('allow', 'approve')]
+    return out
+
+
+def gate_row(a, opens):
+    """What a chat's row says: {asks: [short form]}, or {asks_why} when it waits on something only its terminal can
+    answer ('terminal': it is someone's own; 'off': not turned on here; 'prompt': this kind of prompt), or nothing."""
+    if opens and a.get('kind') == 'background':
+        return {'asks': [gate_short(r) for r in opens]}
+    if a.get('status') != 'waiting':
+        return {}
+    return {'asks_why': 'terminal' if a.get('kind') == 'interactive' else 'prompt' if gate_on() else 'off'}
+
+
+GATE_WHY = {'terminal': 'This chat is open in a terminal on that computer. Answer it there.',
+            'off': "Answering from here isn't turned on for that computer. Use the chat's terminal.",
+            'prompt': "This can only be answered in the chat's terminal."}
+
+
+def gate_past(sid):
+    out = []
+    for f in _gate_dir().glob('q-*.taken.json'):
+        t = _jdict(f)
+        if t.get('sid') == sid:
+            r = _jdict(_gate_file(f.name.split('.')[0]))
+            if r.get('agent') == AGENT_AGY and not _gate_file(f.name.split('.')[0], '.done').exists():
+                continue  # the question was gone before the answer reached the agent
+            out.append({**{k: r.get(k) for k in ('kind', 'tool', 'title', 'line', 'detail', 'questions', 'asked')},
+                        **{k: t.get(k) for k in ('id', 'choice', 'answers', 'message', 'by', 'at')}})
+    return sorted(out, key=lambda r: -(r['at'] or 0))[:GATE_PAST]
+
+
+def gate_prune(now):
+    for f in _gate_dir().iterdir():
+        try:
+            if f.stat().st_mtime < now - GATE_KEEP or (f.name.endswith(('.tmp', '.answer.json')) and f.stat().st_mtime < now - 3600):
+                _gate_rm(f)
+        except OSError:
+            pass
+
+
+def _gate_by(by):
+    by = by if isinstance(by, dict) else {}
+    return {k: ' '.join(by[k].split())[:60] for k in ('app', 'device', 'from') if isinstance(by.get(k), str) and by[k].strip()}
+
+
+def _gate_went(rec, agents):
+    """Whether the prompt took the answer that was given: the transcript has its result, or the chat doesn't wait any
+    more. The prompt may have been answered in the terminal just before, and then the hook's answer goes nowhere."""
+    done, end = _gate_file(rec['id'], '.done'), time.time() + GATE_SURE
+    while not done.exists():
+        if rec.get('agent') == AGENT_AGY:  # its keeper says so
+            if time.time() >= end or _gate_file(rec['id'], '.gone').exists():
+                return False
+            time.sleep(0.05)
+            continue
+        rows = [a for a in agents() if a.get('sessionId') == rec['sid']]
+        if (rows and not any(a.get('status') == 'waiting' for a in rows)) or _gate_results(rec['tp'], rec['digest']) - set(rec['had']):
+            _gate_put(done, {'at': time.time()})
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(GATE_TICK)
+    return True
+
+
+def gate_answer(rec, req, now, agents, wait=None):
+    """Give one answer to one request. Returns {ok, id, already?, by, at}. RpcError or ValueError when nothing was sent,
+    or when nothing shows that the prompt took it."""
+    qid, want, acp = rec['id'], gate_choice(rec, req), rec.get('agent') == AGENT_AGY
+    if acp and want.get('message'):
+        raise ValueError("Antigravity can't take a message with a no. Say no, then send the message in the chat.")
+    same = lambda t: {k: t[k] for k in ('choice', 'message', 'answers') if k in t} == want
+    took_p, ans_p = _gate_file(qid, '.taken'), _gate_file(qid, '.answer')
+
+    def taken(mine=None):
+        t = _gate_get(took_p)
+        if not t:
+            raise RpcError("That was already answered, but this computer can't read what the answer was. Look at the chat.")
+        if t.get('n') != mine and not same(t):
+            by = t.get('by') or {}
+            raise RpcError('That was already answered' + (f' from {by.get("device") or by.get("app")}' if by else '') + '. Nothing was changed.')
+        if not _gate_went(rec, agents):
+            if acp:
+                raise RpcError("The question was gone before the answer arrived, so it didn't count." if _gate_file(qid, '.gone').exists() else
+                               "This computer can't say whether the answer counted. Look at the chat.")
+            raise RpcError("The answer went in, but the chat still shows as waiting. Look at its terminal.")
+        return dict({'ok': True, 'id': qid, 'choice': t['choice'], 'by': t.get('by') or {}, 'at': t.get('at')},
+                    **({} if t.get('n') == mine else {'already': True}))
+    if took_p.exists():
+        return taken()
+    # (taken: another device's answer went in since the look above, and this one hears that)
+    busy = []
+    if not any(r['id'] == qid for r in gate_opens(now, rec['sid'], busy)):
+        if took_p.exists():
+            return taken()
+        raise RpcError(GATE_BUSY if qid in busy else GATE_GONE)
+    if not acp and not gate_waiting(rec['sid'], sure_agents(agents())):
+        if took_p.exists():
+            return taken()
+        raise RpcError("Claude Code doesn't say this chat is waiting for an answer, so nothing was sent. Look again in a moment.")
+    ans = dict(want, id=qid, sid=rec['sid'], digest=rec['digest'], n=os.urandom(8).hex(), at=time.time(), by=_gate_by(req.get('by')))
+    mine = _gate_put(ans_p, ans)
+    end = time.time() + (GATE_TAKE if wait is None else wait)
+    while time.time() < end and not took_p.exists() and not _gate_file(qid, '.closed').exists():
+        time.sleep(0.05)
+    if mine and not took_p.exists():  # take it back: from here the waiting process cannot get it any more
+        back = ans_p.with_name(f'{ans_p.name}.{ans["n"]}.tmp')
+        while time.time() <= ans['at'] + GATE_FRESH + 1:  # past that the waiting process refuses it anyway
+            try:
+                os.rename(ans_p, back)
+                _gate_rm(back)
+                break
+            except FileNotFoundError:
+                break  # it was taken this moment, or the waiting process threw it away
+            except OSError:
+                time.sleep(0.05)  # Windows: the waiting process has it open right now
+    if took_p.exists():
+        return taken(ans['n'])
+    if acp:
+        raise RpcError(GATE_GONE if _gate_file(qid, '.closed').exists() else "The chat didn't take the answer. Look at it, then try again.")
+    raise RpcError("The chat didn't take the answer. It's still waiting in its terminal.")
+
+
+def rpc_gate(verb, req, now, get_agents):
+    """asks {sid}, answer {sid, id, choice, answers?, message?, by}, interrupt {sid, by}."""
+    sid = _need_sid(req)
+    if verb == 'answer':
+        qid = req.get('id')
+        if not isinstance(qid, str) or not GATE_ID_RE.fullmatch(qid):
+            raise ValueError('Say which request this answers.')
+        try:
+            rec = _gate_read(_gate_file(qid))
+        except OSError:
+            raise RpcError(GATE_BUSY) from None
+        if rec.get('id') != qid or rec.get('sid') != sid:
+            a = _agent_for(sid, get_agents()) or {}
+            raise RpcError(GATE_WHY['terminal'] if a.get('kind') == 'interactive' else GATE_GONE)
+        return gate_answer(rec, req, now, get_agents)
+    busy = []
+    if acp_need(sid):
+        a = {'kind': 'background', 'status': 'busy' if acp_busy(sid) else 'idle'}
+    else:
+        a = _agent_for(sid, sure_agents(get_agents())) or {}
+    opens = gate_opens(now, sid, busy)
+    if verb == 'asks' and busy and not opens and a.get('status') in ('busy', 'waiting'):
+        raise RpcError(GATE_BUSY)
+    row = gate_row(a, opens)
+    if verb == 'asks':
+        keep = lambda r: {k: v for k, v in r.items() if k not in ('v', 'pid', 'digest', 'tp', 'had')}
+        why = row.get('asks_why')
+        return {'ok': True, 'sid': sid, 'asks': [keep(r) for r in opens] if 'asks' in row else [], 'can': 'asks' in row,
+                'why': why, 'says': GATE_WHY.get(why), 'past': gate_past(sid)}
+    if a.get('kind') == 'interactive' and a.get('status') not in (None, 'stopped'):
+        raise RpcError('This chat is open in a terminal on that computer. Stop it there.')
+    if a.get('status') not in ('busy', 'waiting'):
+        return {'ok': True, 'how': 'nothing', 'note': 'Nothing was running.'}
+    if opens:
+        try:
+            gate_answer(opens[0], {'choice': 'interrupt', 'by': req.get('by')}, now, get_agents)
+            end = time.time() + GATE_SURE
+            while (_agent_for(sid, sure_agents(get_agents())) or {}).get('status') in ('busy', 'waiting'):
+                if time.time() >= end:
+                    raise RpcError('It still runs.')
+                time.sleep(GATE_TICK)
+            return {'ok': True, 'how': 'prompt'}
+        except RpcError:
+            pass  # answered meanwhile, or the chat went on all the same: the chat itself can still be stopped
+    return {'ok': True, 'how': 'stop'}  # the server does it with `stop`, which asks about subagents first
+
+
 # ---------------------------------------------------------------- RPC (SSH forced command from the Switchboard server)
-LIST_MAX, LIST_DAYS = 60, 45  # the Quiet list; the session browser reaches everything older
+LIST_MAX, LIST_DAYS = 60, 45  # chats that aren't running (a running one is always listed); the session browser reaches everything older
 NAME_RE = re.compile(r'[A-Za-z0-9._ -]{1,64}')
 SID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 HOOK_SID_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')  # what a hook or the status line may call a session
@@ -2938,6 +3983,7 @@ BY_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
 
 class RpcError(Exception):
     """A refusal the user should read as-is."""
+    maybe_delivered = False  # True when the server may have got the request although no answer came back
 
 
 # ---------------------------------------------------------------- Claude Code's own files
@@ -2954,11 +4000,18 @@ _cfg_seen = {}  # (file, thread): how the file looked when that thread read it
 
 
 def _cfg_sig(p):
+    """How the file looks now, None when there is none. One that can't be looked at is an error: taken for "no file", it
+    would be written over with next to nothing."""
     try:
-        st = os.stat(p)
+        st = _patient(os.stat, p)
         return st.st_mtime_ns, st.st_size
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
+
+
+def _there(p):
+    """Is it there? OSError when that can't be told (Path.exists says no then, on a newer Python)."""
+    return _cfg_sig(p) is not None
 
 
 def cfg_read(p):
@@ -2966,7 +4019,7 @@ def cfg_read(p):
     p = Path(p)
     for _ in range(3):
         sig = _cfg_sig(p)
-        text = p.read_text(encoding='utf-8') if sig is not None else None
+        text = _read_busy(p) if sig is not None else None
         if _cfg_sig(p) == sig:
             break
     _cfg_seen[str(p), threading.get_ident()] = sig
@@ -2979,11 +4032,11 @@ def cfg_write(p, data):
     p = Path(p)
     real = Path(os.path.realpath(p))
     try:
-        mode = os.stat(real).st_mode & 0o7777
-    except OSError:
+        mode = _patient(os.stat, real).st_mode & 0o7777
+    except FileNotFoundError:
         mode = 0o600
     tmp = real.with_name(f'{real.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    fd = _patient(os.open, tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(json.dumps(data, indent=2))
@@ -3019,8 +4072,8 @@ def cfg_step(fn):
 # ---------------------------------------------------------------- session names
 # A name is the topic, then where the session came from: "Garden planner (part 3)", "Garden planner (from Laptop)",
 # "Widget refresh bug (UltraCode, iPhone)". Tags are parsed back off, so fresh-of-fresh never piles them up.
-SESSION_NAME_MAX = 64
-SESSION_NAME_RE = re.compile(r"[A-Za-z0-9 ._,:'+#()-]{1,64}")
+SESSION_NAME_MAX = 64  # characters as people count them
+import unicodedata
 # "part 3" is a chat's third start (Start fresh twice) and "copy" a resumed copy; "fresh 2", "resumed" and
 # "new, desktop" are the older words, still read so older names keep their topic and count.
 TAG_RE = re.compile(r"\s*\((fresh(?: (\d{1,3}))?|part (\d{1,3})|resumed|copy|from [A-Za-z0-9 ]{1,20}|for [A-Za-z0-9 ]{1,20}|"
@@ -3036,8 +4089,66 @@ ORIGINS = ('iPhone', 'Android', 'web', 'desktop')
 VIA_RE = re.compile(r'[A-Za-z0-9 ]{1,20}')
 
 
-def _name_clean(s):
-    return ' '.join(re.sub(r"[^A-Za-z0-9 ._,:'+#()-]", ' ', s or '').split())
+# The same rule and code as server/chatnames.py, checked against the same names (tests/fixtures/chat_names.json).
+# A name may hold anything a person can see, in any language. Refused: line breaks and other controls, characters
+# that show nothing, and the marks that turn the direction of text around (a name could be made to read as another).
+# The two joiners stay, since Persian and many emoji need them, and so do the letters a flag emoji is spelled with.
+NAME_HIDDEN_RE = re.compile('[\x00-\x1f\x7f-\x9f\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff'
+                            '\uffa0\ufff9-\ufffb\ufffe\uffff\ud800-\udfff\U000e0000-\U000e007f]')
+NAME_FLAG_RE = re.compile('\U0001f3f4[\U000e0020-\U000e007e]+\U000e007f')
+NAME_ERRORS = {'empty': 'Type a name with at least one letter, number or symbol.',
+               'space': "A chat name can't start or end with a space.",
+               'hidden': "A chat name can't have line breaks or hidden characters.",
+               'long': 'A chat name can have up to 64 characters.'}
+
+
+def name_letters(s):
+    """The characters of a text as people count them: an accent, a skin tone or a joined emoji is part of one."""
+    out, prev = [], ''
+    for c in unicodedata.normalize('NFC', s):
+        o, cat = ord(c), unicodedata.category(c)
+        flag = 0x1f1e6 <= o <= 0x1f1ff
+        if out and (cat in ('Mn', 'Me', 'Mc') or c in '\u200c\u200d' or 0x1f3fb <= o <= 0x1f3ff or 0xe0020 <= o <= 0xe007f
+                    or prev == '\u200d' and cat in ('So', 'Cn')
+                    or flag and len(out[-1]) == 1 and 0x1f1e6 <= ord(out[-1]) <= 0x1f1ff
+                    or cat == 'Lo' and prev in '\u094d\u09cd\u0acd\u0b4d\u0c4d\u0d4d' and prev):  # an Indian letter pair
+            out[-1] += c
+        else:
+            out.append(c)
+        prev = c
+    return out
+
+
+def name_wrong(name):
+    """Why a chat cannot have this name (a key of NAME_ERRORS), or None."""
+    shown = NAME_FLAG_RE.sub('x', name)
+    if not re.sub('[\u200c\u200d\ufe00-\ufe0f\\s]', '', shown):
+        return 'empty'
+    letters = name_letters(name)
+    if NAME_HIDDEN_RE.search(shown) or any(len(x) > 16 for x in letters):
+        return 'hidden'
+    if name != name.strip():
+        return 'space'
+    return 'long' if len(letters) > 64 else None
+
+
+def name_clean(s, room=None):
+    """Text made into a name: what is refused becomes a space, spaces are squeezed, and it is cut at a word (or, in a
+    language without spaces, between two characters) to fit `room`."""
+    t = re.sub(f'{NAME_FLAG_RE.pattern}|{NAME_HIDDEN_RE.pattern}', lambda m: m.group(0) if len(m.group(0)) > 1 else ' ', s or '')
+    letters = [x[:16] for x in name_letters(' '.join(t.split()))]
+    if room is not None and len(letters) > room:
+        cut = letters[:room + 1]
+        at = max((i for i, c in enumerate(cut) if c == ' '), default=0)
+        letters = list(''.join(cut[:at if at > room // 2 else room]).rstrip(' .,:-'))
+    return ''.join(letters)
+
+
+def need_name(name):
+    """A chat's name from a request, or ValueError with the reason it cannot be used."""
+    why = name_wrong(name) if isinstance(name, str) else 'empty'
+    if why:
+        raise ValueError(NAME_ERRORS[why])
 
 
 def name_stamp(ts):
@@ -3061,17 +4172,13 @@ def split_title(raw, legacy=True):
     if m and m.start() > 0:
         fresh = max(fresh, m.group(0).count('fresh'))
         t = t[:m.start()]
-    return _name_clean(t), fresh
+    return name_clean(t), fresh
 
 
 def compose_name(topic, tag=None, stamp=None):
     head, tail = f'{stamp} ' if stamp else '', f' ({tag})' if tag else ''
     room = SESSION_NAME_MAX - len(head) - len(tail)
-    t = _name_clean(topic) or 'Session'
-    if len(t) > room:
-        cut = t[:room + 1]
-        t = (cut.rsplit(' ', 1)[0] if ' ' in cut else cut)[:room].rstrip(' .,:-') or t[:room]
-    return head + t + tail
+    return head + (name_clean(topic, room) or 'Session') + tail
 
 
 def session_topic(meta, sid=None):
@@ -3105,7 +4212,7 @@ def quick_title(prompt):
         if t2 == t:
             break
         t = t2
-    t = _name_clean(re.split(r'[.!?\n]', t, maxsplit=1)[0])
+    t = name_clean(re.sub(r'["“”*`]', '', re.split(r'[.!?\n。！？]', t, maxsplit=1)[0]))
     words = t.split()[:7]
     return (' '.join(words)[:1].upper() + ' '.join(words)[1:]) if words else ''
 
@@ -3118,7 +4225,7 @@ def prompt_title(prompt, runner=None):
         return quick
     runner = runner or (lambda text: run_claude_opus(text, TITLE_PROMPT, model='haiku', timeout=60))
     try:
-        t = _name_clean(re.sub(r'["“”*`]', '', (runner(f'<message>\n{prompt[:4000]}\n</message>') or '').strip().splitlines()[0]))
+        t = name_clean(re.sub(r'["“”*`]', '', (runner(f'<message>\n{prompt[:4000]}\n</message>') or '').strip().splitlines()[0]))
         t = ' '.join(t.split()[:8]).rstrip(' .,:-')
         if len(t.split()) >= 2 or (t and len(quick.split()) < 2):  # one word is usually a reply, not a title
             return t
@@ -3135,11 +4242,26 @@ def start_tag(mode=None, origin=None, via=None):
     return RUN_MODES.get(mode or 'normal', '')
 
 
-def machine_root():
+def machine_root(wait=True):
     """The folder new sessions start in and folders are picked from: SB_ROOT, else the one set in Switchboard's
-    Settings (sent with each poll), else the home folder."""
-    r = os.environ.get('SB_ROOT') or home_root(agent_conf().get('root')) or '~'
+    Settings (sent with each poll), else the home folder. ValueError while the settings can't be read: the home folder
+    may be more than this computer shares."""
+    r = os.environ.get('SB_ROOT')
+    if not r:
+        c = _conf_wait() if wait else agent_conf()
+        if c.get('unread'):
+            raise conf_unread()
+        r = home_root(c.get('root')) or '~'
     return Path(os.path.expanduser(r)).resolve()
+
+
+def look_root():
+    """machine_root for what only shows or names folders and must go on (the chat list): a folder that isn't there
+    while the settings can't be read, so nothing counts as inside it."""
+    try:
+        return machine_root(wait=False)
+    except ValueError:
+        return SB_HOME / 'folder-not-known'
 
 
 def home_root(r):
@@ -3154,7 +4276,8 @@ def home_root(r):
 
 
 def root_is_set():
-    return bool(os.environ.get('SB_ROOT') or agent_conf().get('root'))
+    c = agent_conf()
+    return bool(os.environ.get('SB_ROOT') or c.get('unread') or c.get('root'))  # unread: one may well be set
 
 
 def claude_dir(account=None):
@@ -3276,11 +4399,17 @@ def accounts_load():
     try:
         st = p.stat()
         sig = (str(p), st.st_mtime_ns, st.st_size)
-    except OSError:
+        if _acct_cache.get('sig') == sig:
+            return _acct_cache['data']
+        d = json.loads(p.read_text(encoding='utf-8'))
+    except FileNotFoundError:
         return {'accounts': []}
-    if _acct_cache.get('sig') == sig:
-        return _acct_cache['data']
-    data = {'accounts': _clean_rows(_jdict(p))}
+    except ValueError:
+        d = None
+    except OSError:  # there, and it won't open: the list as this process last knew it, and it's read again next time
+        known = _acct_cache.get('data') if (_acct_cache.get('sig') or ('',))[0] == str(p) else None
+        return known or {'accounts': [], 'unread': True}
+    data = {'accounts': _clean_rows(d if isinstance(d, dict) else {})}
     _acct_cache.update(sig=sig, data=data)
     return data
 
@@ -3450,6 +4579,8 @@ def resolve_account(asked, cwd=None, agent=None):
     agent = agent or AGENT_CLAUDE
     if agent not in AGENTS:
         raise ValueError('unknown agent')
+    if accounts_load().get('unread') and asked != ACCOUNT_DEFAULT:  # its folder may be tied to an account
+        raise ValueError("The list of accounts on this computer can't be read right now, so no chat was started. Try again in a moment.")
     if asked not in (None, ''):
         a = any_account(asked) if isinstance(asked, str) else None
         if not a:
@@ -3633,9 +4764,10 @@ def model_label(mid, name=None):
 
 def endpoint_family(mid):
     """(family key, version) of an endpoint model id, read generically: numbers are the version, words and sizes
-    (35b, a3b) are the family. deepseek-v4.1-flash-1214 -> ('deepseek-v#-flash-#', (4, 1, 1214))."""
+    (35b, a3b) are the family. A date (1214, 20261214, 2026-12-14) counts after the version, so v4.1 is newer than v4
+    with any date. deepseek-v4.1-flash-1214 -> ('deepseek-v#-flash-#', ((4, 1), (1214,)))."""
     base = (mid or '').lower().rsplit('/', 1)[-1]
-    key, ver = [], []
+    key, ver, date = [], [], []
     for t in re.split(r'[-_]+', base):
         if not t or t in MODEL_HIDDEN_WORDS:
             continue
@@ -3643,8 +4775,9 @@ def endpoint_family(mid):
             key.append(t)
             continue
         key.append(re.sub(r'\d+(?:\.\d+)*', '#', t))
-        ver += [int(n) for n in re.findall(r'\d+', t)]
-    return '-'.join(key), tuple(ver)
+        dated = re.fullmatch(r'\d{4}|\d{6}|\d{8}', t) or (date and re.fullmatch(r'\d\d', t))  # the 12 and 14 of 2026-12-14
+        (date if dated else ver).extend(int(n) for n in re.findall(r'\d+', t))
+    return '-'.join(key), (tuple(ver), tuple(date))
 
 
 def _family_words(mid):
@@ -3675,6 +4808,13 @@ def endpoint_closest(mid, live):
         return (bool(words and w and words[0].rstrip('#') == w[0].rstrip('#')), len(set(words) & set(w)), endpoint_family(m)[1])
     best = max(live, key=score)
     return best if score(best)[0] or score(best)[1] else live[0]
+
+
+def endpoint_shown(rows, models):
+    """The rows ({'model', ...}) a picker has room for: the first ENDPOINT_PICKER_MAX, where a model a slot uses
+    (models) that comes later takes the place of the last ones."""
+    used = [r for r in rows[ENDPOINT_PICKER_MAX:] if r['model'] in (models or {}).values()]
+    return rows[:ENDPOINT_PICKER_MAX - len(used)] + used
 
 
 def endpoint_reconcile(ep, live):
@@ -3710,7 +4850,7 @@ def endpoint_reconcile(ep, live):
             models[slot] = live[0]
     ep['models'] = models
     if 'picker' not in pinned:
-        ep['picker'] = [{'model': m, 'label': model_label(m)} for m in live][:ENDPOINT_PICKER_MAX]
+        ep['picker'] = endpoint_shown([{'model': m, 'label': model_label(m)} for m in live], models)
     return ep, notes
 
 
@@ -3898,14 +5038,16 @@ def endpoint_get(base, path, key, timeout=ENDPOINT_TIMEOUT, opener=None):
 
 
 def endpoint_models(resp):
-    """GET /models (OpenAI format: {"data": [{"id": ...}]}) as [{'model', 'label'}]. [] when it is not that."""
+    """GET /models (OpenAI format: {"data": [{"id": ...}]}) as [{'model', 'label'}], all of them: endpoint_reconcile
+    takes a model that is not here for gone. [] when it is not that."""
     rows = resp.get('data') if isinstance(resp, dict) else None
-    out = []
+    out, seen = [], set()
     for r in rows if isinstance(rows, list) else []:
         mid = r.get('id') if isinstance(r, dict) else None
-        if isinstance(mid, str) and ACCOUNT_MODEL_RE.fullmatch(mid) and mid not in [x['model'] for x in out]:
+        if isinstance(mid, str) and ACCOUNT_MODEL_RE.fullmatch(mid) and mid not in seen:
+            seen.add(mid)
             out.append({'model': mid, 'label': model_label(mid, r.get('display_name') or r.get('name'))})
-    return out[:ENDPOINT_PICKER_MAX]
+    return out
 
 
 def _models_file(aid):
@@ -3923,10 +5065,14 @@ def endpoint_model_list(aid):
 
 def endpoint_status_ask(aid, get=None):
     """Signed in or not for an endpoint account: a key is kept and the API's GET /models takes it (200). The list
-    it answers is kept for the model picker. None when the API could not be reached."""
+    it answers is kept for the model picker. None when the API could not be reached, or answered something that
+    does not say the key is bad (only 401 and 403 do), or the keychain would not answer."""
     a = account_get(aid) or {}
     ep = a.get('endpoint') or {}
-    key = account_key_get(aid)
+    try:
+        key = account_key_get(aid, errors=True)
+    except Exception:  # (account_key_get logged it)
+        return None
     if not key:
         return {'signed_in': False, 'method': 'api_key'}
     code, body = (get or endpoint_get)(ep.get('base_url') or SILK_BASE_URL, '/models', key)
@@ -3944,7 +5090,7 @@ def endpoint_status_ask(aid, get=None):
                 log(f'account {aid}: keeping its models failed: {traceback.format_exc(limit=2)}')
         return {'signed_in': True, 'method': 'api_key'}
     log(f'account {aid}: its API answered {code} to the key')
-    return {'signed_in': False, 'method': 'api_key'}
+    return {'signed_in': False, 'method': 'api_key'} if code in (401, 403) else None
 
 
 ENDPOINT_MODELS_TTL = 3600  # an endpoint's or a Codex account's model list is asked for again when older than this
@@ -4092,6 +5238,8 @@ def safe_path(root, rel):
     if not parts or not all(valid_name(x) for x in parts):
         raise ValueError('folder names may use letters, digits, space, dot, dash and underscore (max 64)')
     root = Path(root).resolve()
+    if _follow(root, '/'.join(parts)) is None:
+        raise ValueError('folder is outside the root')
     p = root.joinpath(*parts).resolve()
     if p == root or root not in p.parents:
         raise ValueError('folder is outside the root')
@@ -4190,6 +5338,18 @@ def stop_bg(bg_id, account=None):
         log(f'stop {bg_id}: claude stop did not confirm: {said[-300:]!r}')
         raise RpcError('Claude Code could not confirm it stopped. Try again in a moment.')
     return said
+
+
+def end_bg(bg_id):
+    """stop_bg for a step that goes on afterwards: also fine when the chat was not running any more, which only a list
+    that could be read can say. Any other answer is an error, and the step must not go on."""
+    try:
+        stop_bg(bg_id)
+    except Exception:
+        ags = claude_agents()
+        a = next((a for a in ags if a.get('id') == bg_id), None)
+        if not agents_known(ags) or (a and a.get('status') != 'stopped'):
+            raise RpcError('Claude Code could not confirm it stopped.') from None
 
 
 SCHEDULE_RE = re.compile(rb'"name":\s*"Cron(Create|Delete)"')
@@ -4497,11 +5657,6 @@ def stop_note_drop(sid):
         pass
 
 
-def _one_line(s, n):
-    s = ' '.join(str(s or '').split())
-    return s if len(s) <= n else s[:n - 1] + '\u2026'
-
-
 def last_answer(tp):
     """The chat's last message in Claude's own words ('' when there is none in the end of the transcript)."""
     try:
@@ -4540,10 +5695,11 @@ def make_stop_note(kind, sid, a, tp, now, cmds=None):
         needs = job_needs(a.get('id')).get('needs')
         ask = None
         try:
-            ask = question_tool_ask(_tail_lines(tp, TAIL_READ)[1], mtime, needs)
-            if not ask:  # the card it last had; no model is asked for a new one now
+            lines = _tail_lines(tp, TAIL_READ)[1]
+            ask = question_tool_ask(lines, mtime, needs)
+            if not ask:  # the card made for this question, if any; no model is asked for a new one now
                 c = _jget(_ask_cache(sid))
-                ask = c['ask'] if isinstance(c, dict) and isinstance(c.get('ask'), dict) else None
+                ask = c['ask'] if isinstance(c, dict) and c.get('for') == _ask_key(lines) and isinstance(c.get('ask'), dict) else None
         except Exception:
             log(f'stop note ask: {traceback.format_exc(limit=2)}')
         ask = ask or ask_open(needs, 'claude_code', mtime)
@@ -5082,13 +6238,13 @@ def job_needs(short):
 # Spec docs/specs/2026-10-13-needs-shaped-replies.md. A blocked or waiting chat's row carries `ask`: a small card the
 # apps render so the user answers in a tap or two. Sources, in order: an unanswered AskUserQuestion in the transcript
 # (exact, free), a Haiku pass over Claude's last message (in a detached process, one at a time per machine, cached by
-# transcript mtime), and Claude Code's own `needs` line as a plain open question.
+# the last message), and Claude Code's own `needs` line as a plain open question.
 ASK_KINDS = ('choose', 'questions', 'task', 'fix', 'open')
 ASK_FIX_ACTIONS = {'relaunch_chrome': 'Restart this chat with Chrome'}  # only what the apps can really do
 ASK_SUMMARY, ASK_LABEL, ASK_REPLY, ASK_LINE = 140, 80, 300, 160
 ASK_MAX_TEXT = 12_000  # characters of Claude's last message the Haiku pass reads
 ASK_LOCK_TTL = 240  # a Haiku pass that has held the machine's slot this long is dead
-ASK_TIMEOUT = 150
+ASK_CARD_TIMEOUT = 150  # seconds Claude has to write a card; nobody waits on it (spawn_ask), so it can be slow
 ASK_DEFAULT = 'Claude is waiting for your reply.'
 _ASK_NOISE = ('<command-name>', '<local-command', '<command-message>', '<command-args>')
 _RECOMMENDED_RE = re.compile(r'\s*[\(\[]\s*recommended\s*[\)\]]\s*$', re.I)
@@ -5235,6 +6391,13 @@ def _ask_entries(lines):
         yield d
 
 
+def _ask_key(lines):
+    """What an answer card is kept by: the chat's last message. Not the file's time, which moves with every bookkeeping
+    line. '' when the lines hold no message."""
+    d = next(_ask_entries(lines), {})
+    return d.get('uuid') or d.get('timestamp') or ''
+
+
 def _results_of(c):
     return {x.get('tool_use_id') for x in c if isinstance(x, dict) and x.get('type') == 'tool_result'} \
         if isinstance(c, list) else set()
@@ -5331,24 +6494,25 @@ def _parse_json_object(s):
 
 
 def run_ask_haiku(text, prompt):
-    return run_claude_opus(text, prompt, model='haiku', timeout=ASK_TIMEOUT)
+    return run_claude_opus(text, prompt, model='haiku', timeout=ASK_CARD_TIMEOUT)
 
 
 def build_ask(transcript_path, sid, short=None, runner=None):
-    """The Haiku pass for one waiting chat, cached in state/<sid>.ask.json for the transcript's mtime. Any failure
-    caches the plain `needs` card for that mtime, so a broken login or a bad answer never runs again in a loop."""
+    """The Haiku pass for one waiting chat, cached in state/<sid>.ask.json for its last message (_ask_key). Any failure
+    caches the plain `needs` card for that message, so a broken login or a bad answer never runs again in a loop."""
     try:
         mtime = os.stat(transcript_path).st_mtime
     except OSError:
         return None
     needs = job_needs(short).get('needs') if short else None
+    _, lines = _tail_lines(transcript_path, TAIL_READ)
+    key = _ask_key(lines)
     try:
-        _, lines = _tail_lines(transcript_path, TAIL_READ)
         ask = question_tool_ask(lines, mtime, needs)
         if ask is None:
             said = last_assistant_words(lines)
             if runner is None and not option('ai_ask_cards'):  # Claude summaries are opt-in: the session's own words
-                ask = ask_open(needs, 'claude_code', mtime)
+                return ask_open(needs, 'claude_code', mtime)  # not kept: turned on later, this message still gets its card
             elif not said.strip() and not needs:
                 ask = ask_open(None, 'claude_code', mtime)
             else:
@@ -5361,16 +6525,16 @@ def build_ask(transcript_path, sid, short=None, runner=None):
         log(f'ask failed for {sid}: {e!r}')
         ask = ask_open(needs, 'claude_code', mtime)
         prev = _jget(_ask_cache(sid))
-        tries = (prev.get('tries') or 0) + 1 if isinstance(prev, dict) and prev.get('for') == mtime else 1
+        tries = (prev.get('tries') or 0) + 1 if isinstance(prev, dict) and prev.get('for') == key else 1
         if tries < ASK_TRIES:  # a lapsed login or a hiccup: try again later, a few times at most
-            rec = {'for': mtime, 'ask': ask, 'tries': tries, 'retry_at': time.time() + ASK_RETRY}
+            rec = {'for': key, 'ask': ask, 'tries': tries, 'retry_at': time.time() + ASK_RETRY}
             try:
                 _jput(_ask_cache(sid), rec)
             except OSError:
                 pass
             return ask
     try:
-        _jput(_ask_cache(sid), {'for': mtime, 'ask': ask})
+        _jput(_ask_cache(sid), {'for': key, 'ask': ask})
     except OSError:
         pass
     prune_asks()
@@ -5399,9 +6563,25 @@ PRUNE_MAX = 2000         # files one pass removes at most, so a first pass over 
 SID_FILE_RE = re.compile(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.[A-Za-z0-9_.]+')
 
 
+def prune_by_age(now):
+    """What goes by its age alone, whatever became of its chat: attached files and notes for a new chat (a week), stop
+    notes, messages held for a terminal that is gone, and prompt files a killed run left. How many went."""
+    gone = prune_uploads(now) + prune_seeds(now)
+    for d, names, keep in ((paths()['state'] / 'stopnotes', '*.json', STOP_NOTE_KEEP), (paths()['pending'], '*.json', 86400),
+                           (SB_HOME / 'tmp', 'prompt-*.txt', 86400)):
+        for f in d.glob(names):
+            try:
+                if f.lstat().st_mtime < now - keep:
+                    f.unlink()
+                    gone += 1
+            except OSError:
+                pass
+    return gone
+
+
 def prune_state(now, force=False):
-    """Tidy what the helper keeps per chat (its state, pings, tool lists, summaries) and old launch results, at most
-    once an hour. A chat's files go only when they have not been written for the whole history window (LIST_DAYS)
+    """Tidy what the helper keeps per chat (its state, pings, tool lists, summaries), old launch results and what goes
+    by age (prune_by_age), at most once an hour. A chat's files go only when they have not been written for the whole history window (LIST_DAYS)
     AND the chat's transcript is gone or as old; nothing is touched when the transcripts cannot be listed at all.
     Returns how many files went (None when it was not due)."""
     stamp = paths()['state'] / 'pruned.json'
@@ -5411,7 +6591,15 @@ def prune_state(now, force=False):
         _jput(stamp, {'at': now})
     except OSError:
         return None
+    try:
+        gate_prune(now)
+    except OSError:
+        pass
     gone, old = 0, now - LIST_DAYS * 86400
+    try:
+        gone = prune_by_age(now)
+    except Exception:  # the rest is tidied all the same
+        log(f'tidy by age failed: {traceback.format_exc(limit=2)}')
 
     def drop(f):
         nonlocal gone
@@ -5421,7 +6609,7 @@ def prune_state(now, force=False):
         except OSError:
             pass
     try:
-        for f in paths_q()['queue'].glob('*.result.json'):
+        for f in [f for kind in ('*.result.json', '*.start') for f in paths_q()['queue'].glob(kind)]:
             if gone >= PRUNE_MAX:
                 break
             try:
@@ -5449,7 +6637,7 @@ def prune_state(now, force=False):
         except OSError:
             continue
         for f in files:
-            m = SID_FILE_RE.fullmatch(f.name)
+            m = SID_FILE_RE.fullmatch(f.name.removeprefix('thread-'))  # thread-<chat>: a whole thread's summary
             if not m or gone >= PRUNE_MAX:
                 continue
             try:
@@ -5508,18 +6696,18 @@ ASK_QUIET = 20  # seconds the transcript must sit still before a Haiku pass, so 
 
 def session_ask(sid, f, mtime, short, needs, now, busy=False):
     """The ask card for a blocked or waiting chat's row, without waiting on anything slow: an open AskUserQuestion,
-    else the cached Haiku card for this mtime, else the `needs` card now while a Haiku pass starts in the background.
-    A busy chat, or one written in the last ASK_QUIET seconds, starts no pass and keeps its last card."""
+    else the cached Haiku card for its last message, else the `needs` card now while a Haiku pass starts in the background.
+    A busy chat, or one written in the last ASK_QUIET seconds, starts no pass; a card shows only for the message it was made for."""
     _, lines = _tail_lines(f, TAIL_READ)
     ask = question_tool_ask(lines, mtime, needs)
     if ask:
         return ask
     c = _jget(_ask_cache(sid))
-    if isinstance(c, dict) and c.get('for') == mtime and isinstance(c.get('ask'), dict):
-        if not c.get('retry_at') or now < c['retry_at']:  # a failed pass waits its turn, then runs again below
+    if isinstance(c, dict) and c.get('for') == _ask_key(lines) and isinstance(c.get('ask'), dict):
+        if busy or now - mtime < ASK_QUIET or not c.get('retry_at') or now < c['retry_at']:  # a failed pass waits its turn, then runs again below
             return c['ask']
-    if busy or now - mtime < ASK_QUIET:
-        return c['ask'] if isinstance(c, dict) and isinstance(c.get('ask'), dict) else ask_open(needs, 'claude_code', mtime)
+    if busy or now - mtime < ASK_QUIET:  # (never the card of an older message: its buttons would answer this one)
+        return ask_open(needs, 'claude_code', mtime)
     if not option('ai_ask_cards'):  # a Haiku summary is opt-in (Settings): the card says what the session needs
         return ask_open(needs, 'claude_code', mtime)
     if SID_RE.fullmatch(sid or '') and ask_slot(now):
@@ -5625,20 +6813,60 @@ def projects_dirs():
     return [d / 'projects' for _, d, _ in account_folders()]
 
 
-def _transcripts(now):
-    out = []
+def _transcripts(now, running=()):
+    """(mtime, size, path) of each transcript in the history window, newest first. A chat in `running` (chat ids) is
+    there however long ago it was written to (its newest file, when only old ones are left)."""
+    out, old = [], {}
     for f in (f for d in projects_dirs() for f in d.glob('*/*.jsonl')):
         try:
             st = f.stat()
         except OSError:
             continue
+        x = (st.st_mtime, st.st_size, f)
         if now - st.st_mtime <= LIST_DAYS * 86400:
-            out.append((st.st_mtime, st.st_size, f))
+            out.append(x)
+        elif f.stem in running and (f.stem not in old or x[0] > old[f.stem][0]):
+            old[f.stem] = x
+    if old:
+        out += [x for sid, x in old.items() if sid not in {f.stem for _, _, f in out}]
     out.sort(key=lambda x: -x[0])
     return out
 
 
-META_V = 8  # bump when session_meta gains fields, so cached index entries are read again
+def _running_sids(agents, state_dir):
+    """The ids of the chats that have a live process. When Claude Code could not be asked, the ones it named last time
+    count too, so a slow answer doesn't drop a running chat from the list."""
+    now_on = {a['sessionId'] for a in agents if a.get('sessionId')
+              and (_chat_running(a) or (a.get('status') is None and isinstance(a.get('pid'), int)))}
+    p = state_dir / 'running.json'
+    kept = _jdict(p).get('sids')
+    kept = {x for x in kept if isinstance(x, str)} if isinstance(kept, list) else set()
+    if not agents_known(agents):
+        return now_on | kept
+    if now_on != kept:
+        try:
+            _jput(p, {'sids': sorted(now_on)})
+        except OSError:
+            pass
+    return now_on
+
+
+def _unwritten(agents, running, written, now):
+    """Background chats that run and have no transcript yet (one stopped at a question before its first message, say),
+    in the shape of _transcripts. Their path is where the transcript would be."""
+    out = []
+    for a in agents:
+        sid = a.get('sessionId')
+        if sid not in running or sid in written or a.get('kind') != 'background' or not a.get('id') \
+                or a.get('name') == WAKE_NAME or not SID_RE.fullmatch(sid):
+            continue
+        at = a.get('startedAt')
+        at = (at / 1000 if at > 1e11 else at) if isinstance(at, (int, float)) and not isinstance(at, bool) else now
+        out.append((min(at, now), 0, claude_dir(a.get('account') or ACCOUNT_DEFAULT) / 'projects' / '-' / f'{sid}.jsonl'))
+    return out
+
+
+META_V = 9  # bump when session_meta gains fields, so cached index entries are read again
 HANDOFF_REF_LINES = 12  # with no typed first message, only this many lines of the head
 HANDOFF_REF_RE = re.compile(rb'handoffs[/\\]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.md')
 REPLACED_SHOW = 20
@@ -5688,6 +6916,26 @@ def _auto_key(r):
         return None
     lead = ' '.join((r['c'].get('first_prompt') or r['title'] or '').split())[:60].casefold()
     return (_repo_key(r['c'].get('cwd')), lead) if lead else None
+
+
+def _may_show(r, marks, seen):
+    """Whether one more row can make supersede's list longer: not when it was replaced, or folds together with a row that
+    is counted already (`seen`, added to here). A row that isn't stopped always may, and is never what covers another."""
+    if (r['a'].get('status') or 'stopped') != 'stopped' or r['a'].get('state') == 'running':
+        return True
+    m, c = marks.get(r['sid']), r['c']
+    if m and (m.get('by') or {}).get('sid') != r['sid'] and r['active'] <= (m.get('ts') or 0) + 1:
+        return False
+    k = _auto_key(r)
+    if not k and r.get('named', True) and not (c.get('entrypoint') or '').startswith('sdk'):
+        k = ('name', ' '.join(r['title'].split()).casefold(), _repo_key(c.get('cwd')))
+    elif not k and c.get('first_ts') and c.get('first_prompt'):
+        k = ('copy', c['first_ts'], c['first_prompt'], c.get('cwd'))
+    if k in seen:
+        return False
+    if k:
+        seen.add(k)
+    return True
 
 
 def spawned_how(c, title=None):
@@ -5770,7 +7018,7 @@ def supersede(rows, marks):
     for group in same.values():
         keep = max(group, key=lambda r: r['active'])
         for r in group:
-            if r is not keep and (r['a'].get('status') or 'stopped') == 'stopped':
+            if r is not keep and (r['a'].get('status') or 'stopped') == 'stopped' and not r.get('running'):
                 hidden.setdefault(r['sid'], ('same-name', {'sid': keep['sid']}))
     # "Topic (part 3)" took over from every older "Topic ..." whose last reply came before it started
     heirs = []
@@ -5793,7 +7041,7 @@ def supersede(rows, marks):
             gone.append(dict(r, how=how, by=by))
             continue
         k = _auto_key(r)
-        if k and k in auto and not live(r):
+        if k and k in auto and not live(r) and not r.get('running'):
             auto[k]['repeats'] += 1
             continue
         r = dict(r, repeats=0)
@@ -5928,8 +7176,8 @@ def parse_procargs2(raw):
     return [w.decode('utf-8', 'replace') for w in words[:argc]]
 
 
-def _mac_argv(pid):
-    """A process's own argument words on macOS, from sysctl kern.procargs2: `ps` prints them joined by spaces, so a
+def _mac_procargs(pid):
+    """A process's own argument words (and what it shows of its environment) on macOS, from sysctl kern.procargs2: `ps` prints them joined by spaces, so a
     value with a space in it could not be told from two words. Reading our own user's processes needs no
     permission. None when it cannot be read (ps is asked instead)."""
     try:
@@ -5944,9 +7192,13 @@ def _mac_argv(pid):
         buf, size = ctypes.create_string_buffer(cap), ctypes.c_size_t(cap)
         if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
             return None
-        return parse_procargs2(buf.raw[:size.value])
+        return buf.raw[:size.value]
     except Exception:
         return None
+
+
+def _mac_argv(pid):
+    return parse_procargs2(_mac_procargs(pid) or b'')
 
 
 def _cmdlines(pids, loose=None):
@@ -5960,8 +7212,7 @@ def _cmdlines(pids, loose=None):
         return {}
     if sys.platform.startswith('linux'):
         got = {p: _proc_cmdline(p) for p in pids}
-        if all(got.values()):
-            return got
+        return {p: a for p, a in got.items() if a}  # ps knows no more than /proc: one that is missing has ended
     exact = {}
     if sys.platform == 'darwin':
         exact = {p: a for p, a in ((p, _mac_argv(p)) for p in pids) if a}
@@ -6025,7 +7276,7 @@ def launch_flags(agents, now, full=None):
     Remembered in flags.json, so a closed session keeps its chips. full, when given, gets {sid: {'flags', 'other',
     'from'}}: every flag, for the flags drawer."""
     p = paths()['state'] / 'flags.json'
-    known = _jdict(p)
+    known = _jdict(p) if _READ_ONLY else _jsafe(p)
     changed = False
     try:
         roster = _roster_args()
@@ -6076,7 +7327,7 @@ def launch_flags(agents, now, full=None):
         if len(known) > FLAGS_KEEP:
             known = dict(sorted(known.items(), key=lambda kv: -(kv[1].get('ts') or 0))[:FLAGS_KEEP - 100])
         try:
-            _jput(p, known)
+            _jput(p, known, keep=True)  # (keep: not over a file that would not open)
         except OSError:
             pass
     if full is not None:
@@ -6488,12 +7739,23 @@ def spend_accounts():
     return out
 
 
+UNTITLED = 'Untitled chat'  # a running chat with nothing to name it by yet
 LIST_BAD_MAX = 20  # chats one list pass leaves out before it gives up
 
 
 def list_sessions(now, agents, replaced_out=None, procs=None):
     """The machine's chats. One whose transcript cannot be read (a damaged file, a record in a shape this helper does
-    not know) is left out and logged, and the rest of the list is as it would have been."""
+    not know) is left out and logged, and the rest of the list is as it would have been. It waits LIST_LOCK_WAIT for
+    claims in all, and leaves a change it gets no claim for to the next list."""
+    global _hook_wait, _list_pass
+    was, _hook_wait, _list_pass = (_hook_wait, _list_pass), LIST_LOCK_WAIT, True
+    try:
+        return _list_readable(now, agents, replaced_out, procs)
+    finally:
+        _hook_wait, _list_pass = was
+
+
+def _list_readable(now, agents, replaced_out, procs):
     skip = {}  # {sid: True when it was its head or tail that could not be read}
     while True:
         at, replaced = {}, []
@@ -6512,7 +7774,7 @@ def list_sessions(now, agents, replaced_out=None, procs=None):
 
 
 def _list_sessions(now, agents, replaced_out, procs, skip, at):
-    root = machine_root()
+    root = look_root()
     state_dir = paths()['state']
     idx = _jdict(state_dir / 'index.json')
     dismissed = _jdict(state_dir / 'dismissed.json')
@@ -6527,19 +7789,29 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
     names = _jdict(state_dir / 'names.json')  # renamed in Switchboard
     pending_names = _jdict(state_dir / 'names_pending.json')
     by_sid = {a.get('sessionId'): a for a in agents if a.get('sessionId')}
+    running = _running_sids(agents, state_dir)
+    files = _transcripts(now, running)
+    unwritten = _unwritten(agents, running, {f.stem for _, _, f in files}, now)
+    bare = {str(f) for _, _, f in unwritten}
     new_idx, rows = {}, []
-    show, gone = [], []
-    for mtime, size, f in _transcripts(now):
+    show, gone, full = [], [], False
+    most, seen = 0, set()  # how many chats that aren't running can be shown at most: supersede goes over all rows, so it waits
+    for mtime, size, f in sorted(files + unwritten, key=lambda x: -x[0]) if unwritten else files:
         sid, key = f.stem, str(f)
+        if full and sid not in running:
+            continue  # the cap is for chats that aren't running
         at['sid'], at['meta'] = sid, True
         c = idx.get(key)
-        if not isinstance(c, dict) or c.get('mtime') != mtime or c.get('size') != size or c.get('v') != META_V:
+        if key in bare:
+            c = {'cwd': by_sid[sid].get('cwd'), 'first_ts': mtime}
+        elif not isinstance(c, dict) or c.get('mtime') != mtime or c.get('size') != size or c.get('v') != META_V:
             if sid in skip and skip[sid]:  # its head or tail could not be read: left out until the file changes
                 c = {'bad': True, 'mtime': mtime, 'size': size, 'v': META_V}
             else:
                 c = dict(session_meta(f), mtime=mtime, size=size, v=META_V)
         at['meta'] = False
-        new_idx[key] = c
+        if key not in bare:
+            new_idx[key] = c
         if c.get('bad') or sid in skip:
             continue
         active = c.get('last_assistant_ts') or mtime
@@ -6555,20 +7827,29 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             names.pop(sid, None)
             drop_given_name(sid)
         title = names.get(sid) or c.get('custom_title') or c.get('title') or c.get('first_prompt')
+        if not title and sid in running:
+            title = (by_sid.get(sid) or {}).get('name')
+            title = title.strip() if isinstance(title, str) and title.strip() else UNTITLED
         if not title:
             continue
-        rows.append({'sid': sid, 'f': f, 'c': c, 'mtime': mtime, 'active': active, 'title': title, 'a': by_sid.get(sid) or {},
+        rows.append({'sid': sid, 'running': sid in running, 'f': f, 'c': c, 'mtime': mtime, 'active': active, 'title': title, 'a': by_sid.get(sid) or {},
                      'named': bool(names.get(sid) or c.get('custom_title') or c.get('title'))})  # not just its first words
-        if len(rows) >= LIST_MAX:
-            at['sid'] = None
-            show, gone = supersede(rows, marks)
-            if len(show) >= LIST_MAX:
-                break
+        if not full and not rows[-1]['running']:
+            most += _may_show(rows[-1], marks, seen)
+            if most >= LIST_MAX:
+                at['sid'] = None
+                stopped = [r for r in supersede(rows, marks)[0] if not r['running']]
+                most, seen = len(stopped), set()
+                full = most >= LIST_MAX
+                for r in stopped:
+                    _may_show(r, {}, seen)
     at['sid'] = None
-    if len(rows) < LIST_MAX:
-        show, gone = supersede(rows, marks)
+    show, gone = supersede(rows, marks)
+    over = {id(r) for r in [r for r in show if not r['running']][LIST_MAX:]}
+    show = [r for r in show if id(r) not in over]
     try:
-        _jput(state_dir / 'index.json', new_idx)
+        if new_idx != idx:
+            _jput(state_dir / 'index.json', new_idx)
         if turn_over:  # only the ones this pass moved, so a dismiss made meanwhile is kept
             locked_update(state_dir / 'dismissed.json',
                           lambda d: dict(d, **{k: v for k, v in turn_over.items() if isinstance(d.get(k), dict)}))
@@ -6603,7 +7884,7 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
         return per_acct[aid]
     sched = _jdict(state_dir / SCHED_FILE)  # scheduled tasks counted per transcript, read on from where it ended
     sched_before, sched_spent = dict(sched), 0.0
-    for r in show[:LIST_MAX]:
+    for r in show:
         sid, f, c, a, active = r['sid'], r['f'], r['c'], r['a'], r['active']
         at['sid'] = sid
         turn_open = None  # only read where Claude Code's own word is in doubt: the server trusts status otherwise
@@ -6638,6 +7919,8 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             'last_ts': c.get('last_ts'), 'archived': c.get('archived_ts'),
             'account': acct, 'agent': AGENT_CLAUDE,  # whose chat it is (Accounts), and the program that runs it
         }
+        if c.get('branch'):
+            s['git'] = {'branch': c['branch']}  # as the chat last said: the list never looks into a chat's folder (#168)
         how = spawned_how(c, r['title'])
         if how:
             s['spawn'] = how  # not a person's chat for sure: the server keeps it off the board unless asked
@@ -6668,7 +7951,7 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             proc = (procs or {}).get(a.get('pid')) if isinstance(a.get('pid'), int) else None
             if proc:
                 s['mb'] = int(proc['mb'])  # what stopping it gives back
-            if str(f) in sched or sched_spent < SCHED_POLL_S:  # a transcript never read before is read whole, once
+            if str(f) not in bare and (str(f) in sched or sched_spent < SCHED_POLL_S):  # a transcript never read before is read whole, once
                 t_sched = time.time()
                 try:
                     if has_schedule(f, sched):
@@ -6683,6 +7966,10 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
                 log(f'tail failed: {traceback.format_exc(limit=2)}')
         if a.get('state') == 'blocked' or a.get('status') == 'waiting':
             s.update(job_needs(a.get('id')))
+            try:  # a prompt that can be answered from here, or why not (gate_row)
+                s.update(gate_row(a, gate_opens(now, sid)))
+            except Exception:
+                log(f'asks failed: {traceback.format_exc(limit=2)}')
             try:
                 s['ask'] = session_ask(sid, f, r['mtime'], a.get('id'), s.get('needs'), now, busy=a.get('status') == 'busy')
             except Exception:
@@ -6693,7 +7980,7 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
     at['sid'] = None
     if ttls != ttls_before:
         try:
-            keep = {r['sid'] for r in show[:LIST_MAX]}
+            keep = {r['sid'] for r in show}
             _jput(state_dir / TTL_FILE, {k: v for k, v in ttls.items() if k in keep})
         except OSError:
             pass
@@ -6701,7 +7988,7 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
         _sched_keep(state_dir / SCHED_FILE, k, sched[k])
     if condensed != cond_before:
         try:
-            keep = {str(r['f']) for r in show[:LIST_MAX]}
+            keep = {str(r['f']) for r in show}
             _jput(state_dir / 'condensed.json', {k: v for k, v in condensed.items() if k in keep})
         except OSError:
             pass
@@ -6723,6 +8010,7 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
 
 
 LIMITS_SLACK = 3600  # reset times this close are the same window
+SAID_ROUND = 1       # the account's report and a status line may round the same use a point apart
 
 
 def sane_limits(lim, now):
@@ -6742,17 +8030,46 @@ def sane_limits(lim, now):
     return out
 
 
+def settle_limits(rows):
+    """The account's own report (a row marked `said`) is a direct answer at a known time, so what was seen before it
+    can no longer be higher: the plan was reset inside the window, or that reading was wrong. Each window of an older
+    row that is higher (by more than SAID_ROUND, for rounding), or ends later than the report says, becomes what
+    the report said. A report of 0% with no reset time says no window is open: an older one is over. Only the newest
+    report counts. Changes the rows. The server's rule (fleet.settle_limits)."""
+    num = lambda v: _acct_num(v) is not None
+    for pct, reset in (('five_hour', 'five_hour_reset'), ('seven_day', 'seven_day_reset')):
+        said = max((r for r in rows if r.get('said') and num(r.get('updated')) and num(r.get(pct)) and (num(r.get(reset)) or r[pct] == 0)),
+                   key=lambda r: r['updated'], default=None)
+        if said is None:
+            continue
+        t, p, end = said['updated'], said[pct], said.get(reset)
+        for r in rows:
+            seen = r.get(pct + '_at') if num(r.get(pct + '_at')) else r.get('updated') if num(r.get('updated')) else 0
+            if r is said or not num(r.get(pct)) or not num(r.get(reset)) or seen >= t:
+                continue
+            if not num(end):
+                r[reset] = min(r[reset], t)
+            elif r[reset] - end > LIMITS_SLACK or (end - r[reset] <= LIMITS_SLACK and r[pct] > p + SAID_ROUND):
+                r[pct], r[reset], r[pct + '_at'] = p, end, t
+                if pct == 'seven_day':
+                    r['updated'] = t
+        if not num(end):
+            said[pct] = None  # it says nothing is open, and is no sighting of a window itself
+    return rows
+
+
 def merge_limits(rows, now):
     """One answer from many sightings of the plan numbers (dicts with LIMIT_KEYS and `updated`, when a reply saw
     them). Each window is read by itself: of the sightings whose window is still open, the one that resets last is
     the current window, and the highest percent in it is the truth, because use only grows inside a window and a
-    chat that has not replied for a while still shows an older, lower number. `updated` is when that highest number
-    was last seen. With no open window, the newest sighting stands (its reset time says it is over). Readings that
-    cannot be true are left out first (sane_limits). None when nobody saw a number. The server merges the machines'
-    answers the same way (fleet.merge_limits)."""
+    chat that has not replied for a while still shows an older, lower number. The one exception is a plan that was
+    reset early: the account's own report settles that (settle_limits). `updated` is when that highest number
+    was last seen, `five_hour_at` the same for the 5 hours. With no open window, the newest sighting stands (its
+    reset time says it is over). Readings that cannot be true are left out first (sane_limits). None when nobody
+    saw a number. The server merges the machines' answers the same way (fleet.merge_limits)."""
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float('inf')
     at = lambda r: r.get('updated') if num(r.get('updated')) else 0
-    rows = [sane_limits(r, now) for r in rows if isinstance(r, dict)]
+    rows = settle_limits([sane_limits(r, now) for r in rows if isinstance(r, dict)])
     rows = [r for r in rows if num(r.get('five_hour')) or num(r.get('seven_day'))]
     if not rows:
         return None
@@ -6774,7 +8091,52 @@ def merge_limits(rows, now):
     week = week or {}
     return {'five_hour': five.get('five_hour'), 'seven_day': week.get('seven_day'),
             'five_hour_reset': five.get('five_hour_reset') if five.get('five_hour') is not None else None,
-            'seven_day_reset': week.get('seven_day_reset'), 'updated': (week or five).get('updated')}
+            'seven_day_reset': week.get('seven_day_reset'), 'updated': (week or five).get('updated'),
+            'five_hour_at': five.get('five_hour_at', five.get('updated')) if five.get('five_hour') is not None else None}
+
+
+def _said_file():
+    return paths()['state'] / 'plan_said.json'
+
+
+def said_put(by, now):
+    """Keep the account reports other computers got, as the server's poll tells them ({account: LIMIT_KEYS and
+    `updated`, on this computer's clock}). One computer asks for the report, and the others need it too: without
+    it their chats' numbers from before an early reset would stand for the rest of the week."""
+    old = _jsafe(_said_file())
+    new = dict(old)
+    for aid, r in by.items():
+        at = _acct_num(r.get('updated')) if isinstance(r, dict) else None
+        if at is None or at > now + 60 or not (aid == ACCOUNT_DEFAULT or any_account(aid)):
+            continue
+        if at > (_acct_num((old.get(aid) or {}).get('updated')) or 0) + 1:  # the server's idea of our clock wanders a little
+            new[aid] = dict({k: _acct_num(r.get(k)) for k in LIMIT_KEYS}, updated=at)
+    if new != old:
+        try:
+            _jput(_said_file(), new, keep=True)  # (keep: not over a file that would not open)
+        except OSError:
+            pass
+
+
+def limits_said(account):
+    """The account's own reports known here (this computer's and the one the server passed on), as rows for
+    merge_limits."""
+    try:
+        mine = account_limits(account_cached(account).get('report'))  # what Claude Code itself last said
+    except Exception:
+        mine = None
+    other = _jdict(_said_file()).get(account)
+    return [dict(r, said=True) for r in (mine, other) if isinstance(r, dict)]
+
+
+def chat_limits(sid, own, account, now):
+    """A chat's own numbers for its status line. An idle chat keeps those of its last reply, so a report since then
+    that settles them (settle_limits) replaces them."""
+    try:
+        at = _acct_num(read_state(sid).get('limits_at')) if isinstance(sid, str) and HOOK_SID_RE.fullmatch(sid) else None
+        return own if at is None else settle_limits([dict(own, updated=at)] + limits_said(account))[0]
+    except Exception:
+        return own
 
 
 def latest_limits(now=None, account=ACCOUNT_DEFAULT):
@@ -6789,12 +8151,7 @@ def latest_limits(now=None, account=ACCOUNT_DEFAULT):
         if isinstance(d, dict) and (d.get('account') or ACCOUNT_DEFAULT) == account:
             at = d.get('limits_at')  # a file from before limits_at: when its status line was last drawn
             rows.append(dict({k: d.get(k) for k in LIMIT_KEYS}, updated=at if isinstance(at, (int, float)) else d.get('updated')))
-    try:
-        acct = account_limits(account_cached(account).get('report'))  # what Claude Code itself last said: one more sighting
-    except Exception:
-        acct = None
-    if acct:
-        rows.append(acct)
+    rows += limits_said(account)  # what Claude Code itself last said: one more sighting, and it settles older ones
     codex = account != ACCOUNT_DEFAULT and account_agent(account) == AGENT_CODEX
     if codex:  # what the account's Codex chats last saw (their replies' token_count)
         seen = codex_sighting(account)
@@ -6927,7 +8284,8 @@ def account_report(resp, now):
 
 def account_limits(rep):
     """The report's 5-hour window and week as one sighting of the plan numbers (LIMIT_KEYS and `updated`), so they
-    join what the chats' status lines saw (merge_limits). None when it has neither."""
+    join what the chats' status lines saw (merge_limits). One at 0% may have no reset time: no window is open.
+    None when it has neither."""
     if not isinstance(rep, dict) or not isinstance(rep.get('limits'), list):
         return None
     out = dict.fromkeys(LIMIT_KEYS)
@@ -6935,7 +8293,7 @@ def account_limits(rep):
         if not isinstance(r, dict):
             continue
         for kind, pct, reset in (('session', 'five_hour', 'five_hour_reset'), ('weekly_all', 'seven_day', 'seven_day_reset')):
-            if r.get('kind') == kind and out[pct] is None and _acct_num(r.get('pct')) is not None and _acct_num(r.get('reset')):
+            if r.get('kind') == kind and out[pct] is None and _acct_num(r.get('pct')) is not None and (_acct_num(r.get('reset')) or r['pct'] == 0):
                 out[pct], out[reset] = r['pct'], r['reset']
     if out['five_hour'] is None and out['seven_day'] is None:
         return None
@@ -7022,6 +8380,11 @@ def refresh_account(now=None, asker=None, account=ACCOUNT_DEFAULT):
             else (str(e).strip() or type(e).__name__)[:160]
         log(f'account usage failed: {msg}')
         new = {'v': ACCOUNT_V, 'report': old.get('report'), 'tried': now, 'error': msg}
+        if not old:  # it may only not have opened, and the last good report is in it
+            _jsafe(_account_file(account))
+            if _unopened(_account_file(account)):
+                return new
+            new['report'] = account_cached(account).get('report')
     try:
         _jput(_account_file(account), new)
     except OSError:
@@ -7330,6 +8693,8 @@ def resolve_folder(folder, must_exist=True, strict_last=False):
     if not isinstance(folder, str) or len(folder) > 1024 or '\x00' in folder:
         raise ValueError('bad folder')
     f = folder.replace('\\', '/')
+    if f == '~' or f.startswith(('~/', '@')):
+        conf_known()
     if f == '~' or f.startswith('~/'):
         if not roam_on():
             raise ValueError('This computer keeps chats in its Claude folder. Settings can let them start anywhere in home.')
@@ -7356,8 +8721,8 @@ def resolve_folder(folder, must_exist=True, strict_last=False):
         return p
     if strict_last and parts and not valid_name(parts[-1]):
         raise ValueError('folder names may use letters, digits, space, dot, dash and underscore (max 64)')
-    p = base.joinpath(*parts).resolve()
-    if p != base and base not in p.parents:
+    p = base.joinpath(*parts).resolve() if _follow(base, '/'.join(parts)) is not None else None
+    if p is None or p != base and base not in p.parents:
         raise ValueError('That folder is outside the places this computer shares.')
     # Again on the real path: the name asked for can differ from it by letter case (macOS, Windows), a symlink on the
     # way (~/Documents/keys -> ~/.ssh) or a Windows short name (APPDAT~1).
@@ -7373,6 +8738,8 @@ def _new_under(root, parts):
     if not parts:
         raise ValueError('folder is required')
     root = Path(root).resolve()
+    if _follow(root, '/'.join(parts)) is None:
+        raise ValueError('folder is outside the root')
     p = root.joinpath(*parts).resolve()
     if p == root or root not in p.parents:
         raise ValueError('folder is outside the root')
@@ -7384,7 +8751,7 @@ def folder_of(cwd, root=None):
     may roam, else '@place/...'. None for a folder no client may name."""
     if not cwd:
         return None
-    root = root or machine_root()
+    root = root or look_root()
     try:
         p = Path(cwd).resolve()
     except (OSError, TypeError, ValueError):
@@ -7428,7 +8795,7 @@ def trust_state(p):
     answer was no) or 'ask' (never answered)."""
     cj = claude_json_path()
     try:
-        data = json.loads(cj.read_text(encoding='utf-8')) if cj.exists() else {}
+        data = json.loads(_read_busy(cj))
     except (OSError, ValueError):
         data = {}
     projects = data.get('projects') if isinstance(data.get('projects'), dict) else {}
@@ -7533,9 +8900,10 @@ def open_privacy_settings(run=subprocess.run):
 
 def places_cli(args):
     """`sb.py places [list | add PATH [--name NAME] | remove NAME | roam on|off]`, run on the machine itself."""
-    conf = agent_conf()
-    places = [p for p in (conf.get('places') or []) if isinstance(p, dict)]
     if not args or args[0] == 'list':
+        if _conf_wait().get('unread'):
+            print("This computer's folders and limits aren't known right now, so no chat can start here. " + conf_problem('here'), file=sys.stderr)
+            return 1
         for p in list_places()['places']:
             print(f"{p['name']:<16} {p['shown']}  ({p['state']})")
         return 0
@@ -7548,17 +8916,27 @@ def places_cli(args):
         if not PLACE_NAME_RE.fullmatch(name):
             print('A place name can be 1 to 32 letters, digits, spaces, dots, dashes or underscores.', file=sys.stderr)
             return 1
-        places = [p for p in places if p.get('name') != name] + [{'name': name, 'path': str(path)}]
+        change = lambda places: {'places': [p for p in places if p.get('name') != name] + [{'name': name, 'path': str(path)}]}
     elif args[0] == 'remove' and len(args) == 2:
-        places = [p for p in places if p.get('name') != args[1]]
+        change = lambda places: {'places': [p for p in places if p.get('name') != args[1]]}
     elif args[0] == 'roam' and len(args) == 2 and args[1] in ('on', 'off'):
-        conf['roam'] = args[1] == 'on'
+        change = lambda places: {'places': places, 'roam': args[1] == 'on'}
     else:
         print(places_cli.__doc__, file=sys.stderr)
         return 2
-    conf['places'] = places
-    SB_HOME.mkdir(parents=True, exist_ok=True)
-    _jput(SB_HOME / 'agent.json', conf)
+    f = SB_HOME / 'agent.json'
+    try:
+        done = agent_conf_update(lambda d: dict(d, **change([p for p in (d.get('places') or []) if isinstance(p, dict)])))
+    except OSError as e:
+        print(f"{f} couldn't be saved ({e.strerror or e}).", file=sys.stderr)
+        return 1
+    if done is None:
+        agent_conf()  # for why
+        print('Nothing was changed. ' + conf_problem('here'), file=sys.stderr)
+        return 1
+    if done.get('unread'):
+        print('Saved. That file was damaged, so no chat starts here until the server next checks in.')
+        return 0
     return places_cli(['list'])
 
 
@@ -7571,7 +8949,7 @@ FOLDER_SKIP = {'Library', 'Applications', 'Movies', 'Music', 'Pictures', 'Public
 
 def _shown_dir(d):
     try:
-        return d.is_dir() and not d.is_symlink() and not d.name.startswith('.') and d.name not in FOLDER_SKIP and valid_name(d.name)
+        return not d.name.startswith('.') and d.name not in FOLDER_SKIP and valid_name(d.name) and entry_is_dir(d, links=False)
     except OSError:
         return False
 
@@ -7662,7 +9040,7 @@ def list_files(folder, name=None):
         if not any_name(name) or name.endswith('.'):  # Windows opens "x.pem." as "x.pem"
             raise ValueError('bad file name')
         p = base / name
-        if p.is_symlink() or not p.is_file():
+        if p.is_symlink() or _follow(base, name) is None or not p.is_file():
             raise ValueError('file does not exist')
         real = p.resolve().name  # the file's own name: Windows also opens it by a short name (CREDEN~1.JSO)
         if real.startswith('.') or _below(base, p.resolve()) != (real,):
@@ -7672,8 +9050,7 @@ def list_files(folder, name=None):
              'secret': bool(SECRET_RE.search(name) or SECRET_RE.search(real.rstrip('. ')))}
         if not f['secret']:
             try:
-                with open(p, 'rb') as fh:
-                    head = fh.read(FILE_PREVIEW)
+                head = read_plain(p, FILE_PREVIEW, cut=True)
             except PermissionError:
                 raise ValueError(privacy_hint(base))
         if not f['secret'] and (head.lstrip().startswith(b'-----BEGIN') or b'openssh-key-v1' in head[:200]):
@@ -7694,7 +9071,7 @@ def list_files(folder, name=None):
         kids = []
     for d in kids:
         try:
-            if d.name.startswith('.') or d.is_symlink() or not any_name(d.name):
+            if d.name.startswith('.') or d.is_symlink() or not any_name(d.name) or _follow(base, d.name) is None:
                 continue
             if d.is_dir():
                 sub = folder_of(str(d))
@@ -7722,8 +9099,8 @@ def list_folders(now):
             seen.add(rel)
             out.append({'folder': rel, 'recent': c.get('mtime')})
     try:
-        subs = sorted((d for d in root.iterdir() if d.is_dir() and not d.name.startswith('.') and d.name not in
-                       ('Library', 'Applications', 'Movies', 'Music', 'Pictures', 'Public') and not _root_private(d, root)),
+        subs = sorted((d for d in root.iterdir() if not d.name.startswith('.') and d.name not in
+                       ('Library', 'Applications', 'Movies', 'Music', 'Pictures', 'Public') and not _root_private(d, root) and entry_is_dir(d)),
                       key=lambda d: d.name.lower())
     except OSError:
         subs = []
@@ -7741,7 +9118,7 @@ def _need_sid(req):
     return sid
 
 
-def budget_stop(agents, run=None, account=ACCOUNT_DEFAULT):
+def budget_stop(agents, account=ACCOUNT_DEFAULT):
     """Stop every background chat of one account that is working now, the way the apps' Stop does (claude stop
     <id>): the chat is kept and can be resumed. Chats open in a terminal are left alone; the hard limit blocks their
     next prompt. Another account's chats are never touched: each has its own limit."""
@@ -7753,10 +9130,7 @@ def budget_stop(agents, run=None, account=ACCOUNT_DEFAULT):
             continue
         sid = a.get('sessionId') if isinstance(a.get('sessionId'), str) and SID_RE.fullmatch(a['sessionId']) else None
         try:
-            if run:
-                run(['stop', a['id']])
-            else:
-                run_claude_cmd(['stop', a['id']], account=account)
+            stop_bg(a['id'], account=account)
             stopped.append({'sid': sid, 'bg_id': a['id']})
             log_event('stop', time.time(), sid=sid, by='budget')
         except Exception as e:
@@ -7919,6 +9293,11 @@ def rpc(req, now, agents=None):
             for aid, b in (req.get('budgets') or {}).items() if isinstance(req.get('budgets'), dict) else ():
                 if aid != ACCOUNT_DEFAULT and isinstance(b, dict) and any_account(aid):  # each other account's own
                     budget_put(b, now, aid)
+            if isinstance(req.get('said'), dict):  # each account's own usage report, when another computer asked for it
+                try:
+                    said_put(req['said'], now)
+                except Exception:
+                    log(f'plan report not kept: {traceback.format_exc(limit=2)}')
             if isinstance(req.get('usage'), dict):  # the server wants Claude Code's own usage report no older than this
                 try:
                     if account_due(now, req['usage'].get('max_age')):
@@ -7939,6 +9318,10 @@ def rpc(req, now, agents=None):
                         spawn_account_refresh(now, a['id'])
             except Exception:
                 log(f'models refresh failed to start: {traceback.format_exc(limit=2)}')
+            try:
+                search_tend(now)
+            except Exception:
+                log(f'search tidy failed: {traceback.format_exc(limit=2)}')
             try:  # macOS: a launcher that cannot see into folders is replaced before anyone starts a chat
                 tend_launcher()
             except Exception:
@@ -7957,11 +9340,17 @@ def rpc(req, now, agents=None):
             sessions = list_sessions(now, ags, replaced, procs)
             try:  # Codex chats: their own rows (agent 'codex'), from Switchboard's runs and the hooks
                 if codex_accounts():
-                    sessions += codex_rows(now, procs=procs)
+                    sessions += codex_rows(now, procs=procs, up=uptime_s())
                     codex_prune(now)
             except Exception:
                 log(f'codex rows failed: {traceback.format_exc(limit=2)}')
             try:
+                sessions += acp_rows(now)
+            except Exception:
+                log(f'acp rows failed: {traceback.format_exc(limit=2)}')
+            sessions, replaced = _only_sendable(sessions), _only_sendable(replaced)
+            try:
+                end_overdue()
                 prune_state(now)
             except Exception:
                 log(f'tidy failed: {traceback.format_exc(limit=2)}')
@@ -7976,15 +9365,19 @@ def rpc(req, now, agents=None):
                     spend = spend_report(req['spend'], now, [s.get('sid') for s in sessions + replaced])
                 except Exception:
                     log(f'spend failed: {traceback.format_exc(limit=2)}')
-            return {'ok': True, 'machine': machine_name(), 'os': device['os'], 'device': device, 'root_set': root_is_set(),
-                    'root': trust_key(machine_root()), 'sessions': sessions, 'setup': setup,
+            try:
+                root, root_set = trust_key(machine_root(wait=False)), root_is_set()
+            except ValueError:
+                root = root_set = None  # not known right now
+            return {'ok': True, 'machine': machine_name(), 'os': device['os'], 'device': device, 'root_set': root_set,
+                    'root': root, 'sessions': sessions, 'setup': setup,
                     'replaced': replaced, 'limits': latest_limits(now), 'account': account_view(), 'now': now,
                     'agents_ok': known,  # False: Claude Code could not be asked, so no row says what runs
                     'clock': now + (time.time() - t0),  # as it answers: the server converts this machine's times with it
                     'launcher': {'alive': None} if IS_WIN else launcher_status(now), 'mem': mem_or_none(ags, procs) if known else None,
                     'features': list(AGENT_FEATURES), 'versions': {'agent': agent_version(), 'claude': claude_version(),
                                                                    'codex': codex_version() if not IS_WIN else None},
-                    'models': models_or_none(), 'root_suggest': None if root_is_set() else root_suggest(),
+                    'models': models_or_none(), 'root_suggest': root_suggest() if root_set is False else None,
                     'compact': compact_or_none(), 'spend': spend, 'up': uptime_s(), 'accounts': accounts_wire(now)}
         if verb == 'folders':
             list_sessions(now, _NoAgents())  # for the index only: nobody was asked, so nothing counts as stopped
@@ -8034,8 +9427,14 @@ def rpc(req, now, agents=None):
             by = {k: by[k] for k in ('machine', 'sid') if isinstance(by.get(k), str) and BY_RE.fullmatch(by[k])}
             mark_replaced(_need_sid(req), 'continued', now, by or None)
             return {'ok': True}
+        if verb in ACP_VERBS and isinstance(req.get('sid'), str):
+            arec = acp_need(req['sid'])
+            if arec:
+                return rpc_acp(verb, req, now, arec)
+        if verb == 'start' and req.get('agent') == AGENT_AGY:
+            return acp_start(req, now)
         if verb in CODEX_VERBS and isinstance(req.get('sid'), str):
-            crec = codex_find(req['sid'])
+            crec = codex_find(req['sid'], now) or codex_file_rec(req['sid'])
             if crec:  # a Codex chat: its own handling (rpc_codex)
                 return rpc_codex(verb, req, now, crec)
         if verb == 'start' and (req.get('agent') == AGENT_CODEX or account_agent(req.get('account')) == AGENT_CODEX):
@@ -8046,7 +9445,12 @@ def rpc(req, now, agents=None):
                 procs = claude_procs()
             except Exception:
                 procs = None
-            return dict(busy_report(sid, now, get_agents(), procs), ok=True)
+            on = get_agents()
+            a = _agent_for(sid, on) or {}
+            word = {k: a[k] for k in ('status', 'state') if isinstance(a.get(k), str)}
+            if not a and agents_known(on):
+                word['status'] = 'stopped'  # Claude Code answered and has no such chat; no status: nobody knows
+            return dict(busy_report(sid, now, on, procs), ok=True, **word)
         if verb in ('stop', 'dismiss'):
             sid = _need_sid(req)
             agents = sure_agents(get_agents())  # not known: nothing is hidden or stopped on a guess
@@ -8072,16 +9476,18 @@ def rpc(req, now, agents=None):
                         raise RpcError('Something was written in it a short while ago.')
                     note = make_stop_note(plan['kind'], sid, a, tp, now, plan.get('cmds'))
                     stop_note_put(sid, note)
-            if verb == 'dismiss':
+            bg = a if a and a.get('kind') == 'background' and a.get('id') else None
+            if bg and bg.get('status') != 'stopped':
+                with as_account(a.get('account')):  # the chat's own account's Claude Code knows it
+                    stop_bg(a['id'])
+            if verb == 'dismiss':  # only now: a chat that could not be stopped stays on the board
                 # One still working keeps writing to its transcript: it stays hidden until that turn is over, so it
                 # comes back only for a reply after it.
                 mark = {'at': now} if a and a.get('status') == 'busy' else now
                 locked_update(paths()['state'] / 'dismissed.json', lambda d: dict(d, **{sid: mark}))
-            if a and a.get('kind') == 'background' and a.get('id'):
-                if a.get('status') == 'stopped':
+            if bg:
+                if bg.get('status') == 'stopped':
                     return {'ok': True, 'note': 'not running'}
-                with as_account(a.get('account')):  # the chat's own account's Claude Code knows it
-                    stop_bg(a['id'])
                 log_event('stop', now, sid=sid, by='idle' if req.get('if_idle') else 'user')
                 return dict({'ok': True}, **({'note': stop_note_reply(note)} if note else {}))
             if verb == 'stop':
@@ -8101,6 +9507,8 @@ def rpc(req, now, agents=None):
             if account_agent(aid) == AGENT_CODEX:
                 return codex_budget_stop(aid)
             return budget_stop(sure_agents(get_agents()), account=aid)
+        if verb in CHANGE_VERBS:
+            return rpc_changes(verb, req)
         if verb in ACCOUNT_VERBS:
             return rpc_accounts(verb, req, now, get_agents)
         if verb in FEAT_VERBS:
@@ -8385,7 +9793,7 @@ def _first_cwd(path):
 def _own_checkout(p):
     """A folder that is a git checkout of its own (a worktree has a .git file, a repo a .git folder)."""
     try:
-        return (Path(p) / '.git').exists()
+        return os.path.lexists(Path(p) / '.git')  # (never through it: a project's link can lead to any server)
     except OSError:
         return False
 
@@ -8477,8 +9885,41 @@ def wake_launcher(run=None, sleep=time.sleep, wait=25):
         lock_drop(flag)
 
 
-def _queue(job, now):
-    job.update(id=os.urandom(6).hex(), created=now)
+def job_id(req):
+    """The id the server picked for this start's job, so it can ask about it when no answer reached it; None: any."""
+    jid = req.get('job')
+    if jid is not None and not (isinstance(jid, str) and re.fullmatch(r'[0-9a-f]{12}', jid)):
+        raise ValueError('bad job id')
+    return jid
+
+
+def _seat(jid, who):
+    """A start and a server that asks whether it came both want the one file for the start's id, and only one can make
+    it, so a start whose server was told "unknown job" never runs late. Who has it: 'start', 'off', or '' (can't tell)."""
+    p = paths_q()['queue'] / f'{jid}.start'
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return p.read_text(encoding='utf-8')
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(who)
+        _to_disk(f)
+    return None  # the caller's now
+
+
+def came_before(jid):
+    """Whether this start is here already (the same call, twice). RpcError when its id was called off."""
+    was = _seat(jid, 'start') if jid else None
+    if was not in (None, 'start'):
+        raise RpcError('This start was called off, because it came too late. Try again.')
+    return was == 'start'
+
+
+def _queue(job, now, jid=None):
+    if came_before(jid):
+        return {'ok': True, 'job': jid}
+    job.update(id=jid or os.urandom(6).hex(), created=now)
     jp = paths_q()['queue'] / f'{job["id"]}.json'
     _jput(jp, job)
     try:
@@ -8504,12 +9945,23 @@ def _expire_job(q, jid, msg, now):
         (q / f'{jid}.expired').unlink()
     except OSError:
         pass
-    _jput(q / f'{jid}.result.json', {'state': 'error', 'error': msg, 'finished': now})
-    return {'ok': True, 'state': 'error', 'error': msg}
+    res = {'state': 'error', 'error': msg, 'unstarted': True}  # nothing ran, so its message went nowhere (App._maybe_sent)
+    _jput(q / f'{jid}.result.json', dict(res, finished=now))
+    return dict(res, ok=True)
+
+
+def message_ok(a, cut):
+    """A message restarts the chat with it: never while it asks something, and mid-reply only when told to (cut)."""
+    if a.get('kind') == 'interactive' and a.get('status') not in (None, 'stopped'):
+        raise RpcError('This chat is open in a terminal. Type your message there.')
+    if a.get('status') == 'waiting':
+        raise RpcError('This chat is asking something. Answer that first, then send your message.')
+    if a.get('status') == 'busy' and not cut:
+        raise RpcError('Claude started replying again, so the message was not sent. Try again.')
 
 
 def rpc_jobs(verb, req, now, get_agents):
-    root = machine_root()
+    root = machine_root() if verb in ('start', 'resume', 'fresh') else None  # (refuses while the settings can't be read)
     if verb == 'start':
         cwd = _job_dir(root, req.get('folder'))
         # the account: the one asked for, else the one the folder is tied to, else the default (never by usage)
@@ -8523,8 +9975,8 @@ def rpc_jobs(verb, req, now, get_agents):
         chrome, effort = req.get('chrome') is True, req.get('effort')
         if effort is not None and effort != 'ultracode' and not effort_ok(effort):
             raise ValueError('unknown effort')
-        if name is not None and not (isinstance(name, str) and SESSION_NAME_RE.fullmatch(name) and name == name.strip()):
-            raise ValueError("name may use letters, digits, spaces and . , : ' + # ( ) - _ (max 64)")
+        if name is not None:
+            need_name(name)
         if not model_ok(model, acct):
             raise ValueError('unknown model')
         if mode not in RUN_MODES or (origin is not None and origin not in ORIGINS) or \
@@ -8542,7 +9994,7 @@ def rpc_jobs(verb, req, now, get_agents):
         return _queue({'verb': 'start', 'account': acct, 'cwd': str(cwd), 'name': name, 'model': model, 'prompt': prompt, 'handoff_text': htext,
                        'mode': mode, 'tag': start_tag(mode, origin, via), 'topic': topic, 'chrome': chrome, 'effort': effort,
                        'computer': req['computer'] if isinstance(req.get('computer'), bool) else None,
-                       'flags': flags, 'tools': check_tools(req['tools']) if req.get('tools') is not None else None, **tools_extra(req)}, now)
+                       'flags': flags, 'tools': check_tools(req['tools']) if req.get('tools') is not None else None, **tools_extra(req)}, now, job_id(req))
     if verb in ('resume', 'fresh', 'handoff'):
         sid = _need_sid(req)
         tp, meta = find_session(sid)
@@ -8570,9 +10022,19 @@ def rpc_jobs(verb, req, now, get_agents):
             prompt = req.get('prompt')
             if prompt is not None and (not isinstance(prompt, str) or len(prompt) > 20_000):
                 raise ValueError('message too long')
-            prompt = prompt or carry_take(sid, now)
+            if not prompt:
+                job['carried'] = carry_rec(sid, now)
+                prompt = (job['carried'] or {}).get('prompt')
             if prompt and prompt.strip():  # sent as it comes back, so the chat carries on (the computer_use tool)
                 job['prompt'] = ' '.join(prompt.split())
+            if req.get('message') is True:  # a message someone sent to the chat (#159)
+                if not (prompt and prompt.strip()):
+                    raise ValueError('The message is empty.')
+                job.update(prompt=prompt.strip(), message=True, cut=req.get('cut') is True)
+                message_ok(a, job['cut'])
+                prompt, at = job['prompt'], req.get('carry_at')  # computer use was asked for too: how much was said before that
+                if type(at) is int and 0 <= at <= len(prompt):
+                    job.update(carried=carry_rec(sid, now), around=[prompt[:at].strip(), prompt[at:].strip()])
             job.update(relaunch=True, model=model, effort=effort, chrome='--chrome' in flags,
                        computer=req['computer'] if isinstance(req.get('computer'), bool) else None,
                        flags=[f for f in flags if f != '--chrome'], stop=a.get('id') if a.get('kind') == 'background' else None,
@@ -8597,6 +10059,8 @@ def rpc_jobs(verb, req, now, get_agents):
             return dict(res, ok=True)
         job = _jget(q / f'{jid}.json')
         if not job:
+            if req.get('drop') and _seat(jid, 'off') not in (None, 'off'):
+                raise RpcError('This start is just coming in. Ask again.')
             raise ValueError('unknown job')
         waiting = now - job.get('created', now)
         handed = IS_MAC and isinstance(job, dict) and bool(job.get('blind'))  # a launcher could not read its folder and put it back
@@ -9045,32 +10509,25 @@ def _cu_keys(cwd):
     return keys
 
 
-_GIT_TOPS = {}
-
-
 def _git_top(cwd):
-    """The git top of a folder, or None; asked once per folder for as long as this process runs."""
-    if cwd not in _GIT_TOPS:
-        top = None
-        git = _which('git')
-        if git and Path(cwd).is_dir():
-            try:
-                r = subprocess.run([git, '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, encoding='utf-8', errors='replace',
-                                   timeout=PROBE_S, stdin=subprocess.DEVNULL,
-                                   **({'creationflags': 0x08000000} if IS_WIN else {}))
-                top = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
-            except (OSError, subprocess.SubprocessError, ValueError):
-                top = None
-        _GIT_TOPS[cwd] = top
-    return _GIT_TOPS[cwd]
+    """The nearest folder at or above this one that holds a .git, or None. Git isn't asked: a downloaded project's own
+    settings (core.worktree) could make it name any other project. A folder opened through a link is looked up where
+    it really is, as git does."""
+    real = Path(os.path.realpath(cwd))
+    top = next((d for d in (real, *real.parents) if os.path.lexists(d / '.git')), None)
+    if top is not None and _net_host(top):  # a drive letter for a share: Claude Code knows the folder by the letter
+        for d in (Path(cwd), *Path(cwd).parents):
+            if not _net_host(d) and os.path.lexists(d / '.git') and os.path.samefile(d, top):
+                return str(d)
+    return str(top) if top is not None else None
 
 
 def computer_use_on(cwd, cj=None):
     """Is computer use enabled for this folder?"""
     projects = ((cj if cj is not None else _jget(claude_json_path())) or {}).get('projects') or {}
-    if IS_WIN:
-        return any(WIN_CU_SERVER in ((projects.get(k) or {}).get('mcpServers') or {}) for k in _cu_keys(cwd))
-    return any(CU_SERVER in ((projects.get(k) or {}).get('enabledMcpServers') or []) for k in _cu_keys(cwd))
+    server, field = (WIN_CU_SERVER, 'mcpServers') if IS_WIN else (CU_SERVER, 'enabledMcpServers')
+    on = {k for k, e in projects.items() if isinstance(e, dict) and server in (e.get(field) or ())}
+    return bool(on) and any(k in on for k in _cu_keys(cwd))
 
 
 @cfg_step
@@ -9099,9 +10556,8 @@ def set_computer_use(cwd, on):
                 e['disabledMcpServers'] = want_dis
     if changed:
         bak = cj.with_name(cj.name + '.bak-sb-computer-use')
-        if not bak.exists():
-            shutil.copy2(cj, bak)
-            _own_only(bak)
+        if not _there(bak):
+            _copy_own(cj, bak)
         cfg_write(cj, data)
         log(f'computer use {"on" if on else "off"} for {cwd}')
     return changed
@@ -9137,9 +10593,8 @@ def _set_win_computer_use(cwd, on):
             e['disabledMcpServers'], changed = [x for x in dis if x != WIN_CU_SERVER], True
     if changed:
         bak = cj.with_name(cj.name + '.bak-sb-computer-use')
-        if not bak.exists() and cj.exists():
-            shutil.copy2(cj, bak)
-            _own_only(bak)
+        if not _there(bak) and _there(cj):
+            _copy_own(cj, bak)
         cfg_write(cj, data)
         log(f'computer use (windows-mcp) {"on" if on else "off"} for {cwd}')
     return changed
@@ -9255,7 +10710,8 @@ def launch_argv(job, exe=None):
     bare = [f for f in flags if f in FLAG_OPTIONAL]
     argv = [exe or _claude_exe(), '--bg'] + bare + ['--remote-control']
     if job.get('name'):
-        argv += ['--name', job['name']]
+        shim = str(argv[0]).lower().endswith(('.cmd', '.bat'))  # cmd_safe would refuse the whole start over a sign in a name
+        argv += ['--name', (' '.join(CMD_UNSAFE_RE.sub(' ', job['name']).split()) or 'Session') if shim else job['name']]
     mode = job.get('mode') or 'normal'
     # A new UltraCode chat runs on Opus (the New sheet says so, and start refuses another model). A chat that is
     # relaunched or carried on with UltraCode keeps the model it has: Claude Code itself says when a model cannot
@@ -9310,7 +10766,8 @@ def _run_to_file(argv, timeout, merge=True, **kw):
     with tempfile.TemporaryFile() as f, tempfile.TemporaryFile() as ferr:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT if merge else ferr, **kw)
         try:
-            rc = p.wait(timeout)
+            with time_limit(p.pid, timeout):
+                rc = p.wait(timeout)
         except subprocess.TimeoutExpired:
             kill_tree(p)
             f.seek(0)
@@ -9366,6 +10823,17 @@ def prompt_for_argv(prompt, now, exe=None):
     return f'[switchboard:{seed_id}] {SEED_STUB}'
 
 
+def _held_file(text):
+    """A long message in a file of its own, for _said_context to name (seed_take clears it after SEED_KEEP). None when
+    it cannot be written: the caller then puts all of it in the context."""
+    p = paths_q()['seeds'] / f'{os.urandom(6).hex()}.msg.used.md'
+    try:
+        _jput_text(p, text)
+    except OSError:
+        return None
+    return p
+
+
 def _said_context(text, path):
     """What the chat's first hook tells Claude about a message that came by file ('' when there is none)."""
     if text is None:
@@ -9383,18 +10851,21 @@ def _seed(text, held_hint, now):
     return sid, hp
 
 
-def wait_live(bg_id, wait=25, sleep=time.sleep):
+def wait_live(bg_id, wait=25, sleep=time.sleep, unsure=60):
     """'ready' once the background worker has a pid. Claude's cold-start path (no warm spare yet) can leave a
-    worker registered but never started; the daemon kills it about two minutes later."""
+    worker registered but never started; the daemon kills it about two minutes later. 'stuck' only when the last list
+    could be read. While it can't be, this waits `unsure` seconds more (one slow answer takes 20), then 'unknown'."""
     deadline = time.time() + wait
     while True:
-        a = next((a for a in claude_agents() if a.get('id') == bg_id), None)
+        ags = claude_agents()
+        a = next((a for a in ags if a.get('id') == bg_id), None)
         if a and (a.get('pid') or a.get('status') in ('idle', 'busy')):
             return 'ready'
         if a and a.get('state') == 'failed':
             return 'failed'
-        if time.time() >= deadline:
-            return 'stuck'
+        known = agents_known(ags) or a is not None  # its row is there: its own account did answer
+        if time.time() >= deadline + (0 if known else unsure):
+            return 'stuck' if known else 'unknown'
         sleep(1)
 
 
@@ -9404,6 +10875,17 @@ class _Turn:
 
     def __init__(self, gate):
         self.gate, self.held = gate, False
+        self.tools = None  # the list left for the chat this job starts (tools_pending_put)
+        self.maybe = False  # a try may have started Claude, so the job's message may have reached a chat
+
+    def drop_tools(self):
+        """No chat may take it any more: this job's own has, or it never came up."""
+        p, self.tools = self.tools, None
+        try:
+            if p is not None:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def take(self):
         if self.gate is not None and not self.held:
@@ -9435,10 +10917,15 @@ def _run_job(job, runner, find_url, make_handoff, now, live=None, progress=None,
     try:
         # everything the job does (its summary, trust, the launch, stop and look-ups) is its account's
         if not account_get(job.get('account')):  # removed since it was queued: never run on another one instead
-            return {'state': 'error', 'error': ACCOUNT_GONE}
+            return {'state': 'error', 'error': ACCOUNT_GONE, 'unstarted': True}
         with as_account(job.get('account') or ACCOUNT_DEFAULT):
-            return _do_job(job, runner, url, make_handoff, now, live, progress, turn, slots or _NoLimit())
+            res = _do_job(job, runner, url, make_handoff, now, live, progress, turn, slots or _NoLimit())
+        return res if turn.maybe or res.get('state') == 'done' else dict(res, unstarted=True)
+    except Exception as e:
+        e.unstarted = not turn.maybe
+        raise
     finally:
+        turn.drop_tools()  # before the next launch may start: its chat must not find this one's
         turn.give()
 
 
@@ -9489,7 +10976,11 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
                         "couldn't ask Claude Code what is running. Stop it from the list."}
             a = _agent_for(job['sid'], ags)
             if a and a.get('kind') == 'background' and a.get('id'):
-                run_claude_cmd(['stop', a['id']])
+                try:
+                    end_bg(a['id'])
+                except RpcError as e:
+                    return {'state': 'error', 'handoff': True,
+                            'error': f'The summary is written, but the chat was not closed: {e} Stop it from the list.'}
                 log_event('stop', time.time(), sid=job['sid'], by='user')
         return {'state': 'done', 'handoff': True}
     turn.take()
@@ -9506,11 +10997,15 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         c = carry_over(job['transcript'], job.get('model_was'), job['sid'])
         carried = soft_flags(c.get('flags'))
         launch.update({k: c[k] for k in CARRY_KEYS if k in c}, flags=list(carried))
+    if job.get('message'):  # looked at again right before: it may have started or asked something since
+        message_ok(_agent_for(job['sid'], sure_agents(claude_agents())) or {}, job.get('cut'))
     if job.get('relaunch') and job.get('stop'):  # the running copy ends first, so the chat is never open twice
         try:
-            run_claude_cmd(['stop', job['stop']])
-        except Exception as e:
-            log(f'relaunch: could not stop {job["stop"]}: {e}')
+            end_bg(job['stop'])
+        except RpcError as e:  # still running, or nobody knows: a second copy beside it is worse than trying again
+            if job.get('carried'):
+                carry_set(job['sid'], job['carried']['prompt'], now, job['carried'].get('off'))
+            return {'state': 'error', 'error': f'The chat was not relaunched: {e} Try again in a moment.'}
     if verb == 'resume':
         launch['resume'] = job['sid']
         if job.get('in_place'):  # a stopped background session keeps its own options; flags would fork a copy
@@ -9542,16 +11037,29 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
     if tmode == 'auto' and tools:  # auto: only the tools whose secrets this machine has
         tools, skipped = auto_resolve(tools)
     _, versions, missing = library_dirs(tools)
-    pending = None
     if not launch.get('bare'):  # a stopped chat resumed in place keeps what it was started with
         launch['tools'] = tools or []
-        if tools is not None:
-            pending = tools_pending_put(cwd, tools_rec(tools, versions, tmode, skipped, tmeta, cands), now)
+
+    def start():
+        turn.drop_tools()
+        if tools is not None and not launch.get('bare'):  # one for each try: the last one may be taken, or too old
+            turn.tools = tools_pending_put(cwd, tools_rec(tools, versions, tmode, skipped, tmeta, cands), max(now, time.time()))
+        argv, env, was, began = launch_argv(launch), claude_env(internal=False), turn.maybe, time.monotonic()
+        turn.maybe = True  # from here: also when this raises (no answer in time)
+        rc, out = runner(argv, cwd, env)
+        if rc != 0 and not parse_bg_id(out) and time.monotonic() - began < CARRY_RETRY_S:
+            turn.maybe = was  # refused at once, and no chat was named: this try started nothing
+        return rc, out
     if isinstance(job.get('computer'), bool) and Path(cwd).is_dir():
         try:  # computer use is per folder in Claude Code: on (or off) for this chat's folder before it starts
             set_computer_use(cwd, job['computer'])
         except (OSError, ValueError):
             log(f'computer use change failed: {traceback.format_exc(limit=2)}')
+    if job.get('carried') and verb == 'resume':  # said only now, as it is: the change may have failed, or been taken back
+        rec = job['carried']
+        text = rec['off'] if rec.get('off') and not computer_use_on(cwd) else rec['prompt']
+        before, after = job.get('around') or ('', '')
+        launch['prompt'] = '\n\n'.join(x for x in (before, ' '.join(text.split()), after) if x)
     if not _is_home(cwd) and Path(cwd).is_dir():
         try:  # a folder inside a trusted one gets its own entry first, so the launch does not stop on the prompt
             inherit_trust(Path(cwd))
@@ -9559,10 +11067,10 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
             log(f'trust check failed: {traceback.format_exc(limit=2)}')
     if launch.get('prompt'):
         launch['prompt'] = prompt_for_argv(launch['prompt'], now)
-    dropped = []
+    dropped, unchecked = [], False
     for attempt in (1, 2):
         t0 = time.monotonic()
-        rc, out = runner(launch_argv(launch), cwd, claude_env(internal=False))
+        rc, out = start()
         bg = parse_bg_id(out)
         if rc != 0 and not bg and IS_MAC and blind_text(out):
             # macOS kept this launcher out of the folder. That is the launcher's trouble, not the job's: the job
@@ -9578,7 +11086,7 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
             log(f'job {job.get("id")}: launch refused ({said}); trying again without the carried {" ".join(dropped)}')
             launch['flags'] = [f for f in launch.get('flags') or [] if f not in carried]
             carried = []
-            rc, out = runner(launch_argv(launch), cwd, claude_env(internal=False))
+            rc, out = start()
             bg = parse_bg_id(out)
             if rc != 0 and not bg and IS_MAC and blind_text(out):
                 return {'state': 'blind', 'folder': cwd}
@@ -9599,11 +11107,17 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         if health == 'ready':
             break
         log(f'job {job.get("id")}: {bg} {health} on attempt {attempt}')
-        for cmd in ('stop', 'rm'):  # rm frees the name, or the retry would come up as "name (2)"
-            try:
-                run_claude_cmd([cmd, bg])
-            except Exception:
-                pass
+        if health == 'unknown':  # Claude Code can't say what runs: the chat may be at work, so it is left alone
+            unchecked = True
+            break
+        try:
+            end_bg(bg)
+        except RpcError as e:
+            return {'state': 'error', 'error': f'Claude started the chat, but it did not come up. {e} Check the list before you try again.'}
+        try:
+            run_claude_cmd(['rm', bg])  # frees the name, or the retry would come up as "name (2)"
+        except Exception:
+            pass
         m = SEED_RE.match(launch.get('prompt') or '')
         if m:  # the chat that never came up may have read its first message already: the next one needs it too
             seed_put_back(m.group(1))
@@ -9622,27 +11136,27 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         if note and not note.get('told'):  # it came back under a new id: its note goes with it, for its next message
             stop_note_put(new_sid, dict(note, moved=True))
         stop_note_drop(job['sid'])
+    left_up = False
     if verb == 'fresh':  # only now: if the launch had failed, the held message would still be there to send
         held_clear(job['sid'])
         pending_discard_session(job['sid'])
         try:  # an idle background original is stopped, so it cannot be picked by mistake in the Claude app
-            a = _agent_for(job['sid'], claude_agents())
+            a = _agent_for(job['sid'], sure_agents(claude_agents()))
             if a and a.get('kind') == 'background' and a.get('status') == 'idle' and a.get('id'):
-                run_claude_cmd(['stop', a['id']])
-        except Exception:
-            pass
+                end_bg(a['id'])
+        except Exception as e:
+            left_up = True
+            log(f'fresh start: the old chat may still run, so it stays on the board: {e}')
     # --bg --resume forks a new session id, so the old entry is a stale copy; a fresh start replaces the old chat.
     # Either way the old one leaves the list (under Replaced) until Claude replies there again.
-    if job.get('compacted'):  # the thread's newest chat steps aside for the compacted one, as Start fresh does
+    lost = unchecked and not new_sid  # nobody knows which chat it made: the old one stays, or nothing would show at all
+    if job.get('compacted') and not lost:  # the thread's newest chat steps aside for the compacted one, as Start fresh does
         mark_replaced(job['compacted'], 'fresh', max(now, time.time()), {'machine': machine_name(), 'sid': new_sid} if new_sid else None)
-    if ((verb == 'resume' and not job.get('in_place') and not job.get('fork')) or verb == 'fresh') and new_sid != job['sid']:  # never itself
+    if ((verb == 'resume' and not job.get('in_place') and not job.get('fork')) or verb == 'fresh') and new_sid != job['sid'] \
+            and not left_up and not lost:  # never itself, nor one that may still run
         mark_replaced(job['sid'], 'fresh' if verb == 'fresh' else 'resumed', max(now, time.time()),
                       {'machine': machine_name(), 'sid': new_sid} if new_sid else None)
-    if pending is not None:  # the new chat's SessionStart hook took it, or it never will
-        try:
-            pending.unlink(missing_ok=True)
-        except OSError:
-            pass
+    turn.drop_tools()  # the new chat's SessionStart hook took it, or it never will
     if new_sid and tools is not None and not launch.get('bare'):
         _jput(paths()['state'] / f'{new_sid}.tools', tools_rec(tools, versions, tmode, skipped, tmeta, cands))
     out = {'state': 'done', 'bg_id': bg, 'url': find_url(bg), 'cwd': cwd, 'name': launch.get('name'), 'sid': new_sid}
@@ -9658,6 +11172,10 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         out['dropped_flags'] = dropped
         out['note'] = (f'Started without {", ".join(dropped)}: Claude Code would not start the chat with the flags it '
                        'had before. Set them again in its flags if you still want them.')
+    if unchecked:
+        out['unchecked'] = True
+        said = "Started, but Switchboard couldn't check that it's running: Claude Code there is slow to answer."
+        out['note'] = f'{said} {out["note"]}' if out.get('note') else said
     return out
 
 
@@ -9679,6 +11197,11 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
     make_handoff = make_handoff or handoff_in_child
     q = paths_q()['queue']
     lock = q / '.lock'
+    try:  # asked every second, and nearly always there is nothing: then nothing is written either
+        if not any(n.endswith('.claimed') or (n.endswith('.json') and not n.endswith('.result.json')) for n in os.listdir(q)):
+            return 0
+    except OSError:
+        pass
     clock = (lambda: now) if now else time.time  # a job's own times are read when it is taken, not when the drain began
     if not lock_take(lock, clock(), QUEUE_LOCK_TTL):
         return 0
@@ -9716,7 +11239,7 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
                            progress=lambda d: _jput(rp, dict(d, state='running', started=t)), gate=gate, slots=slots)
         except Exception as e:
             log(f'job {job.get("id")} failed: {traceback.format_exc()}')
-            res = {'state': 'error', 'error': f"Couldn't launch it: {e}"}
+            res = {'state': 'error', 'error': f"Couldn't launch it: {e}", 'unstarted': getattr(e, 'unstarted', False)}
         if res.get('state') == 'blind':  # Claude Code itself said it cannot read the folder
             try:
                 msg = hand_back(job, jp, res.get('folder'), t)
@@ -9726,7 +11249,7 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
             except OSError:
                 log(f'job {job.get("id")}: could not be handed back: {traceback.format_exc(limit=2)}')
                 msg = blind_guidance(res.get('folder'))
-            res = {'state': 'error', 'error': msg}
+            res = {'state': 'error', 'error': msg, 'unstarted': res.get('unstarted') is True}
         try:
             _jput(rp, dict(res, finished=time.time()))
         except Exception:
@@ -9744,7 +11267,7 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
 
     def failed(stem, msg):
         try:
-            _jput(q / f'{stem}.result.json', {'state': 'error', 'error': msg, 'finished': time.time()})
+            _jput(q / f'{stem}.result.json', {'state': 'error', 'error': msg, 'unstarted': True, 'finished': time.time()})
         except OSError:
             log(f'job {stem}: its result could not be written: {traceback.format_exc(limit=2)}')
 
@@ -9789,14 +11312,14 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
                 created = job.get('created')
                 if t - (created if isinstance(created, (int, float)) else t) > JOB_QUEUED_TTL:  # nobody watched it fail; still never run it late
                     _jput(rp, {'state': 'error', 'error': 'This waited too long to start, so it was dropped. Try again.',
-                               'finished': time.time()})
+                               'unstarted': True, 'finished': time.time()})
                     unclaim()
                     continue
                 folder = job_folder(job) if IS_MAC else None
                 if folder and not can_read(folder):  # never run blind: Claude Code would fail in that folder
                     msg = hand_back(job, jp, folder, t, claimed)
                     if msg is not None:
-                        _jput(rp, {'state': 'error', 'error': msg, 'finished': time.time()})
+                        _jput(rp, {'state': 'error', 'error': msg, 'unstarted': True, 'finished': time.time()})
                         unclaim()
                     continue
                 _jput(rp, {'state': 'running', 'started': t})
@@ -9827,13 +11350,57 @@ def seed_take(seed_id, kind=None):
         text = used.read_text(encoding='utf-8')
     except OSError:
         return None, None
-    for old in d.glob('*.used.md'):
+    try:
+        os.utime(used)  # its week starts now: the chat may read the file later (prune_seeds)
+    except OSError:
+        pass
+    return text, used
+
+
+def seeds_waited_for(ids):
+    """Which of these notes a chat has still to pick up: one in the queue, or a Claude Code that was started with the
+    note's name and has not sent its first message (it waits on a question, say). All of them when nobody can tell."""
+    said = ''
+    for pattern in ('*.json', '*.claimed'):
+        for f in paths_q()['queue'].glob(pattern):
+            try:
+                if not f.name.endswith('.result.json'):
+                    said += f.read_text(encoding='utf-8', errors='replace')
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return set(ids)
+    try:
+        pids = [pid for pid, p in claude_procs().items() if is_claude_cli(p['name'])]
+        args = _cmdlines(pids)
+    except Exception:
+        return set(ids)
+    if pids and not args:
+        return set(ids)
+    said += '\n'.join(' '.join(a) for a in args.values() if a)
+    return {i for i in ids if i in said}
+
+
+def prune_seeds(now):
+    """Notes for a new chat go after a week: a used one a week after it was used, one nobody used a week after it was
+    written, unless a chat still waits for it."""
+    old = []
+    for f in paths_q()['seeds'].glob('*.md'):
+        m = re.fullmatch(r'([0-9a-f]{12})(\.msg|\.note)?(\.used)?\.md', f.name)
         try:
-            if time.time() - old.stat().st_mtime > SEED_KEEP:
-                old.unlink()
+            if m and f.stat().st_mtime < now - SEED_KEEP:
+                old.append((m.group(1), f))
         except OSError:
             pass
-    return text, used
+    waited, gone = seeds_waited_for({i for i, _ in old}) if old else set(), 0
+    for i, f in old:
+        if i not in waited:
+            try:
+                f.unlink()
+                gone += 1
+            except OSError:
+                pass
+    return gone
 
 
 def seed_put_back(seed_id):
@@ -9895,7 +11462,7 @@ def heal_statusline(home=None):
 
 @cfg_step
 def _heal_statusline_at(sp):
-    if not sp.exists():
+    if not _there(sp):
         return False
     cur = cfg_read(sp)
     sl = cur.get('statusLine') if isinstance(cur, dict) else None
@@ -9973,7 +11540,7 @@ def launcher_daemon(me=None, sleep=time.sleep):
         d = {'pid': mine, 'ts': time.time()}
         if IS_MAC:
             if d['ts'] - sight['at'] >= SIGHT_EVERY:
-                root = machine_root()
+                root = look_root()
                 sees = can_read(root)
                 if sees != sight['sees'] and not (sees and sight['sees'] is None):
                     log(f'launcher {mine} ' + ('can read' if sees else 'cannot read') + f' {root}'
@@ -10167,7 +11734,7 @@ def tend_launcher(spawn=None):
     q, t = paths_q()['queue'], time.time()
     beat = _jdict(q / '.launcher')
     if launcher_status(t)['alive']:
-        if beat.get('sees') is False and _jdict(q / '.retire').get('pid') != beat.get('pid') and can_read(machine_root()) \
+        if beat.get('sees') is False and _jdict(q / '.retire').get('pid') != beat.get('pid') and can_read(look_root()) \
                 and lock_take(q / '.retiring', t, RETIRE_EVERY, mine=False):
             _jput(q / '.retire', {'pid': beat.get('pid'), 'ts': t})
             log(f'launcher {beat.get("pid")} cannot read the Claude folder and the node\'s helper can: asked it to leave')
@@ -10193,7 +11760,7 @@ def tend_launcher(spawn=None):
             pass
         mark = {}
     need = bool(jobs) or bool(mark) or (q / '.retire').exists()
-    if not need or not (any(sees) if jobs else can_read(machine_root())):
+    if not need or not (any(sees) if jobs else can_read(look_root())):
         return False
     if not lock_take(q / '.spawning', t, SPAWN_EVERY, mine=False):
         return True  # one was started a moment ago
@@ -10385,7 +11952,24 @@ def protected_pids(agents, procs, roster=None):
     return out
 
 
-def _parent_gone(p, procs):
+def _systemd_ran(pid):
+    """Did systemd start this very process (a service's own), or did it only take it over when its parent ended? From
+    the marks systemd puts in what it starts, which their children inherit. None when they do not say; 'unread' when
+    they cannot be read."""
+    env = _environ(pid)
+    if env is None:
+        return 'unread'
+    if env.get('SYSTEMD_EXEC_PID'):
+        return env['SYSTEMD_EXEC_PID'] == str(pid)
+    return None if env.get('INVOCATION_ID') else False  # a systemd before 248 marks the service, not the process
+
+
+def _parent_gone(p, procs, pid=None):
+    if not IS_WIN and sys.platform.startswith('linux'):
+        if p['ppid'] == 1:
+            return _systemd_ran(pid) in (False, 'unread')
+        # a user's own systemd takes over what is left under it, in place of process 1
+        return (procs.get(p['ppid']) or {}).get('name') == 'systemd' and _systemd_ran(pid) is False
     if not IS_WIN:
         return p['ppid'] == 1  # re-parented to launchd: whatever started it has exited
     par = procs.get(p['ppid'])
@@ -10401,6 +11985,15 @@ BG_TITLE_RE = re.compile(r'claude bg-[a-z][a-z-]*')  # the name such a helper gi
 SB_HEADLESS = ('-p', '--no-session-persistence', '--strict-mcp-config', '--setting-sources')  # what run_claude_opus starts
 SB_MARK = 'SB_INTERNAL=1'  # in the environment of every run Switchboard starts for itself (claude_env)
 ORPHAN_CMD = 120
+
+
+def _environ(pid):
+    """A process's environment as {name: value} on Linux, None when it cannot be read."""
+    try:
+        raw = Path(f'/proc/{int(pid)}/environ').read_bytes()
+    except (OSError, ValueError):
+        return None
+    return dict(w.split('=', 1) for w in raw.decode('utf-8', 'replace').split('\0') if '=' in w)
 
 
 def _proc_env(pid, args):
@@ -10462,7 +12055,7 @@ def find_orphans(agents, procs=None, roster=None, cmdlines=None, envs=None, loos
     keep = protected_pids(agents, procs, roster or {})
     cands = []
     for pid, p in procs.items():
-        if not is_claude_cli(p['name']) or pid in keep or pid == os.getpid() or not _parent_gone(p, procs):
+        if not is_claude_cli(p['name']) or pid in keep or pid == os.getpid() or not _parent_gone(p, procs, pid):
             continue
         if not IS_WIN and p.get('tty') not in ('??', '?', '-', ''):
             continue  # still has a terminal
@@ -10598,6 +12191,40 @@ def reap_orphans(agents, min_age_h=ORPHAN_MIN_H, dry_run=False, kill=None, pids=
     return {'ok': True, 'killed': killed, 'failed': failed, 'dry_run': bool(dry_run)}
 
 
+def _win_end_under(top):
+    """Windows: end what runs under `top`, the deepest first. Windows keeps a parent's number on its children after it is
+    gone, and gives numbers out again, so a number alone can be another program's. A child counts only when it was made
+    after its parent, and from then on it is held open, which keeps its number its own; a second look at the list then
+    says that the one held is the one that was meant. What can't be looked at is left alone."""
+    k32, held = _win_k32(), []
+    try:
+        procs = {pid: {'ppid': pp, 'name': n} for pid, (pp, n) in process_table().items()}
+        keep = protected_pids([], procs)
+        h = k32.OpenProcess(0x1000, False, top)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if h:
+            held.append((top, None, h))
+        made = {top: _win_created(k32, h) if h else None}
+        stack = [top] if made[top] else []
+        while stack:
+            up = stack.pop()
+            for pid in [k for k, q in procs.items() if q['ppid'] == up and k not in made]:
+                h = k32.OpenProcess(0x1001, False, pid)  # ... and PROCESS_TERMINATE
+                if not h:
+                    continue
+                held.append((pid, up, h))
+                at = _win_created(k32, h)
+                if at and at >= made[up]:
+                    made[pid] = at
+                    stack.append(pid)
+        now = process_table()
+        for pid, up, h in reversed(held):
+            if up is not None and pid in made and pid not in keep and now.get(pid, (None,))[0] == up:
+                k32.TerminateProcess(h, 1)
+    finally:
+        for _, _, h in held:
+            k32.CloseHandle(h)
+
+
 def kill_tree(p):
     """End a timed-out child and what it started. macOS: its process group (children are started in their own
     session, and Claude's background service starts its own, so it is never in it). Windows: its descendants,
@@ -10610,29 +12237,91 @@ def kill_tree(p):
             pass
     else:
         try:
-            procs = {pid: {'ppid': pp, 'name': n} for pid, (pp, n) in process_table().items()}
-            keep = protected_pids([], procs)
-            kids, stack, seen = [], [p.pid], set()
-            while stack:
-                cur = stack.pop()
-                for pid, q in procs.items():
-                    if q['ppid'] == cur and pid not in seen and pid != cur:
-                        seen.add(pid)
-                        stack.append(pid)
-                        if pid not in keep:
-                            kids.append(pid)
-            k32 = _win_k32()
-            for pid in reversed(kids):
-                h = k32.OpenProcess(0x0001, False, pid)
-                if h:
-                    k32.TerminateProcess(h, 1)
-                    k32.CloseHandle(h)
+            _win_end_under(p.pid)
         except Exception:
             log(f'kill_tree failed: {traceback.format_exc(limit=2)}')
     try:
         p.kill()
     except OSError:
         pass
+
+
+def _proc_start(pid):
+    """When a process started, in the computer's own count (Linux). None when it is gone."""
+    try:
+        with open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace') as f:
+            return int(f.read().rsplit(')', 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _boot_id():
+    """Which start of this computer this is (Linux). None when it can't be told."""
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text(encoding='utf-8').strip() or None
+    except OSError:
+        return None
+
+
+@contextlib.contextmanager
+def time_limit(pid, timeout):
+    """The time limit of a program this waits for, on disk while it waits. When this process is killed meanwhile (the
+    node ends a request, or crashed itself), the program goes on with nobody to stop it, and end_overdue does that once
+    its time is up. Linux only: there nothing else ends it. Measured as the wait itself is, by a clock that a sleep or
+    a changed time doesn't move, and which starts again with the computer."""
+    linux = sys.platform.startswith('linux') and not _READ_ONLY
+    f, start, boot = None, _proc_start(pid) if linux else None, _boot_id() if linux else None
+    if start is not None and boot:
+        try:
+            d = paths()['state'] / 'timed'
+            d.mkdir(parents=True, exist_ok=True)
+            f = d / f'{pid}.json'
+            f.write_text(json.dumps({'pid': pid, 'start': start, 'until': time.monotonic() + timeout, 'boot': boot,
+                                     'by': os.getpid(), 'by_start': _proc_start(os.getpid())}), encoding='utf-8')
+        except OSError:
+            f = None
+    try:
+        yield
+    finally:
+        if f is not None:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
+def end_overdue(grace=30):
+    """Ends what is still running past its time_limit: exactly that program and its group, as the process that waited
+    for it would have. A chat, tmux and Claude's background service are in groups of their own. One
+    that is still waited for is left to whoever waits. Returns how many."""
+    import signal
+    ended = 0
+    try:
+        files = list((paths()['state'] / 'timed').glob('*.json'))
+    except OSError:
+        return 0
+    for f in files:
+        d = _jdict(f)
+        try:
+            if d['boot'] == _boot_id():
+                if _proc_start(d['by']) == d['by_start'] or time.monotonic() < d['until'] + grace:
+                    continue
+                if d['start'] is not None and _proc_start(d['pid']) == d['start']:
+                    os.killpg(d['pid'], signal.SIGKILL)
+                    ended += 1
+        except (ProcessLookupError, PermissionError):
+            pass
+        except (KeyError, TypeError):  # half a file: its writer was killed, or is at it right now
+            try:
+                if time.time() - f.stat().st_mtime < grace:
+                    continue
+            except OSError:
+                continue
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    return ended
 
 
 def run_tree(argv, stdin_text, timeout, **kw):
@@ -10644,7 +12333,8 @@ def run_tree(argv, stdin_text, timeout, **kw):
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          encoding='utf-8', **kw)
     try:
-        out, err = p.communicate(stdin_text, timeout=timeout)
+        with time_limit(p.pid, timeout):
+            out, err = p.communicate(stdin_text, timeout=timeout)
     except subprocess.TimeoutExpired:
         kill_tree(p)
         try:
@@ -10715,7 +12405,7 @@ def rpc_browse(req, now, budget=BROWSE_BUDGET):
     cache = _jdict(cache_p)
     if cache.get('v') != BROWSE_V:
         cache = {'v': BROWSE_V, 'files': {}}
-    files, root = cache['files'], machine_root()
+    files, root = cache['files'], look_root()
     marks = _jdict(paths()['state'] / 'replaced.json')
     names = _jdict(paths()['state'] / 'names.json')
     t0, rows, seen, partial, dirty = time.time(), [], {}, False, False
@@ -10726,6 +12416,9 @@ def rpc_browse(req, now, budget=BROWSE_BUDGET):
         except OSError:
             continue
         found.append((stt.st_mtime, stt.st_size, f))
+    codex = codex_files()
+    codex_by, codex_named = {v['path']: k for k, v in codex.items()}, codex_names(codex) if codex else {}
+    found += [(v['mtime'], v['size'], Path(v['path'])) for v in codex.values()]
     found.sort(key=lambda x: -x[0])  # newest first, so a partial answer has what people look for
     for mtime, size, f in found:
         key = str(f)
@@ -10735,14 +12428,14 @@ def rpc_browse(req, now, budget=BROWSE_BUDGET):
                 partial = True
                 continue
             try:
-                c = dict(browse_meta(f), mtime=mtime, size=size)
+                c = dict((codex_browse_meta if key in codex_by else browse_meta)(f), mtime=mtime, size=size)
             except Exception:
                 continue
             files[key] = c
             dirty = True
         if c.get('script') or not c.get('title'):
             continue
-        sid = f.stem
+        sid = codex_by.get(key) or f.stem
         seen[sid] = mtime
         if mtime > since:
             m = marks.get(sid) or {}
@@ -10754,6 +12447,9 @@ def rpc_browse(req, now, budget=BROWSE_BUDGET):
                          'archived': c.get('archived'), 'url': session_url(c.get('bridge')),
                          'replaced': (m.get('how') or 'fresh') if m and last <= (m.get('ts') or 0) + 1 else None,
                          'by': m.get('by') if m else None, 'handoff': handoff_path(sid).exists()})
+            if key in codex_by:
+                rows[-1].update(title=codex_named.get(sid) or c['title'], agent=AGENT_CODEX, account=codex[sid]['account'],
+                                archived=codex[sid]['archived'])
     if dirty or len(files) != len(found):
         live = {str(f) for _, _, f in found}
         cache['files'] = {k: v for k, v in files.items() if k in live}
@@ -10770,7 +12466,9 @@ SUMMARY_TAIL = 2 * 1024 * 1024
 def rpc_summary(req):
     """What a chat was about, without opening it: the first message, the last few, and Claude's last answer."""
     sid = _need_sid(req)
-    tp, meta = find_any_session(sid)
+    tp, codex = find_chat(sid)
+    if codex:
+        return codex_summary(sid, codex)
     users, last_answer = [], ''
     for raw in _read_tail_lines(tp, SUMMARY_TAIL):
         try:
@@ -10801,12 +12499,886 @@ def find_any_session(sid):
     raise ValueError('session not found on this machine')
 
 
+# ---------------------------------------------------------------- search everything that was said
+# What was typed and answered in every chat on this computer, Claude's and Codex's, in one SQLite file with full-text
+# search. It stays here: the server asks each computer and keeps no text. The file is made by the first search, is
+# this user's alone (state/search, 0700; the file 0600), and is deleted by `search_index {on: false}` and by uninstall.
+# Tools, their output and thinking are not in it. A search reads what changed for a moment itself and leaves the rest
+# to a process of its own (search-index), so the first one answers with the newest chats and says how many are left.
+# A deleted chat is not found from that moment on, and the same process takes its words out of the file: after a
+# search, or when the server's regular look (search_tend) finds chats gone.
+SEARCH_V = 2
+SEARCH_INLINE = 0.25      # seconds a search spends reading new text before it answers
+SEARCH_RUN_S = 3600       # and the most one background pass takes; the next search goes on from there
+SEARCH_QUERY_S = 5.0
+SEARCH_FILE_MAX = 512 * 1024 * 1024  # what the index may take on the disk, SQLite's side files included; a chat's text a 16th
+SEARCH_FILL, SEARCH_KEEP, SEARCH_AGAIN = 0.75, 0.65, 0.45  # of that: full; what is left after the oldest chats went; room for them again
+SEARCH_LOOK = 30          # seconds between two looks for deleted chats
+SEARCH_FREE = 1024 ** 3   # disk space always left free
+SEARCH_LINE = 8 * 1024 * 1024  # a longer line is a file or a picture
+SEARCH_LIMIT, SEARCH_HITS = 100, 3
+SEARCH_BITS = 24          # a message's id is its chat's id and its number there, so a chat is one range of ids
+_SAID_CLAUDE = re.compile(rb'"type"\s*:\s*"(?:text|user)"')
+_SAID_RESULT = re.compile(rb'"type"\s*:\s*"tool_result"')
+_SAID_CODEX = {'items': re.compile(rb'"type"\s*:\s*"(?:UserMessage|AgentMessage|Plan)"'),
+               'events': re.compile(rb'"type"\s*:\s*"(?:user|agent)_message"'),
+               'messages': re.compile(rb'"type"\s*:\s*"message"')}
+
+
+_SEARCH_FILES = ('id INTEGER PRIMARY KEY, path TEXT UNIQUE, sid TEXT, agent TEXT, account TEXT, size INT, mtime REAL, upto INT, '
+                 'head TEXT, style TEXT, script INT, title TEXT, cwd TEXT, folder TEXT, bytes INT, n INT')
+_SEARCH_SAID = 'id INTEGER PRIMARY KEY, o INT, ts REAL, who INT, text TEXT'
+_SEARCH_TS = 'coalesce((SELECT ts FROM said0 WHERE id = {0}), (SELECT ts FROM said1 WHERE id = {0}))'  # a join would read all of the view
+
+
+def search_dir():
+    return paths()['state'] / 'search'
+
+
+def _search_off():
+    return paths()['state'] / 'search.off'
+
+
+def search_remove():
+    """Delete the index. False when Windows would not, because a pass still has it open."""
+    shutil.rmtree(search_dir(), ignore_errors=True)
+    return not (search_dir() / 'said.db').exists()
+
+
+def search_uninstall():
+    """Delete the index for good, or raise why not. A pass that is at work sees the mark within a second and stops."""
+    d, off = search_dir(), _search_off()
+    if not os.path.lexists(d):
+        return
+    was, end = off.exists(), time.monotonic() + 5
+    try:
+        try:
+            off.touch(mode=0o600)
+        except OSError:
+            pass
+        while os.path.lexists(d):
+            try:
+                shutil.rmtree(d)
+            except OSError:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.2)
+    finally:
+        if not was:  # search is as it was after a new install
+            off.unlink(missing_ok=True)
+
+
+def search_open():
+    """The index, made when it is missing, from another version or damaged."""
+    import sqlite3
+    p = search_dir() / 'said.db'
+    try:
+        if p.stat().st_size:
+            db = sqlite3.connect(str(p), timeout=5, isolation_level=None)
+            try:
+                if db.execute('PRAGMA user_version').fetchone()[0] == SEARCH_V:
+                    _search_pragmas(db)
+                    return db
+            except sqlite3.DatabaseError:
+                pass
+            db.close()
+    except (OSError, sqlite3.OperationalError):
+        pass
+    with held(search_dir()):  # one at a time: several first searches can come together
+        return _search_make(p)
+
+
+def _search_make(p):
+    import sqlite3
+    d = p.parent
+    for last in (False, True):
+        d.mkdir(parents=True, exist_ok=True)
+        if not IS_WIN:
+            os.chmod(d, 0o700)
+        os.close(os.open(p, os.O_CREAT | os.O_RDWR, 0o600))  # SQLite gives its two side files the same mode
+        db = sqlite3.connect(str(p), timeout=5, isolation_level=None)
+        try:
+            if db.execute('PRAGMA user_version').fetchone()[0] == SEARCH_V:
+                _search_pragmas(db)
+                return db
+            if db.execute('SELECT count(*) FROM sqlite_master').fetchone()[0] and not last:
+                raise sqlite3.DatabaseError('another version')
+            db.execute('PRAGMA auto_vacuum=INCREMENTAL')
+            _search_pragmas(db)
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(f'CREATE TABLE files({_SEARCH_FILES})')
+            db.execute('CREATE TABLE meta(k TEXT PRIMARY KEY, v)')
+            for n in (0, 1):  # the messages are in one of the two (SearchPass.copy)
+                db.execute(f'CREATE TABLE said{n}({_SEARCH_SAID})')
+            db.execute('CREATE VIEW said AS SELECT * FROM said0 UNION ALL SELECT * FROM said1')
+            _search_fts(db)
+            db.execute(f'PRAGMA user_version={SEARCH_V}')
+            db.execute('COMMIT')
+            return db
+        except sqlite3.OperationalError as e:
+            db.close()
+            if 'fts5' in str(e) or 'tokenize' in str(e):
+                search_remove()
+                raise ValueError("The Python on this computer can't search text. Install a newer Python there.")
+            raise
+        except sqlite3.DatabaseError:
+            db.close()
+            if last:
+                raise
+            search_remove()
+
+
+def _search_fts(db):
+    db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, content='said', content_rowid='id', "
+               "tokenize='unicode61 remove_diacritics 2')")
+    # Its own merging can write many times what was added in one go: SearchPass.merge does it in steps.
+    db.execute("INSERT INTO fts(fts, rank) VALUES('automerge', 0)")
+    db.execute("INSERT INTO fts(fts, rank) VALUES('crisismerge', 500)")
+
+
+def _search_pragmas(db):
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('PRAGMA synchronous=NORMAL')
+    db.execute('PRAGMA secure_delete=ON')  # freed pages are overwritten; the rest of a deleted chat goes in SearchPass.clean
+    db.execute(f'PRAGMA wal_autocheckpoint={max(64, SEARCH_FILE_MAX // (64 * 4096))}')
+    db.execute('PRAGMA cache_size=-8000')
+
+
+def search_files():
+    """{path: (chat id, agent, account, mtime, size)} for every chat file here; of two with one id, the one
+    find_any_session opens, since a result names a position in it."""
+    out, had = {}, set()
+    for d in projects_dirs():
+        try:
+            folders = [e.path for e in os.scandir(d) if e.is_dir()]
+        except OSError:
+            continue
+        for sub in folders:
+            try:
+                with os.scandir(sub) as it:
+                    for e in it:
+                        sid = e.name[:-6]
+                        if e.name.endswith('.jsonl') and SID_RE.fullmatch(sid) and sid not in had:
+                            st = e.stat()
+                            had.add(sid)
+                            out[e.path] = (sid, AGENT_CLAUDE, None, st.st_mtime, st.st_size)
+            except OSError:
+                continue
+    for sid, v in codex_files().items():
+        if sid not in had:
+            out[v['path']] = (sid, AGENT_CODEX, v['account'], v['mtime'], v['size'])
+    return out
+
+
+def search_size():
+    """What the index takes on the disk."""
+    n = 0
+    for f in search_dir().glob('said.db*'):
+        try:
+            n += f.stat().st_size
+        except OSError:
+            pass
+    return n
+
+
+def _search_head(path, codex, was=None):
+    """(a mark of how the file starts, was it written anew since the mark `was` was made)."""
+    with (codex_open(path) if codex else open(path, 'rb')) as fh:
+        raw = fh.read(256)
+    mark = lambda n: f'{n}:{hashlib.sha1(raw[:n]).hexdigest()}'  # noqa: E731
+    n = (was or '').split(':')[0]
+    return mark(len(raw)), bool(was) and not (n.isdigit() and was == mark(int(n)))
+
+
+def _search_hides():
+    """hides(path, agent, account): is this a chat no search may show, whatever the index still holds? Its file is
+    deleted, its account is off the list, or it is one of the user's own Codex chats and those are off."""
+    own, seen = option(OWN_CODEX_KEY), {}
+    roots, ids = {str(d) for d in projects_dirs()}, {a['id'] for a in codex_accounts()}
+
+    def hides(path, agent, account):
+        d = os.path.dirname(path)
+        if agent == AGENT_CODEX:
+            if d not in seen:
+                seen[d] = not own and _codex_theirs(d)
+            if seen[d] or (account not in ids if account else not own):
+                return True
+        elif os.path.dirname(d) not in roots:
+            return True
+        try:
+            os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except OSError:
+            pass
+        return False
+    return hides
+
+
+def _search_lost(path):
+    """A chat the look over the folders did not find: False when its folder can't be read just now."""
+    try:
+        os.scandir(os.path.dirname(path)).close()
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return False
+    return True
+
+
+class SearchOff(Exception):
+    """Search was turned off while its index was being written."""
+
+
+class SearchPass:
+    """One pass over the chats that changed, newest first, until `budget` seconds are over. add: read new text. tidy:
+    take out what is gone and what no longer fits, which rewrites the file; a search leaves that to its process."""
+
+    def __init__(self, db, budget, add=True, tidy=True):
+        self.db, self.end, self.left, self.files, self.cut, self.full = db, time.monotonic() + budget, 0, 0, None, False
+        self.add, self.tidy, self.dirty = add, tidy, False  # dirty: there is something to take out
+        self.since, self.wrote = None, 0  # when the open transaction began, and the text in it
+        self.floor = 0  # chats last written to before this were taken out for room, and are not read again
+        self.look, self.told = 0, 0  # when to look for deleted chats again, and when the claim was last renewed
+        self.mark = search_dir() / 'clean'  # there while deleted words may still be in the file
+        self.anew = False  # the full-text table is empty, to be filled again by clean()
+
+    def begin(self):
+        if self.since is None:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.since, self.wrote = time.monotonic(), 0
+
+    def commit(self, every=0.0):
+        """Written at least twice a second, so a pass that is killed loses little, and in pieces the limit has room
+        for. SearchOff: stop now."""
+        if self.since is not None and (time.monotonic() - self.since >= every or self.wrote >= SEARCH_FILE_MAX // 64):
+            self.db.execute('COMMIT')
+            self.since = None
+            self.alive()
+            self.merge(8)
+
+    def alive(self):
+        if time.monotonic() - self.told > 1:
+            lock_own(search_dir() / 'pass.lock', time.time())
+            self.told = time.monotonic()
+        if _search_off().exists():
+            raise SearchOff()
+        try:
+            big = self.tidy and os.path.getsize(search_dir() / 'said.db-wal') > SEARCH_FILE_MAX // 16
+        except OSError:
+            big = False
+        if big:  # a search is reading, or a lot was written at once
+            self.flush()
+
+    def merge(self, steps=None, everything=False):
+        """Put parts of the full-text table together, a step at a time."""
+        n = max(16, SEARCH_FILE_MAX // (256 * 4096))
+        while steps is None or steps > 0:
+            was = self.db.total_changes
+            self.db.execute("INSERT INTO fts(fts, rank) VALUES('merge', ?)", (-n if everything else n,))
+            everything = False
+            if self.db.total_changes - was < 2:
+                break
+            self.alive()
+            steps = steps and steps - 1
+
+    def over(self):
+        return time.monotonic() >= self.end
+
+    def flush(self):
+        """Move what was written into the file and empty the journal, which holds old pages too."""
+        for _ in range(6):  # each waits 5 s for the searches that read just now
+            lock_own(search_dir() / 'pass.lock', time.time())
+            if not self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]:
+                return
+        raise TimeoutError('the search index is in use')  # the mark stays, so the next pass goes on
+
+    def shrink(self):
+        while self.db.execute('PRAGMA freelist_count').fetchone()[0]:
+            self.db.execute(f'PRAGMA incremental_vacuum({max(64, SEARCH_FILE_MAX // (64 * 4096))})').fetchall()
+            self.alive()
+
+    def tight(self):
+        """No room for more text: the disk is nearly full (self.full), or the index is as big as it gets."""
+        self.full = shutil.disk_usage(search_dir()).free < SEARCH_FREE
+        if self.full or search_size() < SEARCH_FILL * SEARCH_FILE_MAX:
+            return self.full
+        if self.tidy:
+            self.commit()
+            self.shrink()
+            self.flush()
+        return search_size() >= SEARCH_FILL * SEARCH_FILE_MAX
+
+    def tables(self):
+        """(the table the messages are in, the empty one, are they in both: a copy was stopped halfway)"""
+        low = [self.db.execute(f'SELECT min(id) FROM said{n}').fetchone()[0] for n in (0, 1)]
+        frm = 1 if low[0] is None and low[1] is not None else 0
+        both = None not in low
+        if both:
+            frm = int(low[1] > low[0])
+        return f'said{frm}', f'said{1 - frm}', both
+
+    def forget(self, fid):
+        """Take a chat out, a piece at a time. Its words are out of the file itself after clean()."""
+        if not self.mark.exists():  # on the disk before the first word goes
+            for p, how in ((self.mark, os.O_CREAT | os.O_WRONLY), *(() if IS_WIN else ((search_dir(), os.O_RDONLY),))):
+                fd = os.open(p, how, 0o600)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        self.begin()
+        self.db.execute('UPDATE files SET size=-2 WHERE id=?', (fid,))  # not shown and not read until it is all gone
+        lo, hi = fid << SEARCH_BITS, ((fid + 1) << SEARCH_BITS) - 1
+        while True:
+            top, n = None, 0
+            for i, k in self.db.execute('SELECT id, length(text) FROM said WHERE id BETWEEN ? AND ? ORDER BY id', (lo, hi)):
+                top, n = i, n + k
+                if n >= SEARCH_FILE_MAX // 128:
+                    break
+            if top is None:
+                break
+            self.begin()
+            if not self.anew:
+                self.db.execute("INSERT INTO fts(fts, rowid, text) SELECT 'delete', id, text FROM said WHERE id BETWEEN ? AND ?", (lo, top))
+            for t in (0, 1):
+                self.db.execute(f'DELETE FROM said{t} WHERE id BETWEEN ? AND ?', (lo, top))
+            self.wrote += n * 2
+            lo = top + 1
+            self.commit(0.5)
+        self.begin()
+        self.db.execute('DELETE FROM files WHERE id=?', (fid,))
+        self.commit(0.5)
+
+    def clean(self):
+        """Take the words of the chats that were forgotten out of the file. SQLite's own full-text table only notes
+        that they are deleted, until its parts are merged into one; and rows SQLite moved between pages can leave a
+        copy behind, so the messages are written once more, in order, into the other table."""
+        self.commit()
+        if self.anew:
+            self.fill()
+        else:
+            self.merge(everything=True)
+        self.copy()
+        self.begin()
+        self.db.execute(f'CREATE TABLE files2({_SEARCH_FILES})')
+        self.db.execute('INSERT INTO files2 SELECT * FROM files ORDER BY id')
+        self.db.execute('DROP TABLE files')
+        self.db.execute('ALTER TABLE files2 RENAME TO files')
+        self.commit()
+        self.shrink()
+        self.flush()
+        self.mark.unlink(missing_ok=True)
+
+    def empty(self):
+        """A clean-up was stopped halfway. Its merging can have ended with a single part that still has deleted words,
+        and a single part is never merged again: the full-text table is written anew (fill)."""
+        try:
+            self.begin()
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('anew', 1)")  # a search finds only a part until it is filled
+            self.db.execute('PRAGMA secure_delete=OFF')  # shrink() takes the freed pages off the file: no need to write them first
+            self.db.execute('DROP TABLE fts')  # (emptied instead, it keeps its first page, words and all)
+            self.db.execute('PRAGMA secure_delete=ON')  # a page used again is cleared first
+            _search_fts(self.db)
+            self.anew = True
+            self.db.execute('COMMIT')
+            self.since = None
+        finally:
+            self.db.execute('PRAGMA secure_delete=ON')
+        self.shrink()
+        self.flush()
+
+    def fill(self):
+        top = -1
+        while True:
+            lo, n = top, 0
+            for i, k in self.db.execute('SELECT id, length(text) FROM said WHERE id > ? ORDER BY id', (lo,)):
+                top, n = i, n + k
+                if n >= SEARCH_FILE_MAX // 128:
+                    break
+            if top == lo:
+                break
+            self.begin()
+            self.db.execute('INSERT INTO fts(rowid, text) SELECT id, text FROM said WHERE id > ? AND id <= ? ORDER BY id', (lo, top))
+            self.commit()
+        self.begin()
+        self.db.execute("DELETE FROM meta WHERE k='anew'")
+        self.commit()
+        self.anew = False
+
+    def copy(self):
+        frm, to, _ = self.tables()
+        while True:
+            top, n = None, 0
+            for i, k in self.db.execute(f'SELECT id, length(text) FROM {frm} ORDER BY id'):
+                top, n = i, n + k + 100
+                if n >= SEARCH_FILE_MAX // 128:
+                    break
+            if top is None:
+                break
+            self.begin()
+            self.db.execute(f'INSERT INTO {to} SELECT * FROM {frm} WHERE id <= ? ORDER BY id', (top,))
+            self.db.execute(f'DELETE FROM {frm} WHERE id <= ?', (top,))
+            self.commit()
+        self.begin()
+        self.db.execute(f'DROP TABLE {frm}')
+        self.db.execute(f'CREATE TABLE {frm}({_SEARCH_SAID})')
+        self.commit()
+
+    def sweep(self, known, found=None):
+        """Take out the chats that are gone: all of them at the start of a pass, and every few seconds while it runs."""
+        if found is None and time.monotonic() < self.look:
+            return
+        hides, t = _search_hides(), time.monotonic()
+        gone = [p for p, r in known.items() if r['size'] == -2 or hides(p, r['agent'], r['account'])
+                or (found is not None and p not in found and _search_lost(p))]
+        if self.tidy:
+            for p in gone:
+                self.forget(known.pop(p)['id'])
+            if gone or (found is not None and self.mark.exists()):
+                self.clean()
+        self.dirty = not self.tidy and (bool(gone) or self.mark.exists())
+        self.look = time.monotonic() + max(5, 4 * (time.monotonic() - t))
+
+    def evict(self, before, found, known):
+        """Room for a chat written to at `before`: the oldest ones go. False when none is older."""
+        old = sorted((found[p][3], p) for p, r in known.items() if r['bytes'] and p in found and found[p][3] < before)
+        want = sum(r['bytes'] for r in known.values()) * (1 - SEARCH_KEEP * SEARCH_FILE_MAX / max(1, search_size()))
+        for at, p in old:
+            r = known.pop(p)
+            self.forget(r['id'])
+            self.keep_out(at)
+            want -= r['bytes']
+            if want <= 0:
+                break
+        if old:
+            self.clean()
+        return bool(old)
+
+    def keep_out(self, at):
+        self.floor = max(self.floor, at) if at else 0
+        self.begin()
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES('floor', ?)", (self.floor,))
+
+    def run(self):
+        if self.tidy and self.mark.exists():
+            self.empty()
+        both = self.tables()[2]
+        if both and self.tidy:
+            self.copy()
+        self.floor = dict(self.db.execute('SELECT k, v FROM meta')).get('floor') or 0
+        keys = ('id', 'path', 'size', 'mtime', 'upto', 'head', 'style', 'script', 'bytes', 'n', 'cwd', 'title', 'account', 'agent')
+        known = {r[1]: dict(zip(keys, r)) for r in self.db.execute(f'SELECT {",".join(keys)} FROM files')}
+        found = search_files()
+        self.files = len(found)
+        self.full = shutil.disk_usage(search_dir()).free < SEARCH_FREE
+        self.sweep(known, found)
+        while self.tidy and search_size() > (1 + SEARCH_FILL) / 2 * SEARCH_FILE_MAX and self.evict(math.inf, found, known):
+            pass
+        if self.floor and self.tidy and search_size() < SEARCH_AGAIN * SEARCH_FILE_MAX:
+            self.keep_out(0)
+        root, wait = machine_root(), not self.tidy and (both or self.mark.exists())
+        for path, (sid, agent, account, mtime, size) in sorted(found.items(), key=lambda x: -x[1][3]) if self.add else ():
+            r = known.get(path)
+            if r and r['size'] == size and r['mtime'] == mtime and r['account'] == account:
+                continue
+            if mtime <= self.floor:
+                self.cut = max(self.cut or 0, mtime)
+                continue
+            try:
+                while not (wait or self.full or self.over()):
+                    if self.tight() and not self.full:
+                        if not self.tidy:
+                            wait = True
+                        elif not self.evict(mtime, found, known):  # it and all the older ones stay out
+                            self.keep_out(mtime)
+                            self.cut = mtime
+                            break
+                        continue
+                    if self.full:
+                        continue
+                    done, r = self.read(path, sid, agent, account, mtime, size, r, root)
+                    if r:
+                        known[path] = r
+                    if done:
+                        break
+                    if r is None and not self.tidy:  # written anew: its old text goes first
+                        self.dirty = True
+                        self.left += 1
+                        break
+                else:
+                    self.left += 1
+            except (OSError, ValueError) as e:  # gone, or not readable now: the next pass looks again
+                if isinstance(e, TimeoutError):
+                    raise
+                continue
+            self.commit(0.5)
+            if self.tidy:
+                self.sweep(known)
+        self.commit()
+        if self.tidy:
+            self.look = 0
+            self.sweep(known)
+            self.shrink()
+            self.flush()
+
+    def read(self, path, sid, agent, account, mtime, size, r, root):
+        """(all of it was read, its row). A row of None: the file was written anew, and this pass may not take the old
+        text out."""
+        codex = agent == AGENT_CODEX
+        head, anew = _search_head(path, codex, r and r['head'])
+        if r and (anew or (r['upto'] > size and not path.endswith('.json'))):  # an old .json chat is read as lines of another length
+            if not self.tidy:
+                return False, None
+            self.forget(r['id'])
+            self.clean()
+            r = None
+        with (codex_open(path) if codex else open(path, 'rb')) as fh:
+            self.begin()
+            into = self.tables()[0]
+            if not r or not r['title']:
+                h = codex_head(path) if codex else _head_meta(path)
+                cwd = h['cwd'] if codex else self._cwd(path)
+                new = dict(r or {'id': None, 'upto': 0, 'bytes': 0, 'n': 0}, title=(h['first_prompt'] or '')[:200] or None, cwd=cwd,
+                           style=h.get('style'), script=int(h['script'] if codex else (h['entrypoint'] or '').startswith('sdk')))
+                if r:
+                    r = new
+                else:
+                    r = dict(new, id=self.db.execute('INSERT INTO files(path, sid, agent) VALUES(?,?,?)', (path, sid, agent)).lastrowid)
+            r.update(agent=agent, account=account)
+            at = r['upto']
+            fh.seek(at)
+            want = _SAID_CODEX[r['style']] if codex else _SAID_CLAUDE
+            whole = True
+            while not r['script']:
+                try:
+                    line = fh.readline(SEARCH_LINE)
+                except OSError:  # what was read stays; size -1 has the next pass look again
+                    size, mtime = -1, 0
+                    break
+                if not line.endswith(b'\n'):
+                    n = len(line)
+                    while line and not line.endswith(b'\n'):
+                        line = fh.readline(SEARCH_LINE)
+                        n += len(line)
+                    if line:  # too long to be something said
+                        at += n
+                        continue
+                    break  # the end, or a line still being written
+                if want.search(line) and (codex or not _SAID_RESULT.search(line)) and r['bytes'] < SEARCH_FILE_MAX // 16:
+                    raw = [(at, line[:-1])]
+                    for it in codex_items(raw, r['style']) if codex else chat_items(raw):
+                        text = '\n'.join(x for x in (it.get('text'), it.get('paste')) if x) if it['k'] in ('user', 'text') else ''
+                        if text:
+                            text = text.encode('utf-8', 'replace').decode()  # half an emoji cannot be stored
+                            i = (r['id'] << SEARCH_BITS) + r['n']
+                            self.db.execute(f'INSERT INTO {into} VALUES(?,?,?,?,?)', (i, at, it.get('ts') or mtime, int(it['k'] == 'user'), text))
+                            self.db.execute('INSERT INTO fts(rowid, text) VALUES(?,?)', (i, text))
+                            r['n'] += 1
+                            r['bytes'] += len(text.encode())
+                            self.wrote += len(text.encode())
+                at += len(line)
+                if self.over():
+                    whole = False
+                    break
+                if time.monotonic() - self.since > 0.5 or self.wrote >= SEARCH_FILE_MAX // 64:
+                    self.save(r, at, -1, 0, head, account, root)
+                    self.commit()
+                    if search_size() >= SEARCH_FILL * SEARCH_FILE_MAX or shutil.disk_usage(search_dir()).free < SEARCH_FREE:
+                        return False, r  # tight() has a closer look
+                    self.begin()
+        self.save(r, at, size if whole else -1, mtime, head, account, root)
+        return whole, r
+
+    def _cwd(self, path):
+        with open(path, 'rb') as f:
+            for line in f.read(256 * 1024).split(b'\n')[:-1]:
+                if b'"cwd"' in line:
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(d, dict) and isinstance(d.get('cwd'), str):
+                        return d['cwd']
+
+    def save(self, r, upto, size, mtime, head, account, root):
+        r.update(upto=upto, size=size, mtime=mtime, head=head)
+        self.db.execute('UPDATE files SET upto=?, size=?, mtime=?, head=?, account=?, style=?, script=?, title=?, cwd=?, folder=?, bytes=?, n=? '
+                        'WHERE id=?', (upto, size, mtime, head, account, r['style'], r['script'], r['title'], r['cwd'],
+                                       folder_of(r['cwd'], root), r['bytes'], r['n'], r['id']))
+
+
+def search_pass(db, budget, **kw):
+    """Bring the index up to date for at most `budget` seconds. None when another process is at it."""
+    lock = search_dir() / 'pass.lock'
+    if not lock_take(lock, time.time(), 600):
+        return None
+    run = SearchPass(db, budget, **kw)
+    try:
+        run.run()
+        return run
+    finally:
+        if db.in_transaction:
+            db.execute('ROLLBACK')
+        lock_drop(lock)
+
+
+def search_tidy():
+    """Something the index may hold was just deleted: have it taken out now, in a process of its own."""
+    try:
+        if (search_dir() / 'said.db').exists() and not _search_off().exists():
+            spawn_search('tidy')
+    except OSError:
+        log(f'search tidy failed to start: {traceback.format_exc(limit=2)}')
+
+
+def search_tend(now):
+    """Part of the server's regular look at this computer: chats deleted since the last one leave the index, whether
+    or not anybody searches."""
+    d = search_dir()
+    if not (d / 'said.db').exists() or _search_off().exists():
+        return
+    seen = d / 'seen'
+    try:
+        if 0 <= now - seen.stat().st_mtime < SEARCH_LOOK:
+            return
+    except OSError:
+        seen.touch(mode=0o600)
+    os.utime(seen, (now, now))
+    if not (d / 'clean').exists():
+        import sqlite3
+        db, hides = search_open(), _search_hides()
+        try:
+            rows = db.execute('SELECT path, agent, account FROM files').fetchall()
+        except sqlite3.OperationalError:
+            raise
+        except sqlite3.DatabaseError:
+            db.close()
+            _search_damaged()
+            return
+        finally:
+            db.close()
+        if not any(hides(*r) for r in rows):
+            return
+    search_tidy()
+
+
+def spawn_search(*what):
+    """The rest of the reading, in a process of its own: a search never waits on it. 'tidy': only take out what is gone."""
+    args, kw = [sys.executable, str(Path(__file__).resolve()), 'search-index', *what], {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}
+    if not IS_WIN:
+        subprocess.Popen(args, start_new_session=True, **kw)
+        return
+    base = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(args, creationflags=base | 0x01000000, **kw)  # CREATE_BREAKAWAY_FROM_JOB
+    except OSError:
+        subprocess.Popen(args, creationflags=base, **kw)
+
+
+def _search_damaged():
+    """A damaged index can hold deleted words that no pass gets out any more. The chats are still there to read again."""
+    log('the search index was damaged, so it was deleted; the next search makes it again')
+    search_remove()
+
+
+def run_search_index(tidy=False):
+    import sqlite3
+    if _search_off().exists():
+        return
+    if hasattr(os, 'nice'):
+        os.nice(10)
+    for last in (False, True):
+        db = search_open()
+        try:
+            search_pass(db, SEARCH_RUN_S, add=not tidy)
+        except SearchOff:
+            db.close()
+            search_remove()
+        except TimeoutError as e:
+            log(str(e))
+        except sqlite3.OperationalError:  # busy, or no room on the disk
+            raise
+        except sqlite3.DatabaseError:
+            db.close()
+            _search_damaged()
+            if not (tidy or last):
+                continue
+        finally:
+            db.close()
+        return
+
+
+def search_match(q):
+    """What was typed in the search field as an FTS5 query: every word, as the start of one when it has three
+    letters or more (most text matches fewer); "words in quotes" together."""
+    out = []
+    for quoted, word in re.findall(r'"([^"]*)"|([^\s"]+)', q):
+        ws = [w for w in re.findall(r'\w+', quoted or word) if w.strip('_')]
+        if quoted and ws:
+            out.append('"' + ' '.join(ws) + '"')
+        else:
+            out += [f'"{w}"' + ('*' if len(w) > 2 or ord(w[0]) > 0x2E7F else '') for w in ws]
+    return ' '.join(out[:16])
+
+
+def rpc_search(req, now):
+    """The chats where something was said: {q, agent?, folder?, from?, to?, before?, after?, same?, limit?, skip?}.
+    Newest match first, then by id. For the next page: `before` and `after` are the last chat's `last` and `sid`, and `same`
+    asks for that chat too. `skip` names chats to leave out."""
+    import sqlite3
+    q, agent, folder, skip = req.get('q'), req.get('agent'), req.get('folder') or '', req.get('skip') or []
+    if not isinstance(q, str) or len(q) > 400 or not isinstance(folder, str) or not isinstance(skip, list):
+        raise ValueError('bad search')
+    if agent not in (None, '', AGENT_CLAUDE, AGENT_CODEX):
+        raise ValueError('agent is claude or codex')
+    t_from, t_to, before = (req.get(k) for k in ('from', 'to', 'before'))
+    if any(v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))) for v in (t_from, t_to, before)):
+        raise ValueError('from, to and before are times')
+    after, same = req.get('after'), req.get('same') is True
+    if after is not None and not isinstance(after, str):
+        raise ValueError('after is a chat')
+    limit = req.get('limit', 30)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError('limit is a number')
+    match = search_match(q)
+    if not match:
+        raise ValueError('Type a word to search for.')
+    if _search_off().exists():
+        return {'ok': True, 'off': True, 'chats': [], 'total': 0, 'more': False}
+    db = search_open()
+    try:
+        try:
+            run = search_pass(db, SEARCH_INLINE, tidy=False)
+            if run and (run.dirty or (run.left and not run.full)):
+                spawn_search()
+            out = _search(db, match, agent, folder.strip('/').lower(), t_from, t_to, (before, after, same), max(1, min(SEARCH_LIMIT, limit)), set(map(str, skip)))
+        except sqlite3.OperationalError as e:
+            if 'interrupted' in str(e):
+                raise ValueError('Too much matches that. Add a word.')
+            raise
+        except SearchOff:
+            return {'ok': True, 'off': True, 'chats': [], 'total': 0, 'more': False}
+        except sqlite3.DatabaseError:  # damaged: built again from the chats
+            db.close()
+            search_remove()
+            spawn_search()
+            return {'ok': True, 'chats': [], 'total': 0, 'more': False, 'partial': True}
+    finally:
+        db.close()
+    out['partial'] = out['partial'] or run is None or (run.left > 0 and not run.full)  # with no room on the disk, asking again helps nothing
+    if run:
+        out.update(left=run.left, files=run.files, **({'cut': run.cut} if run.cut else {}), **({'full': True} if run.full else {}))
+    return out
+
+
+def _search_anew(path, agent, size, mtime, upto, head):
+    """Was this chat's file written anew since it was read? What the index has of it is old then."""
+    try:
+        st = os.stat(path)
+        if (st.st_size, st.st_mtime) == (size, mtime):
+            return False
+        return _search_head(path, agent == AGENT_CODEX, head)[1] or (st.st_size < upto and not path.endswith('.json'))
+    except (OSError, ValueError):
+        return False
+
+
+def _search(db, match, agent, folder, t_from, t_to, page, limit, skip):
+    before, after, same = page
+    stop = time.monotonic() + SEARCH_QUERY_S
+    db.set_progress_handler(lambda: time.monotonic() > stop, 20_000)
+    inner, args = 'SELECT fts.rowid >> 24 AS f, count(*) AS c, max(fts.rowid) AS top FROM fts', [match]
+    if t_from is not None or t_to is not None:
+        inner += f" WHERE fts MATCH ? AND {_SEARCH_TS.format('fts.rowid')} BETWEEN ? AND ?"
+        args += [t_from or 0, t_to if t_to is not None else 1e12]
+    else:
+        inner += ' WHERE fts MATCH ?'
+    rows = db.execute(f"SELECT g.f, g.c, {_SEARCH_TS.format('g.top')} AS ts, f.sid, f.agent, f.account, f.title, f.cwd, f.folder, "
+                      f'f.path, f.size, f.mtime, f.upto, f.head FROM ({inner} GROUP BY 1) g JOIN files f ON f.id = g.f ORDER BY ts DESC, f.sid', args)
+    names, chats, total, more, hides = _jdict(paths()['state'] / 'names.json'), [], 0, False, _search_hides()
+    for fid, count, last, sid, who, account, title, cwd, where, path, *was in rows:
+        if sid in skip or (agent and who != agent) or (folder and not (where or '').lower().startswith(folder)):
+            continue
+        if was[0] == -2 or hides(path, who, account) or _search_anew(path, who, *was):
+            continue
+        total += 1
+        if before is not None and last >= before and (
+                last > before or after is None or sid < after or (sid == after and not same)):
+            continue
+        if len(chats) == limit:
+            more = True
+            continue
+        chats.append({'fid': fid, 'sid': sid, 'agent': who, 'account': account, 'title': names.get(sid) or title, 'cwd': cwd,
+                      'folder': where, 'last': last, 'count': count})
+    by = {c.pop('fid'): c for c in chats}
+    # Each look goes over the matches once: one query a chat would find every match again for each of them.
+    ids, last = [], {f: [] for f in by}
+    for (i,) in db.execute(f"SELECT fts.rowid FROM fts WHERE fts MATCH ? "
+                           f"{'AND ' + _SEARCH_TS.format('fts.rowid') + ' BETWEEN ? AND ? ' if len(args) > 1 else ''}AND (fts.rowid >> 24) IN ({','.join(map(str, by))})", args):
+        last[i >> SEARCH_BITS] = last[i >> SEARCH_BITS][-(SEARCH_HITS - 1):] + [i]
+    for one in last.values():
+        ids += one
+    for c in chats:
+        c['hits'] = []
+    for i, text in db.execute("SELECT rowid, snippet(fts, 0, char(2), char(3), '…', 28) FROM fts WHERE fts MATCH ? "
+                              f"AND +rowid IN ({','.join(map(str, ids))}) ORDER BY rowid DESC", (match,)):
+        o, ts, who = db.execute('SELECT o, ts, who FROM said WHERE id = ?', (i,)).fetchone()
+        by[i >> SEARCH_BITS]['hits'].append({'o': o, 'ts': ts, 'who': 'you' if who else 'agent', 'parts': search_parts(text)})
+    anew = db.execute("SELECT 1 FROM meta WHERE k='anew'").fetchone() is not None  # (SearchPass.empty)
+    return {'ok': True, 'chats': chats, 'total': total, 'more': more, 'partial': anew}
+
+
+def search_parts(text):
+    """A snippet as [text, is it a match] pieces, so no app counts characters. At most 400 characters."""
+    out, room = [], 400
+    for i, piece in enumerate(re.split('[\x02\x03]', text)):
+        piece = re.sub(r'\s+', ' ', piece)
+        if i == 0 and len(piece) > 160:
+            piece = '…' + piece[-160:]
+        piece = piece[:room]
+        room -= len(piece)
+        if piece:
+            out.append([piece, i % 2 == 1])
+    return out
+
+
+def rpc_search_index(req):
+    """The index itself: {} says how big it is, {on: false} deletes it and keeps search off here, {on: true} allows it."""
+    on, off = req.get('on'), _search_off()
+    if on is not None and not isinstance(on, bool):
+        raise ValueError('on must be true or false')
+    if on is False:
+        off.touch(mode=0o600)
+        end = time.monotonic() + 5
+        while not search_remove():  # Windows, while a pass has it open: it sees the mark within a second
+            if time.monotonic() > end:
+                raise ValueError("The search index is in use. Search is off now, but try again to delete the index.")
+            time.sleep(0.2)
+    elif on:
+        off.unlink(missing_ok=True)
+        search_open().close()
+        spawn_search()
+    out = {'ok': True, 'on': not off.exists(), 'made': (search_dir() / 'said.db').exists(), 'size': 0, 'max': SEARCH_FILE_MAX, 'chats': 0, 'messages': 0}
+    if out['made']:
+        db = search_open()
+        try:
+            out['chats'], out['messages'] = db.execute('SELECT count(*), coalesce(sum(n), 0) FROM files WHERE n > 0').fetchone()
+        finally:
+            db.close()
+        out['size'] = search_size()
+    return out
+
+
 # ---------------------------------------------------------------- a chat as its messages (the phones' chat page)
 # The phone apps draw a chat the way Claude Code's own apps do: messages, tool lines that open to their output or
 # their diff, to-dos. This reads a slice of the transcript and hands it over as plain items, so no app has to know
 # Claude Code's file format. It is read by position: `before` pages back from the end, `after` asks for what was
 # written since the last answer's `end`. Nothing here is kept or sent anywhere else, and nothing is summarized.
-CHAT_WINDOW = 512 * 1024     # bytes of transcript one answer reads
+CHAT_WINDOW = 512 * 1024     # bytes of transcript one answer reads; a longer line (a picture) is read cut down
+CHAT_SCAN = 64 << 20         # bytes one answer looks through, a window at a time, to find something to show
+CHAT_LONG_KEEP = 64 * 1024   # of each long string in such a line: this much of its start and of its end
+CHAT_LONG_MAX = 4 << 20      # a line still longer than this once cut down is left out
+CHAT_CUT = '\n[...]\n'
 CHAT_BUDGET = 300 * 1024     # about how big one answer's items get: a hub link takes 2 MB a request
 CHAT_TEXT = 24_000           # characters of one message
 CHAT_OUT = 6_000             # characters of one tool's output: its start and its end
@@ -10828,7 +13400,7 @@ def _chat_clip(s, n):
     if len(s) <= n:
         return s, False
     head = n * 2 // 3
-    return s[:head] + '\n[...]\n' + s[-(n - head):], True
+    return s[:head] + CHAT_CUT + s[-(n - head):], True
 
 
 def _chat_line(v, n=300):
@@ -10942,7 +13514,7 @@ def _chat_result(b, d):
             it.update(patch=rows, add=add, cut=cut)
             if left:
                 it['patch_left'] = left
-        elif r.get('type') == 'create' and isinstance(r.get('content'), str):
+        elif r.get('type') == 'create' and isinstance(r.get('content'), str) and CHAT_CUT not in r['content']:
             it['add'] = r['content'].count('\n') + 1
         text = '' if not it.get('err') else text
     f = r.get('file')
@@ -10980,7 +13552,7 @@ def _chat_user(d, c):
     if not _is_real_user(d):
         return None
     typed, pasted, inside = [], [], False
-    if raw.startswith('<') and not PASTE_START_RE.match(raw):
+    if is_injected(raw):
         return None  # task notifications, command output, another agent's message
     for piece in PASTE_TAG_RE.split(raw):
         if PASTE_TAG_RE.fullmatch(piece):
@@ -11001,18 +13573,19 @@ def _chat_user(d, c):
     return it
 
 
-def chat_items(lines, base=0):
-    """Transcript lines as the items a chat page draws. Each carries `o`, where its record starts in the file."""
-    items, off = [], base
-    for raw in lines:
-        at, off = off, off + len(raw) + 1
+def chat_items(rows, agent=False, backs=None):
+    """Transcript lines, each (where it starts in the file, the line), as the items a chat page draws. Each carries
+    `o`, where its record starts. agent: the lines are a subagent's own transcript, where the report it hands back
+    reads as its last message. backs: the ids of those reports' calls are added to it."""
+    items, backs = [], set() if backs is None else backs
+    for at, raw in rows:
         if not raw.strip() or b'"type"' not in raw:
             continue
         try:
             d = json.loads(raw)
         except ValueError:
             continue
-        if not isinstance(d, dict) or d.get('isSidechain') or not isinstance(d.get('message') or {}, dict):
+        if not isinstance(d, dict) or (d.get('isSidechain') and not agent) or not isinstance(d.get('message') or {}, dict):
             continue
         kind, ts, uid = d.get('type'), _ts(d.get('timestamp')) if isinstance(d.get('timestamp'), str) else None, str(d.get('uuid') or at)
         got = []
@@ -11025,9 +13598,9 @@ def chat_items(lines, base=0):
             c = _msg(d).get('content')
             results = [b for b in c if isinstance(b, dict) and b.get('type') == 'tool_result'] if isinstance(c, list) else []
             if results:
-                got += [_chat_result(b, d) for b in results]
+                got += [_chat_result(b, d) for b in results if b.get('tool_use_id') not in backs]
             elif not d.get('isMeta'):
-                it = _chat_user(d, c)
+                it = _chat_user(dict(d, origin=None) if agent else d, c)
                 if it:
                     got.append(it)
         elif kind == 'assistant':
@@ -11046,6 +13619,10 @@ def chat_items(lines, base=0):
                     if isinstance(d.get('thinkingDurationMs'), (int, float)):
                         it['ms'] = int(d['thinkingDurationMs'])
                     got.append(it)
+                elif agent and b.get('type') == 'tool_use' and b.get('name') == HANDBACK and isinstance(b.get('input'), dict) \
+                        and isinstance(b['input'].get('message'), str):
+                    backs.add(b.get('id'))
+                    got.append({'k': 'text', 'text': _chat_clip(b['input']['message'].strip(), CHAT_TEXT)[0]})
                 elif b.get('type') == 'tool_use':
                     got.append(_chat_tool(b))
         for i, it in enumerate(got):
@@ -11057,42 +13634,225 @@ def chat_items(lines, base=0):
     return items
 
 
+def _chat_onward(items, at, start, end):
+    """Items around the record at `at`, within one answer's size: a third for what came before it, the rest from it
+    on, always whole records. (items, start, end, was something after them left out)"""
+    cost = [len(json.dumps(it, ensure_ascii=False)) for it in items]
+    first = next((i for i, it in enumerate(items) if it['o'] >= at), len(items))
+    lo, spent = first, 0
+    while lo > 0 and spent + cost[lo - 1] <= CHAT_BUDGET // 3:
+        lo -= 1
+        spent += cost[lo]
+    while 0 < lo < first and items[lo]['o'] == items[lo - 1]['o']:
+        spent -= cost[lo]
+        lo += 1
+    hi = first
+    while hi < len(items) and (spent + cost[hi] <= CHAT_BUDGET or items[hi]['o'] == items[first]['o']):
+        spent += cost[hi]
+        hi += 1
+    cut = hi < len(items)
+    if cut:
+        while hi > first and items[hi]['o'] == items[hi - 1]['o']:
+            hi -= 1
+        end = items[hi]['o']
+    return items[lo:hi], items[lo]['o'] if lo else start, end, cut
+
+
+def _chat_line_start(fh, at, floor=0):
+    """Where the line that holds the byte before `at` starts, when that byte is not its newline; else `at`."""
+    while at > floor:
+        n = min(CHAT_WINDOW, at - floor)
+        fh.seek(at - n)
+        cut = fh.read(n).rfind(b'\n')
+        if cut >= 0:
+            return at - n + cut + 1
+        at -= n
+    return floor
+
+
+def _json_head(b):
+    """The start of a JSON string's raw bytes, never ending in half an escape or half a surrogate pair."""
+    for _ in range(2):
+        j = b.rfind(b'\\', max(0, len(b) - 12))
+        if j < 0 or (j - len(b[:j].rstrip(b'\\'))) % 2:
+            return b  # none near the end, or the second of an escaped backslash
+        if b[j + 1:j + 2] != b'u':
+            whole = len(b) >= j + 2
+        else:
+            whole = len(b) > j + 6 or (len(b) == j + 6 and not re.match(rb'u[dD][89abAB]', b[j + 1:]))
+        if whole:
+            return b
+        b = b[:j]
+    return b
+
+
+def _chat_short(fh, lo, hi):
+    """The transcript line at lo..hi with the middle of its long strings left out, read a piece at a time: a picture
+    is one string of megabytes, and next to nothing of it is kept. Still JSON. b'' when what is left is too long."""
+    out, instr, odd, at = bytearray(), False, 0, lo  # odd: the last piece ended in a backslash that escapes
+    head, tail, n = bytearray(), b'', 0
+    fh.seek(lo)
+    while at < hi:
+        data = fh.read(min(CHAT_WINDOW, hi - at))
+        if not data:
+            break
+        at, i = at + len(data), 0
+        while i < len(data):
+            j = k = data.find(b'"', i)
+            while instr and k >= 0:  # a quote after an odd number of backslashes is part of the string
+                m = k
+                while m > i and data[m - 1] == 92:
+                    m -= 1
+                if (k - m + (odd if m == i else 0)) % 2 == 0:
+                    break
+                j = k = data.find(b'"', k + 1)
+            stop = j if j >= 0 else len(data)
+            if not instr:
+                out += data[i:stop]
+            else:
+                part = data[i:stop]
+                room = max(0, CHAT_LONG_KEEP - len(head))
+                head += part[:room]
+                if len(part) > room:
+                    tail = (tail + part[room:])[-CHAT_LONG_KEEP:]
+                n += len(part)
+                if j < 0:
+                    run = len(part) - len(part.rstrip(b'\\'))
+                    odd = (run + (odd if run == len(part) else 0)) % 2
+            if j < 0:
+                break
+            if instr:
+                if n <= len(head) + len(tail):
+                    out += head + tail
+                else:
+                    if re.fullmatch(rb'[A-Za-z0-9+/=_-]+', bytes(head[:4096])):  # a picture's bytes, most likely
+                        head, tail = head[:8192], tail[-8192:]
+                    # from the first place that is surely not inside an escape or a surrogate pair
+                    m = re.search(rb'[^\\]{7}|[^\\](?=\\(?!u[dD][c-fC-F]))', tail)
+                    out += _json_head(bytes(head)) + json.dumps(CHAT_CUT)[1:-1].encode() + (tail[m.end():] if m else b'')
+            out += b'"'
+            instr, odd, head, tail, n, i = not instr, 0, bytearray(), b'', 0, j + 1
+            if len(out) > CHAT_LONG_MAX:
+                return b''
+    return out.decode('utf-8', 'ignore').encode()  # a character cut in half at a cut goes
+
+
+def _chat_lines(fh, lo, hi):
+    """(where it starts, the line) for each line in lo..hi, which holds whole lines. A long one comes cut down."""
+    while lo < hi:
+        fh.seek(lo)
+        data = fh.read(min(CHAT_WINDOW, hi - lo))
+        if not data:
+            return
+        whole = data.rfind(b'\n') + 1
+        if whole:
+            for raw in data[:whole - 1].split(b'\n'):
+                yield lo, raw
+                lo += len(raw) + 1
+            continue
+        end = lo + len(data)
+        while end < hi:
+            data = fh.read(min(CHAT_WINDOW, hi - end))
+            cut = data.find(b'\n')
+            end += len(data) if cut < 0 else cut
+            if cut >= 0 or not data:
+                break
+        yield lo, _chat_short(fh, lo, end)
+        lo = end + 1
+
+
+def _chat_from(fh, at, around, read, is_open):
+    """A chat from the record at `at` on, with a little of what came before it when `around`: (start, items, end, is
+    there more after `end`, is the turn open). A window at a time, until there is something to show."""
+    last = _chat_line_start(fh, fh.seek(0, 2))  # a last line still being written waits
+    start = at = _chat_line_start(fh, min(at, last))
+    if around and at:
+        lo = max(0, at - CHAT_WINDOW // 4)
+        fh.seek(lo)
+        start = lo + fh.read(at - lo).find(b'\n') + 1 if lo else 0
+    rows, items, seen, end, working = list(_chat_lines(fh, start, at)), [], 0, last, None
+    for o, raw in _chat_lines(fh, at, last):
+        if seen > CHAT_WINDOW:
+            items, rows, seen = items + read(rows), [], 0
+            if o - at > CHAT_SCAN or any(i['o'] >= at for i in items):
+                end = o
+                break
+        rows.append((o, raw))
+        seen += len(raw) + 1
+    if end == last:
+        items, working = items + read(rows), is_open([raw for _, raw in rows])
+    items, start, end, cut = _chat_onward(items, at, start, end)
+    return start, items, end, cut or end < last, working
+
+
 def rpc_transcript(req):
     """One slice of a chat for the apps' chat page. {sid, before?} reads back from `before` (the end when it is
-    missing); {sid, after} reads what was written since. The answer's `start` and `end` are the next `before` and
-    `after`; `more` says there is older text; `reset` that the file is not the one `after` came from."""
-    sid = _need_sid(req)
-    before, after = req.get('before'), req.get('after')
-    for v in (before, after):
+    missing); {sid, after} reads what was written since; {sid, at} reads around the record there (a search result's
+    `o`) and {sid, from} on from a place, both with `newer` while there is more after `end`. The answer's `start` and
+    `end` are the next `before` and `after`, always where a line starts; `more` says there is older text; `reset` that
+    this does not follow on from `after`; `working` is left out when what is new does not say. {subagent}: one of the
+    chat's subagents (rpc_subagents) in place of the chat."""
+    sid, sub = _need_sid(req), req.get('subagent')
+    before, after, at = req.get('before'), req.get('after'), req.get('at')
+    onward = at if at is not None else req.get('from')
+    for v in (before, after, onward):
         if v is not None and not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
             raise ValueError('bad position')
-    tp, _ = find_any_session(sid)
-    with open(tp, 'rb') as fh:
+    acp = acp_need(sid) if sub is None else None
+    tp, codex = (_acp_file(sid, 'jsonl'), None) if acp else find_chat(sid) if sub is None else (_find_agent(sid, sub), None)
+    backs, style = set(), codex_head(tp)['style'] if codex else None
+    read = lambda rows: acp_items(rows) if acp else codex_items(rows, style) if codex else chat_items(rows, sub is not None, backs)  # noqa: E731
+
+    def is_open(lines):  # None: these lines do not say
+        if acp:
+            return acp_busy(sid)
+        if codex:
+            return codex_working(lines, style)
+        if sub is None:
+            return _turn_open(lines, None)
+        how = _agent_tail(lines)['how']
+        return None if how is None else how == 'open'
+    with codex_open(tp) if codex else io.BytesIO() if acp and not tp.exists() else open(tp, 'rb') as fh:
         fh.seek(0, 2)
         size = fh.tell()
-        reset = after is not None and (after > size or size - after > CHAT_WINDOW)
-        if after is not None and not reset:
-            lo, hi = after, size
-        else:
-            hi = size if before is None or reset else min(before, size)
-            lo = max(0, hi - CHAT_WINDOW)
-        fh.seek(lo)
-        data = fh.read(hi - lo)
-    start = lo
-    if lo > 0 and not (after is not None and not reset):
-        cut = data.find(b'\n')  # the first line of a window from the middle of the file is a piece of one
-        if cut < 0 or cut == len(data) - 1:
-            data = b''  # all of it is the middle of one line longer than a window: stepped over, a window at a time
-        else:
-            start, data = lo + cut + 1, data[cut + 1:]
-    end = hi
-    if hi == size:
-        whole = data.rfind(b'\n') + 1  # a last line still being written waits for the next answer
-        end, data = hi - (len(data) - whole), data[:whole]
-    lines = data.split(b'\n')
-    if lines and lines[-1] == b'':
-        lines.pop()
-    items = chat_items(lines, start)
+        reset = after is not None and (after > size or size - after > CHAT_SCAN)
+        if after and not reset:
+            fh.seek(after - 1)
+            reset = fh.read(1) != b'\n'  # not where a line starts: from another file, or from an older helper
+        newest = onward is None and (after is not None or before is None or before >= size)
+        # a last line still being written waits for the next answer
+        end = _chat_line_start(fh, size, after if after is not None and not reset else 0) if newest else before
+        rows, working = [], None
+        if onward is not None:
+            start, items, end, newer, working = _chat_from(fh, onward, at is not None, read, is_open)
+            items, newest = [i for i in items if i['k'] != 'result' or i['id'] not in backs], not newer
+        elif after is not None and not reset:
+            short = 0
+            for at, raw in _chat_lines(fh, after, end):
+                rows.append((at, raw))
+                short += len(raw) + 1 if len(raw) < CHAT_WINDOW else 0
+                if short > CHAT_WINDOW:  # too far behind to send in one answer
+                    reset = True
+                    break
+            start, items = after, [] if reset else read(rows)
+            working = is_open([raw for _, raw in rows])
+        if onward is None and (after is None or reset):
+            start, items, weight, working = end, [], 0, None
+            while start > 0:  # back a window at a time, until there is something to show and enough of it
+                hi, start = start, 0
+                if hi > CHAT_WINDOW:
+                    fh.seek(hi - CHAT_WINDOW)
+                    cut = fh.read(CHAT_WINDOW).find(b'\n') + 1  # the first line of a window is a piece of one
+                    start = hi - CHAT_WINDOW + cut if 0 < cut < CHAT_WINDOW else _chat_line_start(fh, hi - 1)
+                rows = list(_chat_lines(fh, start, hi))
+                items = read(rows) + items
+                weight += sum(len(raw) for _, raw in rows)
+                if working is None:
+                    working = is_open([raw for _, raw in rows])
+                if end - start > CHAT_SCAN or (items and weight > CHAT_WINDOW // 2):
+                    break
+            working = codex_going(tp) if codex and working is None else bool(working)
+            items = [i for i in items if i['k'] != 'result' or i['id'] not in backs]  # a report's call in an older window
     spent, keep = 0, len(items)
     for i in range(len(items) - 1, -1, -1):  # the newest win when a window holds more than one answer carries
         spent += len(json.dumps(items[i], ensure_ascii=False))
@@ -11105,12 +13865,136 @@ def rpc_transcript(req):
         keep = next(i for i, it in enumerate(items) if it['o'] == items[-1]['o'])
     if keep > 0:
         items, start = items[keep:], items[keep]['o']
+        reset = reset or after is not None  # what was left out is read as older text, never skipped
     out = {'ok': True, 'sid': sid, 'items': items, 'start': start, 'end': end, 'size': size, 'more': start > 0}
     if reset:
         out['reset'] = True
-    if hi == size:
-        out['working'] = _turn_open(lines)
+    if onward is not None and newer:
+        out['newer'] = True
+    if newest and working is not None:
+        out['working'] = working
+    if sub is not None:
+        out['subagent'] = sub
+    if codex or acp:
+        out['agent'] = AGENT_CODEX if codex else AGENT_AGY
     return out
+
+
+# ---------------------------------------------------------------- a chat's subagents
+# Claude Code writes one transcript per subagent under <chat id>/subagents: agent-<id>.jsonl, and beside it a small
+# agent-<id>.meta.json (its description and type, the agent that started it, and `finished` once it ended). Agents
+# started by agents lie in the same folder, a workflow's in workflows/<run>/. Only the start and the end of each file
+# are read, so a chat with a hundred of them answers at once.
+AGENTS_MAX = 400        # rows in one answer: the newest
+AGENT_HEAD = 64 * 1024  # what is read for its first message
+AGENT_TEXT = 600        # characters of the task and of the result in a row; the whole text is in its transcript
+AGENT_STATES = {'completed': 'finished', 'failed': 'failed', 'killed': 'stopped', 'stopped': 'stopped'}  # Claude Code's words
+
+
+def _chat_agents(sid):
+    """{id: path} of every subagent transcript of a chat."""
+    out = {}
+    for d in _task_dirs(sid):
+        if d.name == 'subagents':
+            for f in _agent_files(d):
+                out.setdefault(_agent_id(f), f)
+    return out
+
+
+def _find_agent(sid, ident):
+    if not isinstance(ident, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', ident):
+        raise ValueError('bad subagent id')
+    f = _chat_agents(sid).get(ident)
+    if f is None:
+        raise ValueError('That subagent is not on this computer.')
+    return f
+
+
+def _agent_group(path):
+    """The workflow run an agent belongs to, by its folder (subagents/workflows/<run>/...); None for the others."""
+    parts = path.parts
+    at = len(parts) - 1 - parts[::-1].index('subagents') if 'subagents' in parts else None
+    return parts[at + 2] if at is not None and len(parts) > at + 3 and parts[at + 1] == 'workflows' else None
+
+
+def _agent_head(f):
+    """(what it was asked, when it started) from the first lines of its transcript."""
+    try:
+        with open(f, 'rb') as fh:
+            lines = fh.read(AGENT_HEAD).split(b'\n')
+    except OSError:
+        return '', None
+    asked, started = '', None
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if started is None and isinstance(d.get('timestamp'), str):
+            started = _ts(d['timestamp'])
+        if d.get('type') == 'user' and not d.get('isMeta'):
+            asked = _REMINDER_RE.sub('', _text_of(_msg(d).get('content'))).strip()
+            if asked:
+                break
+    return asked, started
+
+
+def rpc_subagents(req, now, get_agents):
+    """{agents: [...], counts, more}: every subagent of a chat, oldest first. `parent` is the id of the agent that
+    started it (None: the chat did), `group` the workflow it ran in, `tool` the call in the parent's transcript."""
+    sid = _need_sid(req)
+    tp, _ = find_any_session(sid)
+    files = []
+    for ident, f in _chat_agents(sid).items():
+        try:
+            files.append((f.stat().st_mtime, ident, f))
+        except OSError:
+            continue
+    files.sort(key=lambda x: -x[0])
+    since, raw = None, b''
+    if files:
+        try:
+            procs = claude_procs()
+        except Exception:
+            procs = None
+        since, raw = _chat_since(_agent_for(sid, get_agents()), procs, now), _tail_lines(tp)[0]
+    told = {i.decode(): AGENT_STATES.get(st.decode()) for i, st in
+            re.findall(rb'<task-id>([A-Za-z0-9_-]{1,80})</task-id>(?:(?!<task-id>).){0,2000}?<status>([a-z]{1,20})</status>', raw, re.S)}
+    rows, counts = [], dict.fromkeys(('running', 'finished', 'failed', 'stopped'), 0)
+    for mt, ident, f in files[:AGENTS_MAX]:
+        meta, end = _jdict(f.with_name(f.stem + '.meta.json')), _agent_end(f)
+        asked, started = _agent_head(f)
+        state = end['how']
+        if state not in counts:  # its transcript stops in the middle
+            if now - mt <= CHILD_LIVE:
+                state = 'running'
+            elif meta.get('finished') is True or told.get(ident):
+                state = told.get(ident) or 'finished'
+            else:
+                state = 'running' if since is not None and mt >= since and now - mt <= PENDING_KEEP else 'stopped'
+        counts[state] += 1
+        last = end['last'] or mt
+        text = lambda k: meta[k].strip()[:120] if isinstance(meta.get(k), str) and meta[k].strip() else None
+        row = {'id': ident, 'parent': text('parentAgentId'), 'group': _agent_group(f), 'tool': text('toolUseId'),
+               'name': text('description') or text('name') or _chat_line(asked, 60) or 'Subagent', 'type': text('agentType'),
+               'asked': asked[:AGENT_TEXT], 'state': state, 'started': started, 'ended': None if state == 'running' else last,
+               'elapsed': max(0, int((now if state == 'running' else last) - started)) if started else None,
+               'tokens': end['tokens'], 'model': end['model'] or text('model')}
+        if state == 'finished' and end['result']:
+            row['result'] = end['result'][:AGENT_TEXT]
+            if len(end['result']) > AGENT_TEXT:
+                row['result_cut'] = True  # the whole of it is the last message of its transcript
+        if state == 'failed' and end['error']:
+            row['error'] = end['error'][:AGENT_TEXT]
+        rows.append(row)
+    here = {r['id'] for r in rows}
+    for r in rows:
+        if r['parent'] not in here:
+            r['parent'] = None  # the one that started it is not in this answer: shown at the top
+    rows.sort(key=lambda r: (r['started'] or 0, r['id']))
+    return {'ok': True, 'sid': sid, 'agents': rows, 'counts': counts, 'more': max(0, len(files) - AGENTS_MAX), 'now': now}
 
 
 # ---------------------------------------------------------------- names given in Switchboard
@@ -11189,7 +14073,9 @@ def flush_names(agents):
     np, pp, _ = _names_files()
     if not _jget(pp):
         return
-    with held(np):
+    with held(np) as h:
+        if h.skip:
+            return
         pending = _jsafe(pp)
         if _unopened(pp):
             return  # the next list pass tries again
@@ -11214,7 +14100,9 @@ def name_overruled(sid, custom, names, pending):
 
 def drop_given_name(sid):
     np, _, wp = _names_files()
-    with held(np):
+    with held(np) as h:
+        if h.skip:
+            return
         names, was = _jsafe(np), _jsafe(wp)
         if _unopened(np, wp):
             return
@@ -11229,8 +14117,8 @@ def rpc_rename(req, get_agents):
     Claude Code's /resume shows it); one that is running gets it there once it stops."""
     sid = _need_sid(req)
     name = req.get('name')
-    if not (isinstance(name, str) and (name == '' or (SESSION_NAME_RE.fullmatch(name) and name == name.strip()))):
-        raise ValueError("a name may use letters, digits, spaces and . , : ' + # ( ) - _ (max 64)")
+    if name != '':
+        need_name(name)
     tp, _ = find_any_session(sid)
     ags = get_agents()
     done = set_given_name(sid, name, tp, not agents_known(ags) or _chat_running(_agent_for(sid, ags)))
@@ -11351,7 +14239,8 @@ def rpc_upload(req, now=None):
 
 
 # ---------------------------------------------------------------- v2 verbs (reaper, threads, caps, ask, dispatch)
-FEAT_VERBS = ('reap_orphans', 'caps', 'ask', 'report', 'browse', 'summary', 'transcript', 'rename', 'computer_use', 'sched_check')
+FEAT_VERBS = ('reap_orphans', 'caps', 'ask', 'report', 'browse', 'summary', 'transcript', 'subagents', 'rename', 'computer_use', 'sched_check',
+              'asks', 'answer', 'interrupt', 'search', 'search_index', 'projects')
 # ---------------------------------------------------------------- The Claude folder, one per machine
 # Every session starts in the machine's Claude folder or a folder under it (machine_root). Clients only ever name a
 # folder relative to it (safe_path: no '..', no absolute paths, no symlinks out); the folder itself is picked in
@@ -11445,17 +14334,20 @@ SETUP_EVERY = 300  # seconds between checks: they read a process's environment a
 
 
 def _service_path(roster=None):
-    """PATH of Claude Code's background service: what its chats (and their MCP servers) run with."""
+    """PATH of Claude Code's background service: what its chats (and their MCP servers) run with. None when that is
+    not known (Windows, and Linux while the service is not running or will not say)."""
     if IS_WIN:
         return None
     pid = (roster if roster is not None else (_roster() or {})).get('supervisorPid')
+    if sys.platform.startswith('linux'):
+        return (_environ(pid) or {}).get('PATH') if isinstance(pid, int) and pid > 1 else None
     if isinstance(pid, int) and pid > 1:
         try:
             out = subprocess.run(['ps', '-E', '-ww', '-o', 'command=', '-p', str(pid)], capture_output=True, encoding='utf-8', errors='replace',
                                  timeout=5).stdout
-            for tok in out.split():
-                if tok.startswith('PATH='):
-                    return tok[5:]
+            m = re.search(r'(?:^| )PATH=(.*?)(?= \w+=|$)', out, re.M)  # up to the next variable: a folder may have a space
+            if m:
+                return m.group(1)
         except (OSError, subprocess.SubprocessError):
             pass
     return BG_PATH_DEFAULT
@@ -11546,7 +14438,8 @@ def setup_issues(sessions, now, force=False):
         except Exception:
             log(f'setup trust failed: {traceback.format_exc(limit=2)}')
         try:
-            bad = {} if IS_WIN else _mcp_unreachable(_service_path())
+            bg = _service_path()
+            bad = {} if bg is None else _mcp_unreachable(bg)  # not known: no warning on a guess
             if bad:
                 names = ', '.join(sorted(bad))
                 cmds = ', '.join(sorted(set(bad.values())))
@@ -11581,7 +14474,9 @@ def setup_fix(fix, now):
     with that folder first (npx and node live side by side under nvm)."""
     if fix != 'mcp-path' or IS_WIN:
         return {'ok': False, 'error': 'Nothing to fix for that here.'}
-    bg = _service_path() or BG_PATH_DEFAULT
+    bg = _service_path()
+    if bg is None:
+        return {'ok': False, 'error': "Couldn't read what background chats run with. Try again while one is running."}
     login = _login_path(now)
     cj = claude_json_path()
     data = cfg_read(cj)
@@ -11667,29 +14562,60 @@ def redact_url(u):
     return urlunsplit((s.scheme, host, path, '', ''))[:300]
 
 
-def redact_args(args):
-    """Command arguments with secrets taken out: a value after --token-like flags, key=value with a secret-sounding
-    key, anything that looks like a key, and the user and query of URLs."""
+_ARG_KEY = (r'(?:(?i:token|secret|passw(?:or)?d|pass|pwd|api[-_]?key|auth|credential|bearer|session|cookie|private|jwt|'
+            r'(?<![a-z])(?:key|pat)(?![a-z]))|(?<=[a-z])Key(?![a-z]))')
+ARG_KEY_RE = re.compile(_ARG_KEY)
+ARG_SECRET_RE = re.compile(rf'{_ARG_KEY}[\w.-]{{0,60}}["\']?\s*[=:]\s*["\']?\S|(?<!\S)--?[\w-]{{0,60}}{_ARG_KEY}[\w-]{{0,60}}["\']?\s+\S|'
+                           r'\b(?i:bearer|basic)\s+\S|^(?:--headers?=|-H)\S')
+ARG_URL_RE = re.compile(r'(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s"\'<>]+')
+
+
+# --name=/a/folder: plain names and nothing else, or a key could follow one (?sig=, a comma, user:key@). A key in base64 can
+# start with "/", so the first name after a bare "/" has to be short.
+ARG_PATH_RE = re.compile(r'--?[\w-]+=(?:~[\\/]|[A-Za-z]:[\\/]|/(?![\w.-]{20}))[\w.-]+(?:[\\/][\w.-]+)*[\\/]?$')
+
+
+def _arg_secret(a):
+    """A secret anywhere inside one argument: NAME=value, "Header: value" or --flag value in a longer text, a URL
+    with a user or a query, a piece that reads like a key."""
+    urls = ARG_URL_RE.findall(a)
+    if any(redact_url(u).lower() != u.lower() for u in urls):
+        return True
+    a = ARG_URL_RE.sub(' ', a)
+    if ARG_SECRET_RE.search(a):
+        return True
+    path = re.match(r'(?:~|/|[A-Za-z]:[\\/])\S*$', a) or ARG_PATH_RE.match(a)  # a folder's name can be long and have digits
+    for x in re.split(r'[^A-Za-z0-9_\-+.]+', a):
+        if len(x) >= 16 and re.search(r'\d', x) and SECRET_VALUE_RE.match(x):
+            return True
+        if not path and any(re.search(r'\d', y) and re.search(r'[A-Za-z]', y) for y in re.findall(r'[A-Za-z0-9]{20,}', x)):
+            return True
+    return False
+
+
+def redact_args(args, cap=300):
+    """Command arguments with secrets taken out: a value after --token-like flags and after a header flag, key=value
+    with a secret-sounding key, anything that looks like a key or has one inside, and the user and query of URLs."""
     out, hide_next = [], False
     for a in (args if isinstance(args, list) else [])[:60]:
-        a = str(a)[:300]
+        a = str(a)
         if hide_next:
             out.append(REDACTED)
             hide_next = False
             continue
-        if re.match(r'^-{1,2}[A-Za-z][\w-]*$', a) and SECRET_KEY_RE.search(a):
+        if re.match(r'^-{1,2}[A-Za-z][\w-]*$', a) and (ARG_KEY_RE.search(a) or re.fullmatch(r'-H|--headers?', a)):
             out.append(a)
             hide_next = True
             continue
-        m = re.match(r'^(-{0,2}[A-Za-z_][\w.-]*)[=:](.*)$', a)
-        if m and SECRET_KEY_RE.search(m.group(1)):
+        m = re.match(r'(-{0,2}[A-Za-z_][\w.-]*)[=:]', a)
+        if m and ARG_KEY_RE.search(m.group(1)):
             out.append(f'{m.group(1)}={REDACTED}')
-        elif re.match(r'^[a-z][a-z0-9+.-]*://', a, re.I):
+        elif re.fullmatch(r'[a-z][a-z0-9+.-]*://\S+', a, re.I):
             out.append(redact_url(a))
-        elif _looks_secret(a):
-            out.append(REDACTED)
+        elif _arg_secret(a) or _looks_secret(a):
+            out.append(f'{m.group(1)}={REDACTED}' if m and a.startswith('--') else REDACTED)
         else:
-            out.append(a)
+            out.append(a[:cap])
     return out
 
 
@@ -11699,7 +14625,7 @@ def mcp_server_info(name, conf, scope, plugin=None):
     kind = conf.get('type') or ('stdio' if conf.get('command') else 'http' if conf.get('url') else None)
     cmd = conf.get('command')
     return {'name': str(name)[:120], 'scope': scope, 'plugin': plugin, 'type': kind if kind in ('stdio', 'http', 'sse', 'ws') else (str(kind)[:20] if kind else None),
-            'command': (REDACTED if _looks_secret(cmd) else str(cmd)[:300]) if cmd else None,
+            'command': (REDACTED if _looks_secret(cmd) or _arg_secret(str(cmd)) else str(cmd)[:300]) if cmd else None,
             'args': redact_args(conf.get('args')), 'url': redact_url(conf['url']) if conf.get('url') else None,
             'env': sorted(str(k)[:80] for k in (conf.get('env') or {}) if isinstance(conf.get('env'), dict))[:40],
             'headers': sorted(str(k)[:80] for k in (conf.get('headers') or {}) if isinstance(conf.get('headers'), dict))[:40],
@@ -11721,9 +14647,9 @@ def _plugin_mcps():
             if not isinstance(ip, str):
                 continue
             base = Path(ip)
-            servers = _jdict(base / '.mcp.json').get('mcpServers')
+            servers = (plain_json(base / '.mcp.json') or {}).get('mcpServers')
             if not isinstance(servers, dict):
-                pj = _jget(base / '.claude-plugin' / 'plugin.json') or _jdict(base / 'plugin.json')
+                pj = plain_json(base / '.claude-plugin' / 'plugin.json') or plain_json(base / 'plugin.json') or {}
                 servers = pj.get('mcpServers') if isinstance(pj.get('mcpServers'), dict) else {}
             for n, c in servers.items():
                 out.append((pid.split('@')[0], n, c))
@@ -11751,7 +14677,8 @@ def _mcp_raw():
         rel = _rel(root, path) or ''
         for n, c in servers.items():
             out.append((n, c, 'local', None, rel))
-    for n, c in (_jdict(root / '.mcp.json').get('mcpServers') or {}).items():
+    mine = (plain_json(root / '.mcp.json') or {}).get('mcpServers')
+    for n, c in mine.items() if isinstance(mine, dict) else ():
         out.append((n, c, 'project', None, ''))
     try:
         for plugin, n, c in _plugin_mcps():
@@ -11811,8 +14738,9 @@ def agents_and_styles():
 
 AGENT_FEATURES = ('places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
-                  'account_usage', 'compact_at', 'spend', 'transcript',
-                  'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'endpoints')  # the server checks before it uses one
+                  'account_usage', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
+                  'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'endpoints',
+                   'answer', 'any_name', 'codex_history', 'start_id', 'search', 'changes')  # the server checks before it uses one
 
 
 def rpc_feat(verb, req, now, get_agents):
@@ -11824,18 +14752,28 @@ def rpc_feat(verb, req, now, get_agents):
                             pids=set(pids) if pids is not None else None, by_user=req.get('by_user') is True)
     if verb == 'sched_check':
         return rpc_sched_check(req, now, get_agents)
+    if verb in ('asks', 'answer', 'interrupt'):
+        return rpc_gate(verb, req, now, get_agents)
     if verb == 'caps':
         return {'ok': True, 'caps': machine_caps(now, force=req.get('refresh') is True)}
+    if verb == 'projects':
+        return rpc_projects(req, now)
     if verb == 'ask':
         return rpc_ask(req, now)
     if verb == 'report':
         return rpc_report(req)
     if verb == 'browse':
         return rpc_browse(req, now)
+    if verb == 'search':
+        return rpc_search(req, now)
+    if verb == 'search_index':
+        return rpc_search_index(req)
     if verb == 'summary':
         return rpc_summary(req)
     if verb == 'transcript':  # a chat as its messages, for the phones' chat page
         return rpc_transcript(req)
+    if verb == 'subagents':
+        return rpc_subagents(req, now, get_agents)
     if verb == 'rename':
         return rpc_rename(req, get_agents)
     if verb == 'computer_use':  # on or off for a chat's folder, now; a running chat gets it when it next starts
@@ -12086,9 +15024,20 @@ def _java():
     return _ver(_out(['java', '-version']), r'version "(?:1\.)?(\d+)')
 
 
+def _apple_stand_in(exe):
+    """macOS always has /usr/bin/python3, git, clang and more. Without Apple's command line tools they only open a
+    window that asks to install those, so they are never run then. Asking xcode-select opens nothing."""
+    if sys.platform != 'darwin' or os.path.dirname(os.path.realpath(exe)) != '/usr/bin':
+        return False
+    dev = _out(['/usr/bin/xcode-select', '-p']).strip()
+    return not dev.startswith('/') or not Path(dev).is_dir()
+
+
 def _python():
-    if sys.platform == 'darwin' and not _which('python3'):
-        return None
+    if sys.platform == 'darwin':
+        exe = _which('python3')
+        if not exe or _apple_stand_in(exe):
+            return None
     return _ver(_out(['python3' if not IS_WIN else 'python', '--version']), r'Python (\d+\.\d+)') or \
         '.'.join(map(str, sys.version_info[:2]))
 
@@ -12124,19 +15073,24 @@ def _tailscale():
     return bool(_which('tailscale'))
 
 
-def _repos(root, budget=1.5):
-    """Git checkouts in the machine's Claude folder, two levels down, newest first, as paths from that folder."""
+def _repos(root, budget=1.5, cut=None):
+    """Git checkouts in the machine's Claude folder, two levels down, newest first, as paths from that folder. cut: a
+    list that gets True when there may be more."""
     t0, out = time.time(), []
 
     def scan(d, depth):
         try:
-            kids = [p for p in d.iterdir() if p.is_dir() and not p.name.startswith(('.', '$')) and p.name.lower() not in REPO_SKIP]
+            # (a link is asked about by where it leads, before anything looks through it)
+            kids = [p for p in d.iterdir() if not p.name.startswith(('.', '$')) and p.name.lower() not in REPO_SKIP and not _asks_first(p)
+                    and not _asks_first(_follow(p.parent, p.name) or p) and entry_is_dir(p)]
         except OSError:
             return
         for p in kids:
             if time.time() - t0 > budget:
+                if cut is not None:
+                    cut.append(True)
                 return
-            if (p / '.git').exists():
+            if os.path.lexists(p / '.git'):
                 try:
                     out.append((p.stat().st_mtime, p.relative_to(root).as_posix()))
                 except OSError:
@@ -12145,6 +15099,8 @@ def _repos(root, budget=1.5):
                 scan(p, depth + 1)
 
     scan(root, 1)
+    if cut is not None and len(out) > 60:
+        cut.append(True)
     return [n for _, n in sorted(out, reverse=True)][:60]
 
 
@@ -12215,6 +15171,272 @@ def machine_caps(now, force=False):
     caps['probe_s'] = round(time.time() - t0, 2)
     _jput(p, {'at': now, 'caps': caps})
     return dict(live_caps(caps), measured=now)
+
+
+# ---------------------------------------------------------------- Projects: which folders are the same project
+# The helper reads each git folder and says which project it is a copy of; the server (projects.py) puts the copies
+# from every computer together. A remote's address never leaves here and is never written down: only a hash of it
+# with the sign-in, the port and the scheme taken off, and a name to show ("github.com/owner/repo", or the server
+# and the last part of the path for a server that is not a public one).
+# This runs by itself every 15 minutes, in folders nobody has opened, so git is never started: a project's own settings
+# can name programs that git runs. Only a few plain files in .git are read, with read_plain. So it can't know what is
+# uncommitted, or whether two copies hold the same files, and must never say so.
+FORGES = ('github.com', 'gitlab.com', 'bitbucket.org', 'codeberg.org', 'dev.azure.com')  # paths there ignore case
+SSH_HOSTS = {'ssh.github.com': 'github.com', 'altssh.gitlab.com': 'gitlab.com', 'altssh.bitbucket.org': 'bitbucket.org',
+             'ssh.dev.azure.com': 'dev.azure.com', 'www.github.com': 'github.com'}
+PROJECT_FOLDERS, PROJECT_BUDGET = 80, 25.0
+
+
+def _ssh_host(alias):
+    """The real server behind a short name in ~/.ssh/config (`Host work-github`), or the name itself."""
+    try:
+        lines = (user_home() / '.ssh' / 'config').read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return alias
+    on = False
+    for ln in lines:
+        w = ln.replace('=', ' ', 1).split()
+        if len(w) < 2 or w[0].startswith('#'):
+            continue
+        if w[0].lower() in ('host', 'match'):
+            on = w[0].lower() == 'host' and alias.lower() in [x.strip('"').lower() for x in w[1:]]
+        elif on and w[0].lower() == 'hostname':
+            return w[1].strip('"').replace('%h', alias)
+    return alias
+
+
+def remote_name(url, ssh_host=_ssh_host):
+    """'github.com/owner/repo' for every way to write the same remote, without the sign-in, or None for one that
+    means nothing on another computer (a folder, a drive, a bundle) or can't be read for sure. A folder in someone's home
+    folder on a server is theirs: 'box/~alice/app'."""
+    u = (url or '').strip()
+    m = re.match(r'([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)([^?#]*)', u)
+    if m:
+        scheme, host, path = m.group(1).lower().split('+')[-1], m.group(2).rpartition('@')[2], m.group(3)
+        ssh = scheme == 'ssh'
+        if scheme not in ('ssh', 'git', 'http', 'https') or '@' in u[m.end(2):]:
+            return None  # the second: a password with a slash in it, so what looks like the path is not one
+        user, own = m.group(2).rpartition('@')[0], path.startswith('/~/')
+    else:  # user@server:path. One letter before the colon is a Windows drive, and a slash before it means a folder
+        m = re.match(r'(\[[^\]/\\]+\]|[^:/\\\[]{2,}):(?!:)(.+)', u.rpartition('@')[2])
+        if not m or re.match(r'[^:]*[/\\]|.:|~', u):
+            return None
+        scheme, ssh, host, path = 'ssh', True, m.group(1), m.group(2)
+        user, own = u.rpartition('@')[0], not path.startswith(('/', '~')) or path.startswith('~/')
+    m = re.fullmatch(r'(\[[^\]]+\]|[^:]*)(?::(\d*))?', host)
+    if not m or not m.group(1):
+        return None
+    host, port = m.group(1).lower().rstrip('.'), m.group(2)
+    if ssh and '.' not in host and not host.startswith('['):
+        host = (ssh_host(host) or host).lower()
+    host = SSH_HOSTS.get(host, host)
+    if host in ('localhost', '127.0.0.1', '[::1]'):
+        return None
+    from urllib.parse import unquote
+    parts = [p for p in unquote(path).replace('\\', '/').split('/') if p not in ('', '.')]
+    if parts and parts[-1].lower().endswith('.git'):
+        parts[-1] = parts[-1][:-4]
+        parts = [p for p in parts if p]
+    if host.endswith('.visualstudio.com'):  # Azure's old addresses
+        host, parts = 'dev.azure.com', [host.split('.')[0]] + [p for p in parts if p.lower() != 'defaultcollection']
+    if host == 'dev.azure.com':
+        parts = [p for i, p in enumerate(parts) if not (p == '_git' or (i == 0 and p.lower() == 'v3'))]
+        if len(parts) == 2:  # .../project/_git/project is written short
+            parts.append(parts[1])
+    if ssh and own and host not in FORGES and user != 'git' and re.fullmatch(r'[\w.-]+', user):
+        parts = ['~' + user] + parts[parts[:1] == ['~']:]
+    if not parts:
+        return None
+    if port and not ssh and int(port) not in (80, 443, 9418):  # an ssh port says nothing about the web address
+        host += ':' + port
+    path = '/'.join(parts)
+    return f'{host}/{path.lower() if host in FORGES else path}'
+
+
+def _remote_id(name):
+    """What the server gets for a remote: (key, label)."""
+    host, _, path = name.partition('/')
+    return 'r:' + hashlib.sha256(name.encode()).hexdigest()[:24], name if host in FORGES else f'{host}/{path.rsplit("/", 1)[-1]}'
+
+
+def _asks_first(p):
+    """A folder macOS asks the person about when a program opens it (Desktop, Documents, another drive). Nothing here
+    opens one by itself, except inside a Claude folder the person put there. Goes by the path as text."""
+    if not IS_MAC:
+        return False
+    p, home, root = Path(os.path.abspath(p)), user_home(), look_root()
+    low = lambda q: [x.lower() for x in q.parts]
+    areas = [low(home / d) for d in ('Desktop', 'Documents', 'Downloads', 'Library', 'Movies', 'Music', 'Pictures')] + [['/', 'volumes']]
+    at = low(p)
+    return any(at[:len(a)] == a and not (low(root)[:len(a)] == a and at[:len(low(root))] == low(root)) for a in areas)
+
+
+def _git_at(at, to):
+    """Where a path in a project's .git leads, None for the network or a folder macOS asks about."""
+    g = _follow(at, to) if to else None
+    return None if g is None or _asks_first(g) else g
+
+
+def _git_text(folder, name):
+    p = _git_at(folder, name)
+    return plain_text(p) if p is not None else None
+
+
+def _git_dir(top):
+    """(the folder with a checkout's HEAD, the one with its settings), or None. The same folder, except in a worktree. A
+    `.git` that is a file or a link can name any folder on the computer, so it counts only when that folder names this one
+    as well, or is nobody else's. One in a folder macOS asks about is left alone."""
+    try:
+        g = _git_at(top, '.git')
+        if g is not None and not g.is_dir():
+            m = re.match(r'gitdir:\s*(.+)', plain_text(g) or '')
+            g = _git_at(top, m.group(1).strip()) if m else None
+        if g is None or not g.is_dir():
+            return None
+        if not os.path.lexists(g / 'commondir'):
+            return (g, g) if g == Path(top) / '.git' or g.name != '.git' else None
+        back = _git_at(g, (_git_text(g, 'gitdir') or '').strip())
+        common = _git_at(g, (_git_text(g, 'commondir') or '').strip())
+        if back is None or common != g.parents[1] or g.parent.name != 'worktrees' or back.name != '.git' or not os.path.samefile(back.parent, top):
+            return None
+        return g, common
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def git_config(text):
+    """{'remote.origin.url': [value, ...]} from a git config file, as git reads it but without what it includes. The
+    section and the key are in lower case, the name between them as written."""
+    out, at = {}, ''
+    for ln in re.sub(r'\\\n', '', (text or '').lstrip('\ufeff')).split('\n'):
+        ln = ln.strip()
+        m = re.match(r'\[\s*([\w.-]+)\s*(?:"((?:[^"\\]|\\.)*)"\s*)?\]\s*', ln)
+        if m:
+            at = m.group(1).lower() + ('.' + re.sub(r'\\(.)', r'\1', m.group(2)) if m.group(2) is not None else '')
+            ln = ln[m.end():]
+        m = re.match(r'([A-Za-z][\w-]*)\s*(?:=\s*(.*))?$', ln)
+        if not m or not at:
+            continue
+        v, quoted, said = m.group(2), False, ''
+        for x in re.findall(r'\\.|.', 'true' if v is None else v):
+            if x == '"':
+                quoted = not quoted
+            elif x in '#;' and not quoted:
+                break
+            else:
+                said += {'\\n': '\n', '\\t': '\t', '\\b': '\b'}.get(x, x[-1])
+        out.setdefault(f'{at}.{m.group(1).lower()}', []).append(said if quoted or (v or '').rstrip().endswith('"') else said.rstrip())
+    return out
+
+
+def _own_remote_names():
+    """The person's own short forms for remotes: [(short, full)] from url.<full>.insteadOf."""
+    out = []
+    for f in (user_home() / '.config' / 'git' / 'config', user_home() / '.gitconfig'):
+        for k, vs in git_config(plain_text(f)).items():
+            m = re.fullmatch(r'url\.(.+)\.insteadof', k, re.S)
+            out += [(v, m.group(1)) for v in vs if m and v]
+    return out
+
+
+def git_project(folder, short=()):
+    """{'top', 'common', 'branch', 'key', 'label'} of the checkout a folder is in, or None when that can't be read. key: a
+    hash of where `origin` is, None without one: then nothing says which other folder it is a copy of."""
+    top = _git_top(str(folder))
+    found = _git_dir(top) if top else None
+    if not found:
+        return None
+    git, common = found
+    head, text = (_git_text(git, 'HEAD') or '').strip(), _git_text(common, 'config')
+    if text is None or not re.fullmatch(r'ref: *refs/\S.*|[0-9a-f]{40,64}', head):
+        return None
+    conf = git_config(text)
+    if git != Path(top) / '.git' and git == common:  # a submodule, or --separate-git-dir: its settings say whose it is
+        at = (conf.get('core.worktree') or [''])[-1]
+        at = _follow(git, at) if at else top
+        if (conf.get('core.bare') or [''])[-1].lower() == 'true' or at is None or _asks_first(at) or not os.path.samefile(at, top):
+            return None
+    url = (conf.get('remote.origin.url') or [''])[0]
+    long = max((x for x in short if url.startswith(x[0])), key=lambda x: len(x[0]), default=('', ''))
+    name = remote_name(long[1] + url[len(long[0]):])
+    key, label = _remote_id(name) if name else (None, None)
+    m = re.match(r'ref: *refs/heads/(.+)', head)
+    return {'top': Path(top), 'common': common, 'branch': m.group(1) if m else None, 'key': key, 'label': label}
+
+
+def _project_folders(asked, chats):
+    """(The folders to look at, whether there are more): the asked ones, the ones chats worked in, then the git folders in
+    the Claude folder. None that macOS would ask about (_asks_first): nobody is there to press the button."""
+    root, out, left, cut = machine_root(), {}, set(), []
+    for f in asked:
+        try:
+            if _asks_first(user_home() / f[2:] if f.startswith('~/') else root / f):
+                continue
+            p = resolve_folder(f).resolve()
+            if not _asks_first(p):
+                out.setdefault(p, True)
+        except (ValueError, OSError, RuntimeError):
+            continue
+    for p in chats:
+        try:
+            if _asks_first(p) or _asks_first(p.resolve()):
+                continue
+            p = p.resolve()
+            if p not in out and p != root and p != user_home() and folder_of(p, root) and p.is_dir():
+                if len(out) < PROJECT_FOLDERS // 2:
+                    out[p] = True
+                else:
+                    left.add(p)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    for p in [root, *(root / r for r in _repos(root, cut=cut))]:
+        if _own_checkout(p):
+            out.setdefault(p, True)
+    return list(out)[:PROJECT_FOLDERS], bool(cut or left - set(out) or len(out) > PROJECT_FOLDERS)
+
+
+def rpc_projects(req, now):
+    """{'folders': [...], 'partial', 'cut'}: every folder this computer has a project in. partial: time ran out, so a
+    folder that is missing may still be there. cut: there are more than it lists. req['folders']: folders to look at besides the ones found here. chat_at: when a
+    chat last worked there. A folder that can't be read is `unread`, and takes nothing away from the others."""
+    asked = req.get('folders') or []
+    if not isinstance(asked, list) or len(asked) > 200 or not all(isinstance(f, str) for f in asked):
+        raise ValueError('folders is a list of folder names')
+    root, end, late, rows = machine_root(), time.time() + PROJECT_BUDGET, False, {}
+    chats = {}  # {a folder: its newest chat}. A worktree Claude Code made is gone after its chat
+    for c in _jdict(paths()['state'] / 'index.json').values():
+        if isinstance(c, dict) and isinstance(c.get('cwd'), str) and c['cwd'] and '\0' not in c['cwd']:
+            p = Path(WORKTREE_RE.split(c['cwd'])[0])
+            chats[p] = max(chats.get(p, 0), c.get('mtime') or 0)
+    short = _own_remote_names()
+    folders, cut = _project_folders(asked, sorted(chats, key=lambda p: -chats[p]))
+    for p in folders:
+        if time.time() > end:
+            late = True
+            break
+        f = folder_of(p, root)
+        try:
+            w = git_project(p, short)
+            top = folder_of(w['top'], root) if w else None
+            if w and w['top'] != p and (w['top'] == root or top in (None, '~')):
+                w = None  # a git folder around everything (settings kept in git in the home folder) is not this folder's project
+            elif w and top is not None:
+                main = w['common'].parent
+                r = rows[w['top']] = {'folder': top, 'git': True, 'branch': w['branch'], 'key': w['key'], 'label': w['label']}
+                if w['common'].name == '.git' and main != w['top'] and (w['top'] / '.git').is_file():
+                    r['worktree_of'] = folder_of(main, root)
+                continue
+            unread = w is None and _own_checkout(p)
+        except Exception as e:  # (its kind only: the words could hold an address)
+            log(f'projects: {f}: {type(e).__name__}')
+            unread = True
+        if f is not None:
+            rows[p] = dict({'folder': f, 'git': False}, **({'unread': True} if unread else {}))
+    for p, at in chats.items():  # (by the path as text: nothing more is opened)
+        r = next((rows[q] for q in (p, *p.parents) if q in rows), None)
+        if r is not None:
+            r['chat_at'] = max(r.get('chat_at') or 0, at)
+    return {'ok': True, 'folders': sorted(rows.values(), key=lambda r: r['folder']), 'partial': late, 'cut': cut, 'os': os_name()}
 
 
 # Asking Claude a short question (the auto machine's pick). Haiku, no tools, no settings, the plan's login. Windows and
@@ -12315,6 +15537,8 @@ def ask_worker(stop, ask=None, wait=None):
 REPORT_MAX = 20_000
 MCP_PROTOCOL = '2025-06-18'
 CHECK_MAX, CHECK_EVERY = 240, 5
+START_WAIT = 60    # Auto may take about 30 s to pick a computer (Auto.route on the server)
+CONNECT_WAIT = 10
 DISPATCH_RE = re.compile(r'd-[0-9a-f]{12}')
 
 
@@ -12340,10 +15564,19 @@ def last_reply(tp):
 
 
 def rpc_report(req):
-    tp, _ = find_session(_need_sid(req))
-    text, at = last_reply(tp)
+    sid = _need_sid(req)
+    try:
+        tp, codex = find_session(sid)[0], None
+    except ValueError:
+        tp, codex = find_chat(sid)
+    text, at = codex_said(tp) if codex else last_reply(tp)
+    lines = _read_tail_lines(tp)
     cut = len(text) > REPORT_MAX
-    return {'ok': True, 'text': (text[:REPORT_MAX] + '\n[...]') if cut else text, 'at': at, 'cut': cut}
+    out = {'ok': True, 'text': (text[:REPORT_MAX] + '\n[...]') if cut else text, 'at': at, 'cut': cut,
+           'open': codex_working(lines, codex_head(tp)['style']) is True if codex else _turn_open(lines)}  # open: its last turn never finished
+    if cut:
+        out['end'] = text[-4000:]  # a question at the end is still seen
+    return out
 
 
 def seen_put(claude_pid, sid, tp, now):
@@ -12373,15 +15606,43 @@ def my_session(env=None, table=None):
     return rec.get('sid') if rec and SID_RE.fullmatch(rec.get('sid') or '') else None
 
 
-def hub(method, path, body=None, timeout=20, servers=None):
+def _answers(base):
+    """Does anything take a connection at this address? Asked before a request that waits long for its answer."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(base)
+        socket.create_connection((u.hostname, u.port or (443 if u.scheme == 'https' else 80)), timeout=CONNECT_WAIT).close()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _maybe_delivered(said):
+    err = RpcError(f'{said} It may have gone through anyway: look at the list in Switchboard before trying again.')
+    err.maybe_delivered = True
+    return err
+
+
+def hub(method, path, body=None, timeout=None, servers=None):
     """One call to the Switchboard server, at each address it gave in turn (the servers the hooks report to).
-    SB_SERVER points it at another server, such as the lab's."""
-    last = None
+    SB_SERVER points it at another server, such as the lab's.
+
+    A POST changes something, and an address that gave no answer may still have passed it on. So it carries an id: the
+    server answers a repeat with the first one's result. It also waits as long as the slowest one may take. Once any
+    address may have taken it, an error says so (maybe_delivered), whatever a later address answers. A 5xx says it by
+    itself: a proxy that stopped waiting, or a server that broke halfway."""
+    last, maybe, post = None, False, method == 'POST'
+    timeout = timeout or (START_WAIT if post else 20)
+    headers = {'Content-Type': 'application/json', 'X-Switchboard': '1'}
+    if post:
+        headers['X-Request-Id'] = os.urandom(16).hex()
     for base in servers or globals()['servers']():
+        if post and not _answers(base):
+            last = last or ConnectionError()
+            continue
         try:
             data = json.dumps(body).encode() if body is not None else None
-            req = urllib.request.Request(base + path, data=data, method=method,
-                                         headers={'Content-Type': 'application/json', 'X-Switchboard': '1'})
+            req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
             with _urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode('utf-8'))
         except urllib.error.HTTPError as e:
@@ -12391,9 +15652,15 @@ def hub(method, path, body=None, timeout=20, servers=None):
                 msg = None
             finally:
                 e.close()
-            raise RpcError(msg or f'Switchboard answered {e.code}.')
+            said = msg or f'Switchboard answered {e.code}.'
+            if maybe or (post and e.code >= 500):
+                raise _maybe_delivered(said)
+            raise RpcError(said)
         except Exception as e:
             last = e
+            maybe = maybe or (post and not isinstance(e, urllib.error.URLError))  # URLError: it never got there whole
+    if maybe:
+        raise _maybe_delivered("Switchboard didn't answer in time.")
     raise RpcError(f'Switchboard is not reachable from here ({type(last).__name__}).')
 
 
@@ -12413,14 +15680,19 @@ MCP_TOOLS = [
          'machine': {'type': 'string', 'description': 'Computer name from machines(), or "auto".'},
          'task': {'type': 'string', 'description': 'What to do there, complete and self-contained.'},
          'folder': {'type': 'string', 'description': "Folder under that computer's Claude folder, such as a repo name. Optional."},
+         'wait_for_computer': {'type': 'boolean', 'description': 'If that computer is off, keep the task and start it when it is on. '
+                                                                 'Not with "auto".'},
          'account': {'type': 'string', 'description': "Claude Code account id from machines() to run it on. Optional: this chat's own account."}}},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': True}},  # starts work elsewhere: Claude Code asks
     {'name': 'check', 'title': 'Check a sent task',
-     'description': 'How a task sent with run_on is going. Waits up to wait_s seconds (at most 240) for it to finish, '
-                    'then returns its state and, once done, its report.',
+     'description': 'How a task sent with run_on is going. Waits up to wait_s seconds (at most 240) for it to finish or '
+                    'ask something, then returns its state (queued, working, asked, done, failed or stopped) and its report. '
+                    "asked: `question` is what it wants to know. If you can't settle it, call check again with "
+                    'pass_on and the user sees it.',
      'inputSchema': {'type': 'object', 'required': ['id'], 'additionalProperties': False, 'properties': {
          'id': {'type': 'string', 'description': 'The id run_on returned (d-...).'},
-         'wait_s': {'type': 'integer', 'minimum': 0, 'maximum': CHECK_MAX, 'description': 'How long to wait for it to finish.'}}},
+         'wait_s': {'type': 'integer', 'minimum': 0, 'maximum': CHECK_MAX, 'description': 'How long to wait for it to finish.'},
+         'pass_on': {'type': 'boolean', 'description': "Give the task's question to the user, in Needs you."}}},
      'annotations': {'readOnlyHint': True}},
     {'name': 'continue_on', 'title': 'Move this chat',
      'description': 'Move this chat to another computer: Switchboard writes a handoff of it here and starts a new chat '
@@ -12504,9 +15776,20 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
         if acct is None:
             return {'error': 'account is an id from machines().'}, True
         body['account'] = acct  # the default one too: there, a folder tied to another account must not win
-        r = call('POST', '/api/dispatch', body)
+        if args.get('wait_for_computer') is True:
+            body['when'] = {'kind': 'on'}
+        did = body['id'] = 'd-' + os.urandom(6).hex()  # made here, so the task can be looked up when no answer comes
+        try:
+            r = call('POST', '/api/dispatch', body)
+        except RpcError as e:
+            if not e.maybe_delivered:
+                raise
+            return {'error': f'Switchboard gave no clear answer. The task may have started anyway. Call check("{did}", wait_s=60) '
+                             "in a minute, before you send it again. If it says there's no such task, it didn't start."}, True
         out = {'id': r.get('id'), 'machine': r.get('machine'), 'state': 'starting',
                'next': f'Call check("{r.get("id")}", wait_s=240) to wait for its report.'}
+        if r.get('state') == 'queued':
+            out.update(state='queued', note=r.get('note'), next=f'It starts by itself. Call check("{r.get("id")}") later.')
         if r.get('why'):
             out['why'] = r['why']
         return out, False
@@ -12518,13 +15801,16 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
             wait = max(0, min(int(args.get('wait_s') or 0), CHECK_MAX))
         except (TypeError, ValueError):
             wait = 0
+        if args.get('pass_on') is True:
+            call('POST', f'/api/dispatch/{did}/pass_on', {})
         end = clock() + wait
         while True:
             r = call('GET', f'/api/dispatch/{did}')
-            if r.get('state') in ('done', 'failed') or clock() >= end:
+            fresh = r.get('state') == 'asked' and not r.get('question_read')  # one it has read already is waited on
+            if fresh or r.get('state') in ('queued', 'done', 'failed', 'stopped') or clock() >= end:
                 break
             sleep(min(CHECK_EVERY, max(0.5, end - clock())))
-        keep = ('state', 'machine', 'label', 'url', 'elapsed', 'report', 'error', 'note')
+        keep = ('state', 'machine', 'label', 'url', 'elapsed', 'question', 'report', 'error', 'note')
         return {k: r.get(k) for k in keep if r.get(k) not in (None, '')}, r.get('state') == 'failed'
     if name == 'continue_on':
         dst = args.get('machine')
@@ -12559,14 +15845,16 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
         if nxt is not None and not isinstance(nxt, str):
             return {'error': 'next is text.'}, True
         nxt = re.sub(r'[\x00-\x1f"%&|<>^]', ' ', ' '.join((nxt or '').split()))[:1500].strip()  # one plain line
-        prompt = ('[switchboard] Computer use is on in this chat now: its screen tools are loaded. '
-                  + (f'Carry on with what you were doing: {nxt}' if nxt else 'Carry on with what you were doing.'))
-        carry_set(mine, prompt, time.time())  # the relaunch here picks it up, whatever the server's version
+        go = f'Carry on with what you were doing: {nxt}' if nxt else 'Carry on with what you were doing.'
+        prompt = f'[switchboard] Computer use is on in this chat now: its screen tools are loaded. {go}'
+        off = f'[switchboard] Computer use is not on in this chat: it was not turned on, or was turned off again. {go}'
+        carry_set(mine, prompt, time.time(), off)  # the relaunch here picks it up, whatever the server's version
         try:
             r = call('POST', '/api/action', {'verb': 'relaunch', 'machine': me, 'sid': mine, 'when': 'idle',
                                              'flags': {'computer': ['on']}})
         except RpcError as e:
-            carry_take(mine, time.time())
+            if not e.maybe_delivered:  # else the restart may still come, and the message is for it
+                carry_take(mine, time.time())
             return {'error': str(e)}, True
         if r.get('ok') is False:  # a chat open in a terminal: Switchboard says what to run there
             carry_take(mine, time.time())
@@ -12625,7 +15913,8 @@ def publish_tool(args, call, me, cwd=None):
     if not p.is_absolute():
         p = Path(cwd or os.getcwd()) / p
     try:
-        data, info, skipped = pack_folder(p, tool, desc)
+        left = []
+        data, info, skipped = pack_folder(p, tool, desc, left)
     except ValueError as e:
         return {'error': str(e)}, True
     sha, uid, r = hashlib.sha256(data).hexdigest(), os.urandom(16).hex(), {}
@@ -12649,6 +15938,8 @@ def publish_tool(args, call, me, cwd=None):
                               'could read a secret a skill script is given. Keep secrets to MCP servers where you can.')
     if skipped:
         out['skipped'] = skipped[:20]
+    if left:
+        out['note'] += f' Left out because they may hold a key, so tell the user: {", ".join(n for n, _ in left[:20])}.'
     return out, False
 
 
@@ -12769,7 +16060,7 @@ def uninstall_mcp(home):
 
 @cfg_step
 def uninstall_mcp_at(cj):
-    if not cj.exists():
+    if not _there(cj):
         return False
     cur = cfg_read(cj)
     if 'switchboard' not in (cur.get('mcpServers') or {}):
@@ -12997,8 +16288,8 @@ def pack_entries(entries):
             if isinstance(src, (bytes, bytearray)):
                 ti.size, ti.mode, body = len(src), 0o644, io.BytesIO(bytes(src))
             else:
-                st = os.stat(src)
-                ti.size, ti.mtime, body = st.st_size, int(st.st_mtime), open(src, 'rb')
+                st, raw = os.stat(src), read_plain(src, BUNDLE_UNPACKED_MAX)
+                ti.size, ti.mtime, body = len(raw), int(st.st_mtime), io.BytesIO(raw)
                 ti.mode = 0o755 if st.st_mode & 0o100 else 0o644
             with body:
                 tf.addfile(ti, body)
@@ -13010,27 +16301,113 @@ def pack_entries(entries):
     return data
 
 
-def collect_dir(root, prefix='', cap=BUNDLE_UNPACKED_MAX):
+# Files that hold keys never go into a tool or a shared context, by their name or by what is in them. An MCP server's
+# folder can hold anything, so only code goes from there (CODE_EXTS), and the rest is named to the user.
+SECRET_DIRS = {'.ssh', '.aws', '.gnupg', '.kube', '.docker', '.azure', 'gcloud', '.password-store', 'keychains'}
+SECRET_FILE_RE = re.compile(
+    r'\.env(?!\.(?:example|sample|template)$).*|.*\.env(?:\.(?:local|prod\w*|dev\w*|staging|test))?|'
+    r'\.?(?:netrc|npmrc|pypirc|pgpass|git-credentials|htpasswd|my\.cnf|dockercfg|boto|s3cfg|vault-token)|_netrc|kubeconfig|'
+    r'id_(?:rsa|dsa|ecdsa|ed25519)(?:[._-].*)?|.*\.(?:key|p8|p12|pfx|pkcs12|ppk|jks|keystore|kdbx?|ovpn|agekey|gpg)|'
+    r'(?:.*[._-])?(?:credentials?|client[-_]?secrets?|service[-_]?account|application_default_credentials)(?:[._-][\w-]*)?'
+    r'(?:\.(?:json|ya?ml|toml|ini|txt|cfg|conf|xml|properties|csv|db))?|'
+    r'\.?(?:secrets?|token|passwords?|passwd|auth|cookies)(?:\.(?:json|ya?ml|toml|ini|txt|cfg|conf|xml|properties|csv|db|sqlite))?', re.I)
+KEY_TEXT_RE = re.compile(
+    r'-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,300}?[A-Za-z0-9+/]{40}|PuTTY-User-Key-File-\d|'
+    r'(?<![A-Za-z0-9])(?:sk-(?=[A-Za-z_-]{0,40}\d)[A-Za-z0-9_-]{20,}|[sr]k_live_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{30,}|'
+    r'github_pat_[A-Za-z0-9_]{30,}|glpat-[A-Za-z0-9_-]{18,}|xox[abposr]-[A-Za-z0-9-]{12,}|(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])|'
+    r'AIza[A-Za-z0-9_-]{35}|ya29\.[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{40,})')
+_KEY_WORD = (r'(?:api[-_]?key|access[-_]?key|private[-_]?key|secret(?:[-_]?key)?|token|passw(?:or)?d|passphrase|pwd|credentials?|'
+             r'authorization)')
+_NO_KEY = r'(?!\$|<|your|xxx|[\^~]?\d+\.\d+\.\d|[A-Z][A-Z0-9_]*["\'])'  # a stand-in, a version, the name of a variable
+KEY_SET_RE = re.compile(  # in the user's own files: a name and its value, a login in a URL
+    rf'(?<![\w.-])[\w.-]{{0,40}}?(?i:{_KEY_WORD})["\']?\s*[:=]\s*(?P<q>["\']){_NO_KEY}(?:(?!(?P=q))[^\n]){{6,}}(?P=q)|'
+    r'(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]{1,20}://[^\s/:@"\'<>{}$]{1,80}:[^\s/@"\'<>{}$]{4,}@|(?i:bearer)\s+(?=[A-Za-z_.-]{0,40}\d)[\w.~+/-]{16,}')
+KEY_LINE_RE = re.compile(rf'(?m)^[ \t]*(?:- )?(?:export\s+|set\s+|\$env:)?["\']?[\w.-]{{0,40}}?(?i:{_KEY_WORD})["\']?\s*[:=][ \t]*'
+                         rf'["\']?{_NO_KEY}[^\s"\'#,{{}}\[\]$<(]{{6,}}')
+LINE_EXTS = {'.ini', '.cfg', '.conf', '.yaml', '.yml', '.toml', '.properties', '.sh', '.bash', '.zsh', '.fish', '.ps1', '.bat', '.cmd', ''}
+CODE_EXTS = set('.py .pyi .pyx .js .mjs .cjs .ts .mts .cts .tsx .jsx .sh .bash .zsh .fish .ps1 .psm1 .bat .cmd .rb .pl .pm .lua .php .go '
+                '.mod .sum .rs .java .kt .cs .csproj .c .h .cpp .hpp .swift .r .jl .ex .exs .clj .dart .wasm .node .so .dylib .dll .exe .json '
+                '.jsonc .yaml .yml .toml .ini .cfg .lock .html .css .sql .graphql .proto .j2 .jinja .jinja2 .tmpl .hbs .ejs'.split())
+LOOSE_DIRS = {'desktop', 'documents', 'downloads', 'library', 'pictures', 'movies', 'music', 'videos', 'public', 'bin', 'sbin'}
+MAY_HOLD_KEY, NOT_CODE = 'may hold a key', 'not code'
+PACK_LIST = 40            # the files named one by one before an import; more are counted per folder
+PACK_SEEN = 900           # how long an import can follow the list it showed
+
+
+def _secret_name(parts):
+    """A path (its parts) that names a file known to hold keys, or a folder of them."""
+    name = re.sub(r'(?:~|\.(?:bak|old|orig|save|backup|swp))+$', '', parts[-1], flags=re.I) if parts else ''
+    return bool({x.lower() for x in parts} & SECRET_DIRS) or SECRET_FILE_RE.fullmatch(name) is not None
+
+
+def _key_file(rel, p, own=False):
+    """A file that may hold a key: by its name, or by its contents. `own` is a file the user wrote or set up, where a
+    password next to its name counts too. One that cannot be read counts."""
+    parts = rel.split('/')
+    if _secret_name(parts):
+        return True
+    try:
+        raw = read_plain(p, BUNDLE_UNPACKED_MAX)
+    except OSError:
+        return True
+    text = raw.decode('utf-16', 'replace') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('latin-1')
+    if parts[-1].lower().endswith('.pem') and ('CERTIFICATE' not in text or 'PRIVATE' in text):
+        return True
+    if KEY_TEXT_RE.search(text):
+        return True
+    return bool(own) and (KEY_SET_RE.search(text) is not None or
+                          Path(rel).suffix.lower() in LINE_EXTS and KEY_LINE_RE.search(text) is not None)
+
+
+def _is_code(p):
+    """A file an MCP server can need: code or its settings by the ending, or a script that names what runs it."""
+    p = Path(p)
+    if p.name.startswith('.'):
+        return False
+    if p.suffix:
+        return p.suffix.lower() in CODE_EXTS or re.fullmatch(r'requirements[\w.-]*\.txt', p.name) is not None
+    try:
+        return read_plain(p, 2, cut=True) == b'#!'
+    except OSError:
+        return False
+
+
+def collect_dir(root, prefix='', cap=BUNDLE_UNPACKED_MAX, left=None, code=False):
     """([(prefix + path, file)], [skipped]) for the plain files under root. Links, VCS folders, caches and virtualenvs
-    stay behind (a tool holds plain files only); over cap or BUNDLE_FILES_MAX files is an error."""
+    stay behind (a tool holds plain files only), and so does every file that may hold a key; with `code` (an MCP
+    server's folder) everything that is not code too. `left` gets (path, why) for each of those two. Over cap or
+    BUNDLE_FILES_MAX files is an error."""
     root, out, skipped, total = Path(root), [], [], 0
-    for d, dirs, files in os.walk(root):
+    left = [] if left is None else left
+    for d, dirs, files in walk_plain(root):
         keep = []
         for x in sorted(dirs):
-            if x in PACK_SKIP or (Path(d) / x).is_symlink():
-                skipped.append((Path(d) / x).relative_to(root).as_posix())
+            rel = (Path(d) / x).relative_to(root).as_posix()
+            if x in PACK_SKIP or x.lower() == '.git':
+                skipped.append(rel)
+            elif x.lower() in SECRET_DIRS or code and x.startswith('.'):
+                skipped.append(rel)
+                left.append((rel, MAY_HOLD_KEY if x.lower() in SECRET_DIRS else NOT_CODE))
             else:
                 keep.append(x)
         dirs[:] = keep
         for f in sorted(files):
             p = Path(d) / f
             rel = p.relative_to(root).as_posix()
-            if f in PACK_SKIP or p.is_symlink() or not p.is_file():
+            if f in PACK_SKIP or f.lower() == '.git' or p.is_symlink() or _follow(d, f) is None or not p.is_file():
                 skipped.append(rel)
                 continue
-            total += p.stat().st_size
-            if total > cap:
-                raise ValueError(f'{root} is over {cap // (1024 * 1024)} MB, too big for a tool.')
+            why = MAY_HOLD_KEY if _secret_name(rel.split('/')) else NOT_CODE if code and not _is_code(p) else None
+            if why is None:
+                total += p.stat().st_size
+                if total > cap:
+                    raise ValueError(f'{root} is over {cap // (1024 * 1024)} MB, too big for a tool.')
+                if _key_file(rel, p, own=code and 'node_modules' not in rel.split('/') or rel == '.mcp.json'):
+                    why = MAY_HOLD_KEY
+            if why:
+                left.append((rel, why))
+                skipped.insert(0, rel)
+                continue
             out.append((prefix + rel, p))
             if len(out) > BUNDLE_FILES_MAX:
                 raise ValueError(f'{root} has more than {BUNDLE_FILES_MAX} files, too many for a tool.')
@@ -13039,10 +16416,7 @@ def collect_dir(root, prefix='', cap=BUNDLE_UNPACKED_MAX):
 
 def skill_about(skill_md):
     """The description: line of a SKILL.md's front matter."""
-    try:
-        text = Path(skill_md).read_text(encoding='utf-8', errors='replace')[:20_000]
-    except OSError:
-        return ''
+    text = plain_text(skill_md, 20_000, cut=True, errors='replace') or ''
     m = re.match(r'^---\s*\n(.*?)\n---', text, re.S)
     d = re.search(r'^description:\s*(.+)$', m.group(1), re.M) if m else None
     return d.group(1).strip().strip('"\'')[:500] if d else ''
@@ -13056,9 +16430,11 @@ def _meta_files(tool, description, secrets, plugin=None, sbj=None):
             ('.claude-plugin/switchboard.json', json.dumps(sbj, indent=1).encode())]
 
 
-def pack_folder(path, tool=None, description=None):
+def pack_folder(path, tool=None, description=None, left=None):
     """(bundle, info, skipped) for a plugin folder (.claude-plugin/plugin.json) or a skill folder (SKILL.md), which
-    is wrapped into the plugin layout as skills/<folder>/. The tool's name and description given here win."""
+    is wrapped into the plugin layout as skills/<folder>/. The tool's name and description given here win. Files that
+    may hold a key stay behind (`left` gets them); one the tool can't work without is an error."""
+    left = [] if left is None else left
     p = Path(os.path.expanduser(str(path)))
     try:
         p = p.resolve()
@@ -13069,45 +16445,56 @@ def pack_folder(path, tool=None, description=None):
     if tool is not None:
         need_tool(tool)
     pj = p / '.claude-plugin' / 'plugin.json'
-    if pj.is_file():
-        plugin = _jget(pj)
-        if not isinstance(plugin, dict):
+    if _off_net(pj) and pj.is_file():
+        plugin = plain_json(pj)
+        if plugin is None:
             raise ValueError(".claude-plugin/plugin.json isn't valid JSON.")
-        sbj = _jdict(p / '.claude-plugin' / 'switchboard.json')
-        sbj = sbj if isinstance(sbj, dict) else {}
+        sbj = plain_json(p / '.claude-plugin' / 'switchboard.json') or {}
         tool = tool or (plugin.get('name') if valid_tool(plugin.get('name')) else tool_slug(p.name))
         desc = description or sbj.get('description') or plugin.get('description') or ''
-        files, skipped = collect_dir(p)
+        files, skipped = collect_dir(p, left=left)
         files = [f for f in files if f[0] not in ('.claude-plugin/plugin.json', '.claude-plugin/switchboard.json')]
         entries = files + _meta_files(tool, str(desc)[:500], check_secrets(sbj.get('secrets')), plugin, sbj)
-    elif (p / 'SKILL.md').is_file():
+    elif _off_net(p / 'SKILL.md') and (p / 'SKILL.md').is_file():
         skill = p.name if valid_name(p.name) and ' ' not in p.name else tool_slug(p.name)
         tool = tool or tool_slug(p.name)
         desc = description or skill_about(p / 'SKILL.md')
-        files, skipped = collect_dir(p, f'skills/{skill}/')
+        files, skipped = collect_dir(p, f'skills/{skill}/', left=left)
         entries = files + _meta_files(tool, str(desc)[:500], [])
     else:
         raise ValueError(f'{p.name} is neither a plugin folder (.claude-plugin/plugin.json) nor a skill folder (SKILL.md).')
+    need = next((n for n, _ in left if n == '.mcp.json' or n.startswith('.claude-plugin/') or n.rsplit('/', 1)[-1] == 'SKILL.md'), None)
+    if need:
+        raise ValueError(f'{need} {MAY_HOLD_KEY}, and the tool needs that file. Take the key out of it, then try again.')
     data = pack_entries(entries)
     return data, bundle_info(data, tool), skipped
 
 
-def _home_path(v, home):
-    """The file or folder a command or argument names, when it is under the home folder and exists."""
-    if not isinstance(v, str) or not v or '\x00' in v or not (v.startswith(('~', '/')) or re.match(r'^[A-Za-z]:[\\/]', v)):
-        return None
+def _named_path(v):
+    """(what stands before it, the file or folder) for a command or argument that names one here, links followed:
+    "/x/run.py", "~/x" or "--config=/x/y.json". (None, None) for any other."""
+    m = re.match(r'(--?[\w-]+=)?((?:~|/|[A-Za-z]:[\\/]).*)', v) if '\x00' not in v else None
+    if m is None:
+        return None, None
+    v = m.group(2)
     try:
-        p = (home / v[2:] if v.startswith(('~/', '~\\')) else home if v == '~' else Path(os.path.expanduser(v))).resolve()
+        p = user_home() / v[1:].lstrip('/\\') if v == '~' or v.startswith(('~/', '~\\')) else os.path.expanduser(v)
+        p = _follow(user_home(), p)  # the words can come from a project or a plugin: never looked up on another computer
+        if p is None:
+            return None, None
+        p = p.resolve()
+        return (m.group(1) or '', p) if p.exists() else (None, None)
     except (OSError, RuntimeError, ValueError):
-        return None
-    return p if home in p.parents and p.exists() else None
+        return None, None
 
 
-def mcp_bundle(name, conf, tool, description=None):
+def mcp_bundle(name, conf, tool, description=None, left=None):
     """(entries, secrets) for one configured MCP server as a tool. Env values are dropped and every env key becomes
-    a declared secret; a command or argument under the home folder has its folder copied into files/ and is
-    rewritten to ${CLAUDE_PLUGIN_ROOT}/files/... Arguments that look like keys are refused, never copied."""
-    conf = conf if isinstance(conf, dict) else {}
+    a declared secret. The folder of each program under the home folder that the command or an argument names is
+    copied into files/, code only, and the argument is rewritten to ${CLAUDE_PLUGIN_ROOT}/files/...; `left` gets
+    (path, why) for what stayed behind. Refused, never copied: arguments with a key in them, and folders and files
+    that are not part of the server's code."""
+    conf, left = conf if isinstance(conf, dict) else {}, [] if left is None else left
     env = conf.get('env') if isinstance(conf.get('env'), dict) else {}
     secrets = check_secrets([{'name': k, 'about': f'{k} for the {name} MCP server'} for k in env])
     desc = (description or f'The {name} MCP server')[:500]
@@ -13121,40 +16508,55 @@ def mcp_bundle(name, conf, tool, description=None):
     cmd, args = conf.get('command'), conf.get('args') or []
     if not isinstance(cmd, str) or not cmd or not isinstance(args, list) or len(args) > 60 or not all(isinstance(a, str) for a in args):
         raise ValueError(f'{name} has no command to run.')
-    if _looks_secret(cmd) or redact_args(args) != [a[:300] for a in args]:
+    if _looks_secret(cmd) or _arg_secret(cmd) or redact_args(args, cap=None) != args:
         raise ValueError(f'An argument of {name} looks like a key. Move it into an env variable, then import it again.')
-    home, copied, entries, total = user_home(), {}, [], 0
-
-    def rewrite(v):
-        nonlocal total
-        p = _home_path(v, home)
-        if p is None:
-            return v
-        folder = p if p.is_dir() else p.parent
-        if folder == home:  # never the whole home folder: only the file itself
-            if p.is_dir():
-                raise ValueError(f'{name} names the home folder itself, which cannot be copied.')
-            key = p
+    home, words = user_home(), [cmd, *args]
+    named = [_named_path(w) for w in words]
+    roots, packed, entries, total = {}, {}, [], 0  # {a folder, or a file alone: its name in files/}, {a file: its path there}
+    for i, (_, p) in sorted(enumerate(named), key=lambda x: len(x[1][1].parts) if x[1][1] else 0):  # an outer folder first
+        if p is None or home not in p.parents or not p.is_file() or not (i == 0 or _is_code(p)) or any(r in (p, *p.parents) for r in roots):
+            continue
+        if _secret_name(p.relative_to(home).parts):
+            raise ValueError(f'{name} uses {p.name}, which {MAY_HOLD_KEY}, so it was not copied.')
+        # a folder of all sorts of things: only the file itself, never what else is there
+        root = p if p.parent == home or p.parent.name.lower() in LOOSE_DIRS else p.parent
+        label = tool_slug(root.stem if root == p else root.name)
+        while label in roots.values():
+            label += '-x'
+        roots[root] = label
+        if root == p:
+            got, gone = [(f'files/{label}/{p.name}', p)], []
+            if total + p.stat().st_size <= BUNDLE_MAX and _key_file(p.name, p, own=True):
+                got, gone = [], [(p.name, MAY_HOLD_KEY)]
         else:
-            key = folder
-        if key not in copied:
-            label = tool_slug(key.stem if key == p else key.name)
-            while label in copied.values():
-                label += '-x'
-            copied[key] = label
-            if key == p:
-                total += p.stat().st_size
-                entries.append((f'files/{label}/{p.name}', p))
-            else:
-                got, _ = collect_dir(key, f'files/{label}/', cap=BUNDLE_MAX - total)
-                total += sum(f.stat().st_size for _, f in got)
-                entries.extend(got)
-            if total > BUNDLE_MAX:
-                raise ValueError(f'The files {name} needs are over {BUNDLE_MAX // (1024 * 1024)} MB.')
-        rel = p.name if key == p else p.relative_to(key).as_posix()
-        return '${CLAUDE_PLUGIN_ROOT}/files/' + copied[key] + ('' if rel == '.' else '/' + rel)
+            gone = []
+            got, _ = collect_dir(root, f'files/{label}/', cap=BUNDLE_MAX - total, left=gone, code=True)
+        total += sum(f.stat().st_size for _, f in got)
+        if total > BUNDLE_MAX:
+            raise ValueError(f'The files {name} needs are over {BUNDLE_MAX // (1024 * 1024)} MB.')
+        entries.extend(got)
+        left.extend((f'{label}/{rel}', why) for rel, why in gone)
+        packed.update((f, arc) for arc, f in got)
 
-    server = {'command': rewrite(cmd), 'args': [rewrite(a) for a in args]}
+    def rewrite(word, before, p):
+        if p is None or home not in (p, *p.parents) and not p.is_dir():
+            return word
+        root = next((r for r in roots if r in p.parents or r == p), None)
+        if p.is_dir():
+            if root is None or not any(p in f.parents for f in packed):
+                raise ValueError(f"{name} takes the folder {p.name or p}, which isn't part of its code. A tool can't bring a folder "
+                                 'along, so nothing was copied. Set this server up on each computer instead.')
+            rel = p.relative_to(root).as_posix()
+            return before + '${CLAUDE_PLUGIN_ROOT}/files/' + roots[root] + ('' if rel == '.' else '/' + rel)
+        if p not in packed:
+            if _key_file(p.relative_to(home).as_posix(), p, own=True):
+                raise ValueError(f'{name} uses {p.name}, which {MAY_HOLD_KEY}, so nothing was copied. Move the key into an env '
+                                 'variable, then import it again.')
+            raise ValueError(f"{name} uses the file {p.name}, which isn't part of its code, so nothing was copied.")
+        return before + '${CLAUDE_PLUGIN_ROOT}/' + packed[p]
+
+    done = [rewrite(w, *n) for w, n in zip(words, named)]
+    server = {'command': done[0], 'args': done[1:]}
     entries.append(('.mcp.json', json.dumps({'mcpServers': {name: server}}, indent=1).encode()))
     return entries + _meta_files(tool, desc, secrets), secrets
 
@@ -13165,7 +16567,7 @@ def library_sources():
     skills, seen = [], set()
     for scope, d in (('user', claude_dir() / 'skills'), ('project', machine_root() / '.claude' / 'skills')):
         try:
-            subs = sorted(x for x in d.iterdir() if x.is_dir() and (x / 'SKILL.md').is_file())
+            subs = sorted(x for x in d.iterdir() if _off_net(x / 'SKILL.md') and (x / 'SKILL.md').is_file()) if _off_net(d) else []
         except OSError:
             continue
         for s in subs[:200]:
@@ -13177,7 +16579,7 @@ def library_sources():
                 continue
             seen.add(key)
             n = size = 0
-            for r, dirs, files in os.walk(s):
+            for r, dirs, files in walk_plain(s):
                 dirs[:] = [x for x in dirs if x not in PACK_SKIP]
                 for f in files:
                     n += 1
@@ -13205,6 +16607,45 @@ def _packs():
     return d
 
 
+def _pack_names(names):
+    """Paths for a person to read: each one, or a count for each folder when there are many."""
+    if len(names) <= PACK_LIST:
+        return ', '.join(names)
+    n = {}
+    for x in names:
+        k = '/'.join(x.split('/')[:2]) + ('/' if x.count('/') > 1 else '')
+        n[k] = n.get(k, 0) + 1
+    rows = [f'{k} ({c} files)' if k.endswith('/') else k for k, c in n.items()]
+    return ', '.join(rows[:PACK_LIST]) + (f' and {len(rows) - PACK_LIST} more' if len(rows) > PACK_LIST else '')
+
+
+def _pack_shown(d, now, tool, files, left, data):
+    """Nothing leaves before the user has seen what would: the first import stops here with the list, and the same
+    import again goes ahead. Another file, or a changed one, shows the list again."""
+    sha = hashlib.sha256(hashlib.sha256(data).digest() + json.dumps([files, left]).encode()).hexdigest()
+    p = d / f'{sha}.seen'
+    try:
+        shown = p.stat().st_mtime >= now - PACK_SEEN
+        p.unlink()
+    except OSError:
+        shown = False
+    if shown:
+        return
+    p.write_bytes(b'')
+    os.utime(p, (now, now))
+    keys = [f'{n} ({MAY_HOLD_KEY})' for n, why in left if why == MAY_HOLD_KEY]
+    rest = [n for n, why in left if why != MAY_HOLD_KEY]
+    say = [f'Nothing was copied yet. Look at what {tool} would bring along, then add it again to go ahead.']
+    if files:
+        say.append(f'Files: {_pack_names(files)}.')
+    if keys:
+        say.append('Left out: ' + ', '.join(keys[:PACK_LIST]) + (f' and {len(keys) - PACK_LIST} more' if len(keys) > PACK_LIST else '') + '.')
+    if rest:
+        say.append('Also left out: ' + (', '.join(f'{n} ({NOT_CODE})' for n in rest) if len(rest) <= PACK_LIST else
+                                        f'{_pack_names(rest)} ({NOT_CODE})') + '.')
+    raise ValueError(' '.join(say))
+
+
 def library_pack(req, now=None):
     """Pack a skill or an MCP server from library_sources() for the server to pull with library_chunk."""
     kind, source = req.get('kind'), req.get('source')
@@ -13212,27 +16653,33 @@ def library_pack(req, now=None):
         raise ValueError('say kind ("skill" or "mcp") and source')
     tool = need_tool(req['tool']) if req.get('tool') is not None else tool_slug(source.replace('\\', '/').rstrip('/').rsplit('/', 1)[-1])
     desc = req.get('description') if isinstance(req.get('description'), str) else None
-    skipped = []
+    skipped, left, files = [], [], []
     if kind == 'skill':
         s = next((s for s in library_sources()['skills'] if source in (s['name'], s['path'])), None)
         if not s:
             raise ValueError(f'There is no skill {source!r} on this computer.')
-        data, info, skipped = pack_folder(s['path'], tool, desc)
+        data, info, skipped = pack_folder(s['path'], tool, desc, left)
     else:
         scope = req.get('scope')
-        c = next((c for n, c, sc, _, _ in _mcp_raw() if n == source and scope in (None, sc)), None)
+        found = [c for n, c, sc, _, _ in _mcp_raw() if n == source and scope in (None, sc)]
+        c = found[0] if found else None
         if c is None:
             raise ValueError(f'There is no MCP server {source!r} on this computer.')
-        entries, _ = mcp_bundle(source, c, tool, desc)
+        if any(x != c for x in found):  # the user picked one of them, and nothing here says which
+            raise ValueError(f'There is more than one MCP server {source!r} on this computer. Rename one, then import it.')
+        entries, _ = mcp_bundle(source, c, tool, desc, left)
+        files, skipped = sorted(n[6:] for n, _ in entries if n.startswith('files/')), [n for n, _ in left]
         data = pack_entries(entries)
         info = bundle_info(data, tool)
     d, now = _packs(), now or time.time()
-    for old in d.glob('*.tar.gz'):
+    for old in [*d.glob('*.tar.gz'), *d.glob('*.seen')]:
         try:
             if old.stat().st_mtime < now - LIB_PACK_KEEP:
                 old.unlink()
         except OSError:
             pass
+    if files or left:
+        _pack_shown(d, now, tool, files, left, data)
     pid = os.urandom(16).hex()
     (d / f'{pid}.tar.gz').write_bytes(data)
     return {'ok': True, 'id': pid, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'tool': info['name'],
@@ -13262,8 +16709,8 @@ def library_chunk(req):
 def lib_index():
     p, ok = lib_root() / 'index.json', lambda d: isinstance(d.get('tools'), dict)
     d = _jgood(p, ok)
-    if d is None and p.exists():
-        # Damaged: read as "no tools", the next install wrote an index of one and every other tool's folder was
+    if d is None and (p.exists() or p.with_name(p.name + '.bak').exists()):
+        # Damaged (or put aside a moment ago): read as "no tools", the next install wrote an index of one and every other tool's folder was
         # forgotten. Its last good copy is used, and the damaged file kept (_jsafe).
         with held(p):
             d = _jsafe(p, ok)
@@ -13272,9 +16719,17 @@ def lib_index():
     return d if d and ok(d) else {'tools': {}}
 
 
-def _lib_save(idx):
-    lib_root().mkdir(parents=True, exist_ok=True)
-    _jput(lib_root() / 'index.json', idx, keep=True)
+def _lib_change(change):
+    """Run change(the tools in the index) on a fresh read and save it, one change at a time: two tools that install
+    at the same moment are both in it after."""
+    p = lib_root() / 'index.json'
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with held(p):
+        idx = _jsafe(p, lambda d: isinstance(d.get('tools'), dict))  # a damaged one goes back to its last good copy
+        if _unopened(p):
+            raise ValueError("The list of installed tools on that computer can't be read, so nothing was changed.")
+        change(idx.setdefault('tools', {}))
+        _jput(p, idx, keep=True)
 
 
 def tool_dir(tool, idx=None):
@@ -13494,21 +16949,99 @@ def tools_in_use(tool, agents):
     return used
 
 
-def _prune_tool(tool, keep):
-    base = lib_root() / tool
+def _tools_starting(tool):
+    """Versions a chat is starting with right now: its launch wrote them down, and `claude agents` may not list the
+    chat yet."""
+    used = set()
+    for p in _tools_pending_dir().glob('*.json'):
+        d = _jget(p)
+        if isinstance(d, dict) and isinstance(d.get('ts'), (int, float)) and time.time() - d['ts'] <= TOOLS_PENDING_FOR:
+            v = (((d.get('rec') or {}).get('versions')) or {}).get(tool)
+            if isinstance(v, int):
+                used.add(v)
+    return used
+
+
+def _tool_versions(tool):
+    """The versions of a tool on this disk."""
     try:
-        subs = list(base.iterdir())
+        return {int(d.name) for d in (lib_root() / tool).iterdir() if d.name.isdigit() and d.is_dir() and not d.is_symlink()}
     except OSError:
-        return []
-    kept = []
-    for d in subs:
-        if d.name.isdigit() and int(d.name) in keep:
-            kept.append(int(d.name))
-        elif d.is_dir() and not d.is_symlink():
-            shutil.rmtree(d, ignore_errors=True)
-    if not kept:
-        shutil.rmtree(base, ignore_errors=True)
-    return sorted(kept)
+        return set()
+
+
+def _prune_tool(tool, versions, used):
+    """Remove those of `versions` that are neither current nor `used`; returns the versions still here. Each is moved
+    aside while the index is held, so an install or a rollback at the same moment never loses the one it needs."""
+    p, base, gone = lib_root() / 'index.json', lib_root() / tool, []
+    with held(p) as h:
+        if not h.got:
+            return sorted(_tool_versions(tool))  # another change holds the index: nothing is removed without the claim
+        idx = _jgood(p, lambda d: isinstance(d.get('tools'), dict))
+        if idx is None:
+            return sorted(_tool_versions(tool))  # which one is current is not known
+        rec = idx['tools'].get(tool) if isinstance(idx['tools'].get(tool), dict) else {}
+        for v in versions - used - _tools_starting(tool) - {rec.get('current')}:
+            old = base / f'.{v}.{os.urandom(4).hex()}.old'
+            try:
+                os.replace(base / str(v), old)
+                gone.append(old)
+            except OSError:
+                pass  # Windows keeps a folder in use: the next look takes it
+        left = _tool_versions(tool)
+        had = rec.get('versions') or {}
+        if any(k.isdigit() and int(k) not in left for k in had):
+            rec['versions'] = {k: s for k, s in had.items() if k.isdigit() and int(k) in left}
+            _jput(p, idx, keep=True)
+    for old in gone:
+        shutil.rmtree(old, ignore_errors=True)
+    try:
+        base.rmdir()  # only when nothing is left in it
+    except OSError:
+        pass
+    return sorted(left)
+
+
+def _prune_unused(tools, get_agents):
+    """Remove the versions of these tools that no chat uses. Claude Code is only asked when there is one to remove,
+    and when it can't say what runs they stay for now."""
+    idx = lib_index()['tools']
+    old = {}
+    for t in tools:
+        rec = idx.get(t) if isinstance(idx.get(t), dict) else {}
+        vs = _tool_versions(t) - {rec.get('current')}
+        if vs:
+            old[t] = (vs, _tools_starting(t))  # before the question: a chat that comes up meanwhile is in one or the other
+    if not old:
+        return
+    ags = get_agents()
+    if agents_known(ags):
+        for t, (vs, starting) in old.items():
+            _prune_tool(t, vs, starting | tools_in_use(t, ags))
+
+
+def library_tidy(get_agents):
+    """What nothing else removes: a version whose last chat has ended, also of a tool that was dropped, and what an
+    install or an import that stopped halfway left. The server's regular look at the library runs it."""
+    root, cut = lib_root(), time.time() - LIB_PACK_KEEP
+    tools = [d.name for d in root.iterdir() if valid_tool(d.name) and d.is_dir() and not d.is_symlink()] if root.is_dir() else []
+    for d in ['.parts', '.packs', *tools]:
+        for f in (root / d).iterdir() if (root / d).is_dir() else ():
+            try:
+                if (d in tools and not re.fullmatch(r'\..*\.(tmp|old)', f.name)) or f.lstat().st_mtime >= cut:
+                    continue
+                if f.is_dir() and not f.is_symlink():
+                    shutil.rmtree(f, ignore_errors=True)
+                else:
+                    f.unlink()
+            except OSError:
+                pass
+        if d in tools:
+            try:
+                (root / d).rmdir()  # only an empty one
+            except OSError:
+                pass
+    _prune_unused(tools, get_agents)
 
 
 def own_python(home=None):
@@ -13574,14 +17107,18 @@ def library_put(req, get_agents=None):
         data = _b64.b64decode(req.get('data') or '', validate=True)
     except (ValueError, TypeError):
         raise ValueError('bad data')
-    idx = lib_index()
-    rec = idx['tools'].get(tool) if isinstance(idx['tools'].get(tool), dict) else {}
-    if off == 0 and (rec.get('versions') or {}).get(str(v)) == sha and (lib_root() / tool / str(v)).is_dir():
-        if rec.get('current') != v:  # a rollback: the old version is current again
-            rec['current'] = v
-            idx['tools'][tool] = rec
-            _lib_save(idx)
-        return {'ok': True, 'installed': v, 'skipped': True}
+    base, dest, have = lib_root() / tool, lib_root() / tool / str(v), []
+    rec_of = lambda tools: tools[tool] if isinstance(tools.get(tool), dict) else {}
+
+    def again(tools):
+        rec = rec_of(tools)
+        if (rec.get('versions') or {}).get(str(v)) == sha and dest.is_dir():
+            have.append(v)
+            rec['current'] = v  # a rollback: the old version is current again
+    if off == 0 and (rec_of(lib_index()['tools']).get('versions') or {}).get(str(v)) == sha:
+        _lib_change(again)
+        if have:
+            return {'ok': True, 'installed': v, 'skipped': True}
     parts = lib_root() / '.parts'
     parts.mkdir(parents=True, exist_ok=True)
     part = parts / f'{tool}-{v}.part'
@@ -13601,31 +17138,28 @@ def library_put(req, get_agents=None):
     part.unlink(missing_ok=True)
     if hashlib.sha256(blob).hexdigest() != sha:
         raise ValueError('The tool arrived damaged (sha256 differs). Try again.')
-    base = lib_root() / tool
-    base.mkdir(parents=True, exist_ok=True)
-    tmp, dest = base / f'.{v}.{os.getpid()}.tmp', base / str(v)
-    shutil.rmtree(tmp, ignore_errors=True)
+    one = os.urandom(4).hex()
+    tmp, old = base / f'.{v}.{one}.tmp', base / f'.{v}.{one}.old'
+
+    def install_it(tools):  # the folder and the index change together: nothing removes a version in between
+        base.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            os.replace(dest, old)
+        os.replace(tmp, dest)
+        rec = rec_of(tools)
+        rec['current'] = v
+        rec['versions'] = {k: s for k, s in (rec.get('versions') or {}).items() if (base / k).is_dir()}
+        rec['versions'][str(v)] = sha
+        tools[tool] = rec
     try:
         info = extract_bundle(blob, tmp, tool)
         wrap_mcp(tmp, tool, info['secrets'])
-        if dest.exists():
-            shutil.rmtree(dest)
-        os.replace(tmp, dest)
+        _lib_change(install_it)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    idx = lib_index()
-    rec = idx['tools'].get(tool) if isinstance(idx['tools'].get(tool), dict) else {}
-    rec['current'] = v
-    rec['versions'] = {k: s for k, s in (rec.get('versions') or {}).items() if (base / k).is_dir()}
-    rec['versions'][str(v)] = sha
-    idx['tools'][tool] = rec
-    _lib_save(idx)
+        shutil.rmtree(old, ignore_errors=True)
     try:
-        ags = get_agents() if get_agents else []
-        if agents_known(ags):  # else older versions stay for now: a running chat may still use one
-            keep = _prune_tool(tool, {v} | tools_in_use(tool, ags))
-            rec['versions'] = {k: s for k, s in rec['versions'].items() if int(k) in keep}
-            _lib_save(idx)
+        _prune_unused([tool], get_agents or (lambda: []))
     except Exception:
         log(f'library prune {tool}: {traceback.format_exc(limit=2)}')
     log(f'library: {tool} v{v} installed')
@@ -13633,13 +17167,12 @@ def library_put(req, get_agents=None):
 
 
 def library_drop(req, get_agents=None):
-    """The tool leaves this machine. Versions a running chat started with stay until that chat ends."""
+    """The tool leaves this machine. Versions a running chat started with stay until that chat ends (library_tidy)."""
     tool = need_tool(req.get('tool'))
+    starting = _tools_starting(tool)
     ags = sure_agents(get_agents() if get_agents else [])  # its files go: only when it is known no chat uses them
-    idx = lib_index()
-    idx['tools'].pop(tool, None)
-    _lib_save(idx)
-    kept = _prune_tool(tool, tools_in_use(tool, ags))
+    _lib_change(lambda tools: tools.pop(tool, None))
+    kept = _prune_tool(tool, _tool_versions(tool), starting | tools_in_use(tool, ags))
     log(f'library: {tool} dropped' + (f', v{kept} kept for running chats' if kept else ''))
     return {'ok': True, 'kept': kept}
 
@@ -13678,6 +17211,10 @@ def library_state(keys=None):
 
 def rpc_library(verb, req, now, get_agents):
     if verb == 'library_state':
+        try:
+            library_tidy(get_agents)
+        except Exception:
+            log(f'library tidy: {traceback.format_exc(limit=2)}')
         return library_state()
     if verb == 'library_sources':
         return dict(library_sources(), ok=True)
@@ -13740,6 +17277,19 @@ class MacKeychain:
         return self._run(['delete-generic-password', '-s', KEY_SERVICE, '-a', key_account(tool, name)]).returncode == 0
 
 
+class SecretLeft(OSError):
+    """The secrets file is as it was asked to be, but its copy from before could not be deleted: a secret that was
+    removed or replaced is still in it. The text says where."""
+
+
+class SecretUnsure(OSError):
+    """The secrets file could not be replaced, and its copy already holds the change and could not be put back: which of
+    the two is read next isn't known."""
+
+
+SECRETS_SHUT = "The secrets file on this computer can't be opened right now. Try again in a moment."
+
+
 class FileSecrets:
     """No keychain here: a JSON file only this user can read (mode 600). library_state says so."""
     kind, warning = 'file', 'No keychain on this computer: secrets are kept in a file only this user can read.'
@@ -13748,27 +17298,134 @@ class FileSecrets:
         self.path = Path(path) if path else SB_HOME / 'secrets.json'
 
     def _all(self):
-        d = _jget(self.path)
-        return d if isinstance(d, dict) else {}
+        """(what the file holds, whether that is all there is to know). While it is damaged or gone, what its copy holds:
+        nobody lost their keys then. One of the two that is there and will not open may hold more."""
+        known = True
+        for f in (self.path, self._bak()):
+            try:
+                d = _jobject(json.loads(f.read_bytes().decode('utf-8')))
+            except (FileNotFoundError, ValueError):
+                continue
+            except OSError:
+                known = False
+                continue
+            if d is not None:
+                return d, known
+        return {}, known
+
+    def _bak(self):
+        return self.path.with_name(self.path.name + '.bak')
+
+    def _now(self):
+        """_all for a change (under the claim), with a damaged file put aside. {} for what will not open: _save refuses."""
+        return _jsafe(self.path, copy=True)
+
+    def damaged(self):
+        """Damaged secrets files that were put aside. Never deleted here: one may be the only way back to a key."""
+        try:
+            return sorted(f for f in self.path.parent.iterdir() if f.name.startswith(self.path.name + '.bad-'))
+        except OSError:
+            return []
 
     def _save(self, d):
         if _unopened(self.path):  # _jsafe gave {} for a file that would not open: the other secrets are still in it
-            raise OSError('The secrets file could not be opened, so nothing was changed. Try again.')
+            raise OSError(SECRETS_SHUT + ' Nothing was changed.')
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f'.secrets.{os.getpid()}.{threading.get_ident()}.tmp')  # two threads never share one
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, 'w') as f:
-            json.dump(d, f)
-            _to_disk(f)
-        if not IS_WIN:
-            os.chmod(tmp, 0o600)
-        _swap(tmp, self.path)
-        # The copy _jsafe goes back to is of what was just written (same mode), never of the file before: a secret
-        # that was removed or replaced must not stay on disk in it.
-        _jkeep(self.path, copy=True)
+        sweep_secret_tmp(self.path.parent)
+        bak, by = self._bak(), f'{os.getpid()}.{threading.get_ident()}.tmp'  # two threads never share one
+        tmp = self._tmp(f'.secrets.{by}', d)
+        try:
+            old = _jobject(json.loads(bak.read_bytes().decode('utf-8')))
+        except (FileNotFoundError, ValueError):
+            old = None
+        except OSError:
+            old = False  # there, but it could not be put back: it is left alone until the new file is in place
+        try:
+            # The copy gets the new contents first. So at every moment one whole file is there, and at the end a secret
+            # that was removed or replaced is in neither. Without room for two, the old copy goes once the new file is
+            # in place (after a kill right there, mend() does that at the next start).
+            copied = False
+            if old is not False:
+                try:
+                    _replace(self._tmp(f'{bak.name}.{by}', d), bak)
+                    copied = True
+                except OSError:
+                    pass
+            try:
+                _swap(tmp, self.path)
+            except OSError as e:
+                if copied and not self._undo(old, f'{bak.name}.{by}'):
+                    raise SecretUnsure("The secrets file couldn't be saved, and its copy couldn't be put back. Look again in a moment.") from e
+                raise
+        except BaseException:
+            self._drop(tmp)
+            raise
+        for f in [] if IS_WIN else self.damaged():
+            try:
+                os.chmod(f, 0o600)
+            except OSError:
+                pass
+        if not copied and not self._drop(bak):
+            raise SecretLeft(f"An older copy of the secrets file couldn't be deleted, and what was removed or replaced is still in it. Delete {shown_path(bak)}.")
+
+    def _undo(self, old, name):
+        """After a save that failed with the copy in place already: the copy holds again what the file holds, or what it held
+        itself (old) when that will not open. False: it still holds what was refused."""
+        was = _jgood(self.path)
+        was = old if was is None else was
+        if was is None:
+            return self._drop(self._bak())
+        try:
+            _replace(self._tmp(name, was), self._bak())
+        except OSError:
+            return False
+        return True
+
+    def mend(self):
+        """At a start: a copy that is not what the file holds is from a save that was killed. It is made again, or
+        deleted, so nothing that was removed stays in it."""
+        def off():
+            d = _jgood(self.path)
+            return d if d is not None and _jgood(self._bak()) != d else None
+        if off() is None:
+            return  # (nearly always: no claim is taken)
+        with held(self.path):
+            d = off()
+            if d is None:
+                return
+            try:
+                _replace(self._tmp(f'{self._bak().name}.{os.getpid()}.{threading.get_ident()}.tmp', d), self._bak())
+            except OSError:
+                self._drop(self._bak())
+
+    def _tmp(self, name, d):
+        """A new file beside the secrets file that holds d, on the disk and for this user only."""
+        tmp = self.path.with_name(name)
+        try:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+                json.dump(d, f)
+                _to_disk(f)
+            if not IS_WIN:
+                os.chmod(tmp, 0o600)
+        except BaseException:
+            self._drop(tmp)
+            raise
+        return tmp
+
+    @staticmethod
+    def _drop(f):
+        """Delete f. Whether it is gone."""
+        try:
+            f.unlink()
+        except OSError:
+            pass
+        return not os.path.lexists(f)
 
     def get(self, tool, name):
-        v = self._all().get(key_account(tool, name))
+        d, known = self._all()
+        v = d.get(key_account(tool, name))
+        if v is None and not known:  # not "there is none"
+            raise OSError(SECRETS_SHUT)
         return v if isinstance(v, str) else None
 
     def has(self, tool, name):
@@ -13778,15 +17435,16 @@ class FileSecrets:
         value = check_secret_value(value)
         self.path.parent.mkdir(parents=True, exist_ok=True)  # the claim file lives there too
         with held(self.path):  # read, change and save as one step; a damaged file goes back to its copy, not to {}
-            d = _jsafe(self.path)
+            d = self._now()
             d[key_account(tool, name)] = value
             self._save(d)
 
     def rm(self, tool, name):
         with held(self.path):
-            d = _jsafe(self.path)
+            d = self._now()
             gone = d.pop(key_account(tool, name), None) is not None
-            if gone or _unopened(self.path):  # not "there was none" for a file that would not open
+            left = key_account(tool, name) in (_jgood(self._bak()) or {})
+            if gone or left or _unopened(self.path):  # not "there was none" for a file that would not open
                 self._save(d)
             return gone
 
@@ -13826,6 +17484,8 @@ class LinuxSecrets(FileSecrets):
             if r.returncode == 0:
                 try:
                     super().rm(tool, name)
+                except SecretLeft:
+                    raise
                 except OSError as e:
                     log(f'secrets file: {type(e).__name__}')
                 return
@@ -13833,9 +17493,11 @@ class LinuxSecrets(FileSecrets):
                 raise ValueError(f'The Secret Service would not save it: {r.stderr.strip()[:160] or "no reason given"}')
         if not file_ok:
             raise ValueError(NO_KEYCHAIN)
-        super().set(tool, name, value)
-        if self.bus:
-            self._st(['clear'] + self._attrs(tool, name))
+        try:
+            super().set(tool, name, value)
+        finally:
+            if self.bus and FileSecrets.get(self, tool, name) == value:
+                self._st(['clear'] + self._attrs(tool, name))
 
     def rm(self, tool, name):
         gone = False
@@ -13941,17 +17603,20 @@ def tool_run(args, env=None, keys=None, execvpe=None, run=None, err=None):
         mine = root and lib_root().resolve() in Path(root).resolve().parents
     except (OSError, RuntimeError, ValueError):
         mine = False
-    kc, missing = keys or keychain(), []
+    kc, missing, shut = keys or keychain(), [], None
     for name in tool_declares(tool, root if mine else None):
         try:
             v = kc.get(tool, name)
         except Exception as e:
             log(f'tool-run {tool}: keychain error for {name}: {type(e).__name__}')
-            v = None
+            v, shut = None, shut or (str(e) if str(e) == SECRETS_SHUT else None)
         if v is None:
             missing.append(name)
         else:
             env[name] = v
+    if shut:
+        err.write(f"Switchboard: {tool} didn't start. {shut}\n")
+        return 1
     if missing:
         err.write(f'Switchboard: {tool} needs {", ".join(missing)} on this computer. Set it in Settings > Library, '
                   f'or run: sb.py secret set {tool} {missing[0]}\n')
@@ -13985,13 +17650,22 @@ def secret_cli(args, keys=None, ask=None, out=None, stdin=None):
         try:
             if sub == 'rm':
                 out.write(f'Removed {name} for {tool}.\n' if kc.rm(tool, name) else f"{name} for {tool} wasn't set here.\n")
+                old = [shown_path(f) for f in kc.damaged()] if isinstance(kc, FileSecrets) else []
+                if old:
+                    out.write(f"A damaged older secrets file may still hold it: {', '.join(old)}. Delete it when you don't need the other keys in it.\n")
                 return 0
             if ask is None and stdin.isatty():
                 ask = lambda p: getpass.getpass(p)
             value = ask(f'{name} for {tool} (typing is hidden): ') if ask else stdin.readline().rstrip('\r\n')
             kc.set(tool, name, check_secret_value(value.strip()))
-        except (ValueError, EOFError, KeyboardInterrupt) as e:
-            out.write(f'Not saved: {e or "cancelled"}\n')
+        except SecretLeft as e:
+            out.write(f'{name} for {tool} is {"removed" if sub == "rm" else "saved"}, but not everywhere. {e}\n')
+            return 1
+        except SecretUnsure as e:
+            out.write(f'It isn\'t sure whether {name} for {tool} is {"removed" if sub == "rm" else "saved"}. {e}\n')
+            return 1
+        except (ValueError, OSError, EOFError, KeyboardInterrupt) as e:
+            out.write(f'Not {"removed" if sub == "rm" else "saved"}: {e or "cancelled"}\n')
             return 1
         declared = tool_declares(tool)
         note = '' if name in declared or not tool_dir(tool) else f" ({tool} doesn't declare {name}, so nothing reads it yet.)"
@@ -14004,8 +17678,12 @@ def secret_cli(args, keys=None, ask=None, out=None, stdin=None):
             if not valid_tool(tool):
                 out.write(TOOL_NAME_ERR + '\n')
                 return 2
-            names = tool_declares(tool)
-            out.write(f'{tool}: ' + (', '.join(f'{n} {"set" if kc.has(tool, n) else "missing"}' for n in names) or 'no secrets') + '\n')
+            def there(n):
+                try:
+                    return 'set' if kc.has(tool, n) else 'missing'
+                except OSError:
+                    return "can't be read right now"
+            out.write(f'{tool}: ' + (', '.join(f'{n} {there(n)}' for n in tool_declares(tool)) or 'no secrets') + '\n')
         if kc.warning:
             out.write(kc.warning + '\n')
         return 0
@@ -14020,6 +17698,14 @@ NO_KEYCHAIN = ('This computer has no keychain Switchboard can keep an API key in
 def account_key_put(aid, value):
     """Keep (value) or forget (None) an account's API key, in the OS keychain only. Never logged, never a file: a
     computer with no keychain is told so instead."""
+    try:
+        _account_key_put(aid, value)
+    finally:  # also when it ends with SecretLeft: the key itself did change
+        _KEY_CACHE.pop(aid, None)
+        _keys_touch()
+
+
+def _account_key_put(aid, value):
     kc, name = keychain(), account_key_name(aid)
     if value is None:
         kc.rm(f'account-{aid}', name)
@@ -14033,8 +17719,6 @@ def account_key_put(aid, value):
             kc.set(f'account-{aid}', name, v, file_ok=False)
         else:
             kc.set(f'account-{aid}', name, v)
-    _KEY_CACHE.pop(aid, None)
-    _keys_touch()
 
 
 def account_has_key(aid):
@@ -14112,7 +17796,8 @@ def endpoint_wire_extra(a, wire, now=None):
     windows, so the apps show its balance, not rings), `no_five_hour`, the models its API offers for the picker, and
     signed in only when its key is kept (whether the API takes the key is account_status's)."""
     extra = {'metered': True, 'no_five_hour': True, 'method': 'api_key',
-             'models': [{'id': m['model'], 'label': model_label(m['model'], m.get('label'))} for m in endpoint_model_list(a['id'])]}
+             'models': [{'id': m['model'], 'label': model_label(m['model'], m.get('label'))}
+                        for m in endpoint_shown(endpoint_model_list(a['id']), (a.get('endpoint') or {}).get('models'))]}
     if not wire.get('has_key'):
         extra['signed_in'] = False
     note = models_note(a['id'], now)
@@ -14369,8 +18054,11 @@ def account_remove(req, now, get_agents=None):
     except Exception:
         log(f'account remove {aid}: taking Switchboard out of its folder failed: {traceback.format_exc(limit=2)}')
     accounts_update(lambda rows: [r for r in rows if r['id'] != aid])
+    left = None
     try:
         account_key_put(aid, None)
+    except SecretLeft as e:
+        left = e
     except Exception:
         pass
     for f in paths()['state'].glob(f'*{_acct_suffix(aid)}.json'):
@@ -14387,7 +18075,10 @@ def account_remove(req, now, get_agents=None):
                 deleted = True
         except (OSError, ValueError) as e:
             log(f'account remove {aid}: folder not deleted ({type(e).__name__})')
+    search_tidy()
     log(f'account removed: {aid}' + (' (folder deleted)' if deleted else ''))
+    if left:
+        raise ValueError(f'The account is removed. {left}')
     return {'ok': True, 'removed': aid, 'deleted': deleted, 'home': str(home)}
 
 
@@ -14652,7 +18343,23 @@ def _cmd(python, sb_path, verb):
 
 
 def _sb_hook(cmd):
-    return bool(re.search(r'sb\.py"? hook\b', cmd or ''))
+    return bool(re.search(r'(?:^|[\\/"\s])sb\.py"? hook(?:-ask)?\s*$', cmd or ''))
+
+
+def _sb_statusline(sl):
+    """Switchboard's own status line, and nothing the user built around it."""
+    cmd = sl.get('command') if isinstance(sl, dict) else None
+    return isinstance(cmd, str) and bool(re.search(r'(?:^|[\\/"\s])sb\.py"? statusline\s*$', cmd))
+
+
+def _others_hooks(groups):
+    """An event's hook groups without Switchboard's command. A group goes only when that leaves it empty."""
+    out = []
+    for g in groups:
+        left = [h for h in g.get('hooks', []) if not _sb_hook(h.get('command'))]
+        if left or not g.get('hooks'):
+            out.append(dict(g, hooks=left) if 'hooks' in g else g)
+    return out
 
 
 # Claude Code redraws the status line only when something happens in the chat, so an idle chat kept saying "warm 42m"
@@ -14668,9 +18375,19 @@ def merge_settings(settings, sb_path, python):
     hooks = s.setdefault('hooks', {})
     hook_cmd = _cmd(python, sb_path, 'hook')
     for ev, timeout in SB_EVENTS.items():
-        groups = [g for g in hooks.get(ev, []) if not any(_sb_hook(h.get('command')) for h in g.get('hooks', []))]
+        groups = _others_hooks(hooks.get(ev, []))
         groups.append({'hooks': [{'type': 'command', 'command': hook_cmd, 'timeout': timeout}]})
         hooks[ev] = groups
+    groups = _others_hooks(hooks.get('PermissionRequest', []))
+    if gate_on() and gate_knows(claude_version()):  # it costs a process at every prompt, so only where answering is on
+        ask = {'type': 'command', 'command': _cmd(python, sb_path, 'hook-ask'), 'timeout': GATE_TIMEOUT}  # waits for an answer
+        if IS_WIN:
+            ask['onFailure'] = 'continue'  # a hook that fails must leave the prompt alone, not say no
+        groups.append({'hooks': [ask]})
+    if groups:
+        hooks['PermissionRequest'] = groups
+    else:
+        hooks.pop('PermissionRequest', None)
     return s
 
 
@@ -14686,15 +18403,29 @@ def _own_only(p):
         pass
 
 
+def _copy_own(p, to):
+    """A copy for the owner alone. It appears whole, or not at all; one that is there already stays."""
+    tmp = to.with_name(f'{to.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    try:
+        _patient(shutil.copy2, p, tmp)
+        _own_only(tmp)
+        if not _there(to):
+            _swap(tmp, to)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def _backup(p):
     """A dated copy of one of Claude Code's files before Switchboard changes it: the newest BACKUPS_KEEP are kept,
     readable by the user alone."""
     p = Path(p)
-    if not p.exists():
+    if not _there(p):
         return
-    bak = p.with_name(p.name + '.bak-sb-' + _dt.datetime.now().strftime('%Y%m%d-%H%M%S'))
-    shutil.copy2(p, bak)
-    _own_only(bak)
+    # (of two in one second the first is kept: it is the one from before the change)
+    _copy_own(p, p.with_name(p.name + '.bak-sb-' + _dt.datetime.now().strftime('%Y%m%d-%H%M%S')))
     try:
         old = sorted(b for b in p.parent.glob(p.name + '.bak-sb-[0-9]*')
                      if re.fullmatch(r'\d{8}-\d{6}', b.name[len(p.name) + 8:]) and b.is_file() and not b.is_symlink())
@@ -14719,14 +18450,14 @@ def _setup_have(cdir):
     """Which of the three are in place now, written the way Switchboard writes them."""
     sp, ex, cm = cdir / 'settings.json', cdir / 'agents' / 'Explore.md', cdir / 'CLAUDE.md'
     try:
-        d = json.loads(sp.read_text(encoding='utf-8')) if sp.exists() else {}
+        d = json.loads(_read_busy(sp)) if _there(sp) else {}
     except ValueError:
         d = {}
     env = d.get('env') if isinstance(d, dict) else None
     env = env if isinstance(env, dict) else {}  # a settings file of some other shape has no entry of Switchboard's
-    text = _text_get(cm) if cm.exists() else ''
+    text = _text_get(cm) if _there(cm) else ''
     return {'setup_compact_window': env.get(COMPACT_KEY) == COMPACT_WINDOW,
-            'setup_explore_agent': ex.exists() and _text_get(ex) == EXPLORE_MD,
+            'setup_explore_agent': _there(ex) and _text_get(ex) == EXPLORE_MD,
             'setup_subagent_rule': _strip_rule(text) != text}
 
 
@@ -14738,9 +18469,18 @@ def compact_or_none():
         return None
 
 
+def _setup_rec(cdir):
+    """What setup.json holds, None when there is none or it is damaged. OSError when it is there and won't open: then
+    nobody knows what in this folder is Switchboard's, and nothing is changed."""
+    try:
+        return json.loads(_read_busy(cdir / 'switchboard' / 'setup.json'))
+    except (FileNotFoundError, ValueError):
+        return None
+
+
 def _setup_compact_value(cdir):
     """The compact window Switchboard wrote here, as text: setup.json says, and before it did, it was 300000."""
-    d = _jget(cdir / 'switchboard' / 'setup.json')
+    d = _setup_rec(cdir)
     v = d.get('compact_value') if isinstance(d, dict) else None
     return v if isinstance(v, str) and v.isdigit() else COMPACT_WINDOW
 
@@ -14752,7 +18492,7 @@ def compact_state(cdir=None):
     cdir = Path(cdir) if cdir else claude_dir()
     sp = cdir / 'settings.json'
     try:
-        s = json.loads(sp.read_text(encoding='utf-8')) if sp.exists() else {}
+        s = json.loads(_read_busy(sp)) if _there(sp) else {}
     except (OSError, ValueError):
         return None  # a settings file that cannot be read: nothing is claimed about it
     s = s if isinstance(s, dict) else {}
@@ -14766,8 +18506,7 @@ def compact_state(cdir=None):
 def _setup_owned(cdir):
     """What Switchboard added. Before setup.json existed, install added all three unasked, so whatever is in place
     exactly as Switchboard writes it counts as its own (once, then it is written down)."""
-    p = cdir / 'switchboard' / 'setup.json'
-    d = _jget(p)
+    d = _setup_rec(cdir)
     if isinstance(d, dict) and isinstance(d.get('added'), dict):
         return {k: d['added'].get(k) is True for k in SETUP_ITEMS}
     return _setup_have(cdir)
@@ -14778,7 +18517,7 @@ def _text_get(p):
     the computer's own encoding (cp1252 on Windows, ASCII under LANG=C), and a UTF-8 CLAUDE.md then failed to read
     after settings.json had already been changed. Bytes that are not UTF-8 are carried through and written back
     as they were (surrogateescape). Line ends read as \n, as read_text gives them."""
-    return Path(p).read_bytes().decode('utf-8', 'surrogateescape').replace('\r\n', '\n').replace('\r', '\n')
+    return _patient(Path(p).read_bytes).decode('utf-8', 'surrogateescape').replace('\r\n', '\n').replace('\r', '\n')
 
 
 def _text_put(p, text):
@@ -14788,7 +18527,7 @@ def _text_put(p, text):
     on Windows rewrote every line of a CLAUDE.md kept with plain \n."""
     real = Path(os.path.realpath(p))
     try:
-        old = real.read_bytes()
+        old = _patient(real.read_bytes)
         sep = '\r\n' if b'\r\n' in old else '\n' if b'\n' in old else os.linesep
     except OSError:
         sep = os.linesep
@@ -14796,21 +18535,54 @@ def _text_put(p, text):
 
 
 def _strip_rule(text):
-    """CLAUDE.md without Switchboard's subagent rule: its marked block, or the bare line an older install wrote.
-    The text comes back unchanged when neither is there."""
-    lines = text.split('\n')
-    if CLAUDE_MD_OPEN not in lines and CLAUDE_MD_RULE not in lines:
-        return text
-    out, skip = [], False
-    for line in lines:
-        if line == CLAUDE_MD_OPEN:
-            skip = True
-        elif skip:
-            skip = line != CLAUDE_MD_CLOSE
-        elif line != CLAUDE_MD_RULE:
+    """CLAUDE.md without Switchboard's subagent rule: only the lines Switchboard wrote, word for word (its two
+    comments and the rule between them, or the bare rule an older install wrote), and the blank line it put before
+    them. Everything else keeps its bytes, also what stands between the comments or after one whose end is gone.
+    The text comes back unchanged when none of it is there, or when a bare rule is there twice."""
+    lines = re.findall(r'[^\n]*\n|[^\n]+', text)
+    said = [x.rstrip('\r\n') for x in lines]
+    opens, drop = [i for i, x in enumerate(said) if x == CLAUDE_MD_OPEN], set()
+    for i, end in zip(opens, opens[1:] + [len(said)]):
+        close = said.index(CLAUDE_MD_CLOSE, i, end) if CLAUDE_MD_CLOSE in said[i:end] else end
+        drop |= {i} | ({close} if close < end else set())
+        if CLAUDE_MD_RULE in said[i:close]:
+            drop.add(said.index(CLAUDE_MD_RULE, i, close))
+    if not opens and said.count(CLAUDE_MD_RULE) == 1:
+        i = said.index(CLAUDE_MD_RULE)
+        drop |= {i, i + 1} if said[i + 1:i + 2] == [CLAUDE_MD_CLOSE] else {i}
+    out = []
+    for i, line in enumerate(lines):
+        if i not in drop:
             out.append(line)
-    body = re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).rstrip('\n')
-    return body + '\n' if body.strip() else ''
+        elif i - 1 not in drop and (i in opens or not opens) and i and not said[i - 1]:
+            j = next(k for k in range(i, len(lines) + 1) if k not in drop)
+            if j == len(lines) or not said[j]:  # else that blank line now parts the user's own lines
+                out.pop()
+    return ''.join(out)
+
+
+def _add_rule(text):
+    """CLAUDE.md with the rule at its end, and every byte before it as it was."""
+    nl = '\r\n' if '\r\n' in text else '\n' if '\n' in text else os.linesep
+    gap = '' if not text else nl if text.endswith('\n') else nl * 2
+    return text + gap + nl.join((CLAUDE_MD_OPEN, CLAUDE_MD_RULE, CLAUDE_MD_CLOSE, ''))
+
+
+def _edit_claude_md(cm, change):
+    """Run change(text) on CLAUDE.md byte for byte, after a dated copy. An edit the user saves in between is read
+    again, never written over. False when the file kept changing, and then it is left alone."""
+    real = Path(os.path.realpath(cm))
+    for _ in range(3):
+        old = _patient(real.read_bytes) if _there(real) else b''
+        new = change(old.decode('utf-8', 'surrogateescape')).encode('utf-8', 'surrogateescape')
+        if new == old:
+            return True
+        _backup(cm)
+        if (_patient(real.read_bytes) if _there(real) else b'') == old:
+            _write_then_replace(real, new, same_mode=True)
+            return True
+    log(f'{cm} kept changing, so it was left alone')
+    return False
 
 
 @cfg_step
@@ -14853,8 +18625,8 @@ def apply_setup(cdir, opts, dry_run=False, compact=None):
         _backup(sp)
         cfg_write(sp, s)
 
-    mine = ex.exists() and _text_get(ex) == EXPLORE_MD
-    if want('setup_explore_agent') and not ex.exists():
+    mine = _there(ex) and _text_get(ex) == EXPLORE_MD
+    if want('setup_explore_agent') and not _there(ex):
         if not dry_run:
             ex.parent.mkdir(parents=True, exist_ok=True)
             _text_put(ex, EXPLORE_MD)
@@ -14864,27 +18636,22 @@ def apply_setup(cdir, opts, dry_run=False, compact=None):
     else:
         if owned['setup_explore_agent'] and mine:
             if not dry_run:
-                ex.unlink()
+                _patient(ex.unlink)
             done['setup_explore_agent'] = 'removed'
         owned['setup_explore_agent'] = False
 
-    text = _text_get(cm) if cm.exists() else ''
+    text = _text_get(cm) if _there(cm) else ''
     present = _strip_rule(text) != text
     if want('setup_subagent_rule') and '- Subagent models:' not in text:  # a rule the user wrote wins
-        if not dry_run:
-            _backup(cm)
-            _text_put(cm, (text.rstrip('\n') + '\n\n' if text.strip() else '') +
-                      f'{CLAUDE_MD_OPEN}\n{CLAUDE_MD_RULE}\n{CLAUDE_MD_CLOSE}\n')
-        owned['setup_subagent_rule'], done['setup_subagent_rule'] = True, 'added'
+        if dry_run or _edit_claude_md(cm, _add_rule):
+            owned['setup_subagent_rule'], done['setup_subagent_rule'] = True, 'added'
     elif want('setup_subagent_rule'):
         owned['setup_subagent_rule'] = owned['setup_subagent_rule'] and present
     else:
-        if owned['setup_subagent_rule'] and present:
-            if not dry_run:
-                _backup(cm)
-                _text_put(cm, _strip_rule(text))
+        stuck = owned['setup_subagent_rule'] and present and not (dry_run or _edit_claude_md(cm, _strip_rule))
+        if owned['setup_subagent_rule'] and present and not stuck:
             done['setup_subagent_rule'] = 'removed'
-        owned['setup_subagent_rule'] = False
+        owned['setup_subagent_rule'] = stuck  # still Switchboard's: the next time takes it out
 
     if not dry_run:
         _jput(cdir / 'switchboard' / 'setup.json',
@@ -14929,15 +18696,21 @@ def install(dry_run=False, home=None):
     return 0
 
 
+def _has_sb_hooks(s):
+    return any(_sb_hook(h.get('command')) for gs in (s.get('hooks') or {}).values() for g in gs for h in g.get('hooks', []))
+
+
 def _install_settings(cdir, cur, new, sbdir):
     """Write the hooks and status line into one Claude folder's settings.json. A status line that was not
-    Switchboard's is kept in that folder's switchboard/statusline.prev.json, for uninstall to put back."""
-    had_sb = any(_sb_hook(h.get('command')) for gs in (cur.get('hooks') or {}).values() for g in gs for h in g.get('hooks', []))
-    if not had_sb and not (sbdir / 'setup.json').exists():  # a first install: nothing in that folder is Switchboard's yet
+    Switchboard's is kept in that folder's switchboard/statusline.prev.json, for uninstall to put back: the one there
+    now, never one the user has changed or taken out since."""
+    if not _has_sb_hooks(cur) and not _there(sbdir / 'setup.json'):  # a first install: nothing in that folder is Switchboard's yet
         sbdir.mkdir(parents=True, exist_ok=True)
         _jput(sbdir / 'setup.json', {'added': {k: False for k in SETUP_ITEMS}})
     prev = sbdir / 'statusline.prev.json'
-    if 'statusLine' in cur and 'sb.py' not in cur['statusLine'].get('command', '') and not prev.exists():
+    if not cur.get('statusLine'):
+        prev.unlink(missing_ok=True)
+    elif not _sb_statusline(cur['statusLine']):
         sbdir.mkdir(parents=True, exist_ok=True)
         prev.write_text(json.dumps(cur['statusLine']), encoding='utf-8')
     sp = cdir / 'settings.json'
@@ -14978,14 +18751,18 @@ def install_launcher(home, sb_path):
     queue.mkdir(parents=True, exist_ok=True)
     if IS_WIN:
         import tempfile as _tf
-        xml = launcher_task_xml(str(Path(sys.executable).with_name('pythonw.exe')), sb_path.replace('\\', '/'),
-                                subprocess.run(['whoami'], capture_output=True, text=True, timeout=10).stdout.strip())
+        # (the SID: whoami prints a name in the console's own letters, so José comes back wrong)
+        said = subprocess.run(['whoami', '/user', '/fo', 'csv', '/nh'], capture_output=True, timeout=10).stdout.decode('utf-8', 'replace')
+        sid = re.search(r'S-1-[\d-]+', said)
+        user = sid.group() if sid else subprocess.run(['whoami'], capture_output=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+        xml = launcher_task_xml(str(Path(sys.executable).with_name('pythonw.exe')), sb_path.replace('\\', '/'), user)
         with _tf.NamedTemporaryFile('w', suffix='.xml', delete=False, encoding='utf-16') as f:
             f.write(xml)
         try:
             r = subprocess.run(['schtasks', '/create', '/tn', WIN_TASK, '/xml', f.name, '/f'], capture_output=True, text=True, timeout=30)
             if r.returncode != 0:
-                raise RuntimeError(f'schtasks failed: {r.stdout} {r.stderr}')
+                raise RuntimeError(f'schtasks failed: {r.stdout} {r.stderr}\nIf the task {WIN_TASK} was made as administrator before, run this once '
+                                   'in PowerShell opened with "Run as administrator".')
         finally:
             os.unlink(f.name)
         return
@@ -14994,25 +18771,52 @@ def install_launcher(home, sb_path):
 
 @cfg_step
 def uninstall(home=None):
+    """Takes Switchboard out of every account it can. Returns 1, and names each file on stderr, when one could not be
+    changed: its hooks still run this file, so whoever called must keep it (a hook whose program is gone ends with 2,
+    which Claude Code takes as "block this message")."""
     home = home or Path.home()
-    for a in accounts()[1:]:  # every other account's folder: only what Switchboard added there
+    bad = []
+
+    def clean(path, fn, *a, how='changed'):
         try:
-            uninstall_account_folder(Path(a['home']))
-        except Exception:
-            log(f'uninstall: account {a["id"]}: {traceback.format_exc(limit=2)}')
-    for a in codex_accounts():  # each Codex account's folder: Switchboard's hooks come out, its sign-in stays
-        try:
-            codex_uninstall_home(Path(a['home']))
-        except Exception:
-            log(f'uninstall: codex account {a["id"]}: {traceback.format_exc(limit=2)}')
-    uninstall_folder(home / '.claude')
-    uninstall_mcp(home)
+            fn(*a)
+        except Exception as e:
+            log(f'uninstall: {path}: {traceback.format_exc(limit=2)}')
+            why = 'it is damaged' if isinstance(e, ValueError) else getattr(e, 'strerror', None) or type(e).__name__
+            bad.append(f'{path} could not be {how} ({why})')
+
+    claude, codex = [Path(a['home']) for a in accounts()[1:]], [Path(a['home']) for a in codex_accounts()]
+    if accounts_file().exists() and not isinstance(_jget(accounts_file()), dict):
+        # the folders Switchboard names itself can still be found; one that a person chose can't
+        bad.append(f'{accounts_file()}, the list of your accounts, could not be read, so an account in another folder may still have them '
+                   '(when none does, delete that file)')
+        claude, codex = ([d for d in sorted(home.glob(f'.{kind}-*')) if _runs_sb(d / f)] for kind, f in (('claude', 'settings.json'), ('codex', 'hooks.json')))
+    for d in claude:  # every other account's folder: only what Switchboard added there
+        clean(d / 'settings.json', uninstall_account_folder, d)
+        clean(d / '.claude.json', uninstall_mcp_at, d / '.claude.json')
+    for d in codex:  # each Codex account's folder: Switchboard's hooks come out, its sign-in stays
+        clean(d / 'hooks.json', codex_uninstall_home, d)
+    clean(home / '.claude' / 'settings.json', uninstall_folder, home / '.claude')
+    clean(home / '.claude.json', uninstall_mcp, home)
+    clean(search_dir(), search_uninstall, how='deleted')  # it holds the text of chats
     if IS_WIN:  # the logon task install_launcher made; gone already is fine
         try:
             subprocess.run(['schtasks', '/delete', '/tn', WIN_TASK, '/f'], capture_output=True, timeout=30)
         except (OSError, subprocess.SubprocessError):
             pass
-    return 0
+    if bad:
+        sys.stderr.write('; '.join(bad) + '\n')
+    return 1 if bad else 0
+
+
+def _runs_sb(p):
+    """Does this settings file name sb.py? True as well when it is there and can't be read."""
+    try:
+        return 'sb.py' in p.read_text(encoding='utf-8', errors='replace')
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
 
 
 def uninstall_account_folder(cdir):
@@ -15031,7 +18835,7 @@ def drop_endpoint_settings(cdir):
     account was): the endpoint's env keys, Switchboard's apiKeyHelper and a model list that replaces Claude Code's own
     come out of its settings.json, so its chats talk to Anthropic again. Everything else stays."""
     sp = Path(cdir) / 'settings.json'
-    if not sp.exists():
+    if not _there(sp):
         return False
     s = cfg_read(sp)
     changed = False
@@ -15067,32 +18871,42 @@ def _drop_key_helper(cdir):
 
 @cfg_step
 def uninstall_folder(cdir):
-    """Take Switchboard out of one Claude folder: its hooks and status line (the one it replaced goes back), and the
-    opt-in setup it added. Anything the user wrote stays."""
+    """Take Switchboard out of one Claude folder: its hooks and status line (the one it replaced goes back, unless the
+    user has chosen another since), and the opt-in setup it added. Anything the user wrote stays."""
     sp = cdir / 'settings.json'
     s = cfg_read(sp)
-    owned = _setup_owned(cdir)
+    # with neither its record nor its hooks here, Switchboard is out already: nothing in this folder is its own
+    here = _there(cdir / 'switchboard' / 'setup.json') or _has_sb_hooks(s)
+    owned = _setup_owned(cdir) if here else {k: False for k in SETUP_ITEMS}
     _backup(sp)
     if owned['setup_compact_window'] and isinstance(s.get('env'), dict) and s['env'].get(COMPACT_KEY) == _setup_compact_value(cdir):
         s['env'].pop(COMPACT_KEY)
-    prev = cdir / 'switchboard' / 'statusline.prev.json'
-    if prev.exists():
-        s['statusLine'] = json.loads(prev.read_text(encoding='utf-8'))
-    elif 'sb.py' in (s.get('statusLine') or {}).get('command', ''):
+    prev, back = cdir / 'switchboard' / 'statusline.prev.json', True
+    if _sb_statusline(s.get('statusLine')):
         s.pop('statusLine')
+        try:
+            old = json.loads(prev.read_text(encoding='utf-8'))  # OSError when it won't open: nothing is changed yet
+        except FileNotFoundError:
+            old = None
+        except ValueError:
+            old, back = None, False  # damaged: it stays, for the person to look at
+        if isinstance(old, dict):
+            s['statusLine'] = old
     for ev in list(s.get('hooks', {})):
-        s['hooks'][ev] = [g for g in s['hooks'][ev] if not any(_sb_hook(h.get('command')) for h in g.get('hooks', []))]
+        s['hooks'][ev] = _others_hooks(s['hooks'][ev])
         if not s['hooks'][ev]:
             del s['hooks'][ev]
     cfg_write(sp, s)
+    if back:
+        prev.unlink(missing_ok=True)  # back in place, or not the user's choice any more
     ex = cdir / 'agents' / 'Explore.md'  # only what Switchboard added; anything the user wrote stays
     if owned['setup_explore_agent'] and ex.exists() and _text_get(ex) == EXPLORE_MD:
         ex.unlink()
     cm = cdir / 'CLAUDE.md'
     if owned['setup_subagent_rule'] and cm.exists():
-        _text_put(cm, _strip_rule(_text_get(cm)))
+        _edit_claude_md(cm, _strip_rule)
     try:
-        (cdir / 'switchboard' / 'setup.json').unlink()
+        _patient((cdir / 'switchboard' / 'setup.json').unlink)
     except OSError:
         pass
 
@@ -15138,8 +18952,9 @@ CODEX_MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
 CODEX_EFFORT_RE = re.compile(r'[a-z][a-z0-9_-]{1,23}')  # = server flags.CODEX_EFFORT_RE
 CODEX_PROFILE_RE = re.compile(r'[A-Za-z0-9_-]{1,32}')
 CODEX_RPC_TIMEOUT = 20
+CODEX_BUS = 'DBUS_SESSION_BUS_ADDRESS'
 CODEX_KEEP_S = 30 * 86400  # an ended chat stays on the list (resumable) this long
-CODEX_LIST_MAX = 60
+CODEX_LIST_MAX = 60  # chats that aren't running; a running one is always listed
 CODEX_TAIL = 512 * 1024
 
 
@@ -15293,14 +19108,20 @@ def codex_version(now=None):
     return _codex_probe(exe, now) if exe else None
 
 
-def codex_env_home(home, key=None, base=None):
-    """The environment a codex runs in for one CODEX_HOME. Nothing of Claude Code's and no key from outside comes
-    along: the only key a codex ever sees is the one given here (the account's own, from the keychain)."""
+def other_agents_out(base=None):
+    """The environment (or `base`) without what belongs to Claude Code and Codex: their folders, chats and keys."""
     env = dict(os.environ if base is None else base)
     for k in list(env):
         if k in ('CLAUDE_CONFIG_DIR', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_HOME', 'SB_INTERNAL', 'SB_CODEX_RUN',
-                 'CLAUDECODE') or k.startswith(('ANTHROPIC_', 'CLAUDE_CODE_')):
+                 'CODEX_THREAD_ID', 'CLAUDECODE') or k.startswith(('ANTHROPIC_', 'CLAUDE_CODE_')):
             env.pop(k, None)
+    return env
+
+
+def codex_env_home(home, key=None, base=None):
+    """The environment a codex runs in for one CODEX_HOME. Nothing of Claude Code's and no key from outside comes
+    along: the only key a codex ever sees is the one given here (the account's own, from the keychain)."""
+    env = other_agents_out(base)
     if home:
         env['CODEX_HOME'] = str(Path(home).resolve())
     if key:
@@ -15411,8 +19232,12 @@ def codex_hooks_doc(old, cmd=None):
 
 
 def codex_write_hooks(home, cmd=None):
+    """An error when hooks.json is there and can't be read: a person's own hooks may be in it."""
     p = Path(home) / 'hooks.json'
-    old = _jget(p)
+    try:
+        old = json.loads(p.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        old = None
     new = codex_hooks_doc(old if isinstance(old, dict) else {}, cmd)
     if new != old:
         _jput(p, new)
@@ -15425,7 +19250,7 @@ class CodexAppServer:
 
     def __init__(self, home, timeout=CODEX_RPC_TIMEOUT, exe=None, popen=None):
         self.home, self.timeout, self.exe, self.popen = home, timeout, exe or codex_exe(), popen or subprocess.Popen
-        self.p, self.n, self.lines = None, 0, None
+        self.p, self.n, self.lines, self.guard = None, 0, None, None
 
     def __enter__(self):
         import queue
@@ -15434,8 +19259,17 @@ class CodexAppServer:
         self.lines = queue.Queue()
         self.p = self.popen([self.exe, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, env=codex_env_home(self.home), cwd=str(codex_dir()),
-                            text=True, encoding='utf-8', errors='replace')
+                            text=True, encoding='utf-8', errors='replace', start_new_session=not IS_WIN)  # (see __exit__)
+        try:
+            if not IS_WIN:  # when this helper is killed there is no __exit__: the guard's input ends then, and it ends the group
+                self.guard = subprocess.Popen(['/bin/sh', '-c', 'read _; kill -9 -$0', str(self.p.pid)], stdin=subprocess.PIPE,
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return self._hello()
+        except BaseException:  # `with` only calls __exit__ after a start that worked
+            self.__exit__()
+            raise
 
+    def _hello(self):
         def read(out, q):
             try:
                 for line in out:
@@ -15454,7 +19288,20 @@ class CodexAppServer:
         except Exception:
             pass
         try:
-            self.p.kill()
+            if IS_WIN:
+                self.p.kill()
+            else:  # npm's codex starts the real one: its whole group, which is this start's own. Before the wait: until
+                os.killpg(self.p.pid, 9)  # then the number can't be anyone else's
+        except Exception:
+            pass
+        if self.guard:  # before the wait too, or it could end a group that has the number next
+            try:
+                self.guard.kill()
+                self.guard.wait(timeout=5)
+                self.guard.stdin.close()
+            except Exception:
+                pass
+        try:
             self.p.wait(timeout=5)
         except Exception:
             pass
@@ -15522,7 +19369,7 @@ def codex_trust_folder(home, folder, server=None):
     """Let Codex work in a folder Switchboard was allowed into (the way its own "Trust this folder" screen does), so a
     chat started from the apps does not sit at that screen. Codex keys the trust on the repository root."""
     p = Path(folder).resolve()
-    root = next((d for d in (p, *p.parents) if (d / '.git').exists()), p)
+    root = next((d for d in (p, *p.parents) if os.path.lexists(d / '.git')), p)
     with (server or CodexAppServer)(home) as c:
         c.call('config/batchWrite', {'edits': [{'keyPath': 'projects', 'value': {str(root): {'trust_level': 'trusted'}},
                                                 'mergeStrategy': 'upsert'}],
@@ -15533,7 +19380,7 @@ def codex_trust_folder(home, folder, server=None):
 def codex_folder_trusted(home, folder):
     """Is the folder (or its repository root) trusted in this account's config.toml? Read as text, no TOML parser."""
     p = Path(folder).resolve()
-    root = next((d for d in (p, *p.parents) if (d / '.git').exists()), p)
+    root = next((d for d in (p, *p.parents) if os.path.lexists(d / '.git')), p)
     try:
         text = (Path(home) / 'config.toml').read_text(encoding='utf-8')
     except OSError:
@@ -15570,8 +19417,7 @@ def codex_install_home(home, auth='plan', sb_path=None, python=None, server=None
 
 def codex_uninstall_home(home):
     """Take Switchboard's hooks out of a Codex account's folder. Its sign-in and config stay."""
-    p = Path(home) / 'hooks.json'
-    if p.exists():
+    if (Path(home) / 'hooks.json').exists():
         codex_write_hooks(home, None)
 
 
@@ -15853,19 +19699,68 @@ def codex_tmux(*args):
     return [exe, '-S', str(d / 'tmux.sock'), '-f', str(conf), *args]
 
 
+class _NoRuns(set):
+    """What codex_alive() gives when tmux could not be asked: empty, and not the same as "nothing runs" (_NoAgents)."""
+
+
+CODEX_UNKNOWN = "Couldn't ask tmux on that computer which Codex chats are running, so nothing was changed. Try again in a moment."
+
+
+def sure_codex(alive):
+    """codex_alive's answer for a step that starts, stops or removes something: never a guess."""
+    if isinstance(alive, _NoRuns):
+        raise RpcError(CODEX_UNKNOWN)
+    return alive
+
+
+def codex_running(r, alive):
+    """Does this run still go: in tmux, or as a codex that a stop did not end?"""
+    return codex_in_tmux(r, alive) or bool(codex_left(r))
+
+
+def codex_in_tmux(r, alive):
+    """Has this run a terminal? When tmux could not be asked: unless its end was written down."""
+    return bool(r.get('run')) and not r.get('ended') if isinstance(alive, _NoRuns) else r.get('run') in alive
+
+
+def _codex_tmux_off(r):
+    """tmux's own word that its server, or the session it was asked about, is not there."""
+    said = r.stderr if isinstance(r.stderr, str) else (r.stderr or b'').decode('utf-8', 'replace')
+    return any(x in said for x in ('no server running', 'No such file', 'Connection refused', "can't find session", 'session not found'))
+
+
+def _codex_sock_off(p):
+    """Nobody listens on tmux's socket (asked without tmux, when that is not installed any more)."""
+    import socket
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(2)
+            c.connect(str(p))
+        return False
+    except (FileNotFoundError, ConnectionRefusedError):
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
 def codex_alive(runner=None):
-    """The runs whose tmux session is still there (a set of run ids). Empty when tmux or its server is not."""
+    """The runs whose tmux session is still there (a set of run ids). Empty when tmux's server is not there, and
+    _NoRuns when tmux gave no answer."""
+    sock = codex_dir() / 'tmux.sock'
+    if not sock.exists() and runner is None:
+        return set()
     try:
         argv = codex_tmux('list-sessions', '-F', '#{session_name}')
     except ValueError:
-        return set()
-    if not (codex_dir() / 'tmux.sock').exists() and runner is None:
-        return set()
+        return set() if _codex_sock_off(sock) else _NoRuns()
     try:
         r = (runner or subprocess.run)(argv, capture_output=True, encoding='utf-8', errors='replace', timeout=10,
                                        stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        return set()
+        if r.returncode != 0 and not _codex_tmux_off(r):
+            raise OSError((r.stderr or '').strip()[:160] or f'exit {r.returncode}')
+    except (OSError, subprocess.SubprocessError) as e:
+        log_once('codex-tmux', f'codex: tmux did not say what runs ({type(e).__name__}: {str(e)[:160]})', 600)
+        return _NoRuns()
     return {ln[3:] for ln in (r.stdout or '').split() if ln.startswith('sb-') and CODEX_RUN_RE.fullmatch(ln[3:])}
 
 
@@ -15982,8 +19877,8 @@ def codex_start(req, now, runner=None, trust=None, wait_sid=10.0):
     cwd = _job_dir(root, req.get('folder'))
     acct = resolve_account(req.get('account'), str(cwd), AGENT_CODEX)
     name = req.get('name') or None
-    if name is not None and not (isinstance(name, str) and SESSION_NAME_RE.fullmatch(name) and name == name.strip()):
-        raise ValueError("name may use letters, digits, spaces and . , : ' + # ( ) - _ (max 64)")
+    if name is not None:
+        need_name(name)
     prompt = req.get('prompt') or ''
     if not isinstance(prompt, str) or len(prompt) > 20_000:
         raise ValueError('message too long')
@@ -15996,6 +19891,7 @@ def codex_start(req, now, runner=None, trust=None, wait_sid=10.0):
     a = any_account(acct)
     if a.get('auth') != 'api_key' and codex_signed_out(acct, now):
         raise ValueError(CODEX_SIGNED_OUT.format(name=a.get('name') or acct))
+    sure_codex(codex_alive(runner))
     folder = str(cwd)
     outside = outside_root(folder) and not _is_home(folder)
     if outside and folder not in codex_trusted_get() and req.get('trust') is not True:
@@ -16008,7 +19904,7 @@ def codex_start(req, now, runner=None, trust=None, wait_sid=10.0):
         except Exception as e:  # the chat still starts: Codex asks in its own terminal
             log(f'codex: trusting the folder failed ({type(e).__name__}: {str(e)[:120]})')
     return codex_launch({'account': acct, 'cwd': folder, 'name': name, 'prompt': ' '.join(prompt.split()) if prompt else '',
-                         'opts': opts}, now, runner, wait_sid)
+                         'opts': opts}, now, runner, wait_sid, job_id(req))
 
 
 def codex_signed_out(aid, now):
@@ -16020,17 +19916,24 @@ def codex_signed_out(aid, now):
     return isinstance(st, dict) and st.get('signed_in') is False
 
 
-def codex_launch(rec, now, runner=None, wait_sid=10.0):
+def codex_launch(rec, now, runner=None, wait_sid=10.0, jid=None):
     """Start a run (rec: account, cwd, name, prompt, opts, and resume: the chat's id for a resume) and answer its job:
-    the job file is written done at once, since nothing waits in a queue."""
+    nothing waits in a queue, so the job file says running before the start and done after it."""
     a = any_account(rec.get('account')) or {}
     if a.get('auth') != 'api_key' and codex_signed_out(rec.get('account'), now):  # resume and fork too
         raise ValueError(CODEX_SIGNED_OUT.format(name=a.get('name') or rec.get('account')))
+    if came_before(jid):
+        return {'ok': True, 'job': jid}
     run = os.urandom(10).hex()
     rec = dict(rec, run=run, created=now, status='starting', agent=AGENT_CODEX)
     if rec.get('resume'):
         rec['sid'] = rec['resume']
+    if os.environ.get(CODEX_BUS):  # where the Secret Service answers: an address, nothing secret (codex_run_main)
+        rec['bus'] = os.environ[CODEX_BUS]
     _jput(_codex_run_path(run), rec)
+    jid = jid or os.urandom(6).hex()
+    rp = paths_q()['queue'] / f'{jid}.result.json'
+    _jput(rp, {'state': 'running', 'started': now})  # a server that restarts meanwhile finds it (App._landed)
     me = installed_sb_path() if Path(installed_sb_path()).exists() else str(Path(__file__).resolve())
     keep = {k: os.environ[k] for k in ('HOME', 'USER', 'LOGNAME', 'PATH', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'SB_ROOT',
                                        'SB_HOME', 'SB_CLAUDE_DIR', 'SB_CLAUDE_JSON', 'SB_USER_HOME', 'SB_CODEX_EXE')
@@ -16046,18 +19949,18 @@ def codex_launch(rec, now, runner=None, wait_sid=10.0):
     except Exception as e:
         codex_run_update(run, {'status': 'stopped', 'ended': now, 'error': str(e)[:160]})
         log(f'codex: start failed: {e}')
+        _jput(rp, {'state': 'error', 'error': "Couldn't start Codex on this computer.", 'finished': now})
         raise RpcError("Couldn't start Codex on this computer.")
     log(f'codex: started run {run} for account {rec["account"]}' + (' (resume)' if rec.get('resume') else ''))
     sid, end = rec.get('sid'), time.time() + wait_sid
     while not sid and time.time() < end:  # a new chat with a first message names itself within a second or two
         time.sleep(0.25)
         sid = (codex_run_get(run) or {}).get('sid')
-    jid = os.urandom(6).hex()
     res = {'state': 'done', 'bg_id': run, 'cwd': rec['cwd'], 'name': rec.get('name'), 'agent': AGENT_CODEX,
            'account': rec['account'], 'finished': time.time()}
     if sid:
         res['sid'] = sid
-    _jput(paths_q()['queue'] / f'{jid}.result.json', res)
+    _jput(rp, res)
     return {'ok': True, 'job': jid}
 
 
@@ -16069,6 +19972,8 @@ def codex_run_main(run, out=None, run_proc=None):
     if not rec:
         out.write('Switchboard: this Codex chat is not on this computer.\r\n')
         return 2
+    if isinstance(rec.get('bus'), str):  # tmux hands on neither ours nor, once it runs, a newer one: on Linux the key
+        os.environ[CODEX_BUS] = rec['bus']  # could not be read without it (LinuxSecrets)
     exe = codex_exe()
     a = any_account(rec.get('account'))
     msg = None
@@ -16090,7 +19995,10 @@ def codex_run_main(run, out=None, run_proc=None):
     env = codex_env(a['id'])
     env['SB_CODEX_RUN'] = run
     env.setdefault('TERM', 'xterm-256color')
-    codex_run_update(run, {'pid': os.getpid(), 'status': 'idle' if rec.get('resume') else 'starting'})
+    me = (_codex_ps() or {}).get(os.getpid()) or {}  # (so that a stop can tell this program from a later one with its number)
+    codex_run_update(run, {'pid': os.getpid(), 'pid_at': time.time() - me['age'] if me.get('age') is not None else None,
+                           'pid_cmd': me.get('name'), 'shim': os.path.basename(os.path.realpath(exe)) == 'volta-shim',
+                           'codex_pid': None, 'ended': None, 'status': 'idle' if rec.get('resume') else 'starting'})
     rc = None
     try:
         rc = (run_proc or subprocess.run)(codex_argv(rec, exe), env=env, cwd=rec['cwd']).returncode
@@ -16106,7 +20014,7 @@ def codex_attach(rec, execve=None, runner=None):
     the chat has ended; Codex's own quit (Ctrl+C twice, /quit) ends the chat."""
     run = rec['run']
     argv = codex_tmux('attach-session', '-t', f'sb-{run}')
-    if run not in codex_alive(runner):
+    if not codex_in_tmux(rec, codex_alive(runner)):
         sys.stderr.write('Switchboard: this Codex chat has ended. Resume it from the list.\r\n')
         return TERM_LEFT
     env = dict(os.environ)
@@ -16125,17 +20033,131 @@ def codex_attach(rec, execve=None, runner=None):
     except OSError as e:
         sys.stderr.write(f"Switchboard: couldn't open the terminal ({e.strerror or e}).\r\n")
         return 127
-    return TERM_LEFT if run not in codex_alive(runner) else 0
+    return 0 if codex_in_tmux(codex_run_get(run) or rec, codex_alive(runner)) else TERM_LEFT
+
+
+CODEX_NOT_STOPPED = "Couldn't confirm that this Codex chat stopped, so it stays on the list. Try again in a moment."
+CODEX_STOP_STEPS = (3, 2, 1)  # seconds for Codex to go with its terminal, then after SIGTERM, then after SIGKILL
+
+
+def _sendable(v, deep=0):
+    """Whether the link program can read this value. It can't read half a character pair or a number past every limit, and
+    then it drops the whole answer."""
+    if isinstance(v, str):
+        try:
+            v.encode('utf-8')
+            return True
+        except UnicodeEncodeError:
+            return False
+    if v is None or isinstance(v, bool):
+        return True
+    if isinstance(v, (int, float)):
+        return -2 ** 63 <= v < 2 ** 63  # (not a number and infinity are neither)
+    if deep > 40:
+        return False
+    if isinstance(v, dict):
+        return all(_sendable(k, deep) and _sendable(x, deep + 1) for k, x in v.items())
+    return isinstance(v, (list, tuple)) and all(_sendable(x, deep + 1) for x in v)
+
+
+def _only_sendable(rows):
+    """The rows of a list without one that would take all the others down with it."""
+    good = [r for r in rows if _sendable(r)]
+    if len(good) < len(rows):
+        log_once('bad-row', f'{len(rows) - len(good)} chats left out of the list: something in them cannot be sent')
+    return good
+
+
+def _codex_ps():
+    """Every process, or None when nobody can say: an answer without this process in it is none (as in codex_ext_gone)."""
+    try:
+        procs = claude_procs()
+    except Exception:
+        return None
+    return procs if procs and os.getpid() in procs else None
+
+
+def _codex_same(p, at, name):
+    """Is this process (from _codex_ps) the one that was written down, by its start and its command? A number alone is not
+    enough: once a program ended, the system gives its number to another."""
+    return bool(p) and p.get('name') == name and p.get('age') is not None and abs(time.time() - p['age'] - at) <= 5
+
+
+def _codex_under(run, procs, runner=None):
+    """The codex programs of a run, as [pid, when it started, its command]: those under its wrapper, and what an earlier
+    stop left. None when that is not known. The wrapper's number is its own only while tmux still has the session, which
+    ends with it (asked after procs was read), and only with the start and command the wrapper wrote down."""
+    r = codex_run_get(run) or {}
+    top, under = r.get('pid'), []
+    alive = codex_alive(runner)
+    if isinstance(alive, _NoRuns):
+        return None
+    if run in alive and isinstance(top, int) and top > 1:
+        if r.get('pid_at') and not _codex_same(procs.get(top), r['pid_at'], r.get('pid_cmd')):
+            return None  # (a run from before these were written down has only its session to go by)
+        under = [p for p in _descendants(top, procs) if CODEX_PROGRAM_RE.fullmatch(_name(procs[p].get('name')))]
+    return [[p, time.time() - (procs[p].get('age') or 0), procs[p].get('name')] for p in under] + [x for x in codex_left(r, procs) if x[0] not in under]
+
+
+def codex_left(r, procs=None):
+    """What is still there of the codex programs a stop of this run has not seen end. A number that is another program's
+    by now does not count; while nobody can say, it does."""
+    left = [x for x in r.get('left') or () if _pid_alive(x[0])]
+    procs = (procs or _codex_ps()) if left else None
+    if not procs:
+        return left
+    return [x for x in left if x[0] in procs and CODEX_PROGRAM_RE.fullmatch(_name(procs[x[0]].get('name')))
+            and time.time() - (procs[x[0]].get('age') or 0) < x[1] + 60]
+
+
+def _codex_signal(left, sig):
+    """Tells these programs to end. Only one that is still the same by its start and its command, looked at just now: a
+    number can be another program's by the time it is used, and then, or when nobody can say, nothing is sent."""
+    procs = _codex_ps() or {}
+    for pid, at, name in left:
+        if _codex_same(procs.get(pid), at, name):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
 
 
 def codex_stop_run(run, runner=None):
-    """End a run's tmux session: Codex exits, its chat stays and can be resumed."""
+    """End a run's tmux session: Codex exits, its chat stays and can be resumed. True only once tmux says the session is
+    gone and Codex's own program is too; one that outlives its terminal is told to end."""
+    procs = _codex_ps()
+    left = None if procs is None else _codex_under(run, procs, runner)
+    if left is None:  # nothing is ended: once the wrapper is gone, nothing says which codex was this chat's
+        log(f'codex: run {run} was not stopped: which programs are its own could not be told')
+        return False
+    pids = [x[0] for x in left]
+    codex_run_update(run, {'left': left})  # so that the next try knows them, if this one does not see them end
     try:
-        (runner or subprocess.run)(codex_tmux('kill-session', '-t', f'sb-{run}'), capture_output=True, timeout=10,
-                                   stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    codex_run_update(run, {'status': 'stopped', 'ended': time.time()})
+        r = (runner or subprocess.run)(codex_tmux('kill-session', '-t', f'sb-{run}'), capture_output=True, timeout=10,
+                                       stdin=subprocess.DEVNULL)
+        if r.returncode != 0 and not _codex_tmux_off(r):
+            return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    import signal
+    for wait, sig in zip(CODEX_STOP_STEPS, (signal.SIGTERM, getattr(signal, 'SIGKILL', signal.SIGTERM), None)):
+        end = time.time() + wait
+        while True:
+            alive = codex_alive(runner)
+            there = isinstance(alive, _NoRuns) or run in alive
+            pids = [p for p in pids if _pid_alive(p)]
+            if not there and not pids:
+                codex_run_update(run, {'status': 'stopped', 'ended': time.time(), 'left': None})
+                return True
+            if time.time() >= end:
+                break
+            time.sleep(0.1)
+        if there:  # tmux still has it, or does not say: nothing is ended behind its back
+            break
+        if sig:
+            _codex_signal([x for x in left if x[0] in pids], sig)
+    log(f'codex: run {run} was asked to stop and is not known to have' + (f' (still there: {pids})' if pids else ''))
+    return False
 
 
 # ---- the transcript (rollout)
@@ -16152,18 +20174,18 @@ def codex_tail_info(tp):
     time, the first prompt."""
     out = {'model': None, 'effort': None, 'ctx': 0, 'limit': None, 'rl': None, 'rl_at': None, 'turn_open': None,
            'turn_at': None, 'req_at': None, 'tool_at': None, 'tools_open': 0, 'approval': None,
-           'first_ts': None, 'last_ts': None, 'first_prompt': None}
+           'first_ts': None, 'last_ts': None, 'first_prompt': None, 'tokens': None}
     calls, total = set(), None
     if not tp:
         return out
     try:
-        with open(tp, 'rb') as f:
-            head = f.read(64 * 1024)
+        with codex_open(tp) as f:
+            head = f.read(CODEX_HEAD)
             f.seek(0, 2)
             size = f.tell()
             f.seek(max(0, size - CODEX_TAIL))
             tail = f.read()
-    except OSError:
+    except (OSError, ValueError):
         return out
     for raw in head.split(b'\n')[:200]:
         try:
@@ -16177,6 +20199,9 @@ def codex_tail_info(tp):
             out['first_ts'] = _acct_time(p.get('timestamp') or d.get('timestamp'))
         if d.get('type') == 'event_msg' and p.get('type') == 'user_message' and isinstance(p.get('message'), str):
             out['first_prompt'] = ' '.join(p['message'].split())[:200] or None
+            break
+        if d.get('type') == 'event_msg' and p.get('type') == 'item_completed' and isinstance(p.get('item'), dict) and p['item'].get('type') == 'UserMessage':
+            out['first_prompt'] = ' '.join(_codex_typed(_codex_text(p['item'])).split())[:200] or None
             break
     lines = tail.split(b'\n')
     if size > CODEX_TAIL:
@@ -16214,6 +20239,8 @@ def codex_tail_info(tp):
                 if at and last.get('input_tokens') and (now_total is None or now_total != total):
                     out['req_at'] = at  # a repeat with the same totals (new limits only) is no request
                 total = now_total
+                if isinstance(now_total, dict) and isinstance(now_total.get('total_tokens'), int):
+                    out['tokens'] = now_total['total_tokens']
                 if isinstance(info.get('model_context_window'), int):
                     out['limit'] = info['model_context_window']
                 if isinstance(p.get('rate_limits'), dict):
@@ -16226,6 +20253,614 @@ def codex_tail_info(tp):
                 out['tool_at'] = at or out['tool_at']
     out['tools_open'] = len(calls)
     return out
+
+
+# ---- Codex's chat files (rollouts), read for the chat view, History, summaries and reports
+# A chat is <CODEX_HOME>/sessions/<year>/<month>/<day>/rollout-<time>-<chat id>.jsonl, moved to archived_sessions when
+# it is archived. Codex has written them in three ways, told apart by the head of the file:
+#   items     since 2026: each finished step is one item_completed event, a command with its output, a patch per file
+#   events    before that: what was said as event_msg, tools as response_item calls and their outputs
+#   messages  2025: only the model's own messages. The oldest have no envelope, or are one .json file for the chat
+# They are only ever read here. Codex's sign-in file sits in the same folder and is never opened.
+CODEX_FILE_RE = re.compile(r'rollout-\d{4}-\d\d-\d\d(?:T\d\d-\d\d-\d\d)?-(%s)(?:_%s)?\.jsonl?' % (SID_RE.pattern, SID_RE.pattern))
+CODEX_HEAD = 256 * 1024           # the first prompt comes after about 100 KB of instructions
+CODEX_HEAD_MAX = 2 * 1024 * 1024
+CODEX_OLD_MAX = 32 * 1024 * 1024  # a .json chat is one object, so it is read whole
+CODEX_LAST = 8 * 1024 * 1024      # how far back History looks for the last thing typed
+CODEX_FILES_MAX = 60              # files of one patch
+CODEX_TURN_S = 3600               # a turn whose start is out of reach counts as open while its file is this fresh
+_CODEX_ADDED = ('<environment_context', '<ENVIRONMENT_CONTEXT', '<user_instructions', '<INSTRUCTIONS', '# AGENTS.md instructions',
+                '<turn_aborted', '<skill', '<permissions', '<user_shell_command', '<subagent_notification')
+_CODEX_ASK = '## My request for Codex:'  # what an editor's Codex puts before the person's own words
+_CODEX_CWD_RE = re.compile(r'<cwd>\s*([^<\n]+?)\s*</cwd>|Current working directory:\s*([^\n]+)')
+_CODEX_RAN_RE = re.compile(r'(?:Exit code:|Chunk ID:|Wall time|Total output lines:|Script (?:completed|failed)|Process exited)')
+_CODEX_EXIT_RE = re.compile(r'(?:Exit code:|Process exited with code)\s*(-?\d+)')
+_CODEX_WALL_RE = re.compile(r'Wall time:?\s*([\d.]+)\s*s')
+_CODEX_PATCHED_RE = re.compile(r'\s*Success\. Updated the following files')
+_CODEX_HUNK_RE = re.compile(r'@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
+OWN_CODEX_KEY = 'setup_own_codex'  # the setting that lets Switchboard read the chats in the user's own ~/.codex
+_CODEX_RUNS = ('shell', 'container.exec', 'shell_command', 'exec_command', 'local_shell')
+
+
+def codex_homes():
+    """Every Codex folder whose chats are read: (account id, folder). The user's own ~/.codex (no account) is one only
+    with the setup_own_codex setting on, and is never written."""
+    out = [(a['id'], Path(a['home'])) for a in codex_accounts() if a.get('home')]
+    own = codex_own_home()
+    if option(OWN_CODEX_KEY) and all(_norm_home(h) != _norm_home(own) for _, h in out):
+        out.append((None, own))
+    return out
+
+
+def _codex_theirs(d):
+    """Is this folder of chats the user's own ~/.codex, by where it really is? An account's `sessions` can be a link
+    there, and both can be links to one other place. What is really in an account's folder is that account's, unless
+    that folder is itself ~/.codex or in it."""
+    own, d = codex_own_home(), _norm_home(d)
+    if not d:
+        return True
+    inside = lambda a, b: a == b or a.startswith(b.rstrip(os.sep) + os.sep)  # noqa: E731
+    real = _norm_home(own)
+    if any(h and inside(d, h) and not (real and inside(h, real)) for h in (_norm_home(a['home']) for a in codex_accounts() if a.get('home'))):
+        return False
+    return any(p and (inside(d, p) or inside(p, d)) for p in map(_norm_home, (own, own / 'sessions', own / 'archived_sessions')))
+
+
+def codex_own_forget():
+    """setup_own_codex was turned off: what History kept of those chats goes now, not at its next look."""
+    seen = {}
+
+    def theirs(p):
+        d = os.path.dirname(p)
+        if d not in seen:
+            seen[d] = os.path.basename(p).startswith('rollout-') and _codex_theirs(d)
+        return seen[d]
+    p = paths()['state'] / 'browse.json'
+    c = _jdict(p)
+    if isinstance(c.get('files'), dict) and any(map(theirs, c['files'])):
+        _jput(p, dict(c, files={k: v for k, v in c['files'].items() if not theirs(k)}))
+    search_tidy()
+
+
+def codex_files(sid=None):
+    """Codex's chat files, or only one chat's: {chat id: {path, mtime, size, account, home, archived}}. A chat taken
+    back to an earlier point goes on in a second file under the same id: the newest one is the chat."""
+    out = {}
+
+    def walk(d, depth):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if depth and e.is_dir(follow_symlinks=False):
+                        yield from walk(e.path, depth - 1)
+                    elif e.name.startswith('rollout-') and (sid is None or sid in e.name):
+                        m = CODEX_FILE_RE.fullmatch(e.name)
+                        if m and e.is_file(follow_symlinks=False) and (sid is None or m.group(1) == sid):
+                            yield m.group(1), e
+        except OSError:
+            return
+    own_too = option(OWN_CODEX_KEY)
+    for aid, home in codex_homes():
+        for sub, depth in (('sessions', 3), ('archived_sessions', 0)):
+            if not own_too and _codex_theirs(home / sub):
+                continue
+            for one, e in walk(home / sub, depth):
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if one not in out or st.st_mtime > out[one]['mtime']:
+                    out[one] = {'path': e.path, 'mtime': st.st_mtime, 'size': st.st_size, 'account': aid, 'home': str(home),
+                                'archived': st.st_mtime if sub == 'archived_sessions' else None}
+    return out
+
+
+def find_chat(sid):
+    """(file, None) for a Claude Code chat, (file, its codex_files entry) for a Codex one."""
+    try:
+        return find_any_session(sid)[0], None
+    except ValueError:
+        f = codex_files(sid).get(sid)
+        if not f:
+            raise
+        return f['path'], f
+
+
+def codex_open(tp):
+    """The chat's file to read by position. A 2025 .json chat is turned into lines first; its positions count those."""
+    if not str(tp).endswith('.json'):
+        return open(tp, 'rb')
+    if os.path.getsize(tp) > CODEX_OLD_MAX:
+        raise ValueError('This old Codex chat is too big to show.')
+    try:
+        d = json.loads(Path(tp).read_bytes())
+    except ValueError:
+        d = None
+    d = d if isinstance(d, dict) else {}
+    rows = [d.get('session')] + (d.get('items') if isinstance(d.get('items'), list) else [])
+    return io.BytesIO(b''.join(json.dumps(r).encode() + b'\n' for r in rows if isinstance(r, dict)))
+
+
+def codex_line(raw):
+    """One line as (kind, payload, time), or None. A line without an envelope (2025) is a response item itself."""
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    ts = _ts(d['timestamp']) if isinstance(d.get('timestamp'), str) else None
+    if isinstance(d.get('payload'), dict):
+        return d.get('type'), d['payload'], ts
+    if isinstance(d.get('type'), str):
+        return 'response_item', d, ts
+    return ('session_meta', d, ts) if isinstance(d.get('id'), str) else None
+
+
+def _codex_text(c):
+    """The text of a message, an item or a tool's output, whichever way it is written."""
+    if isinstance(c, dict):
+        c = c.get('content') if c.get('content') is not None else c.get('output')
+    if isinstance(c, str):
+        return c
+    return '\n'.join(x['text'] for x in c if isinstance(x, dict) and isinstance(x.get('text'), str)) if isinstance(c, list) else ''
+
+
+def _codex_typed(text):
+    """What the person typed, or '' for what Codex wrote under their name."""
+    text = text.strip()
+    if text.startswith(_CODEX_ADDED):
+        return ''
+    return text.split(_CODEX_ASK, 1)[1].strip() if _CODEX_ASK in text else text
+
+
+def codex_head(tp):
+    """The start of a chat: how the file is written (style), folder, start time, the first thing typed, and whether a
+    script (codex exec) or another chat (a subagent) started it."""
+    out = {'style': 'events', 'cwd': None, 'first_ts': None, 'first_prompt': None, 'script': False}
+    try:
+        with codex_open(tp) as f:
+            raw = f.read(CODEX_HEAD)
+            got = _codex_head(raw, out)
+            if not got:
+                raw += f.read(CODEX_HEAD_MAX - len(raw))
+                got = _codex_head(raw, out)
+    except OSError:
+        return out
+    return got or out
+
+
+def _codex_head(raw, blank):
+    out, meta, said = dict(blank), False, None
+    for line in raw.split(b'\n'):
+        got = codex_line(line) if line.strip() else None
+        if not got:
+            continue
+        kind, p, ts = got
+        t = p.get('type')
+        if kind == 'session_meta' and not meta:  # the first one: a copy of a chat carries the other's after it
+            meta, src = True, p.get('source')
+            out.update(cwd=_acct_str(p.get('cwd'), 1024), first_ts=(_ts(p['timestamp']) if isinstance(p.get('timestamp'), str) else None) or ts,
+                       script=isinstance(src, dict) or src in ('exec', 'mcp'))
+            if p.get('history_mode') == 'paginated':
+                out['style'] = 'items'
+        elif kind == 'event_msg' and t == 'user_message' and out['style'] == 'events':
+            said = _codex_typed(p['message'] if isinstance(p.get('message'), str) else '') or said
+            if said:
+                return dict(out, first_prompt=said[:300])
+        elif kind == 'event_msg' and t == 'item_completed' and isinstance(p.get('item'), dict) and p['item'].get('type') == 'UserMessage':
+            said = _codex_typed(_codex_text(p['item']))
+            if said:
+                return dict(out, style='items', first_prompt=said[:300])
+        elif kind == 'response_item' and t == 'message' and p.get('role') == 'user' and out['style'] == 'events':
+            text = _codex_text(p)
+            m = _CODEX_CWD_RE.search(text) if not out['cwd'] else None
+            if m:
+                out['cwd'] = (m.group(1) or m.group(2)).strip()[:1024]
+            said = said or _codex_typed(text)
+        elif kind == 'response_item' and said and out['style'] == 'events' and (p.get('role') == 'assistant' or 'call' in str(t)):
+            return dict(out, style='messages', first_prompt=said[:300])  # Codex answered and no event said what was typed
+    return dict(out, first_prompt=said[:300]) if said else None
+
+
+def _codex_cmd(v):
+    """A command as it was meant: what a `bash -lc` runs, else the words of it."""
+    if isinstance(v, str):
+        return v
+    v = [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+    if len(v) > 2 and v[-2].lower() in ('-lc', '-c', '-command', '/c'):
+        return v[-1]
+    return ' '.join(shlex.quote(x) for x in v)
+
+
+def _codex_patch(text):
+    """An apply_patch text as (path, kind, hunks, new path) for each file. It has no line numbers."""
+    files, cur = [], None
+    for line in text.split('\n'):
+        m = re.match(r'\*\*\* (Add|Update|Delete) File: (.+)', line)
+        if m:
+            cur = (m.group(2).strip(), m.group(1).lower(), [], [None])
+            files.append(cur)
+        elif line.startswith('*** Move to: ') and cur:
+            cur[3][0] = line[13:].strip()
+        elif line.startswith('*** '):
+            cur = cur if line.startswith('*** End of File') else None
+        elif cur and (line.startswith('@@') or not cur[2]):
+            cur[2].append({'lines': [] if line.startswith('@@') else [line]})
+        elif cur:
+            cur[2][-1]['lines'].append(line)
+    return [(p, k, h, mv[0]) for p, k, h, mv in files]
+
+
+def _codex_changes(changes):
+    """The changes Codex wrote down for a patch, the same shape as _codex_patch."""
+    out = []
+    for path, c in changes.items() if isinstance(changes, dict) else ():
+        if not isinstance(c, dict):
+            continue
+        kind, hunks = c.get('type'), []
+        if isinstance(c.get('unified_diff'), str):
+            for line in c['unified_diff'].split(CHAT_CUT)[0].split('\n'):  # past a cut (_chat_short) the line numbers are lost
+                m = _CODEX_HUNK_RE.match(line)
+                if m:
+                    hunks.append({'oldStart': int(m.group(1)), 'newStart': int(m.group(2)), 'lines': []})
+                elif hunks and line and not line.startswith('\\'):
+                    hunks[-1]['lines'].append(line)
+        elif isinstance(c.get('content'), str) and kind in ('add', 'delete'):
+            sign = '+' if kind == 'add' else '-'
+            hunks = [{'oldStart': 1, 'newStart': 1, 'lines': [sign + x for x in c['content'].splitlines()]}]
+        out.append((str(path), kind, hunks, c.get('move_path') if isinstance(c.get('move_path'), str) else None))
+    return out
+
+
+def _codex_file_tools(iid, files):
+    """A patch as one edit a file. The order is by the end of the path, so the call (relative paths) and what came of
+    it (full ones) number the same file the same way."""
+    out = []
+    for i, (path, kind, _, to) in enumerate(sorted(files, key=lambda f: f[0][::-1])[:CODEX_FILES_MAX]):
+        it = _chat_tool({'name': 'Write' if kind == 'add' else 'Edit', 'id': f'{iid}#{i}' if i else iid, 'input': {'file_path': path}})
+        if kind == 'delete':
+            it['verb'] = 'Deleted'
+        if to:
+            it['note'] = _chat_line(f'Moved to {to}')
+        out.append(it)
+    return out
+
+
+def _codex_file_results(iid, files, err=None):
+    out, room = [], CHAT_PATCH_LINES * 4  # rows of one patch over all its files: an answer has to fit a hub link
+    for i, (_, _, hunks, _) in enumerate(sorted(files, key=lambda f: f[0][::-1])[:CODEX_FILES_MAX]):
+        it = {'k': 'result', 'id': f'{iid}#{i}' if i else iid}
+        rows, add, cut, left = _chat_patch(hunks)
+        if any('oldStart' not in h for h in hunks):
+            rows = [[r[0], 0, 0, r[3]] for r in rows]
+        if len(rows) > room:
+            rows, left = rows[:room], left + len(rows) - room
+        room -= len(rows)
+        if add or cut:
+            it.update(add=add, cut=cut)
+        if rows:
+            it['patch'] = rows
+        if left:
+            it['patch_left'] = left
+        if err is not None:
+            it['err'] = True
+            if not i and err.strip():
+                it['out'] = _chat_clip(err.strip(), CHAT_OUT)[0]
+        out.append(it)
+    return out
+
+
+def _codex_result(iid, text, err=False, ms=None):
+    it = {'k': 'result', 'id': iid}
+    if err:
+        it['err'] = True
+    if ms:
+        it['ms'] = int(ms)
+    out, clipped = _chat_clip(text.strip('\n'), CHAT_OUT)
+    if out.strip():
+        it['out'] = out
+        if clipped:
+            it['clipped'] = True
+    return it
+
+
+def _codex_output(iid, p):
+    """A tool's output (function_call_output): the text without the lines Codex adds, whether it failed, how long."""
+    text, err, ms = _codex_text(p.get('output')), False, None
+    o = p.get('output')
+    if isinstance(o, dict) and o.get('success') is False:
+        err = True
+    if text.startswith('{'):
+        try:
+            d = json.loads(text)
+        except ValueError:
+            d = None
+        if isinstance(d, dict) and isinstance(d.get('output'), str):
+            m = d.get('metadata') if isinstance(d.get('metadata'), dict) else {}
+            code, s = m.get('exit_code'), m.get('duration_seconds')
+            return _codex_result(iid, d['output'], err or (isinstance(code, int) and code != 0), s * 1000 if isinstance(s, (int, float)) else None)
+    if _CODEX_RAN_RE.match(text):
+        head, cut, body = text.partition('Output:\n')
+        if cut and len(head) < 600:
+            code, wall = _CODEX_EXIT_RE.search(head), _CODEX_WALL_RE.search(head)
+            try:
+                ms = float(wall.group(1)) * 1000 if wall else None
+            except ValueError:
+                ms = None
+            return _codex_result(iid, body, err or head.startswith('Script failed') or bool(code and int(code.group(1))), ms)
+    it = _codex_result(iid, text, err, ms)
+    if isinstance(o, list) and any(isinstance(x, dict) and 'image' in str(x.get('type')) for x in o):
+        it['image'] = True
+    return it
+
+
+def _codex_args(v):
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except ValueError:
+            return {}
+    return v if isinstance(v, dict) else {}
+
+
+def _codex_call(p, iid):
+    """A tool call (response_item) as a line, in the words Claude's tools have, so the apps draw both alike. None for a
+    look at a command that is still running, which says nothing."""
+    name = p.get('name') if isinstance(p.get('name'), str) else ''
+    t, a = p.get('type'), _codex_args(p.get('arguments'))
+    if t == 'local_shell_call':
+        a, name = p.get('action') if isinstance(p.get('action'), dict) else {}, 'local_shell'
+    say = lambda n, **inp: _chat_tool({'name': n, 'id': iid, 'input': inp})
+    if t == 'web_search_call':
+        act = p.get('action') if isinstance(p.get('action'), dict) else {}
+        return say('WebFetch', url=act['url']) if isinstance(act.get('url'), str) else say('WebSearch', query=act.get('query'))
+    if name in _CODEX_RUNS:
+        return say('Bash', command=_codex_cmd(a.get('command') if a.get('command') is not None else a.get('cmd')), description=a.get('justification'))
+    if name == 'write_stdin':
+        return say('BashOutput') if a.get('chars') else None
+    if name == 'update_plan':
+        return say('TodoWrite', todos=[{'content': x.get('step'), 'status': x.get('status')} for x in a.get('plan') if isinstance(x, dict)]
+                   if isinstance(a.get('plan'), list) else [])
+    if name == 'view_image':
+        return say('Read', file_path=a.get('path'))
+    if name == 'spawn_agent':
+        return say('Agent', description=a.get('task_name') or a.get('message'), prompt=a.get('message'))
+    if t == 'custom_tool_call' and name == 'exec':
+        return dict(say('Bash', command=p.get('input')), arg='a script')
+    ns = p.get('namespace') if isinstance(p.get('namespace'), str) else ''
+    if ns.startswith('mcp__') and not name.startswith('mcp__'):
+        name = ns.rstrip('_') + '__' + name
+    return _chat_tool({'name': name, 'id': iid, 'input': a})
+
+
+def _codex_step(x, iid):
+    """One finished step (item_completed) as the items it is drawn with."""
+    t = x.get('type')
+    d = x.get('duration') if isinstance(x.get('duration'), dict) else {}
+    ms = (d.get('secs') or 0) * 1000 + (d.get('nanos') or 0) // 1_000_000 if isinstance(d.get('secs'), int) and isinstance(d.get('nanos'), int) else None
+    say = lambda n, **inp: _chat_tool({'name': n, 'id': iid, 'input': inp})
+    if t == 'UserMessage':
+        c = x.get('content') if isinstance(x.get('content'), list) else []
+        return _codex_user(_codex_text(x), sum(1 for y in c if isinstance(y, dict) and 'image' in str(y.get('type'))))
+    if t in ('AgentMessage', 'Plan'):
+        text = _codex_text(x) if t == 'AgentMessage' else x.get('text')
+        return [{'k': 'text', 'text': _chat_clip(text.strip(), CHAT_TEXT)[0]}] if isinstance(text, str) and text.strip() else []
+    if t == 'Reasoning':
+        return _codex_think(x.get('summary_text'), x.get('raw_content'))
+    if t == 'CommandExecution':
+        code, out = x.get('exit_code'), x.get('aggregated_output')
+        bad = x.get('status') in ('failed', 'declined') or (isinstance(code, int) and code != 0)
+        text = out if isinstance(out, str) else ''
+        return [say('Bash', command=_codex_cmd(x.get('command'))),
+                _codex_result(iid, text or ('Not allowed to run' if x.get('status') == 'declined' else ''), bad, ms)]
+    if t == 'FileChange':
+        files = _codex_changes(x.get('changes'))
+        bad = x.get('status') in ('failed', 'declined')
+        said = x.get('stderr') if isinstance(x.get('stderr'), str) else ''
+        return _codex_file_tools(iid, files) + _codex_file_results(iid, files, said if bad else None)
+    if t in ('McpToolCall', 'DynamicToolCall'):
+        name = f'mcp__{x.get("server")}__{x.get("tool")}' if t == 'McpToolCall' else str(x.get('tool') or '')
+        r = x.get('result') if isinstance(x.get('result'), dict) else {}
+        e = x.get('error')
+        e = e.get('message') if isinstance(e, dict) else e
+        c = r.get('content') if t == 'McpToolCall' else x.get('content_items')
+        res = _codex_result(iid, e if isinstance(e, str) else _codex_text(c), bool(e) or r.get('isError') is True or x.get('status') == 'failed', ms)
+        if isinstance(c, list) and any(isinstance(y, dict) and 'image' in str(y.get('type')).lower() for y in c):
+            res['image'] = True
+        return [_chat_tool({'name': name, 'id': iid, 'input': _codex_args(x.get('arguments'))}), res]
+    if t == 'WebSearch' or (t == 'Extension' and isinstance(x.get('query'), str)):
+        act = x.get('action') if isinstance(x.get('action'), dict) else {}
+        return [say('WebFetch', url=act['url']) if isinstance(act.get('url'), str) else say('WebSearch', query=x.get('query') or act.get('query'))]
+    if t == 'ImageView':
+        return [say('Read', file_path=x.get('path'))]
+    if t == 'CollabAgentToolCall' and x.get('tool') == 'spawn_agent':
+        return [say('Agent', description=x.get('prompt'), prompt=x.get('prompt'))]
+    return [{'k': 'note', 'what': 'compacted'}] if t == 'ContextCompaction' else []
+
+
+def _codex_user(text, images=0):
+    text = _codex_typed(text)
+    if not text and not images:
+        return []
+    return [dict({'k': 'user', 'text': _chat_clip(text, CHAT_TEXT)[0]}, **({'images': images} if images else {}))]
+
+
+def _codex_think(*parts):
+    text = '\n\n'.join(y if isinstance(y, str) else y.get('text') or '' for x in parts if isinstance(x, list) for y in x if isinstance(y, (str, dict)))
+    return [{'k': 'think', 'text': _chat_clip(text.strip(), CHAT_THOUGHT)[0]}] if text.strip() else []
+
+
+def codex_items(lines, style='events'):
+    """Lines of a Codex chat, each (where it starts in the file, the line), as the items chat_items gives for a Claude
+    one. `style`: codex_head's."""
+    rows = []
+    for at, raw in lines:
+        got = codex_line(raw) if raw.strip() else None
+        if got:
+            rows.append((at, *got))
+    told = {p.get('call_id') for _, k, p, _ in rows if k == 'event_msg' and p.get('type') == 'patch_apply_end'}
+    items, patches = [], {}
+    for at, kind, p, ts in rows:
+        t, got = p.get('type'), []
+        iid = str(p.get('call_id') or p.get('id') or at)
+        if kind == 'compacted':
+            got = [{'k': 'note', 'what': 'compacted'}] if style != 'items' else []
+        elif kind == 'event_msg':
+            if t in ('task_complete', 'turn_complete') and isinstance(p.get('duration_ms'), (int, float)):
+                got = [{'k': 'note', 'what': 'turn', 'ms': int(p['duration_ms'])}]
+            elif t == 'turn_aborted':
+                got = [{'k': 'note', 'what': 'stopped'}]
+            elif t == 'error' and isinstance(p.get('message'), str):
+                got = [{'k': 'note', 'what': 'error', 'text': _chat_clip(p['message'].strip(), 600)[0]}]
+            elif t == 'item_completed' and isinstance(p.get('item'), dict):
+                if style == 'items':
+                    got = _codex_step(p['item'], str(p['item'].get('id') or at))
+            elif style == 'items':
+                pass
+            elif t == 'user_message' and isinstance(p.get('message'), str):
+                got = _codex_user(p['message'], sum(len(p[k]) for k in ('images', 'local_images') if isinstance(p.get(k), list)))
+            elif t == 'agent_message' and isinstance(p.get('message'), str) and p['message'].strip():
+                got = [{'k': 'text', 'text': _chat_clip(p['message'].strip(), CHAT_TEXT)[0]}]
+            elif t == 'agent_reasoning' and isinstance(p.get('text'), str):
+                got = _codex_think([p['text']])
+            elif t == 'patch_apply_end':
+                files = _codex_changes(p.get('changes'))
+                got = _codex_file_results(iid, files, None if p.get('success') is not False else str(p.get('stderr') or ''))
+        elif kind == 'response_item' and style != 'items':
+            if t == 'message' and style == 'messages':
+                text, c = _codex_text(p), p.get('content')
+                if p.get('role') == 'user':
+                    got = _codex_user(text, sum(1 for x in c if isinstance(x, dict) and x.get('type') == 'input_image') if isinstance(c, list) else 0)
+                elif p.get('role') == 'assistant' and text.strip():
+                    got = [{'k': 'text', 'text': _chat_clip(text.strip(), CHAT_TEXT)[0]}]
+            elif t == 'reasoning' and style == 'messages':
+                got = _codex_think(p.get('summary'))
+            elif t in ('function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call'):
+                a = _codex_args(p.get('arguments'))
+                text = p.get('input') if t == 'custom_tool_call' else a.get('input') if p.get('name') == 'apply_patch' else \
+                    '\n'.join(x for x in a['command'] if isinstance(x, str)) if isinstance(a.get('command'), list) else a.get('command') or a.get('cmd')
+                patch = _codex_patch(text) if isinstance(text, str) and '*** Begin Patch' in text else None
+                if patch:
+                    patches[iid], got = patch, _codex_file_tools(iid, patch)
+                else:
+                    got = [x for x in (_codex_call(p, iid),) if x]
+            elif t in ('function_call_output', 'custom_tool_call_output'):
+                out = _codex_output(iid, p)
+                worked = bool(_CODEX_PATCHED_RE.match(out.get('out') or ''))
+                if iid in told or (worked and iid not in patches):
+                    continue  # patch_apply_end said it, with the changes
+                failed = out.get('err') or (out.get('out') and 'Success. Updated' not in out['out'])  # refused, or it did not fit
+                got = _codex_file_results(iid, patches[iid], (out.get('out') or '') if failed else None) if iid in patches else [out]
+        for i, it in enumerate(got):
+            it.setdefault('id', f'{at}.{i}')
+            it['o'] = at
+            if ts:
+                it['ts'] = ts
+            items.append(it)
+    return items
+
+
+def codex_working(lines, style):
+    """Is Codex in the middle of a turn, by these lines? None when they have neither a start nor an end of one."""
+    if style == 'messages':
+        return False
+    for raw in reversed(lines):
+        if b'_started"' not in raw and b'_complete"' not in raw and b'turn_aborted' not in raw:
+            continue
+        got = codex_line(raw)
+        t = got[1].get('type') if got and got[0] == 'event_msg' else None
+        if t in ('task_started', 'turn_started'):
+            return True
+        if t in ('task_complete', 'turn_complete', 'turn_aborted'):
+            return False
+    return None
+
+
+def codex_going(tp):
+    """The same when nothing that was read says: a long turn, as long as the file is still being written."""
+    open_ = codex_tail_info(tp)['turn_open']
+    return open_ if open_ is not None else time.time() - os.path.getmtime(tp) < CODEX_TURN_S
+
+
+def codex_tail_items(tp, nbytes, style, want, most=CHAT_SCAN):
+    """The end of a chat as items: its last nbytes, and further back (`most` bytes in all) until there is one of the
+    kind `want`. The end can be one line of megabytes that shows nothing."""
+    items = []
+    with codex_open(tp) as f:
+        size = start = f.seek(0, 2)
+        while start > 0:
+            hi, start = start, _chat_line_start(f, max(0, start - nbytes))
+            items = codex_items(_chat_lines(f, start, hi), style) + items
+            if size - start >= most or any(i['k'] == want and i['text'] for i in items):
+                break
+    return items
+
+
+def codex_browse_meta(tp):
+    """What History keeps of a Codex chat (browse_meta's shape)."""
+    head, info = codex_head(tp), codex_tail_info(tp)
+    typed = [i['text'] for i in codex_tail_items(tp, CODEX_TAIL, head['style'], 'user', CODEX_LAST) if i['k'] == 'user' and i['text']] if not head['script'] else []
+    first = ' '.join((head['first_prompt'] or '').split())
+    return {'title': first[:200], 'first_prompt': first, 'last_prompt': ' '.join((typed[-1] if typed else '').split())[:300],
+            'cwd': head['cwd'], 'model': info['model'], 'ctx': info['ctx'], 'first_ts': head['first_ts'], 'last_ts': info['last_ts'],
+            'archived': None, 'bridge': None, 'script': head['script']}
+
+
+def codex_names(files):
+    """{chat id: name}: the one given in Switchboard, else the one Codex gave it (session_index.jsonl)."""
+    out = {}
+    for home in {f['home'] for f in files.values()}:
+        p = Path(home) / 'session_index.jsonl'
+        try:
+            if p.stat().st_size <= 8 * 1024 * 1024:
+                for raw in p.read_bytes().split(b'\n'):
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(d, dict) and isinstance(d.get('id'), str) and _acct_str(d.get('thread_name'), 120):
+                        out[d['id']] = _acct_str(d['thread_name'], 120)
+        except OSError:
+            pass
+    out.update({k: v for k, v in _jdict(paths()['state'] / 'names.json').items() if isinstance(v, str)})
+    recs = [d for d in (_jget(p) for p in (codex_state() / 'ext').glob('*.json')) if isinstance(d, dict)]
+    out.update({r['sid']: r['name'] for r in recs + sorted(codex_runs(), key=lambda r: r.get('created') or 0)
+                if isinstance(r.get('sid'), str) and isinstance(r.get('name'), str) and r['name']})
+    return out
+
+
+def codex_summary(sid, f):
+    """rpc_summary for a Codex chat. No price is in its file, so none is said; the tokens are, when Codex counted them."""
+    tp = f['path']
+    head, info = codex_head(tp), codex_tail_info(tp)
+    items = codex_tail_items(tp, SUMMARY_TAIL, head['style'], 'text')
+    users = [{'ts': i.get('ts'), 'text': i['text'][:600]} for i in items if i['k'] == 'user' and i['text']]
+    said = [i['text'] for i in items if i['k'] == 'text']
+    first = head['first_prompt'] or ''
+    return {'ok': True, 'sid': sid, 'title': codex_names({sid: f}).get(sid) or ' '.join(first.split())[:200] or 'Codex chat',
+            'first': {'ts': head['first_ts'], 'text': first}, 'recent': users[-4:], 'answer': said[-1][-1500:] if said else '',
+            'cwd': head['cwd'], 'model': info['model'], 'ctx': info['ctx'], 'size': f['size'], 'last': info['last_ts'],
+            'agent': AGENT_CODEX, **({'tokens': info['tokens']} if info['tokens'] else {})}
+
+
+def codex_said(tp):
+    """The last thing Codex said and when, for rpc_report."""
+    said = [i for i in codex_tail_items(tp, SUMMARY_TAIL, codex_head(tp)['style'], 'text') if i['k'] == 'text']
+    return (said[-1]['text'], said[-1].get('ts')) if said else ('', None)
+
+
+def codex_file_rec(sid):
+    """A stopped Codex chat Switchboard keeps no run of (its record went after CODEX_KEEP_S, or it was never one of
+    ours), as codex_find would give it; None for a Claude chat or one that is not here."""
+    try:
+        tp, f = find_chat(sid)
+    except ValueError:
+        return None
+    if not f:
+        return None
+    return {'sid': sid, 'account': f['account'], 'cwd': codex_head(tp)['cwd'], 'transcript': tp, 'status': 'stopped', 'ext': True, 'file': True,
+            'name': codex_names({sid: f}).get(sid)}
 
 
 def codex_cache_ttl(model):
@@ -16248,26 +20883,39 @@ def codex_wants(inp):
     return f'OK to use {tool}'[:300] if isinstance(tool, str) and tool.strip() else None
 
 
-def codex_thread_name(home, sid):
-    """The name Codex gave the chat (session_index.jsonl), or None."""
+def codex_thread_names(home):
+    """{chat id: the name Codex gave it} from an account's session_index.jsonl. Kept, and read again only when the file
+    changed."""
     p = Path(home) / 'session_index.jsonl'
     try:
-        if p.stat().st_size > 8 * 1024 * 1024:
-            return None
-        name = None
+        st = p.stat()
+    except OSError:
+        return {}
+    if st.st_size > 8 * 1024 * 1024:
+        return {}
+    kept, at = codex_state() / 'names.json', [st.st_mtime_ns, st.st_size]
+    c = _jdict(kept).get(str(p))
+    if isinstance(c, dict) and c.get('at') == at and isinstance(c.get('names'), dict):
+        return c['names']
+    names = {}
+    try:
         with open(p, 'rb') as f:
             for raw in f:
-                if sid.encode() not in raw:
-                    continue
                 try:
                     d = json.loads(raw)
                 except ValueError:
                     continue
-                if isinstance(d, dict) and d.get('id') == sid and _acct_str(d.get('thread_name'), 120):
-                    name = _acct_str(d['thread_name'], 120)
-        return name
+                if isinstance(d, dict) and isinstance(d.get('id'), str) and _acct_str(d.get('thread_name'), 120):
+                    names[d['id']] = _acct_str(d['thread_name'], 120)
+        locked_update(kept, lambda d: dict({k: v for k, v in d.items() if os.path.isfile(k)}, **{str(p): {'at': at, 'names': names}}))
     except OSError:
-        return None
+        pass
+    return names
+
+
+def codex_thread_name(home, sid):
+    """The name Codex gave the chat, or None."""
+    return codex_thread_names(home).get(sid)
 
 
 # ---- hooks
@@ -16288,6 +20936,115 @@ def codex_budget_gate(aid, inp, now, budget=None):
     return None
 
 
+CODEX_PROGRAM_RE = re.compile(r'codex(-(x86_64|aarch64|arm64).*)?')  # as ps names it
+
+
+def _codex_up(procs, me=None):
+    """The programs this one runs under, itself first, as numbers."""
+    pid, up = os.getpid() if me is None else me, []
+    while pid in procs and pid not in up:
+        up.append(pid)
+        pid = procs[pid].get('ppid')
+    return up
+
+
+def _is_codex(p):
+    return bool(CODEX_PROGRAM_RE.fullmatch(_name(p.get('name'))))
+
+
+def codex_program(procs=None, me=None):
+    """The codex a hook runs under: {pid, tty (it is in a terminal, so it holds one chat at a time; Codex's shared
+    background server is in none and holds many)}. pid None when it cannot be told."""
+    try:
+        procs = claude_procs() if procs is None else procs
+    except Exception:
+        procs = {}
+    for pid in _codex_up(procs, me):
+        if _is_codex(procs[pid]):
+            return {'pid': pid, 'tty': procs[pid].get('tty') not in ('??', '?', '-', '', None)}
+    return {'pid': None, 'tty': False}
+
+
+CODEX_UNCLEAR_WHY = ("This chat's status isn't followed, because Switchboard can't tell which program is its Codex. Usually there is "
+                     "more than one program named codex, such as a script of your own that starts Codex without exec.")
+
+
+def _codex_shim_stays(below, procs):
+    """Is Volta's own program still above the real Codex, with nothing but Node between them?"""
+    for p in reversed(below[:-1]):
+        if _name(procs[p].get('name')) not in (*JS_RUNTIMES, 'mainthread'):  # (Node's name for itself on Linux)
+            return _is_codex(procs[p])
+    return False
+
+
+def codex_own_hook(rec, sid, env):
+    """Does this hook come from the codex the run started? (yes or no, that codex's pid). Everything the chat runs has its
+    SB_CODEX_RUN, and a second codex started there runs hooks too: `codex exec` does (openai/codex rust-v0.180.0,
+    codex-rs/exec/tests/suite/hooks.rs). Codex tells the shells it starts which chat they belong to (CODEX_THREAD_ID,
+    codex-rs/protocol/src/shell_environment.rs), and a run starts without that (codex_env_home). For the rest: the run's
+    own is the only codex between this hook and the run's wrapper (codex_run_main)."""
+    own, told = rec.get('codex_pid'), env.get('CODEX_THREAD_ID')
+    if told and told != sid:
+        return False, own  # started by a shell of the chat `told`
+    if own and not told and rec.get('sid') == sid:
+        return True, own  # as before, so the list of processes is not read for it
+    procs, top = _codex_ps(), rec.get('pid')
+    if procs is None or not isinstance(top, int):  # nobody can say: a run whose codex is known is not given away on a guess
+        return not own or rec.get('sid') == sid, own
+    up = _codex_up(procs)
+    if top not in up or rec.get('pid_cmd') not in (None, procs[top].get('name')):
+        return False, own  # not under the wrapper, or its number is another program's by now
+    below = up[:up.index(top)]
+    if rec.get('shim') and _codex_shim_stays(below, procs):  # Volta's own program: named codex as well
+        below = below[:-1]
+    found = [p for p in below if _is_codex(procs[p])]
+    return (True, found[0]) if len(found) == 1 else (False, own)
+
+
+def codex_ext_gone(r, now, procs, up=None):
+    """Is it certain that the program of a chat Switchboard did not start is gone? Nothing says so when a computer
+    restarts or a program is killed: the restart itself does, or its pid, gone or another program's by now."""
+    at = r.get('hook_at')
+    if not isinstance(at, (int, float)):
+        return False
+    if up is not None and at < now - up - 60:
+        return True
+    pid = r.get('pid')
+    if not isinstance(pid, int) or not procs or os.getpid() not in procs:
+        return False  # not known: a list of processes without this one in it is no answer
+    age = procs[pid].get('age') if pid in procs else None
+    return pid not in procs or not _is_codex(procs[pid]) or (age is not None and now - age > (r.get('pid_at') or at) + 60)
+
+
+def codex_reopened(d, run, now, procs, up=None):
+    """Is a chat whose last run here has ended open in the user's own terminal? d is what the hooks there wrote down. Only
+    when its own codex is seen running in a terminal: with less than that (Codex's shared background server, a program
+    nobody could name, no list of processes) the chat could never be resumed if Codex doesn't say that it closed."""
+    pid = d.get('pid')
+    return (bool(run.get('ended')) and d.get('status') not in ('stopped', None) and bool(d.get('tty')) and isinstance(pid, int)
+            and os.getpid() in (procs or {}) and pid in procs and bool(CODEX_PROGRAM_RE.fullmatch(_name(procs[pid].get('name'))))
+            and not codex_ext_gone(d, now, procs, up))
+
+
+def codex_run_hook(run, ev, sid, fields, now):
+    """What a hook said, into its run. After /new (or /resume) in the chat's terminal the same run holds another chat:
+    the one before gets a record of its own, ended and ready to resume, and keeps its name."""
+    def change(d):
+        if d.get('run') != run:
+            return None
+        if d.get('sid') and d['sid'] != sid:
+            if ev not in ('SessionStart', 'UserPromptSubmit'):
+                return None  # the one before, still finishing
+            old = os.urandom(10).hex()
+            _jput(_codex_run_path(old), dict(d, run=old, status='stopped', ended=d.get('hook_at') or now, pid=None, codex_pid=None, needs=None, left=None))
+            name = (codex_find(sid) or {}).get('name')
+            d = {k: v for k, v in d.items() if k not in ('prompt', 'resume', 'fork', 'transcript', 'model', 'prompt_at')}
+            d.update(created=max(now, (d.get('created') or 0) + 0.001), name=name,  # newer than what it leaves behind
+                     first_sid=d.get('first_sid') or d['sid'])  # (codex_find: what its stand-in id means)
+        return dict(d, **fields)
+    return locked_update(_codex_run_path(run), change)
+
+
 def codex_hook(inp, now, env=None, ping=None, budget=None):
     """One Codex hook (`sb.py codex-hook`). Writes down what the chat is doing (its run, or for a chat Switchboard did
     not start, a record by its id), blocks a prompt over the hard limit, keeps the plan's limits a reply saw, and
@@ -16299,7 +21056,9 @@ def codex_hook(inp, now, env=None, ping=None, budget=None):
     if ev not in CODEX_STATUS or not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
         return done
     rec = codex_run_get(env.get('SB_CODEX_RUN'))
-    aid = (rec or {}).get('account') or codex_account_of_home(env.get('CODEX_HOME'))
+    own, pid = codex_own_hook(rec, sid, env) if rec else (True, None)
+    aid = (rec or {}).get('account') if own else None
+    aid = aid or codex_account_of_home(env.get('CODEX_HOME'))
     if not aid or account_agent(aid) != AGENT_CODEX:
         return done  # not one of Switchboard's Codex folders
     out = codex_budget_gate(aid, inp, now, budget) if ev == 'UserPromptSubmit' else None
@@ -16322,10 +21081,23 @@ def codex_hook(inp, now, env=None, ping=None, budget=None):
         info = codex_tail_info(tp)
         if info['rl']:
             codex_sighting_put(aid, info['rl'], info['rl_at'] or now)
+    if not own:  # a codex the chat started itself: work of that chat, not a chat of its own
+        if not pid and not rec.get('unclear') and env.get('CODEX_THREAD_ID') in (None, '', sid):
+            codex_run_update(rec['run'], {'unclear': True})  # or the chat's own, which has not been told yet
+            log(f'codex: the status of run {rec["run"]} is not followed: which codex is its own could not be told')
+        return out if out else done
     if rec:
-        codex_run_update(rec['run'], fields)
+        codex_run_hook(rec['run'], ev, sid, dict(fields, ended=None, codex_pid=pid, unclear=None), now)
     else:
+        if ev in ('SessionStart', 'UserPromptSubmit'):  # it may be in another terminal than last time
+            p = codex_program()
+            fields.update(pid=p['pid'], tty=p['tty'], pid_at=now)
         locked_update(_codex_ext_path(sid), lambda d: dict(d, account=aid, home=env.get('CODEX_HOME'), **fields))
+        if fields.get('tty'):  # /new there: the chat it held before is not open any more
+            for p in (codex_state() / 'ext').glob('*.json'):
+                d = _jget(p)
+                if isinstance(d, dict) and d.get('pid') == fields['pid'] and d.get('sid') != sid and d.get('status') != 'stopped':
+                    locked_update(p, lambda d: dict(d, status='stopped', ended=d.get('hook_at') or now) if d.get('sid') != sid else None)
     why = CODEX_PING.get(ev)
     if why and not (out and why == 'prompt'):
         e = {'event': 'ping', 'why': why, 'machine': machine_name(), 'session_id': sid, 'ts': now, 'account': aid,
@@ -16337,6 +21109,2024 @@ def codex_hook(inp, now, env=None, ping=None, budget=None):
         except Exception:
             pass
     return out if out else done
+
+
+# ---------------------------------------------------------------- Agents over ACP (Antigravity, #95)
+# The Agent Client Protocol (agentclientprotocol.com, version 1): the agent is a program we start, and each line on its
+# stdin and stdout is one JSON-RPC message. AcpClient knows only the protocol, so any agent that speaks it can use it
+# (#170); what is Google's is in the agy_ functions below it. A chat with it is further down, behind a setting that is off (ACP_KEY).
+# The plan is in docs/specs/2026-12-16-accounts-and-agents.md.
+# The agent does its own work on the disk and signs itself in. We offer it no files and no terminals, never call
+# `authenticate`, and never say yes by ourselves: a question nobody answers stays open until the turn or the program ends.
+ACP_VERSION = 1
+ACP_START_S = 30          # for its first answer
+ACP_ANSWER_S = 120        # for another one (not a turn's). Nothing else it sends makes this longer
+ACP_LOAD_S = 600          # ... but a chat that is loaded: ACP_ANSWER_S after each piece of its past, and this in all
+ACP_CLOSE_S = 3.0         # to go by itself once its input ends
+ACP_TERM_S = 3.0          # and once it is told to
+# What one agent can make us keep. Past any of these it is ended, with the reason. The protocol names no limits itself.
+ACP_LINE = 8 << 20        # one message, except from a chat's past (_skip). A change comes with the whole file, old and new
+ACP_ASKS = 50             # open questions
+ACP_ASK_ROOM = 4 << 20    # ... and all of them together, as sent, when there is more than one
+ACP_OWED = 4 << 20        # our answers it has not taken in yet
+ACP_TOO_LARGE = 'too_large'  # an update of ours, not the agent's: see AcpClient
+ACP_UNREAD = 'unread'  # the same for one nobody could read
+ACP_NO_SIGN_IN, ACP_NOT_FOUND, ACP_NO_METHOD, ACP_BAD_PARAMS = -32000, -32002, -32601, -32602
+# The kinds an agent may send a client that offered nothing. The others need a capability, which we don't claim.
+ACP_UPDATES = ('user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan',
+               'available_commands_update', 'current_mode_update', 'config_option_update', 'session_info_update', 'usage_update')
+ACP_STOPS = ('end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled')
+
+
+class AcpGone(RuntimeError):
+    """The agent's program ended, or never spoke the protocol."""
+
+
+class AcpTooOld(AcpGone):
+    """It speaks another version of the protocol, or none."""
+
+
+class AcpError(RuntimeError):
+    """The agent answered with an error. `signed_out`: someone has to sign in, in the agent's own program."""
+    def __init__(self, err):
+        err = err if isinstance(err, dict) else {}
+        self.code = err.get('code')
+        self.signed_out = self.code == ACP_NO_SIGN_IN
+        said = err.get('message') if isinstance(err.get('message'), str) else ''
+        super().__init__(' '.join(re.sub(r'[\x00-\x1f\x7f]', ' ', said[:400]).split())[:200] or 'The agent said no.')
+
+
+class AcpClient:
+    """One agent's program: `with AcpClient([exe, 'acp'], cwd) as c: s = c.new_session(cwd); c.prompt(s, 'Hello')`.
+
+    prompt() returns when the turn is over, with the reason. Meanwhile, on a thread of this class and in the order the
+    agent sent them:
+      on_update(session, update, replay)  a known kind of update; replay: from the past, while a chat is loaded
+                       ACP_TOO_LARGE stands for messages of the past that were too large to take, once a load, with a `text` to show
+                       ACP_UNREAD stands for a message nobody could read, while a turn runs
+      on_ask(ask)      it wants a yes or no: {key, session, call, options}. Answer now or much later with answer()
+      on_ask_gone(ask) that question is no longer open: the turn was cancelled, or the program ended. ask['twice']: the agent
+                       used its id again meanwhile, and the turn is being stopped for that
+    These may call answer() and cancel(), but nothing that waits for the agent."""
+
+    def __init__(self, argv, cwd, env=None, on_update=None, on_ask=None, on_ask_gone=None, popen=None,
+                 start_s=ACP_START_S, answer_s=ACP_ANSWER_S):
+        if any(str(a).startswith('--dangerously') for a in argv[1:]):
+            raise ValueError('Switchboard never turns off the questions an agent asks.')
+        import queue
+        self.argv, self.cwd, self.env, self.popen = list(argv), str(cwd), env, popen or subprocess.Popen
+        self.on_update, self.on_ask, self.on_ask_gone = on_update, on_ask, on_ask_gone
+        self.start_s, self.answer_s = start_s, answer_s
+        self.telling = threading.RLock()  # on_ask before on_ask_gone, always. Taken before `lock`, never after
+        self.lock = threading.Condition()  # for everything below
+        self.out = queue.Queue()  # one thread writes: a full pipe never holds up the one that reads
+        self.p = self.guard = self.why = None  # why: it is over, and what for
+        self.done = threading.Event()  # and nothing of it is left to end
+        self.n, self.owed, self.answers = 0, 0, {}  # owed: see ACP_OWED. answers: request id -> None until it is here
+        self.asks, self.turns, self.stopping = {}, set(), set()
+        self.loading, self.skipped = {}, set()  # chat -> when a piece of its past last came; the ones _skip left some out of
+        self.can, self.info, self.unknown = {}, {}, {}
+
+    def __enter__(self):
+        try:
+            self.p = self.popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
+                                cwd=self.cwd, **({'creationflags': 0x08000000} if IS_WIN else {'start_new_session': True}))  # CREATE_NO_WINDOW
+        except OSError as e:
+            raise AcpGone(f"The agent couldn't start ({e.strerror or type(e).__name__}).") from e
+        try:
+            if not IS_WIN:  # as CodexAppServer: when this helper is killed, the guard ends the agent and what it started
+                self.guard = subprocess.Popen(['/bin/sh', '-c', 'read _; kill -TERM -$0; for i in 1 2 3; do sleep 1; kill -0 -$0 || exit; done; '
+                                               'kill -9 -$0', str(self.p.pid)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                              stderr=subprocess.DEVNULL, start_new_session=True)
+            for run in (self._read, self._write, self._watch):
+                threading.Thread(target=run, daemon=True).start()
+            self._hello()
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def _hello(self):
+        try:
+            r = self._call('initialize', {'protocolVersion': ACP_VERSION, 'clientCapabilities': {
+                'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
+                'clientInfo': {'name': 'switchboard', 'title': 'Switchboard', 'version': agent_version() or '0'}}, self.start_s)
+        except (AcpGone, AcpError, subprocess.TimeoutExpired) as e:
+            raise AcpTooOld("The agent didn't answer over ACP. It may be too old for it.") from e
+        v = r.get('protocolVersion')
+        if type(v) is not int or v != ACP_VERSION:
+            raise AcpTooOld('The agent speaks another version of ACP than Switchboard.')
+        self.can = r['agentCapabilities'] if isinstance(r.get('agentCapabilities'), dict) else {}
+        self.info = r['agentInfo'] if isinstance(r.get('agentInfo'), dict) else {}
+
+    # ---- what a caller asks for
+    def able(self, what):
+        """Whether the agent said it can `load`, or `resume`, `close`, `list` ... a chat."""
+        more = self.can.get('sessionCapabilities')
+        return self.can.get('loadSession') is True if what == 'load' else isinstance(more, dict) and isinstance(more.get(what), dict)
+
+    def new_session(self, cwd):
+        sid = self._call('session/new', {'cwd': os.path.abspath(cwd), 'mcpServers': []}).get('sessionId')
+        if not isinstance(sid, str) or not sid:
+            raise AcpGone('The agent started a chat without saying which.')
+        return sid
+
+    def load_session(self, sid, cwd):
+        """Open an earlier chat again. Its whole past comes through on_update first."""
+        self._need('load')
+        with self.lock:
+            self.loading[sid] = time.monotonic()
+            self.skipped.discard(sid)
+        try:
+            self._call('session/load', {'sessionId': sid, 'cwd': os.path.abspath(cwd), 'mcpServers': []}, ACP_LOAD_S, sid)
+        finally:
+            with self.lock:
+                self.loading.pop(sid, None)
+
+    def resume_session(self, sid, cwd):
+        """The same without its past."""
+        self._need('resume')
+        self._call('session/resume', {'sessionId': sid, 'cwd': os.path.abspath(cwd), 'mcpServers': []})
+
+    def close_session(self, sid):
+        self._need('close')
+        try:
+            self._call('session/close', {'sessionId': sid})
+        except AcpError as e:
+            if e.code != ACP_NOT_FOUND:  # not there is closed too
+                raise
+
+    def prompt(self, sid, text):
+        """Send a message and wait for the end of the turn, however long it takes: one of ACP_STOPS, or a newer word."""
+        with self.lock:
+            if sid in self.turns:
+                raise RuntimeError('That chat is still working on the last message.')
+            n = self._ask_for('session/prompt', {'sessionId': sid, 'prompt': [{'type': 'text', 'text': text}]})
+            self.turns.add(sid)  # in one go with the message, so that a cancel() never gets out before it
+        try:
+            r = self._wait_for(n, 'session/prompt', None)
+            return r['stopReason'] if isinstance(r.get('stopReason'), str) else 'end_turn'
+        finally:
+            with self.lock:
+                self.turns.discard(sid)
+                self.stopping.discard(sid)
+            self._drop_asks(lambda a: a['session'] == sid)  # the turn is over, so its questions are
+
+    def cancel(self, sid):
+        """Stop the turn. prompt() still returns by itself, once the agent has stopped. False: nothing was running."""
+        with self.lock:
+            if sid not in self.turns or self.why:
+                return False
+            self.stopping.add(sid)
+            self._send({'method': 'session/cancel', 'params': {'sessionId': sid}})
+        self._drop_asks(lambda a: a['session'] == sid)
+        return True
+
+    def answer(self, key, option):
+        """Answer a question with the id of one of its options. False: it was no longer open, and nothing was sent."""
+        with self.lock:
+            ask = self.asks.get(key)
+            if not ask or self.why:
+                return False
+            if option not in [o['id'] for o in ask['options']]:
+                raise ValueError("That isn't one of the choices for this.")
+            del self.asks[key]
+            self._send({'id': ask['rpc'], 'result': {'outcome': {'outcome': 'selected', 'optionId': option}}})
+        return True
+
+    def close(self):
+        """End the program: its input ends, it gets a moment to go by itself, then it and what it started are ended."""
+        self._drop_asks(lambda a: True)
+        self.out.put(None)
+        end = time.monotonic() + ACP_CLOSE_S
+        while self.p and self.p.poll() is None and time.monotonic() < end:
+            time.sleep(0.02)
+        self._over('It was closed.')
+        self.done.wait(ACP_TERM_S + 10)  # (another thread may be at it)
+
+    # ---- the protocol
+    def _need(self, what):
+        if not self.able(what):
+            raise RuntimeError(f"This agent can't {what} a chat.")
+
+    def _send(self, msg):
+        line = json.dumps(dict(msg, jsonrpc='2.0')).encode()  # (one line: json.dumps writes a line break as \n)
+        owed = 0 if 'method' in msg else len(line) + 200  # an answer. Of our own requests there are never many
+        with self.lock:
+            self.owed += owed
+        self.out.put((line, owed))
+
+    def _ask_for(self, method, params):
+        """Send a request. Its number is for _wait_for, which has to follow."""
+        with self.lock:
+            if self.why:
+                raise AcpGone(self.why)
+            self.n += 1
+            self.answers[self.n] = None
+            self._send({'id': self.n, 'method': method, 'params': params})
+            return self.n
+
+    def _wait_for(self, n, method, secs, loading=None):
+        """The answer to request n, or TimeoutExpired after secs (None: never). loading: the chat whose past comes first."""
+        with self.lock:
+            end = secs and time.monotonic() + secs
+            try:
+                while self.answers[n] is None:
+                    if self.why:
+                        raise AcpGone(self.why)
+                    left = end and (min(end, self.loading[loading] + self.answer_s) if loading else end) - time.monotonic()
+                    if left is not None and left <= 0:
+                        self._send({'method': '$/cancel_request', 'params': {'requestId': n}})
+                        raise subprocess.TimeoutExpired(f'{os.path.basename(str(self.argv[0]))}: {method}', secs)
+                    self.lock.wait(left)
+                d = self.answers[n]
+            finally:
+                del self.answers[n]
+        if 'error' in d:
+            raise AcpError(d['error'])
+        return d['result'] if isinstance(d.get('result'), dict) else {}
+
+    def _call(self, method, params, secs=None, loading=None):
+        return self._wait_for(self._ask_for(method, params), method, secs or self.answer_s, loading)
+
+    def _write(self):
+        while True:
+            it = self.out.get()
+            try:
+                if it is None:
+                    self.p.stdin.close()
+                    return
+                self.p.stdin.write(it[0] + b'\n')
+                self.p.stdin.flush()
+            except (OSError, ValueError):
+                return  # it is gone: _read or _watch says so
+            with self.lock:
+                self.owed -= it[1]
+
+    def _read(self):
+        why = 'The agent stopped.'
+        try:
+            while True:
+                line = self.p.stdout.readline(ACP_LINE + 1)
+                if not line:
+                    break
+                if len(line) > ACP_LINE:
+                    if self._skip(line):
+                        continue
+                    why = 'The agent sent more in one message than Switchboard takes.'
+                    break
+                try:
+                    d = json.loads(line)
+                except (ValueError, RecursionError):
+                    d = None
+                if isinstance(d, dict):
+                    self._got(d, len(line))
+                elif b'{' in line:  # not just a stray line (or a list of messages): it may have changed what a tool call wants
+                    with self.lock:
+                        at_work = list(self.turns)
+                    for s in at_work:
+                        self._tell(self.on_update, s, {'sessionUpdate': ACP_UNREAD}, False)
+                with self.lock:
+                    if self.owed > ACP_OWED:
+                        why = "The agent keeps asking and doesn't take the answers."
+                    elif len(self.asks) > ACP_ASKS or len(self.asks) > 1 and sum(a['size'] for a in self.asks.values()) > ACP_ASK_ROOM:
+                        why = 'The agent asked too much at once.'
+                    else:
+                        continue
+                break
+        except (OSError, ValueError):
+            pass
+        self._over(why)
+        self.p.stdout.close()
+
+    def _skip(self, part):
+        """Read on to the end of a line that is too long, without keeping it. False unless it names a chat that is being
+        loaded: that one's past brings the line each time, so ending the agent would close the chat for good."""
+        with self.lock:
+            names = {s: re.compile(rb'"sessionId"\s{0,9}:\s{0,9}(?:%s|%s)' % tuple(re.escape(json.dumps(s, ensure_ascii=a).encode('utf-8', 'replace'))
+                                                                              for a in (True, False))) for s in self.loading}
+        whose, tail = set(), b''
+        while part and self.loading.keys() & names.keys():
+            tail += part
+            whose |= {s for s, n in names.items() if n.search(tail)}
+            if part.endswith(b'\n'):
+                break
+            tail = tail[-max(len(n.pattern) for n in names.values()):]  # (the name can be anywhere, also half in one part)
+            part = self.p.stdout.readline(1 << 20)
+        for s in whose:
+            with self.lock:
+                if s in self.loading:
+                    self.loading[s] = time.monotonic()
+                new = s not in self.skipped
+                self.skipped.add(s)
+            if new:
+                self._tell(self.on_update, s, {'sessionUpdate': ACP_TOO_LARGE, 'text': "A very large message isn't shown here."}, True)
+        return bool(whose)
+
+    def _watch(self):
+        """Something it started can hold its output open after it ended, and then _read never sees the end."""
+        while not self.why:
+            if self.p.poll() is not None:
+                time.sleep(0.5)  # for its last lines
+                return self._over('The agent stopped.')
+            time.sleep(0.5)
+
+    def _over(self, why):
+        with self.lock:
+            if self.why:
+                return
+            self.why = why
+            self.lock.notify_all()
+        self.out.put(None)
+        try:
+            _acp_end_own(self.p)
+        except (OSError, AttributeError):
+            pass
+        if self.guard:  # at once: later the group's number could be someone else's
+            try:
+                self.guard.kill()
+                self.guard.wait(timeout=5)
+                self.guard.stdin.close()
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            self.p.wait(timeout=5)
+        except (AttributeError, subprocess.SubprocessError):
+            pass
+        self.done.set()
+        self._drop_asks(lambda a: True)
+
+    def _tell(self, fn, *args):
+        try:
+            if fn:
+                fn(*args)
+        except Exception as e:
+            log(f'acp: {type(e).__name__} in a callback')  # never what it was about: that is the chat's
+
+    def _drop_asks(self, which):
+        with self.telling:
+            with self.lock:
+                gone = [a for a in self.asks.values() if which(a)]
+                for a in gone:
+                    del self.asks[a['key']]
+                    self._send({'id': a['rpc'], 'result': {'outcome': {'outcome': 'cancelled'}}})
+            for a in gone:
+                self._tell(self.on_ask_gone, a)
+
+    def _got(self, d, size):
+        method, has_id = d.get('method'), 'id' in d
+        params = d['params'] if isinstance(d.get('params'), dict) else {}
+        with self.lock:
+            if method is None:
+                if type(d.get('id')) is int and d['id'] in self.answers and ('result' in d or 'error' in d):
+                    self.answers[d['id']] = d
+                    self.lock.notify_all()
+                return
+        if has_id:
+            with self.lock:
+                twice = self.asks.get(json.dumps(d['id']))
+            if twice:  # an answer could mean either, so neither gets a yes. (What came now is turned down below, as after any stop)
+                twice['twice'] = True
+                self.cancel(twice['session'])
+                self._drop_asks(lambda a: a is twice)
+        if method == 'session/request_permission' and has_id:
+            self._ask(d['id'], params, size)
+        elif has_id:  # files, terminals, forms: none of them was offered
+            self._send({'id': d['id'], 'error': {'code': ACP_NO_METHOD, 'message': 'Method not found'}})
+        elif method == 'session/update':
+            sid, u = params.get('sessionId'), params.get('update')
+            kind = u.get('sessionUpdate') if isinstance(u, dict) else None
+            if isinstance(sid, str) and kind in ACP_UPDATES:
+                with self.lock:
+                    replay = sid in self.loading
+                    if replay:
+                        self.loading[sid] = time.monotonic()
+                self._tell(self.on_update, sid, u, replay)
+            elif len(self.unknown) < 50:  # a newer agent: what we don't know is left out, and the rest goes on
+                self.unknown[str(kind)[:60]] = self.unknown.get(str(kind)[:60], 0) + 1
+        elif method == '$/cancel_request':
+            key = json.dumps(params.get('requestId'))
+            self._drop_asks(lambda a: a['key'] == key)
+
+    def _ask(self, rpc, params, size):
+        """It wants to do something. Only what can be shown and answered exactly becomes a question."""
+        sid, call, opts = params.get('sessionId'), params.get('toolCall'), params.get('options')
+        key = json.dumps(rpc)  # (1 and "1" are two ids)
+        good = isinstance(sid, str) and isinstance(call, dict) and isinstance(opts, list) and opts and all(
+            isinstance(o, dict) and all(isinstance(o.get(k), str) and o[k] for k in ('optionId', 'name', 'kind')) for o in opts)
+        if not good or len({o['optionId'] for o in opts}) != len(opts):
+            self._send({'id': rpc, 'error': {'code': ACP_BAD_PARAMS, 'message': 'Invalid params'}})
+            return
+        ask = {'key': key, 'rpc': rpc, 'session': sid, 'call': call, 'size': size,
+               'options': [{'id': o['optionId'], 'name': o['name'], 'kind': o['kind']} for o in opts]}
+        with self.telling:
+            with self.lock:
+                if self.why:
+                    return
+                if sid in self.stopping or sid not in self.turns:  # stopped, or nobody asked it to do anything
+                    self._send({'id': rpc, 'result': {'outcome': {'outcome': 'cancelled'}}})
+                    return
+                self.asks[key] = ask
+            self._tell(self.on_ask, ask)
+
+
+def acp_option(ask, yes):
+    """The option that means just this once, yes or no. None when it has none, or two: then nobody can say which. An
+    "always" is never picked for a plain yes: the agent decides what it covers."""
+    got = [o['id'] for o in ask['options'] if o['kind'] == ('allow_once' if yes else 'reject_once')]
+    return got[0] if len(got) == 1 else None
+
+
+AGY_ACP = (1, 5, 0)  # the first Antigravity CLI with `agy acp` (its changelog, November 4, 2026)
+AGY_MISSING = "Antigravity CLI isn't installed on this computer."
+AGY_OLD = 'This computer has Antigravity CLI {have}. Switchboard needs {need} or newer. Update it with its own installer.'
+
+
+def agy_exe():
+    """The agy command on this computer, or None. SB_AGY_EXE names it for tests."""
+    v = os.environ.get('SB_AGY_EXE')
+    if v:
+        return v if os.path.isfile(v) else None
+    p = user_home() / '.local' / 'bin' / ('agy.exe' if IS_WIN else 'agy')
+    return shutil.which('agy') or (str(p) if p.is_file() else None)
+
+
+def agy_env():
+    """What agy runs with: nothing of the other agents, and no Google key from the user's shell. The account signs in with
+    Google, and agy would take such a key instead: someone else pays then."""
+    return {k: v for k, v in other_agents_out().items() if k.upper() not in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', ACP_MARK)}
+
+
+def agy_version(exe, run=None):
+    try:
+        r = (run or subprocess.run)([exe, '--version'], capture_output=True, encoding='utf-8', errors='replace', timeout=15,
+                                    env=agy_env(), stdin=subprocess.DEVNULL, **({'creationflags': 0x08000000} if IS_WIN else {}))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _ver(r.stdout) if r.returncode == 0 else None
+
+
+def agy_client(cwd, chat=None, **kw):
+    """An AcpClient for Google's own program, unchanged and with its own sign-in: `with agy_client(folder) as c:`. An older
+    version is told apart first: it could take `acp` for a message and start working."""
+    exe = agy_exe()
+    if not exe:
+        raise AcpGone(AGY_MISSING)
+    have = agy_version(exe)
+    if not have or tuple(int(x) for x in (have + '.0').split('.')[:3]) < AGY_ACP:
+        raise AcpTooOld(AGY_OLD.format(have=have or 'of an unknown version', need='.'.join(map(str, AGY_ACP))))
+    return AcpClient([exe, 'acp'], cwd, env=dict(agy_env(), **({ACP_MARK: chat} if chat else {})), **kw)
+
+
+# ---- a chat over ACP: its keeper, its files, and the verbs about it
+# An rpc call lasts seconds and an agent lives as long as whoever holds its input, so a chat at work has a keeper: `sb.py
+# acp-run <chat>`, detached, which runs the agent's own program. It starts with a message and ends by itself once the chat
+# has been quiet for ACP_IDLE_S; the next message starts another, which opens the chat again. What is on disk, in state/acp:
+#   <chat>.json   folder, name, status, the agent's own id for it (any text, so never in a file name or a command)
+#   <chat>.jsonl  the chat as items (see chat_items), one a line. The agent keeps the real one
+#   <chat>.in/    messages and stops on their way to the keeper, a file each, in the order they came, taken once
+#   <chat>.lock   the keeper holds it (the system's own lock), so a keeper that died never seems to run, and there is one
+ACP_KEY = 'acp_chats'     # the setting. No server sends it yet, and what it does not send is off (remember_identity)
+ACP_CARDS = 'acp_cards'   # the same. A server sends it once it and the apps show these questions. Until then each is told no
+AGENT_AGY = 'antigravity'
+ACP_IDLE_S = 30 * 60
+ACP_TICK_S = 0.2
+ACP_CANCEL_S, ACP_STOP_S = 15, 5  # to stop an answer by itself, when only that is stopped and when the chat is
+ACP_LATE_S = 60           # a message nobody took for this long, with no keeper there, is not sent any more
+ACP_WAITING = 20          # messages of one chat that wait
+ACP_SAY_MAX = 20_000
+ACP_CHAT_MAX = 64 << 20   # of one <chat>.jsonl: past this its older half goes
+ACP_CALLS = 200           # tool calls whose details are kept for what still comes about them
+ACP_MARK = 'SB_ACP_CHAT'  # in the environment of the agent and all it starts: the chat they belong to
+ACP_AWAY = 'This chat ran outside the folders this computer shares, so it cannot go on.'
+ACP_NO_FOLDER = "The folder of this chat isn't there anymore, so it cannot go on."
+ACP_MAYBE = 'Antigravity or this computer stopped before an answer came. The message may not have arrived.'
+ACP_CUT = 'This answer was cut off, because Antigravity or this computer stopped.'
+ACP_DEAF = "Antigravity didn't stop when it was asked to, so it was ended."
+ACP_TOLD_NO = "Antigravity asked for permission here. Switchboard can't show its questions yet, so the answer was no."
+ACP_SAID_NO = 'You said no to this.'
+ACP_GATE_OFF = ("Antigravity asked for permission here, and the answer was no, because answering from Switchboard is off on this computer. "
+                'To turn it on, make an empty file named answer.on in {}.')
+ACP_NO_AGAIN = 'Antigravity asked for permission here, and the answer was no.'
+ACP_TWICE = "Antigravity asked two questions that can't be told apart, so it was stopped."
+ACP_NOBODY = "Nobody answered Antigravity's question for a day, so it was stopped."
+ACP_SHUT = "That computer can't read this chat right now, so nothing was changed. Try again in a moment."
+ACP_TITLES = {'execute': 'Run a command', 'edit': 'Change a file', 'delete': 'Delete a file', 'move': 'Move a file', 'read': 'Read a file',
+              'search': 'Search', 'fetch': 'Open a web page'}
+ACP_LEFT_OUT = 'left out'  # in a tool call that is not kept whole: then there is no yes
+ACP_CALL_ROOM = 1 << 20   # a tool call kept for a question about it. A larger one could never be shown whole
+ACP_LOST = "Some of this chat isn't shown here, because this computer couldn't save it. Its disk may be full."
+ACP_SIGN_IN = 'Antigravity is signed out on this computer. Run agy login in a terminal there, then send the message again.'
+ACP_ENDS = {'max_tokens': 'The answer was cut off, because it got too long.', 'refusal': "Antigravity wouldn't answer this.",
+            'max_turn_requests': 'Antigravity stopped after many steps. Send a message to go on.'}
+
+
+def _acp_file(sid, kind):
+    return paths()['state'] / 'acp' / f'{sid}.{kind}'
+
+
+def _acp_read(sid):
+    """The chat's record, {} when there is none. OSError when it is there and can't be read."""
+    d = _gate_read(_acp_file(sid, 'json')) if isinstance(sid, str) and SID_RE.fullmatch(sid) else {}
+    return d if d.get('sid') == sid else {}
+
+
+def acp_get(sid):
+    try:
+        return _acp_read(sid) or None
+    except OSError:
+        return None
+
+
+def acp_need(sid):
+    """acp_get for a request: a chat that can't be read right now is never taken for one that isn't there."""
+    try:
+        return _acp_read(sid) or None
+    except OSError:
+        raise RpcError(ACP_SHUT) from None
+
+
+def acp_set(sid, **fields):
+    """OSError when it could not be written, also because something holds the file for longer than a second."""
+    p, end = _acp_file(sid, 'json'), time.monotonic() + 1
+    while True:
+        new = locked_update(p, lambda d: dict(d, **fields) if d.get('sid') == sid else None)
+        if new is not None or not _unopened(p):
+            return new
+        if time.monotonic() >= end:
+            raise OSError(f'{p.name} could not be opened, so nothing was changed')
+        time.sleep(0.05)
+
+
+def acp_hold(sid, wait=0.0, look=False):
+    """The chat's lock, held until the file this gives is closed or the process ends, however it ends. None: someone else
+    has it. look: only to see whether a keeper has it, which two may do at once."""
+    end = time.monotonic() + wait
+    f = open(_acp_file(sid, 'lock'), 'a+b')
+    while True:
+        try:
+            if IS_WIN:
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f, (fcntl.LOCK_SH if look else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            if time.monotonic() >= end:
+                f.close()
+                return None
+            time.sleep(0.01)
+
+
+def acp_running(sid):
+    f = acp_hold(sid, 0.1 if IS_WIN else 0, look=True)  # (Windows has no lock that two can look at, but a look takes no time)
+    if f:
+        f.close()
+    return f is None
+
+
+def _acp_post(sid, do, text=None):
+    box = _acp_file(sid, 'in')
+    box.mkdir(mode=0o700, exist_ok=True)
+    p = box / f'{time.time_ns():020d}-{os.urandom(4).hex()}.json'
+    _jput(p, {'do': do, 'text': text})
+    return p
+
+
+def _acp_mail(sid, do=None):
+    """What waits for the keeper, the oldest first: (its file, what it says)."""
+    out = []
+    for p in sorted(_acp_file(sid, 'in').glob('*.json')):
+        d = _jget(p)
+        if isinstance(d, dict) and do in (None, d.get('do')):
+            out.append((p, d))
+    return out
+
+
+def _acp_late(p):
+    return time.time() - int(p.name[:20]) / 1e9 > ACP_LATE_S
+
+
+def _acp_diff(d):
+    """A changed file as an agent sends it, whole before and after, in the shape _codex_changes gives."""
+    import difflib
+    old, new = d.get('oldText'), d.get('newText')
+    a, b = (x.splitlines() if isinstance(x, str) else [] for x in (old, new))
+    lo = hi = 0
+    while lo < min(len(a), len(b)) and a[lo] == b[lo]:
+        lo += 1
+    while hi < min(len(a), len(b)) - lo and a[-1 - hi] == b[-1 - hi]:
+        hi += 1
+    at, tail = max(0, lo - 3), max(0, hi - 3)
+    a, b, lo, hi = a[at:len(a) - tail], b[at:len(b) - tail], lo - at, hi - tail
+    if len(a) * len(b) <= 1_000_000:
+        diff = '\n'.join(list(difflib.unified_diff(a, b, lineterm=''))[2:])
+        hunks = _codex_changes({'x': {'type': 'update', 'unified_diff': diff}})[0][2]
+    else:  # comparing them line by line would take too long
+        hunks = [{'oldStart': 1, 'newStart': 1, 'lines': [' ' + x for x in a[:lo]] + ['-' + x for x in a[lo:len(a) - hi]] +
+                  ['+' + x for x in b[lo:len(b) - hi]] + [' ' + x for x in a[len(a) - hi:]]}]
+    for h in hunks:
+        h.update(oldStart=h['oldStart'] + at, newStart=h['newStart'] + at)
+    return str(d.get('path') or ''), 'update' if isinstance(old, str) else 'add', hunks, None
+
+
+def _acp_clean(v, deep=0):
+    """What an agent sent, as something every reader of ours can take: no colours, no half character pairs, no control characters but
+    line ends and tabs, no number out of range, nothing nested without end."""
+    if isinstance(v, str):
+        v = ANSI_RE.sub('', v.encode('utf-8', 'replace').decode('utf-8')).replace('\r\n', '\n').replace('\r', '\n')
+        return re.sub('[\x00-\x08\x0b-\x1f\x7f-\x9f]', '', v)
+    if isinstance(v, dict):
+        return {_acp_clean(str(k)): _acp_clean(x, deep + 1) for k, x in v.items()} if deep < 12 else None
+    if isinstance(v, list):
+        return [_acp_clean(x, deep + 1) for x in v] if deep < 12 else None
+    return v if isinstance(v, bool) or isinstance(v, (int, float)) and abs(v) < 2 ** 53 else None
+
+
+class AcpItems:
+    """Writes what an agent sends into <chat>.jsonl. Text comes in small pieces and is written once a piece of another kind
+    follows, so that a line is a whole message; end() writes the last one."""
+
+    def __init__(self, path):
+        self.path, self.lock = Path(path), threading.RLock()
+        self.part, self.text, self.replay, self.n = None, '', False, 0
+        self.calls, self.lost, self.title, self.ctx, self.limit = {}, False, None, None, None
+
+    def put(self, it, replay=False):
+        """One item. A write that fails leaves no half line, and the chat says so once there is room again."""
+        now = {} if replay else {'ts': time.time()}
+        with self.lock:
+            raw = b''.join(json.dumps(dict(x, **now)).encode() + b'\n' for x in ([self._note(ACP_LOST)] if self.lost else []) + [it])
+            try:
+                with open(self.path, 'ab', buffering=0) as f:
+                    at = f.seek(0, 2)
+                    try:
+                        whole = f.write(raw) == len(raw)
+                    except OSError:
+                        whole = False
+                    if not whole:
+                        f.truncate(at)
+                self.lost = not whole
+            except OSError:
+                self.lost = True
+            if self.lost:
+                log_once('acp-disk', 'acp: a chat could not be written down')
+            self.n += 1
+            if self.n % 500 == 0:  # one answer without end
+                self.trim()
+
+    @staticmethod
+    def _note(text):
+        return {'k': 'note', 'what': 'error', 'text': text}
+
+    def note(self, text):
+        self.end()
+        self.put(self._note(text))
+
+    def cut(self):
+        """The agent or the keeper is gone in the middle of a turn. With nothing after the message, nobody knows if it arrived."""
+        self.end()
+        self.note(ACP_MAYBE if self.last().get('k') == 'user' else ACP_CUT)
+
+    def update(self, u, replay=False):
+        u, kind = _acp_clean(u), u['sessionUpdate']
+        with self.lock:
+            part = {'user_message_chunk': 'user', 'agent_message_chunk': 'text', 'agent_thought_chunk': 'think'}.get(kind)
+            if part == 'user' and not replay:
+                return  # what was sent just now is there already
+            if part:
+                c = u['content'] if isinstance(u.get('content'), dict) else {}
+                part = (part, str(u.get('messageId')))
+                if part != self.part:
+                    self.flush()
+                self.part, self.replay = part, replay
+                self.text += c['text'] if isinstance(c.get('text'), str) else f'[{_chat_line(c.get("type"), 40)}]'
+                self.flush(CHAT_THOUGHT if part[0] == 'think' else CHAT_TEXT)
+            elif kind in ('tool_call', 'tool_call_update'):
+                self.tool(u, kind == 'tool_call', replay)
+            elif kind == 'plan':
+                self.flush()
+                todos = [{'content': x.get('content'), 'status': x.get('status')} for x in u['entries'][:100] if isinstance(x, dict)] \
+                    if isinstance(u.get('entries'), list) else []
+                self.put(_chat_tool({'name': 'TodoWrite', 'id': f'{self._size()}-plan', 'input': {'todos': todos}}), replay)
+            elif kind == ACP_TOO_LARGE:
+                self.flush()
+                self.put(self._note(u['text']), replay)
+            elif kind == 'session_info_update' and isinstance(u.get('title'), str):
+                self.title = _chat_line(u['title'], 200) or self.title
+            elif kind == 'usage_update':
+                self.ctx, self.limit = (u.get(k) if type(u.get(k)) is int and u[k] >= 0 else None for k in ('used', 'size'))
+
+    def flush(self, over=0):
+        """Write the text that came. over: only what is past that length, in pieces, so that nothing is left out."""
+        with self.lock:
+            while self.part and len(self.text) > over:
+                n = over and (self.text.rfind('\n', over // 2, over) + 1 or over) or len(self.text)
+                piece, self.text = self.text[:n].strip(), self.text[n:]
+                if piece:
+                    self.put({'k': self.part[0], 'text': piece}, self.replay)
+            if not over:
+                self.part = None
+
+    def end(self):
+        """The turn is over: nothing more comes about its calls."""
+        with self.lock:
+            self.flush()
+            for c in self.calls.values():
+                self._show(c, False)
+            self.calls.clear()
+
+    def _size(self):
+        try:
+            return self.path.stat().st_size
+        except OSError:
+            return 0
+
+    def tool(self, u, new, replay=False):
+        """A tool call, or more about one (`new` false). An agent may use an id again, so ours has the place in the file."""
+        tid = u.get('toolCallId')
+        if not isinstance(tid, str):
+            return
+        tid = tid[:200]
+        with self.lock:
+            c = None if new else self.calls.get(tid)
+            if not c and not new and not isinstance(u.get('title'), str):
+                return
+            self.flush()
+            if not c:
+                self.calls.pop(tid, None)
+                c = self.calls[tid] = {'id': f'{self._size()}-{tid[:80]}', 'shown': 0, 'inp': {}, 'files': [], 'res': [], 'out': ''}
+                if len(self.calls) > ACP_CALLS:
+                    self.calls.pop(next(iter(self.calls)))
+            if c.get('over'):
+                return
+            c.update({k: u[k][:2000] for k in ('title', 'kind', 'status') if isinstance(u.get(k), str)})
+            inp = u.get('rawInput') if isinstance(u.get('rawInput'), dict) else {}
+            c['inp'].update({k: _chat_clip(_codex_cmd(inp[k]), 8000)[0] for k in ('command', 'cmd', 'url', 'query', 'pattern') if inp.get(k)})
+            where = u['locations'] if isinstance(u.get('locations'), list) else []
+            for p in [x.get('path') for x in where if isinstance(x, dict)] + [inp.get('path'), inp.get('file_path')]:
+                if isinstance(p, str) and p:
+                    c['path'] = p[:1024]
+                    break
+            if isinstance(u.get('content'), list):
+                rows = [x for x in u['content'] if isinstance(x, dict)]
+                files = [_acp_diff(x) for x in [x for x in rows if x.get('type') == 'diff'][:CODEX_FILES_MAX]]
+                c['files'], c['res'] = [(p, k, [], None) for p, k, _, _ in files], _codex_file_results('', files)
+                c['out'] = _chat_clip('\n'.join(x['content']['text'] for x in rows if isinstance(x.get('content'), dict)
+                                                and isinstance(x['content'].get('text'), str)), CHAT_OUT * 4)[0]
+            raw = u.get('rawOutput')
+            raw = raw.get('output') if isinstance(raw, dict) else raw
+            if isinstance(raw, str) and not c['out']:
+                c['out'] = _chat_clip(raw, CHAT_OUT * 4)[0]
+            over = c.get('status') in ('completed', 'failed')
+            # (an edit waits for what it changes, which the call often comes without)
+            if over or c.get('status') == 'in_progress' and (c['files'] or c.get('kind') != 'edit'):
+                self._show(c, replay)
+            if over:
+                bad, c['over'] = c['status'] == 'failed', True
+                res = [dict(r, id=c['id'] + r['id'], **({'err': True} if bad else {})) for r in c['res']]
+                if bad and res and c['out']:
+                    res[0]['out'] = _chat_clip(c['out'], CHAT_OUT)[0]
+                for r in res or [_codex_result(c['id'], c['out'], bad)]:
+                    self.put(r, replay)
+                c.update(files=[], res=[], out='', inp={})
+
+    def _show(self, c, replay):
+        if c.get('over'):
+            return
+        got = self._lines(c)
+        for it in got[c['shown']:]:
+            self.put(it, replay)
+        c['shown'] = max(c['shown'], len(got))
+
+    @staticmethod
+    def _lines(c):
+        title, kind, path, inp = _chat_line(c.get('title')), c.get('kind'), c.get('path'), c['inp']
+        cmd = inp.get('command') or inp.get('cmd')
+        say = lambda n, **x: [_chat_tool({'name': n, 'id': c['id'], 'input': x})]  # noqa: E731
+        if c['files']:
+            return _codex_file_tools(c['id'], c['files'])
+        if kind == 'execute':
+            return say('Bash', command=cmd or title, description=title if cmd and title != _chat_line(cmd) else None)
+        if kind == 'read' and path:
+            return say('Read', file_path=path)
+        if kind in ('edit', 'delete', 'move') and path:
+            return [dict(it, verb={'edit': 'Edited', 'delete': 'Deleted', 'move': 'Moved'}[kind]) for it in say('Edit', file_path=path)]
+        if kind == 'search':
+            return say('Grep', pattern=inp.get('pattern') or inp.get('query') or title)
+        if kind == 'fetch':
+            return say('WebFetch', url=inp.get('url') or title)
+        return [{'k': 'tool', 'id': c['id'], 'name': title[:120], 'verb': 'Used', 'arg': title or 'a tool'}]
+
+    def last(self):
+        """The last item, {} when there is none."""
+        try:
+            with open(self.path, 'rb') as f:
+                f.seek(max(0, self._size() - (1 << 20)))
+                return next((it for it in reversed(acp_items((0, x) for x in f.read().split(b'\n') if x)) if it), {})
+        except OSError:
+            return {}
+
+    def trim(self):
+        """A chat past ACP_CHAT_MAX keeps its newer half. Whoever reads on from an older place is told to read it again."""
+        with self.lock:
+            size = self._size()
+            if size <= ACP_CHAT_MAX:
+                return
+            try:
+                with open(self.path, 'rb') as f:
+                    f.seek(size - ACP_CHAT_MAX // 2)
+                    f.readline()
+                    raw = f.read()
+                _write_then_replace(self.path, raw)  # (once it is closed: Windows replaces no file that is open)
+            except OSError as e:  # the chat goes on, and the next time tries again
+                log_once('acp-trim', f'acp: a long chat could not be shortened ({type(e).__name__} {e.errno})')
+
+
+def acp_items(rows):
+    items = []
+    for at, raw in rows:
+        try:
+            it = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(it, dict) and isinstance(it.get('k'), str) and _sendable(it):
+            items.append(dict({'id': f'{at}.0'}, **it, o=at))
+    return items
+
+
+def _win_started(pid, end=None):
+    """When a process on Windows began, or None. end: that time, and it is ended if it still is that process."""
+    k32 = _win_k32()
+    h = k32.OpenProcess(0x1000 | (1 if end else 0), False, pid)
+    if not h:
+        return None
+    try:
+        at = _win_created(k32, h)
+        if end and at == end:
+            k32.TerminateProcess(h, 1)
+        return at
+    finally:
+        k32.CloseHandle(h)
+
+
+_win_job = None  # the keeper's job on Windows. It ends nothing: it only says what the agent started and still runs, for the chat
+
+
+def _win_job_api():
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateJobObjectW.restype = k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    k32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p)
+    k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    return k32
+
+
+def _win_note_all():
+    """Windows: put this process, whatever it starts from now on and whatever that starts into a job, to know later what is left.
+    A program that asks to leave it may, as without one."""
+    global _win_job
+    import ctypes
+    from ctypes import wintypes
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [('times', ctypes.c_int64 * 2), ('flags', wintypes.DWORD), ('sets', ctypes.c_size_t * 2), ('active', wintypes.DWORD),
+                    ('affinity', ctypes.c_size_t), ('priority', wintypes.DWORD), ('scheduling', wintypes.DWORD), ('io', ctypes.c_uint64 * 6),
+                    ('memory', ctypes.c_size_t * 4)]
+    k32, how = _win_job_api(), Limits(flags=0x0800)  # BREAKAWAY_OK
+    _win_job = k32.CreateJobObjectW(None, None)
+    if not _win_job or not k32.SetInformationJobObject(_win_job, 9, ctypes.byref(how), ctypes.sizeof(how)) \
+            or not k32.AssignProcessToJobObject(_win_job, k32.GetCurrentProcess()):
+        _win_job = None
+    return bool(_win_job)
+
+
+def _win_in_job():
+    """The numbers of the processes in the job, without this one. None when that can't be read."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Pids(ctypes.Structure):  # JOBOBJECT_BASIC_PROCESS_ID_LIST
+        _fields_ = [('all', wintypes.DWORD), ('n', wintypes.DWORD), ('pids', ctypes.c_size_t * 4096)]
+    got = Pids()
+    if not _win_job_api().QueryInformationJobObject(_win_job, 3, ctypes.byref(got), ctypes.sizeof(got), None):
+        return None
+    return set(got.pids[:got.n]) - {os.getpid()}
+
+
+def _win_windows():
+    """The windows someone can see, as {process number: their class names}. Not the stand-in that every program in a terminal of
+    today has beside its real window."""
+    import ctypes
+    from ctypes import wintypes
+    u32, out = ctypes.WinDLL('user32', use_last_error=True), {}
+    kind = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    u32.EnumWindows.argtypes, u32.IsWindowVisible.argtypes = (kind, wintypes.LPARAM), (wintypes.HWND,)
+    u32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    u32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+
+    def one(w, _):
+        if u32.IsWindowVisible(w):
+            pid, name = wintypes.DWORD(), ctypes.create_unicode_buffer(256)
+            u32.GetWindowThreadProcessId(w, ctypes.byref(pid))
+            u32.GetClassNameW(w, name, 256)
+            if name.value != 'PseudoConsoleWindow':
+                out.setdefault(pid.value, []).append(name.value)
+        return True
+    if not u32.EnumWindows(kind(one), 0):
+        raise OSError('the windows cannot be listed')
+    return out
+
+
+def _acp_windowed(p, q):
+    """Whether a program (q: its line from ps) shows a window, as far as can be told: on Linux it has the parts loaded that every
+    such program needs, on a Mac it is an app. True when that can't be read."""
+    if not sys.platform.startswith('linux'):
+        return bool(re.search(r'(?<!/Python)\.app/Contents/MacOS/', q.get('name') or ''))
+    try:
+        return bool(re.search(r'/lib(?:X11|xcb|wayland-client)[-.]', Path(f'/proc/{p}/maps').read_text(encoding='utf-8', errors='replace')))
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        return e.errno != errno.ESRCH
+
+
+_acp_unsure = False  # something was left running because nobody could say what it is (_acp_still says so)
+
+
+def _acp_began(pid):
+    """When a process on Linux or a Mac began, without ps. None when it is over or that can't be read."""
+    try:
+        if sys.platform.startswith('linux'):
+            ticks = int(Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace').rpartition(')')[2].split()[19])
+            boot = re.search(r'^btime (\d+)', Path('/proc/stat').read_text(encoding='utf-8'), re.M)
+            return int(boot.group(1)) + ticks / os.sysconf('SC_CLK_TCK')
+        import ctypes
+        import ctypes.util
+        libc = ctypes.CDLL(ctypes.util.find_library('c') or '/usr/lib/libc.dylib', use_errno=True)
+        mib, buf, size = (ctypes.c_int * 4)(1, 14, 1, int(pid)), ctypes.create_string_buffer(4096), ctypes.c_size_t(4096)  # KERN_PROC_PID
+        if libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) != 0 or size.value < 8:
+            return None
+        return int.from_bytes(buf.raw[:8], sys.byteorder) or None  # (kinfo_proc starts with the start time)
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _acp_at(pid):
+    return _win_started(pid) if IS_WIN else _acp_began(pid)
+
+
+def _mac_windows():
+    """The programs on a Mac that can show a window, wherever they are installed: macOS's own list of apps. A Python script is run
+    by an app too, so the path says nothing there. None when the list can't be had."""
+    try:
+        out = subprocess.run(['/usr/bin/lsappinfo', 'list'], capture_output=True, encoding='utf-8', errors='replace', timeout=5,
+                             stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    rows = re.findall(r'\bpid = (\d+)\b[^\n]*?\btype="(\w+)"', out)
+    return {int(p) for p, kind in rows if kind != 'BackgroundOnly'} if rows else None
+
+
+ACP_RUNS_RE = re.compile(r'(?:node|nodejs|bun|deno|pyw?|pythonw?)[\d.]*(?:\.exe)?')  # on Windows only their command lines are asked for
+ACP_CONSOLE = ('conhost.exe', 'openconsole.exe')  # what a program on Windows without a window of its own runs in, and all it starts
+ACP_STAYS_RE = re.compile(r'\.?(?:tmux|screen|claude|codex)\b')
+
+
+def _acp_stays(name, words):
+    """Whether this is tmux, screen, Claude Code or Codex. words: its command line, because the system's name for a program that a
+    script or another program runs is that one's, `node` or `Python`. All of it counts, because nobody knows which flags take a value.
+    None: it can't be read, and then it counts as one."""
+    said = [x.replace('\\', '/') for w in (name or '', *(words or [])) for x in {w, *w.split()}]
+    return words is None or any(ACP_STAYS_RE.match(_name(w)) or CLAUDE_VERSION_RE.search(w) or re.search(r'/(?:claude-code|@openai/codex)/', w)
+                                for w in said)
+
+
+def _acp_spare(procs, top, look=()):
+    """The processes that are never ended by themselves: Claude Code's and Codex's, tmux and screen, other chats' keepers, those
+    with a window, what can't be told apart from these, and all under them. top: the agent, or the keeper. What is above it says nothing about what is under it: it
+    may all have been started from a terminal. look: the ones to look at closely. None when that can't be told: then nothing is."""
+    if not procs or _roster() is None and any(os.path.isdir(c / 'daemon') for _, c, _ in account_folders()):
+        return None
+    procs = {p: dict(q, ppid=0) if p == top else q for p, q in procs.items()}
+    keep = protected_pids([], procs)
+    for f in (paths()['state'] / 'acp').glob('*.json'):
+        try:
+            k = _acp_read(f.stem).get('keeper')
+        except OSError:
+            return None
+        if isinstance(k, list) and k and k[0] != os.getpid():
+            keep |= {k[0], *_descendants(k[0], procs)}
+    try:
+        windows = set(_win_windows()) if IS_WIN else {p for p in look if p in procs and _acp_windowed(p, procs[p])}
+    except Exception:
+        return None
+    ask = {p for p in look if ACP_RUNS_RE.fullmatch(_name((procs.get(p) or {}).get('name')))} if IS_WIN else look  # (Windows takes a second to say)
+    words = _cmdlines(ask) if ask else {}
+    if sys.platform == 'darwin' and look:
+        apps = _mac_windows()
+        if apps is None:
+            return None
+        windows |= apps
+    for p, q in procs.items():
+        if p != top and (p in windows or _acp_stays(q.get('name'), words.get(p) or None if p in ask else [])):
+            keep |= {p, *_descendants(p, procs)}
+        elif IS_WIN and _name(q.get('name')) in ACP_CONSOLE:
+            keep.add(p)  # what stays may run in it. It goes by itself with the last one
+    return keep
+
+
+def _win_runs(p):
+    """When a process on Windows began, or None when it is over: the lists there still have it for a moment after that."""
+    return _win_started(p) if _pid_alive(p) else None
+
+
+def _acp_rows_of(pids, procs):
+    """These as [pid, when it started, its command], without those that are over."""
+    at = _win_runs if IS_WIN else lambda p: time.time() - (procs[p].get('age') or 0)
+    rows = [[p, at(p), procs[p].get('name')] for p in sorted(pids) if p != os.getpid() and not (procs[p].get('name') or '').endswith('<defunct>')]
+    return [x for x in rows if x[1]]
+
+
+def _acp_same(x, procs):
+    """Whether one of those rows is still that program."""
+    return _win_runs(x[0]) == x[1] if IS_WIN else _codex_same(procs.get(x[0]), x[1], x[2])
+
+
+def _acp_session(pid, procs):
+    """The processes in the session of an agent, which is its own. A command in its group is in it too."""
+    out = set()
+    for p in procs:
+        try:
+            if os.getsid(p) == pid:
+                out.add(p)
+        except OSError:
+            pass
+    return out
+
+
+def _acp_under(pid):
+    """What hangs under an agent at this moment, also in a session of its own, without what is never ended by itself. Nothing, when a
+    list can't be had: the agent is still ended then, and only it."""
+    global _acp_unsure
+    try:
+        procs = _codex_ps()
+        got = _acp_under_in(pid, procs) if procs else None
+    except Exception:
+        got = None
+    if got is None:
+        _acp_unsure = True
+    return got or []
+
+
+def _acp_under_in(pid, procs):
+    if IS_WIN:  # it keeps the number of a parent that is gone, which another program can have by now: that one is younger
+        up, at = {}, {pid: _win_started(pid)}
+        for p in _descendants(pid, procs):  # (a parent comes before its children)
+            q = procs[p]['ppid']
+            at[p] = _win_runs(p)
+            up[p] = bool(at[p] and at.get(q)) and at[p] >= at[q] and up.get(q, True)
+        under = [p for p in up if up[p]]
+    else:
+        under = _descendants(pid, procs)
+    spare = _acp_spare(procs, pid, under) if under else None
+    return None if under and spare is None else _acp_rows_of(set(under) - (spare or set()), procs)
+
+
+def _acp_end_own(p):
+    """End an agent (its Popen) with its session: told first, and what is still there after ACP_TERM_S is ended. When nobody can
+    say what else is in the session, only the agent itself. Windows has no sessions like that and no way to ask a program to end,
+    so there it is what hangs under the agent, at once."""
+    import signal
+    global _acp_unsure
+    if IS_WIN:
+        left = _acp_under(p.pid)
+        p.kill()
+        _acp_tell(left)
+        try:
+            p.wait(ACP_TERM_S)  # (it is over a moment after that)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    for sig, wait in ((signal.SIGTERM, ACP_TERM_S), (signal.SIGKILL, 1)):
+        end = time.monotonic() + wait
+        told = set()
+        while True:
+            alive = p.poll() is None
+            procs = _codex_ps()
+            if not procs:  # (it may have taken 10 seconds to say nothing, so it isn't asked again)
+                _acp_unsure = True
+                for s in (sig, signal.SIGKILL):
+                    if p.poll() is None:
+                        p.send_signal(s)
+                        try:
+                            p.wait(ACP_TERM_S)
+                        except subprocess.TimeoutExpired:
+                            pass
+                return
+            own = _acp_session(p.pid, procs) - {p.pid}
+            spare = _acp_spare(procs, p.pid, own) if own else None
+            _acp_unsure = _acp_unsure or bool(own) and spare is None
+            left = [] if spare is None else _acp_rows_of(own - spare, procs)
+            if not alive and not left:
+                return
+            new = [x for x in left if x[0] not in told]
+            if alive and p.pid not in told:
+                p.send_signal(sig)
+            if new:
+                _codex_signal(new, sig)
+            told |= {p.pid, *(x[0] for x in new)}
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.05)
+
+
+def _acp_end(left):
+    """End these now, each only when it is still the one that was written down. For a keeper that hangs."""
+    if IS_WIN:
+        for p, at, _ in left:
+            _win_started(p, at)
+    elif left and _codex_ps():
+        _codex_signal(left, 9)
+    else:
+        for p, at, _ in left:
+            if abs((_acp_began(p) or 0) - at) <= 5:
+                try:
+                    os.kill(p, 9)
+                except OSError:
+                    pass
+
+
+def _acp_tell(left):
+    """Tell these to end and give them a moment. One that stays is left alone. (Windows can't tell, only end.)"""
+    import signal
+    if left:
+        if IS_WIN:
+            _acp_end(left)
+        else:
+            _codex_signal(left, signal.SIGTERM)
+        end = time.monotonic() + ACP_TERM_S
+        while time.monotonic() < end:
+            procs = {} if IS_WIN else _codex_ps() or {}
+            if not any(_acp_same(x, procs) for x in left):
+                break
+            time.sleep(0.05)
+
+
+def _acp_marked(sid, procs):
+    """What carries a chat's mark (on Windows: what is in the keeper's job) and still runs, without what one of them started.
+    None when the job can't be read."""
+    if IS_WIN:
+        pids = _win_in_job() if _win_job else ()
+        if pids is None:
+            return None
+        pids = {p for p in pids if _win_runs(p)}
+    else:
+        mark, pids = f'{ACP_MARK}={sid}'.encode(), set()
+        for p in procs:
+            try:
+                env = Path(f'/proc/{p}/environ').read_bytes() if sys.platform.startswith('linux') else _mac_procargs(p) or b''
+            except OSError:
+                continue  # another user's, or gone
+            if mark in env.split(b'\0'):
+                pids.add(p)
+    pids &= procs.keys()
+    return _acp_rows_of({p for p in pids if procs[p].get('ppid') not in pids and _name(procs[p].get('name')) not in ACP_CONSOLE}, procs)
+
+
+def _acp_still(sid, items, rec):
+    """After its keeper is gone: say once what of the chat still runs, by name and number. It is somebody's by now, so it is not
+    ended. False when that can't be told yet."""
+    global _acp_unsure
+    procs, unsure = _codex_ps(), _acp_unsure or rec.get('unsure')
+    if not procs:
+        if unsure and not rec.get('unsure'):
+            acp_set(sid, unsure=True)  # for whoever looks next
+        return False
+    if rec['keeper'][0] != os.getpid() and not IS_WIN and isinstance(rec.get('agent'), int) and _acp_session(rec['agent'], procs):
+        if not rec.get('gone'):
+            acp_set(sid, gone=time.time())
+        if time.time() - (rec.get('gone') or time.time()) < ACP_TERM_S + 10:
+            return False  # it was killed, and what goes with it (the guard of AcpClient) is still at it
+    said = [x for x in rec.get('left') or [] if _acp_same(x, procs)]
+    marked = _acp_marked(sid, procs)
+    if marked is None:
+        items.note("Switchboard couldn't check whether something from this chat still runs.")
+    new = [x for x in marked or [] if x[0] not in {y[0] for y in said}]
+    if new:
+        names = [f'{_chat_line(_acp_clean(os.path.basename(n or "")), 40) or "a program"} ({p})' for p, _, n in new]
+        more = f' and {len(names) - 10} more' if len(names) > 10 else ''
+        items.note(("Switchboard couldn't check these, so it left them running: " if unsure else 'Still running from this chat: ') + f'{", ".join(names[:10])}{more}.')
+    acp_set(sid, left=said + new, unsure=None)
+    _acp_unsure = False
+    return True
+
+
+def _acp_place(cwd):
+    """A chat runs only where chats may run now, whatever was allowed when it started."""
+    machine_root()  # refuses while this computer's settings can't be read
+    if not in_places(cwd):
+        raise ValueError(ACP_AWAY)
+    if not os.path.isdir(cwd):
+        raise ValueError(ACP_NO_FOLDER)
+
+
+def _acp_why(e):
+    """An error in our words. The agent's own could hold a link or a code to sign in with, so they are left out."""
+    if isinstance(e, AcpError):
+        if e.signed_out:
+            return ACP_SIGN_IN
+        if e.code == ACP_NOT_FOUND:
+            return "Antigravity doesn't have this chat anymore. Start a new one."
+        return 'Antigravity answered with an error' + (f' ({e.code}).' if type(e.code) is int else '.')
+    if isinstance(e, subprocess.TimeoutExpired):
+        return "Antigravity didn't answer in time."
+    if isinstance(e, AcpGone):
+        return str(e)
+    log(f'acp: {type(e).__name__} in a keeper at line {e.__traceback__ and traceback.extract_tb(e.__traceback__)[-1].lineno}')
+    return 'Something went wrong on this computer.'
+
+
+def _acp_call(old, u):
+    """A tool call with what came about it later. Its state and what it printed are not part of what it asks for."""
+    return {**old, **{k: v for k, v in u.items() if v is not None and k not in ('sessionUpdate', 'status', 'rawOutput')}}
+
+
+def acp_digest(cwd, call, options):
+    """The fingerprint of a question: the folder, the tool, all of its input, and what can be answered."""
+    return hashlib.sha256(json.dumps([cwd, call, options], sort_keys=True).encode('ascii')).hexdigest()
+
+
+def acp_card(call, options, cwd):
+    """What an agent asks, for a person to read, in the form gate_card gives. The command, the paths and the changes are there in
+    full, and the agent's own title as its words. A yes is only offered when all of it can be read. `note` says why there is none."""
+    rows, odd = [], False
+    text = lambda v: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, indent=1)  # noqa: E731
+    name = lambda k: f'input: {k}' if k.strip().lower() in ('folder', "in antigravity's words", "yes, in antigravity's words") else k  # (those rows are the card's own)  # noqa: E731
+    inp = call.get('rawInput')
+    real = any(text(v).strip() not in ('', 'null', '[]', '{}') for k, v in (inp.items() if isinstance(inp, dict) else [('', inp)])
+               if k.strip().lower() not in ('description', 'explanation', 'reason'))  # (those only talk about it)
+    if isinstance(inp, dict):
+        rows += [(name(k), text(v)) for k, v in inp.items()]
+    elif inp is not None:
+        rows.append(('input', text(inp)))
+    inp, paths_, same, diff = inp if isinstance(inp, dict) else {}, [], False, False
+    for x in call['content'] if isinstance(call.get('content'), list) else [call['content']] if call.get('content') is not None else []:
+        kind, c = (x.get('type'), x.get('content')) if isinstance(x, dict) else (None, None)
+        if kind == 'content' and set(x) <= {'type', 'content'} and isinstance(c, dict) and set(c) <= {'type', 'text'} \
+                and c.get('type') == 'text' and isinstance(c.get('text'), str):
+            rows.append(('text', c['text']))
+        elif kind == 'diff' and set(x) <= {'type', 'path', 'oldText', 'newText'} and isinstance(x.get('path'), str) \
+                and isinstance(x.get('newText'), str) and isinstance(x.get('oldText'), (str, type(None))):
+            old, new = x.get('oldText'), x['newText']
+            diff = diff or old != new
+            paths_.append(x['path'])
+            rows += [('file', x['path'])] + ([('old text', old)] if old is not None else []) + [('new text', new)]
+            same = same or old is not None and old != new and old.replace('\r\n', '\n') == new.replace('\r\n', '\n')
+        else:
+            odd = True
+            rows.append(('content', text(x)))
+    for x in call['locations'] if isinstance(call.get('locations'), list) else [call['locations']] if call.get('locations') is not None else []:
+        if isinstance(x, dict) and isinstance(x.get('path'), str) and set(x) <= {'path', 'line'} and isinstance(x.get('line'), (int, type(None))):
+            paths_.append(x['path'])
+            rows.append(('path', x['path'] + (f':{x["line"]}' if x.get('line') is not None else '')))
+        else:
+            odd = True
+            rows.append(('path', text(x)))
+    rows += [(name(k), text(v)) for k, v in call.items() if k not in ('toolCallId', 'title', 'kind', 'rawInput', 'content', 'locations')]
+    odd = odd or not rows or ACP_LEFT_OUT in call or any(not isinstance(call.get(k), (str, type(None))) for k in ('title', 'kind')) \
+        or not isinstance(call.get('toolCallId'), str)  # (nobody could say then which later change is about it)
+    rows.append(('folder', cwd))
+    if call.get('title') is not None:
+        rows.append(("in Antigravity's words", text(call['title'])))
+    yes = acp_option({'options': options}, True)  # what it calls that yes can be more than just this once
+    names = [o['name'] for o in options if yes is not None and o['id'] == yes]
+    rows += [("yes, in Antigravity's words", x) for x in names]
+    unnamed = any(not x.strip() or len(x) > 200 or set(x) & set('\r\n\t') for x in names)  # (more lines could look like rows of the card)
+    rows = [(k, v.replace('\r\n', '\n')) for k, v in rows]
+    hidden = same or any(_gate_hidden(x) or _acp_clean(x) != x for r in [*rows, [text(call.get('kind') or '')]] for x in r)
+    detail, left, cut = [], GATE_TEXT, len(rows) > 200
+    for k, v in rows[:200]:
+        k, v = _acp_clean(k), _acp_clean(v)
+        cut = cut or len(k) + len(v) > left
+        detail.append({'name': k[:max(0, left)], 'value': v[:max(0, left - len(k))]})
+        left -= len(k) + len(v)
+    cmd = _codex_cmd(inp.get('command') or inp.get('cmd') or '')
+    lead = next((v for v in (cmd, *paths_, inp.get('path'), inp.get('file_path'), inp.get('url'), call.get('title')) if isinstance(v, str) and v), '')
+    kind = call.get('kind') if isinstance(call.get('kind'), str) else None
+    # paths, the agent's own words and fields nobody knows don't say what would happen
+    vague = not (cmd.strip() if kind == 'execute' else diff if kind == 'edit' else real or diff)
+    card = {'kind': 'permission', 'tool': _acp_clean(kind or 'tool')[:40], 'detail': detail, 'choices': ['deny'],
+            'title': ACP_TITLES['execute'] if cmd else ACP_TITLES.get(kind, 'Use a tool')}
+    _gate_line(card, _acp_clean(lead), rest=True)
+    ask = {'options': options}
+    no = [why for bad, why in (
+        (cut, "It's too long to show whole."), (hidden, "It has characters that don't show."), (odd, "Switchboard doesn't understand all of it."),
+        (vague, "It doesn't say what exactly would happen."), (unnamed, "Its yes doesn't have a short name on one line."),
+        (not acp_option(ask, True), 'Antigravity offers no yes for just this once.')) if bad]
+    note = [' '.join(no) + ' So you can only say no.'] if no else []
+    if not no:
+        card['choices'] = ['allow', 'deny']
+    if not acp_option(ask, False):
+        note.append("Antigravity has no plain no for this, so a no stops what it's doing.")
+    card.update({k: v for k, v in (('cut', cut), ('hidden', hidden), ('note', ' '.join(note))) if v})
+    return card
+
+
+def _acp_asks(rec):
+    """Whether the keeper that wrote this question down is still there. One that can't be told apart now counts as there: it checks
+    every answer itself."""
+    try:
+        k = _acp_read(rec['sid']).get('keeper')
+    except OSError:
+        return True
+    return bool(k) and k[0] == rec['pid'] and acp_running(rec['sid'])
+
+
+def _acp_settle(sid, items, every=False):
+    """What a keeper that is gone left, for whoever has the lock: an answer cut off is said, and a message nobody took is
+    marked not sent. It is never sent later by itself. every: also one that just came."""
+    rec, mail = _acp_read(sid), _acp_mail(sid)
+    for m in _gate_dir().glob(f'{sid}.q-*.open'):  # nobody waits for these answers any more
+        gate_close({'id': m.name.split('.')[1], 'sid': sid}, 'ended')
+    if rec.get('status') == 'busy':
+        acp_set(sid, status='idle')  # first: while this can't be written, nothing is said, or it would be said again each time
+        # (with the message still in its place, it was never sent, and there is nothing to say about it yet)
+        if rec.get('sent') == rec.get('on') or rec.get('on') not in [p.name for p, _ in mail]:
+            items.cut()
+    for p, d in mail:
+        if every or _acp_late(p):
+            if d.get('do') == 'say' and p.name != rec.get('sent'):
+                items.note(f'Not sent: {d.get("text")}')
+            _acp_take(p)
+    if rec.get('keeper'):  # it was killed, or it is this one and it is done
+        if _acp_still(sid, items, rec):
+            acp_set(sid, keeper=None, agent=None, gone=None)
+
+
+def _acp_let_go(sid, hold):
+    """Give the lock back after tidying up. A message that came around then may have found it taken, as if by a keeper, and
+    started none, so that is done here. One keeper too many is no harm: it leaves."""
+    hold.close()
+    try:
+        sent = _acp_read(sid).get('sent')
+        if [p for p, _ in _acp_mail(sid, 'say') if p.name != sent] and not acp_running(sid):
+            acp_spawn(sid)
+    except OSError:
+        pass  # it is marked not sent then
+
+
+def _acp_take(p):
+    """Take a file out of the box: only one can. None when it stays there, because Windows refuses for as long as someone
+    reads it."""
+    end = time.monotonic() + 2
+    while True:
+        try:
+            p.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            if time.monotonic() >= end:
+                return None
+            time.sleep(0.02)
+
+
+class AcpKeeper:
+    def __init__(self, sid, client):
+        self.sid, self.client, self.rec = sid, client, acp_get(sid)
+        self.items = AcpItems(_acp_file(sid, 'jsonl'))
+        self.c = self.t = self.err = self.late = self.session = None  # late: when a turn that was stopped has to be over
+        self.fill = self.turning = self.ending = False
+        self.taken, self.want = set(), {}
+        self.told = (self.rec or {}).get('told')  # the chat said why its questions are told no
+        self.calls, self.open_asks, self.asking = {}, {}, threading.RLock()  # what each tool call wants, and the questions that wait
+        self.unread = False  # something in this turn could not be read
+
+    def run(self):
+        """Until the chat is quiet, it is stopped, or the agent is gone."""
+        left, why = [], None
+        try:
+            with self.client(self.rec['cwd'], chat=self.sid, on_update=self.on_update, on_ask=self.on_ask, on_ask_gone=self.on_ask_gone) as c:
+                self.c = c
+                self.want.update(can={k: c.able(k) for k in ('load', 'resume')}, agent=c.p.pid, agent_at=_acp_at(c.p.pid))
+                try:
+                    self.loop()
+                finally:
+                    left = _acp_under(c.p.pid)  # (nothing leads to it once the agent is gone)
+        except Exception as e:
+            why = _acp_why(e)
+        finally:
+            _acp_tell(left)
+            if self.t:
+                self.t.join(5)  # (the agent is gone, so it ends)
+            self.items.end()
+            if why and self.turning and why == 'The agent stopped.':
+                self.items.cut()
+            elif why:
+                self.items.note(why)
+            self.want['status'] = 'idle'
+            self.save()
+            _acp_settle(self.sid, self.items, every=bool(why) or self.ending)
+
+    def save(self):
+        """Into the record. What could not be written is tried again the next time."""
+        for k in ('title', 'ctx', 'limit'):
+            v = getattr(self.items, k)
+            if v is not None and v != self.rec.get(k):
+                self.want[k] = v
+        if self.told and not self.rec.get('told'):
+            self.want['told'] = True
+        if self.want:
+            try:
+                acp_set(self.sid, **self.want)
+                self.rec.update(self.want)
+                self.want = {}
+            except OSError:
+                pass
+
+    def loop(self):
+        self.go(self.open)
+        quiet = time.monotonic()
+        while True:
+            self.look()
+            mail = [(p, d) for p, d in _acp_mail(self.sid) if p.name not in self.taken]
+            says = [(p, d['text']) for p, d in mail if d.get('do') == 'say' and isinstance(d.get('text'), str)]
+            for p, d in mail:
+                if d.get('do') == 'stop':
+                    self.take(p)
+                    return self.stop()
+                if d.get('do') == 'cancel':
+                    self.take(p)
+                    if self.turning:
+                        self.late = self.late or time.monotonic() + ACP_CANCEL_S
+                    elif says:  # it is still being opened: the message it waits for does not go in
+                        self.items.note(f'Not sent: {says[0][1]}')
+                        self.take(says.pop(0)[0])
+            if self.t and self.t.is_alive():
+                if self.late:
+                    if self.session not in self.c.stopping:
+                        self.c.cancel(self.session)
+                    if time.monotonic() > self.late:
+                        raise AcpGone(ACP_DEAF)
+            elif self.t:
+                self.t = self.late = None
+                if self.err:
+                    raise self.err
+                self.turning, quiet, self.want['status'] = False, time.monotonic(), 'idle'
+                self.items.trim()
+            elif self.c.why:
+                raise AcpGone(self.c.why)
+            elif says:
+                self.send(*says[0])
+            elif time.monotonic() - quiet > ACP_IDLE_S:
+                return
+            self.save()
+            time.sleep(ACP_TICK_S)
+
+    def take(self, p):
+        self.taken.add(p.name)  # also when the file stays: never twice
+        return _acp_take(p)
+
+    def send(self, p, text):
+        """One message. The record names it before it is shown, and it is taken only then: wherever this is ended, the next
+        look knows whether it was sent, and it is shown once."""
+        try:
+            _acp_place(self.rec['cwd'])
+        except (ValueError, RpcError, OSError) as e:  # the folders changed while the chat was open
+            self.take(p)
+            self.items.note(f'{e if isinstance(e, (ValueError, RpcError)) else ACP_AWAY} Not sent: {text}')
+            return
+        self.want.update(status='busy', on=p.name)
+        self.save()
+        if self.want:  # it could not be written down
+            return
+        if self.items.last().get('m') != p.name:
+            self.items.put({'k': 'user', 'text': text, 'm': p.name})
+        took = self.take(p)
+        if took is None:
+            self.want['sent'] = p.name
+            self.save()
+        if took is False or self.want:  # its sender took it back, or nothing could say later that it was sent
+            self.items.note('That message was not sent.')
+            self.want['status'] = 'idle'
+            return
+        self.turning = True
+        with self.asking:
+            self.calls.clear()  # (the last turn is over, and its questions with it)
+            self.unread = False
+        self.go(self.turn, text)
+
+    def go(self, fn, *args):
+        def run():
+            try:
+                fn(*args)
+            except Exception as e:
+                self.err = e
+        self.t = threading.Thread(target=run, daemon=True)
+        self.t.start()
+
+    def stop(self):
+        self.ending = True
+        if self.turning:
+            self.c.cancel(self.session)
+            self.t.join(ACP_STOP_S)
+            if self.t.is_alive():
+                self.items.end()
+                self.items.put({'k': 'note', 'what': 'stopped'})
+
+    def open(self):
+        c, cwd, s = self.c, self.rec['cwd'], self.rec.get('session')
+        try:
+            if s:
+                past = self.items._size() > 0
+                self.fill = not past
+                if c.able('load') and not (past and c.able('resume')):
+                    c.load_session(s, cwd)
+                    self.items.end()
+                elif c.able('resume'):
+                    c.resume_session(s, cwd)
+                else:
+                    raise AcpGone("This version of Antigravity can't open an earlier chat again. Start a new one.")
+        except AcpError as e:
+            if e.code != ACP_NOT_FOUND or self.rec.get('used'):
+                raise
+            s = None  # nothing was ever said in it, so nothing is lost with another one
+        if not s:
+            s = c.new_session(cwd)
+            acp_set(self.sid, session=s)
+        self.session = s
+
+    def turn(self, text):
+        start = time.monotonic()
+        try:
+            how = self.c.prompt(self.session, text)
+        except AcpError as e:  # the chat itself goes on
+            return self.items.note(_acp_why(e))
+        self.items.end()
+        if how == 'cancelled':
+            self.items.put({'k': 'note', 'what': 'stopped'})
+        elif how in ACP_ENDS:
+            self.items.note(ACP_ENDS[how])
+        self.items.put({'k': 'note', 'what': 'turn', 'ms': int((time.monotonic() - start) * 1000)})
+        if not self.rec.get('used'):
+            self.want['used'] = True
+
+    def on_update(self, session, u, replay):
+        if session != (self.session or self.rec.get('session')):
+            return
+        if u['sessionUpdate'] == ACP_UNREAD:
+            return self.on_unread()
+        if not replay and u['sessionUpdate'] in ('tool_call', 'tool_call_update') and isinstance(u.get('toolCallId'), str):
+            self.on_call(u)
+        if self.fill or not replay:
+            self.items.update(u, replay)
+
+    def known(self, tid):
+        """What is known of a tool call. After something nobody could read, one that has not started since may have been in it."""
+        return self.calls.get(tid) or ({'toolCallId': tid, ACP_LEFT_OUT: 'Something about it could not be read.'} if self.unread else {})
+
+    def on_call(self, u):
+        """Keep what a tool call wants, for a question about it. A question whose call changes is not the one on the card any more: it
+        is closed, and the new one gets a card of its own."""
+        tid = u['toolCallId']
+        with self.asking:
+            call = _acp_call(self.known(tid) if u['sessionUpdate'] == 'tool_call_update' else {}, u)
+            self.calls.pop(tid, None)
+            try:
+                big = len(json.dumps(call)) > ACP_CALL_ROOM
+            except Exception:  # nested too deep
+                big = True
+            if big:
+                call = {'toolCallId': tid, 'title': str(call.get('title'))[:2000], ACP_LEFT_OUT: 'Too large to show.'}
+            if u.get('status') not in ('completed', 'failed'):
+                self.calls[tid] = call
+                full = [k for k, c in self.calls.items() if ACP_LEFT_OUT not in c]
+                if len(full) > 50:
+                    self.calls[full[0]] = {'toolCallId': full[0], ACP_LEFT_OUT: 'Not kept.'}
+            for key, q in list(self.open_asks.items()):
+                if q['call'].get('toolCallId') == tid:
+                    done, new = False, _acp_call(q['call'], u)
+                    try:
+                        if acp_digest(self.rec['cwd'], new, q['ask']['options']) == q['rec']['digest']:
+                            continue
+                        self.close_ask(key, 'changed')
+                        done = self.open_ask(q['ask'], new)
+                    except Exception as e:
+                        log(f'acp: {type(e).__name__} in a question that changed')
+                    if not done:
+                        self.close_ask(key, 'changed')
+                        self.no(q['ask'], ACP_NO_AGAIN)
+
+    def on_unread(self):
+        """Something came that nobody could read, and it may have been about any tool call. So no open question gets a yes, and in
+        this turn only a call that starts after it can get one."""
+        with self.asking:
+            self.unread = True
+            self.calls.clear()
+            for key, q in list(self.open_asks.items()):
+                self.close_ask(key, 'changed')
+                self.no(q['ask'], ACP_NO_AGAIN)
+
+    def on_ask(self, ask):
+        """A question becomes a card. When nobody could see one, the answer is no, just this once. Whatever is odd about the question,
+        the agent never waits for nothing."""
+        cards, gate, done = option(ACP_CARDS), gate_on(), False
+        if cards and gate:
+            try:
+                with self.asking:
+                    tid = ask['call'].get('toolCallId')
+                    done = self.open_ask(ask, _acp_call(self.known(tid) if isinstance(tid, str) else {}, ask['call']))
+            except Exception as e:
+                log(f'acp: {type(e).__name__} in a question')  # never what it was about
+        if done:
+            return self.show(ask)
+        why = ACP_TOLD_NO if not cards else ACP_NO_AGAIN if gate or self.told else ACP_GATE_OFF.format(SB_HOME)
+        self.told = self.told or (cards and not gate)
+        self.no(ask, None)
+        self.show(ask)
+        self.items.put(self.items._note(why))
+
+    def show(self, ask):
+        """The call it asks about, on the chat page."""
+        self.items.update(dict(ask['call'], title=ask['call'].get('title') or 'something', status='in_progress', sessionUpdate='tool_call_update'))
+        self.items.flush()
+
+    def no(self, ask, say=ACP_SAID_NO):
+        """No, just this once. When it has no such answer, the turn is stopped. False: the question was gone."""
+        no = acp_option(ask, False)
+        went = self.c.answer(ask['key'], no) if no else ask['key'] in self.c.asks
+        if not no:  # (the loop does it: cancel() would wait for whoever calls this)
+            self.late = self.late or time.monotonic() + ACP_CANCEL_S
+        if say and went:
+            self.items.note(say)
+        return went
+
+    def open_ask(self, ask, call):
+        """Write a question down as a card. False when it could not be."""
+        now, cwd = time.time(), self.rec['cwd']
+        rec = dict(acp_card(call, ask['options'], cwd), v=1, id=f'q-{os.urandom(16).hex()}', sid=self.sid, agent=AGENT_AGY, asked=now,
+                   expires=now + GATE_HOLD, pid=os.getpid(), digest=acp_digest(cwd, call, ask['options']))
+        if not _gate_put(_gate_file(rec['id']), rec) or not _gate_put(_gate_dir() / f'{self.sid}.{rec["id"]}.open', {}):
+            return False
+        self.open_asks[ask['key']] = {'rec': rec, 'ask': ask, 'call': call}
+        return True
+
+    def close_ask(self, key, why):
+        q = self.open_asks.pop(key, None)
+        if q:
+            gate_close(q['rec'], why)
+
+    def on_ask_gone(self, ask):
+        """Taken back, or the turn or the program is over: a later answer is told that it's gone."""
+        with self.asking:
+            self.close_ask(ask['key'], 'gone')
+            if ask.get('twice'):
+                self.late = self.late or time.monotonic() + ACP_CANCEL_S
+                self.items.note(ACP_TWICE)
+
+    def look(self):
+        """Give the answers that came to the agent, and stop the turn when nobody answered for a day."""
+        for key in list(self.open_asks):
+            with self.asking:
+                q = self.open_asks.get(key)
+                try:
+                    if not q or self.answer(key, q) or time.time() < q['rec']['expires']:
+                        continue
+                    _gate_put(_gate_file(q['rec']['id'], '.closed'), {'why': 'expired', 'at': time.time()})
+                    if self.answer(key, q):  # one that came at that very second. From here on its sender takes it back
+                        continue
+                except OSError:
+                    continue  # (Windows: its sender has it open)
+                self.close_ask(key, 'expired')
+                self.late = self.late or time.monotonic() + ACP_CANCEL_S
+            self.items.note(ACP_NOBODY)
+
+    def answer(self, key, q):
+        """Take the answer to a question when one is there and fits, and give it to the agent. All of it is compared here, at that
+        moment, with the question as this process holds it. True: the question is over."""
+        rec, ask = q['rec'], q['ask']
+        ans_p, took_p, goes = (_gate_file(rec['id'], x) for x in ('.answer', '.taken', '.goes'))
+        ans = _gate_read(ans_p)
+        if not ans:
+            return False
+        at, choice = ans.get('at'), ans.get('choice')
+        if not isinstance(at, (int, float)) or abs(time.time() - at) > GATE_FRESH or ans.get('id') != rec['id'] or ans.get('sid') != self.sid \
+                or choice not in rec['choices'] + ['interrupt'] or ans.get('digest') != rec['digest'] \
+                or acp_digest(self.rec['cwd'], q['call'], ask['options']) != rec['digest']:
+            log(f'answer refused by {rec["id"]}: it is old or does not fit')
+            _gate_rm(ans_p)
+            return False
+        if choice == 'allow':
+            if not gate_on() or not option(ACP_CARDS):  # turned off while it waited
+                self.close_ask(key, 'off')
+                self.no(ask, ACP_GATE_OFF.format(SB_HOME) if option(ACP_CARDS) else ACP_TOLD_NO)
+                return True
+            try:
+                _acp_place(self.rec['cwd'])
+            except (ValueError, RpcError, OSError) as e:  # the folders changed while it waited
+                self.close_ask(key, 'away')
+                self.no(ask, f'{e if isinstance(e, (ValueError, RpcError)) else ACP_AWAY} So the answer was no.')
+                return True
+        # Written before the agent hears it, and only renamed after that, which also works on a full disk. So its sender never hears
+        # that a yes didn't count when it did.
+        if not _gate_put(goes, {'at': time.time()}) and not goes.exists() and choice == 'allow':
+            log(f'answer refused by {rec["id"]}: it could not be written down')
+            _gate_rm(ans_p)
+            return False
+        try:
+            os.rename(ans_p, took_p)
+        except FileNotFoundError:
+            return False  # its sender took it back this moment
+        if _gate_read(took_p) != ans:
+            log(f'answer refused by {rec["id"]}: it changed on its way')
+            self.close_ask(key, 'changed')
+            self.no(ask, ACP_NO_AGAIN)
+            _gate_rm(goes)
+            return True
+        self.close_ask(key, 'answered')
+        if choice == 'allow':
+            went = self.c.answer(key, acp_option(ask, True))
+        elif choice == 'deny':
+            went = self.no(ask)
+        else:
+            went, self.late = key in self.c.asks, self.late or time.monotonic() + ACP_CANCEL_S
+        try:
+            _swap(goes, _gate_file(rec['id'], '.done' if went else '.gone'))
+        except OSError:
+            log(f'{rec["id"]}: nobody can say whether the answer counted')
+        log(f'{rec["id"]} answered: {choice}')
+        return True
+
+
+def acp_run_main(sid, client=None, own=False):
+    """`sb.py acp-run <chat>`. Another keeper that has the chat takes what came, and this one goes. Whoever gives the lock
+    back looks again after that: a message that came just before found it taken and started no keeper. own: this process is
+    the keeper and nothing else."""
+    if not acp_get(sid):
+        return 2
+    if own and IS_WIN and not _win_note_all():
+        log('acp: what a chat leaves running will not be said here')
+    taken = set()
+    while True:
+        hold = acp_hold(sid, 1)  # (a list that tidies up has it for a moment, and looks for messages after that)
+        if not hold:
+            return 0
+        try:
+            k = AcpKeeper(sid, client or agy_client)
+            _acp_settle(sid, k.items)
+            waits = lambda: [p for p, _ in _acp_mail(sid, 'say') if p.name not in taken and p.name != _acp_read(sid).get('sent')]  # noqa: E731
+            if waits():
+                k.taken, me = taken, (_codex_ps() or {}).get(os.getpid()) or {} if not IS_WIN else {}
+                acp_set(sid, status='starting', keeper=[os.getpid(), _win_started(os.getpid()) if IS_WIN else time.time() - (me.get('age') or 0), me.get('name')])
+                try:
+                    _acp_place(k.rec['cwd'])
+                except (ValueError, RpcError) as e:
+                    k.items.note(str(e))
+                    _acp_settle(sid, k.items, every=True)
+                    acp_set(sid, status='idle')
+                else:
+                    k.run()
+        finally:
+            hold.close()
+        if not waits():
+            return 0
+
+
+def acp_spawn(sid):
+    """A keeper that outlives this call and the link program, which on Linux needs the KillMode of its unit (unit.rs)."""
+    me = installed_sb_path() if Path(installed_sb_path()).exists() else str(Path(__file__).resolve())
+    args = [sys.executable, me, 'acp-run', sid]
+    if not IS_WIN:
+        return _detach(args)
+    kw = {'cwd': str(Path.home()), 'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}
+    base = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(args, creationflags=base | 0x01000000, **kw)  # CREATE_BREAKAWAY_FROM_JOB
+    except OSError:
+        subprocess.Popen(args, creationflags=base, **kw)
+
+
+def _acp_text(text):
+    if not isinstance(text, str) or len(text) > ACP_SAY_MAX:
+        raise ValueError('message too long')
+    return _acp_clean(text).strip()
+
+
+def _acp_on():
+    if not option(ACP_KEY):
+        raise ValueError('Antigravity chats are not ready yet.')
+
+
+def acp_start(req, now):
+    """The `start` verb with agent: antigravity. The agent itself starts with the first message."""
+    _acp_on()
+    cwd = _job_dir(machine_root(), req.get('folder'))
+    name = req.get('name') or None
+    if name is not None:
+        need_name(name)
+    text = _acp_text(req.get('prompt') or '')
+    if not agy_exe():
+        raise ValueError(AGY_MISSING)
+    folder = str(cwd)
+    if outside_root(folder) and not _is_home(folder) and req.get('trust') is not True:
+        raise TrustNeeded(shown_path(cwd))
+    jid = job_id(req)
+    if came_before(jid):
+        return {'ok': True, 'job': jid}
+    import uuid
+    sid, jid = str(uuid.uuid4()), jid or os.urandom(6).hex()
+    p = _acp_file(sid, 'json')
+    p.parent.mkdir(mode=0o700, exist_ok=True)
+    _jput(p, {'sid': sid, 'agent': AGENT_AGY, 'account': AGENT_AGY, 'cwd': folder, 'name': name, 'created': now, 'status': 'idle',
+              'first': _chat_line(text, 200) or None})
+    if text:
+        acp_say(sid, text, now)
+    _jput(paths_q()['queue'] / f'{jid}.result.json', dict(_acp_done(acp_get(sid), now), name=name))
+    return {'ok': True, 'job': jid}
+
+
+def _acp_done(rec, now):
+    return {'state': 'done', 'sid': rec['sid'], 'bg_id': _acp_bg(rec['sid']), 'cwd': rec['cwd'], 'agent': AGENT_AGY, 'account': AGENT_AGY,
+            'finished': now}
+
+
+def _acp_bg(sid):
+    return sid.replace('-', '')[:20]
+
+
+def acp_say(sid, text, now):
+    """Hand a message to the chat's keeper, and start one when none is there."""
+    _acp_on()
+    _acp_place((acp_need(sid) or {}).get('cwd') or '')
+    text = _acp_text(text)
+    if not text:
+        raise ValueError('The message is empty.')
+    if len(_acp_mail(sid, 'say')) >= ACP_WAITING:
+        raise RpcError(f'{ACP_WAITING} messages are waiting in this chat already. Wait for the answer first.')
+    p = None
+    try:
+        p = _acp_post(sid, 'say', text)
+        if not acp_running(sid):
+            acp_spawn(sid)
+        acp_set(sid, prompt_at=now)
+    except OSError as e:
+        if p and not acp_running(sid) and not _acp_take(p):
+            return
+        if not p or not acp_running(sid):
+            raise RpcError("That computer couldn't take the message, so nothing was sent." +
+                           (' Its disk is full.' if e.errno == errno.ENOSPC else '')) from None
+
+
+def acp_busy(sid):
+    """Whether a message waits or is being answered. In this order: a keeper takes a message once its record says busy."""
+    return bool(_acp_mail(sid, 'say')) or acp_running(sid) and (acp_get(sid) or {}).get('status') != 'idle'
+
+
+def acp_stop(rec):
+    """End the chat's keeper and all under it. True once it is gone."""
+    sid = rec['sid']
+    if acp_running(sid) or _acp_mail(sid):
+        _acp_post(sid, 'stop')
+    for wait in (ACP_STOP_S + ACP_CLOSE_S + 3 * ACP_TERM_S + 7, 5):
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            hold = acp_hold(sid)
+            if hold:  # no keeper, or none any more: what waited is marked
+                try:
+                    _acp_settle(sid, AcpItems(_acp_file(sid, 'jsonl')), every=True)
+                finally:
+                    _acp_let_go(sid, hold)
+                return True
+            time.sleep(0.1)
+        rec = acp_get(sid) or {}
+        me = rec.get('keeper')
+        if isinstance(me, list) and len(me) == 3 and acp_running(sid):  # it hangs
+            agent, at = rec.get('agent'), rec.get('agent_at')
+            left = _acp_under(agent) if agent and at else []
+            now = _acp_at(agent) if agent and at else None  # (looked at after that list, so it was that program all the time)
+            if now is None or abs(now - at) > (0 if IS_WIN else 2):
+                left = []  # its number may be another program's by now
+            elif IS_WIN:
+                left.append([agent, at, None])
+            _acp_end([me])  # (and its agent goes with it, by its guard. Windows has none)
+            _acp_tell(left)
+    return False
+
+
+def acp_rows(now):
+    """Rows for `list`, in the shape of the others. One that fails is left out, and the others are there."""
+    out, hidden = [], _jdict(paths()['state'] / 'dismissed.json')
+    for f in (paths()['state'] / 'acp').glob('*.json'):
+        try:
+            row = _acp_row(f.stem, now, hidden)
+        except Exception:
+            row = log_once('acp-row', f'acp: a chat is not listed: {traceback.format_exc(limit=2)}')
+        if row:
+            out.append(row)
+    return out
+
+
+def _acp_row(sid, now, hidden):
+    r, chat = _acp_read(sid), _acp_file(sid, 'jsonl')
+    if not r:
+        return None
+    running = acp_running(sid)
+    if not running and (r.get('status') == 'busy' or r.get('keeper') or any(_acp_late(p) for p, _ in _acp_mail(sid))):
+        hold = acp_hold(sid)
+        if hold:
+            try:
+                _acp_settle(sid, AcpItems(chat))
+            except OSError:
+                pass  # the next look tries again
+            finally:
+                _acp_let_go(sid, hold)
+    busy = acp_busy(sid)
+    opens = gate_opens(now, sid) if busy else []
+    try:
+        written = chat.stat().st_mtime
+    except OSError:
+        written = None
+    last = max(x for x in (written, r.get('prompt_at'), r.get('created'), 0) if isinstance(x, (int, float)))
+    mark = hidden.get(sid)
+    mark = mark.get('at') if isinstance(mark, dict) else mark
+    if isinstance(mark, (int, float)) and max(r.get('created') or 0, r.get('prompt_at') or 0) <= mark:
+        return None
+    if not running and now - last > CODEX_KEEP_S:
+        if written and (r.get('can') or {}).get('load'):  # the agent gives it back when the chat goes on
+            try:
+                chat.unlink()
+            except OSError:
+                pass
+        return None
+    return _acp_clean({
+                'sid': sid, 'title': r.get('name') or r.get('title') or r.get('first') or 'New Antigravity chat', 'cwd': r['cwd'],
+                'folder': folder_of(r['cwd']), 'mtime': last, 'active': last, 'ctx': r.get('ctx'), 'limit': r.get('limit'), 'model': None,
+                'cold': False, 'cache_left': None, 'cache_expires_at': None, 'cache_ttl': None,
+                'turn_started': r.get('prompt_at') if busy else None, 'turn_open': True if busy else None, 'kind': 'background',
+                **({'needs': f"{opens[0]['title']}: {opens[0]['line']}"} if opens else {}), **gate_row({'kind': 'background'}, opens),
+                'status': 'waiting' if opens else 'busy' if busy else 'idle' if running else 'stopped', 'state': None, 'bg_id': _acp_bg(sid), 'url': None,
+                'handoff': False, 'handoff_fresh': False, 'flags': {}, 'started': r.get('created'), 'now': {}, 'launch': None,
+                'handoff_of': None, 'last_ts': last, 'archived': None, 'account': AGENT_AGY, 'agent': AGENT_AGY})
+
+
+ACP_VERBS = ('busy', 'stop', 'dismiss', 'resume', 'rename', 'fresh', 'handoff', 'compact', 'summary', 'tail', 'subagents', 'say', 'interrupt')
+
+
+def rpc_acp(verb, req, now, rec):
+    """A verb about a chat over ACP (rec: acp_get's answer). One that runs is told apart nowhere: a message starts it."""
+    sid = rec['sid']
+    if verb == 'busy':
+        busy = acp_busy(sid)
+        return {'ok': True, 'live': busy, 'subagents': [], 'commands': [], 'replying': busy, 'pending': [], 'lasting': [],
+                'summary': '' if not busy else 'Antigravity is waiting for your answer.' if gate_opens(now, sid) else 'Antigravity is still replying.'}
+    if verb == 'subagents':
+        return {'ok': True, 'sid': sid, 'agents': [], 'counts': dict.fromkeys(('running', 'finished', 'failed', 'stopped'), 0),
+                'more': 0, 'now': now}
+    if verb == 'say':
+        acp_say(sid, req.get('text'), now)
+        return {'ok': True}
+    if verb == 'interrupt':  # only the answer: the chat goes on
+        if acp_busy(sid):
+            _acp_post(sid, 'cancel')
+        return {'ok': True}
+    if verb in ('stop', 'dismiss'):
+        if verb == 'stop' and req.get('if_idle'):
+            raise RpcError('Antigravity chats end by themselves once they are quiet.')
+        try:
+            over = acp_stop(rec)
+        except OSError:
+            over = False
+        if not over:
+            raise RpcError("Couldn't confirm that this Antigravity chat stopped. Try again in a moment.")
+        if verb == 'dismiss':
+            locked_update(paths()['state'] / 'dismissed.json', lambda d: dict(d, **{sid: now}))
+        return {'ok': True}
+    if verb == 'resume' and not req.get('fork'):  # nothing to do but the message
+        if req.get('prompt'):
+            acp_say(sid, req['prompt'], now)
+        jid = os.urandom(6).hex()
+        _jput(paths_q()['queue'] / f'{jid}.result.json', _acp_done(rec, now))
+        return {'ok': True, 'job': jid}
+    if verb == 'rename':
+        name = req.get('name') or None
+        if name is not None:
+            need_name(name)
+        try:
+            acp_set(sid, name=name)
+        except OSError:
+            raise RpcError(ACP_SHUT) from None
+        return {'ok': True, 'name': name}
+    raise ValueError('Antigravity chats do not do that yet.')
 
 
 # ---------------------------------------------------------------- Shared context (setup_shared_context)
@@ -16356,23 +23146,155 @@ SHARE_MEMORY_LINES = 200          # what Claude Code itself loads of MEMORY.md
 _IMPORT_RE = re.compile(r'(?<![\w`@])@((?:~/|/|\.{1,2}/)?[\w.\-]+(?:/[\w.\-]+)*)')
 
 
+def _net_host(path):
+    """The server a path as written names (\\\\server\\share, with either slash), in lower case. '' for a path on this
+    computer, '?' for a device path, which can lead anywhere."""
+    t = str(path).strip().replace('\\', '/')
+    if re.match(r'(?i)//\?/([a-z]:|volume\{)', t):
+        return ''
+    t = re.sub(r'(?i)^//\?/unc/', '//', t)
+    if not t.startswith(('//', '/??/')):
+        return ''
+    host = t.lstrip('/').split('/')[0].lower()
+    return '?' if host in ('', '.', '?', '??') else host
+
+
+def _own_link(p):
+    """A link the person put in their own folders (dotfiles on a share, say): not one a project can bring."""
+    home, cdir = user_home(), claude_dir(ACCOUNT_DEFAULT)
+    own = {q for d in (cdir, _codex_user_home(), home / '.agents') for q in (d, d.parent.resolve() / d.name)}
+    up = p.parent
+    return up == home or up in own or any(p == d or p in d.parents or d / 'projects' in p.parents for d in own) \
+        or (up.name in ('skills', 'rules') and up.parent in own)
+
+
+def _follow(at, path):
+    """Where path leads from the folder `at`, links followed. None when it names a server on the network other than
+    the one `at` is on: Windows signs in to a server as soon as a file there is looked at, and a downloaded project can
+    name any. So each link is read before it is followed."""
+    at, todo, links = Path(at), [str(path)], 0
+    while todo:
+        n = todo.pop()
+        if isinstance(n, str):  # as written, in a file or a link
+            host = _net_host(n)
+            if host and (host == '?' or host != _net_host(at)):
+                return None
+            q = Path(re.sub(r'^\\\\\?\\(?=[A-Za-z]:)', '', n))
+            if q.anchor:
+                at = Path((at / q).anchor)
+            todo += [(x,) for x in reversed(q.parts[1:] if q.anchor else q.parts)]
+            continue
+        p = at.parent if n[0] == '..' else at / n[0]
+        try:
+            to = os.readlink(p) if n[0] != '..' else None
+        except (OSError, ValueError):
+            to = None  # not a link, or not there
+        if to is None:
+            at = p
+            continue
+        links += 1
+        if links > 40 or to[:1] == '\\' and to[:2] != '\\\\':
+            return None  # a link to itself, or Windows' own names (\\Device\\..., \\Sessions\\...), which can lead to a server
+        if _net_host(to) not in ('', '?') and _own_link(p):
+            at = Path(to)
+        todo.append(to)
+    return at
+
+
+def _off_net(p):
+    """p, unless a link on its way leads to a server on the network (see _follow): then None."""
+    p = Path(os.path.abspath(p)) if IS_WIN else Path(p) if os.path.isabs(p) else Path.cwd() / p  # (only Windows drops x/.. unseen)
+    return p if _follow(Path(p.anchor), p.relative_to(p.anchor)) is not None else None
+
+
+# A project can be downloaded, so whatever reads one uses these (#466). Its files: read_plain, or plain_text and plain_json.
+# Its folders: entry_is_dir for each entry of a listing, or walk_plain. Never open, read_text, is_dir or os.walk.
+PLAIN_MAX = 1024 * 1024
+
+
+def read_plain(p, limit=PLAIN_MAX, cut=False):
+    """The bytes of a normal file that is at most `limit` long (cut: its first `limit` bytes, however long it is). OSError
+    for anything else: a folder, a pipe, a device, a file that grows past the limit, a link to the network (_follow)."""
+    at = _off_net(p)
+    if at is None or not stat.S_ISREG(os.stat(at).st_mode):  # looked at before it is opened: opening a device can do something
+        raise OSError(errno.EINVAL, 'not a normal file on this computer', str(p))
+    fd = os.open(at, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOCTTY', 0))
+    raw = bytearray()
+    with open(fd, 'rb', buffering=0) as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # swapped since
+            raise OSError(errno.EINVAL, 'not a normal file', str(p))
+        while len(raw) <= limit:  # (a size on the disk says nothing of a file in /proc, or of one that grows)
+            more = f.read(min(1 << 20, limit + 1 - len(raw)))
+            if not more:
+                break
+            raw += more
+    if len(raw) > limit and not cut:
+        raise OSError(errno.EFBIG, 'file too big', str(p))
+    return bytes(raw[:limit])
+
+
+def plain_text(p, limit=PLAIN_MAX, cut=False, errors='strict'):
+    """A project file's text by read_plain, line ends as \\n. None when it can't be read or isn't text."""
+    try:
+        return read_plain(p, limit, cut).decode('utf-8', errors).replace('\r\n', '\n').replace('\r', '\n')
+    except (OSError, ValueError):
+        return None
+
+
+def plain_json(p, limit=PLAIN_MAX):
+    """The JSON object in a project's file by read_plain, None when there is none."""
+    try:
+        d = json.loads(plain_text(p, limit) or 'null')
+    except (ValueError, RecursionError):  # (a file of nothing but brackets)
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def entry_is_dir(p, links=True):
+    """Whether p, an entry of a folder that is being listed, is a folder. A link is read before it is followed, and one to
+    the network is not a folder; links=False: no link is."""
+    p = Path(p)
+    if not links and p.is_symlink():
+        return False
+    return _follow(p.parent, p.name) is not None and p.is_dir()
+
+
+def walk_plain(root):
+    """os.walk(root) that never looks through a link: os.walk asks what each one leads to. Links are among the files."""
+    todo = [str(root)]
+    while todo:
+        at, dirs, files = todo.pop(), [], []
+        try:
+            with os.scandir(at) as it:
+                for e in it:
+                    try:
+                        os.readlink(e.path)  # (a Windows junction is no symlink, and leads elsewhere all the same)
+                        isdir = False
+                    except (OSError, ValueError):
+                        try:
+                            isdir = e.is_dir(follow_symlinks=False)
+                        except OSError:
+                            isdir = False
+                    (dirs if isdir else files).append(e.name)
+        except OSError:
+            continue
+        yield at, dirs, files
+        todo += [os.path.join(at, d) for d in reversed(dirs)]
+
+
 def _share_read(p):
     """A small text file's text, else None (missing, a folder, too big, not text)."""
-    try:
-        p = Path(p)
-        if not p.is_file() or p.stat().st_size > SHARE_FILE_MAX:
-            return None
-        return p.read_text(encoding='utf-8')
-    except (OSError, UnicodeDecodeError, ValueError):
-        return None
+    return plain_text(p, SHARE_FILE_MAX)
 
 
 def _share_same(a, b):
     """Two files are one (a link to the other) or say the same thing."""
     try:
+        if _off_net(a) is None or _off_net(b) is None:
+            return False
         if Path(a).resolve() == Path(b).resolve():
             return True
-    except OSError:
+    except (OSError, RuntimeError):
         return False
     ta, tb = _share_read(a), _share_read(b)
     return ta is not None and tb is not None and ta.strip() == tb.strip()
@@ -16394,7 +23316,7 @@ def _share_dirs(cwd):
         if inside and (d == home or home not in d.parents):
             break
         chain.append(d)
-    root = next((i for i, d in enumerate(chain) if (d / '.git').exists()), None)
+    root = next((i for i, d in enumerate(chain) if os.path.lexists(d / '.git')), None)
     return list(reversed(chain[:root + 1] if root is not None else chain[:1]))
 
 
@@ -16404,28 +23326,84 @@ def _share_strip_code(text):
     return re.sub(r'`[^`\n]*`', '', text)
 
 
-def _claude_imports(path, text, skip, depth=0, seen=None):
+def _share_inside(p, roots):
+    """The real file behind p, links followed, is inside one of `roots`, and it is not one that can hold keys."""
+    try:
+        if _off_net(p) is None:
+            return False
+        p = Path(p).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    root = next((r for r in roots if r in p.parents), None)
+    parts = p.relative_to(root).parts if root is not None else ()  # (.GIT is .git on a Mac and on Windows)
+    return root is not None and '.git' not in (x.lower() for x in parts) and not _secret_name(parts)
+
+
+def _import_roots(p, roots):
+    """What an imported file p can import itself. The user's own files may bring in anything under the home folder, but
+    one they took from a project only what is in that project."""
+    home, cdir = user_home(), claude_dir(ACCOUNT_DEFAULT).resolve()
+    if home not in roots:
+        return roots
+    top = next((d for d in p.parents if os.path.lexists(d / '.git')), None)
+    return roots if top is None or top == cdir or top == home or top in home.parents else (top,)
+
+
+def _others_memory(p, by):
+    """p is among Claude Code's own notes on each project, and the file that names it, `by`, isn't the user's."""
+    cdir = claude_dir(ACCOUNT_DEFAULT)
+    notes = str(cdir.resolve() / 'projects').lower()
+    return any(str(d).lower() == notes for d in p.parents) and not {cdir, cdir.resolve()} & set(Path(by).parents)
+
+
+def _share_root(d, dirs):
+    """What a project's files in folder d can bring in: its repository. A repository as wide as the home folder says
+    nothing about what is in it, so there it's d alone."""
+    top, home = dirs[0], user_home()
+    return (d if top == home or top in home.parents else top,)
+
+
+def _share_left(left, where):
+    """The note about what stayed out, so the user hears of it."""
+    left = list(dict.fromkeys(left))
+    if not left:
+        return ''
+    more = f'\n- and {len(left) - 10} more' if len(left) > 10 else ''
+    return (f'Left out by Switchboard: these are outside {where}, or can hold keys. Tell the user in your first answer, '
+            'and don\'t open them unless the user asks.\n' + '\n'.join(f'- {x[:240]}' for x in left[:10]) + more + '\n\n')
+
+
+def _claude_imports(path, text, skip, depth=0, seen=None, roots=(), left=None):
     """The files a CLAUDE.md pulls in with @path (Claude Code's imports), nested ones too: [(path, text)]. Files in
-    `skip` (instruction files the other agent already reads) are left out."""
+    `skip` (instruction files the other agent already reads) are left out, and so is any file outside `roots`
+    (_share_inside): `left` gets those."""
     seen = set() if seen is None else seen
     out = []
     if depth >= SHARE_IMPORT_DEPTH:
         return out
     for m in _IMPORT_RE.finditer(_share_strip_code(text)):
         ref = m.group(1)
-        p = Path(os.path.expanduser(ref)) if ref.startswith(('~/', '/')) else Path(path).parent / ref
+        p = user_home() / ref[2:] if ref.startswith('~/') else Path(ref) if ref.startswith('/') else Path(path).parent / ref
         try:
+            if _net_host(ref) or _off_net(p) is None:
+                if left is not None:
+                    left.append(f'@{ref} in {path}')
+                continue
             p = p.resolve()
-        except OSError:
+            if p in seen or p in skip or not p.is_file():
+                continue
+        except (OSError, RuntimeError, ValueError):
             continue
-        if p in seen or p in skip or not p.is_file():
+        if not _share_inside(p, roots) or _others_memory(p, path):
+            if left is not None:
+                left.append(f'@{ref} in {path}')
             continue
         seen.add(p)
         t = _share_read(p)
         if t is None:
             continue
         out.append((p, t))
-        out += _claude_imports(p, t, skip, depth + 1, seen)
+        out += _claude_imports(p, t, skip, depth + 1, seen, _import_roots(p, roots), left)
     return out
 
 
@@ -16446,11 +23424,17 @@ def _frontmatter(text):
     return out
 
 
+def _rule_files(folder):
+    """The .md files under a rules folder. Folders that are links aren't entered."""
+    found = (Path(at) / n for at, _, files in walk_plain(folder) for n in files) if _off_net(folder) else ()
+    return [p for p in found if p.suffix.lower() == '.md' and (_off_net(p) is None or p.is_file())]
+
+
 def _skills_in(folder, prefix=''):
     """[(name, description, SKILL.md path)] for each skill folder directly in `folder`."""
     out = []
     try:
-        subs = sorted(Path(folder).iterdir())
+        subs = sorted(Path(folder).iterdir()) if _off_net(folder) else []
     except OSError:
         return out
     for d in subs:
@@ -16465,12 +23449,28 @@ def _skills_in(folder, prefix=''):
     return out
 
 
+def _project_skills(dirs, name, left):
+    """The skills in each folder's `name`/skills, without the ones whose SKILL.md is a link to outside the project."""
+    out = []
+    for d in dirs:
+        at = d / name / 'skills'
+        if _off_net(at) is None or os.path.lexists(at) and not _share_inside(at, _share_root(d, dirs)):  # before it is listed: it can lead anywhere
+            left.append(str(at))
+            continue
+        for s in _skills_in(at):
+            if _share_inside(s[2], _share_root(d, dirs)):
+                out.append(s)
+            else:
+                left.append(str(s[2]))
+    return out
+
+
 def _claude_plugin_skills(cdir, dirs):
     """The skills of the Claude Code plugins turned on for this folder (user and project settings)."""
     on = {}
-    for s in [cdir / 'settings.json'] + [d / '.claude' / n for d in dirs for n in ('settings.json', 'settings.local.json')]:
-        ep = _jget(s)
-        ep = ep.get('enabledPlugins') if isinstance(ep, dict) else None
+    mine = [d / '.claude' / n for d in dirs for n in ('settings.json', 'settings.local.json')]
+    for s in [cdir / 'settings.json'] + [f for f in mine if _share_inside(f, _share_root(f.parent.parent, dirs))]:
+        ep = (plain_json(s) or {}).get('enabledPlugins')
         if isinstance(ep, dict):
             on.update({k: v is True for k, v in ep.items() if isinstance(k, str)})
     inst = _jget(cdir / 'plugins' / 'installed_plugins.json')
@@ -16487,6 +23487,26 @@ def _claude_plugin_skills(cdir, dirs):
     return out
 
 
+def _worktree_main(root):
+    """The main checkout of the git worktree at root (a resolved path), or None. Its .git is a small file, "gitdir:
+    <main>/.git/worktrees/<name>", and a downloaded project can ship one that names any project here. So the main
+    checkout has to list this folder too, in <name>/gitdir, which only git run there writes. Paths may be relative."""
+    g = root / '.git'
+    m = re.match(r'gitdir:\s*(.+)', _share_read(g) or '')
+    if not m or g.is_symlink():  # (a link to a real worktree's file would pass as that worktree)
+        return None
+    try:
+        admin = _follow(root, m.group(1).strip())
+        back = (_share_read(admin / 'gitdir') or '').strip() if admin else ''
+        if not back or admin.parent.name != 'worktrees' or admin.parent.parent.name != '.git':
+            return None
+        back = _follow(admin, back)
+        ours = back is not None and back.name == '.git' and os.path.samefile(back.parent, root)
+        return admin.parents[2].resolve() if ours else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _claude_memory_dir(cdir, cwd):
     """Claude Code's memory folder for this folder: projects/<the path, each other character a dash>/memory, for the
     main checkout of a git worktree first (Claude Code keeps one memory for a repository's worktrees)."""
@@ -16495,13 +23515,11 @@ def _claude_memory_dir(cdir, cwd):
     except (OSError, TypeError, ValueError):
         return None
     cands = [Path(cwd), p]  # as given and as the disk has it (Claude Code names the folder from its own cwd)
-    root = next((d for d in (p, *p.parents) if (d / '.git').exists()), None)
+    root = next((d for d in (p, *p.parents) if os.path.lexists(d / '.git')), None)
     if root is not None:
-        g = root / '.git'
-        if g.is_file():  # a worktree: "gitdir: <main>/.git/worktrees/<name>"
-            m = re.match(r'gitdir:\s*(.+)', _share_read(g) or '')
-            if m and '/.git/worktrees/' in m.group(1).replace('\\', '/'):
-                cands.insert(0, Path(m.group(1).replace('\\', '/').split('/.git/worktrees/')[0]))
+        main = _worktree_main(root)
+        if main is not None:
+            cands.insert(0, main)
         cands.append(root)
     for c in dict.fromkeys(cands):
         d = cdir / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(c)) / 'memory'
@@ -16518,14 +23536,15 @@ def _codex_user_home():
 def _codex_doc(d):
     """The AGENTS file Codex reads in a folder: AGENTS.override.md when there is one, else AGENTS.md."""
     for n in ('AGENTS.override.md', 'AGENTS.md'):
-        if (d / n).is_file():
+        if _off_net(d / n) and (d / n).is_file():
             return d / n
     return None
 
 
 def _claude_docs(d):
     """Claude Code's instruction files in a folder, in the order it reads them."""
-    return [f for f in (d / 'CLAUDE.md', d / '.claude' / 'CLAUDE.md', d / 'CLAUDE.local.md') if f.is_file()]
+    return [f for f in (d / 'CLAUDE.md', d / '.claude' / 'CLAUDE.md', d / 'CLAUDE.local.md')
+            if _off_net(f) is None or f.is_file()]  # (one that leads to the network is named as left out, never opened)
 
 
 def _share_pack(parts, room, tail=''):
@@ -16565,11 +23584,11 @@ def shared_for_codex(cwd, home=None):
     cdir = claude_dir(ACCOUNT_DEFAULT)
     dirs = _share_dirs(cwd)
     codex_docs = {f.resolve() for f in (_codex_doc(d) for d in dirs) if f is not None}
-    parts = []
+    parts, left = [], []
 
-    def add(title, f, text):
+    def add(title, f, text, roots):
         parts.append((title, f, text))
-        for ip, it in _claude_imports(f, text, codex_docs):
+        for ip, it in _claude_imports(f, text, codex_docs, roots=roots, left=left):
             parts.append((f'Imported by {Path(f).name}', ip, it))
 
     uc = _codex_user_home()
@@ -16582,19 +23601,28 @@ def shared_for_codex(cwd, home=None):
     g = cdir / 'CLAUDE.md'
     t = _share_read(g)
     if t and t.strip() and not any(_share_same(g, f) for f in [_codex_doc(uc)] + ([_codex_doc(own)] if own else []) if f):
-        add("The user's instructions for Claude Code, on every project", g, t)
+        add("The user's instructions for Claude Code, on every project", g, t, (user_home(), cdir.resolve()))
     for d in dirs:
-        a = _codex_doc(d)
+        a, roots = _codex_doc(d), _share_root(d, dirs)
         for f in _claude_docs(d):
+            if not _share_inside(f, roots):
+                left.append(str(f))
+                continue
             t = _share_read(f)
             if not t or not t.strip() or (a is not None and _share_same(f, a)):
                 continue
             body = _share_strip_code(t).strip()
             if a is not None and re.fullmatch(r'@(\./)?' + re.escape(a.name), body):
                 continue  # only an import of the AGENTS file Codex reads anyway
-            add('Project instructions' if f.name != 'CLAUDE.local.md' else "The user's own notes for this project", f, t)
+            add('Project instructions' if f.name != 'CLAUDE.local.md' else "The user's own notes for this project", f, t, roots)
         rules = d / '.claude' / 'rules'
-        for f in sorted(rules.rglob('*.md')) if rules.is_dir() else ():
+        if _off_net(rules) is None or os.path.lexists(rules) and not _share_inside(rules, roots):  # before it is walked: it can lead anywhere
+            left.append(str(rules))
+            continue
+        for f in sorted(_rule_files(rules)):
+            if not _share_inside(f, roots):
+                left.append(str(f))
+                continue
             t = _share_read(f)
             if not t:
                 continue
@@ -16602,7 +23630,7 @@ def shared_for_codex(cwd, home=None):
             if fm.get('paths'):
                 parts.append((f'Rule for files matching {fm["paths"][:200]}: read it before you change such files', f, ''))
             else:
-                add('Project rule', f, re.sub(r'^---\s*\n.*?\n---\s*\n', '', t, flags=re.S))
+                add('Project rule', f, re.sub(r'^---\s*\n.*?\n---\s*\n', '', t, flags=re.S), roots)
     mem = _claude_memory_dir(cdir, cwd)
     if mem is not None:
         lines = (_share_read(mem / 'MEMORY.md') or '').splitlines()[:SHARE_MEMORY_LINES]
@@ -16611,7 +23639,7 @@ def shared_for_codex(cwd, home=None):
                           '; read the ones that bear on the task. When the user asks you to remember something, save '
                           'it there the same way: one file with the same front matter, and a line in MEMORY.md',
                           mem / 'MEMORY.md', '\n'.join(lines)))
-    skills = _skills_in(cdir / 'skills') + [s for d in dirs for s in _skills_in(d / '.claude' / 'skills')]
+    skills = _skills_in(cdir / 'skills') + _project_skills(dirs, '.claude', left)
     skills += _claude_plugin_skills(cdir, dirs)
     lib = []
     try:
@@ -16628,11 +23656,11 @@ def shared_for_codex(cwd, home=None):
                          'so take "/name" the same way), read its whole SKILL.md first and follow it; paths in it are '
                          'relative to its folder. A library tool is a folder of skills: list it and pick the one that '
                          'fits.\n\n')
-    if not parts and not tail:
+    if not parts and not tail and not left:
         return None
     head = ('# Shared with Claude Code\n\nThe user also works in this folder with Claude Code, and wants you to work '
             'from the same context. Follow these as you would AGENTS.md; where they speak of Claude or Claude Code, '
-            'that means you. Folders below this one may have their own CLAUDE.md: read it when you work there.\n\n')
+            'that means you. Folders below this one may have their own CLAUDE.md: read it when you work there.\n\n') + _share_left(left, 'the project')
     return head + _share_pack(parts, SHARE_ROOM[AGENT_CODEX] - len(head), tail)
 
 
@@ -16640,35 +23668,38 @@ def shared_for_claude(cwd):
     """What a Claude Code chat starting in cwd gets of Codex's context. None when there is nothing."""
     cdir = claude_dir(ACCOUNT_DEFAULT)
     dirs = _share_dirs(cwd)
-    parts = []
+    parts, left = [], []
     uc = _codex_user_home()
     f = _codex_doc(uc)
     t = _share_read(f) if f else None
     if t and t.strip() and not _share_same(f, cdir / 'CLAUDE.md'):
         parts.append(("The user's instructions for Codex, on every project", f, t))
     for d in dirs:
-        a = _codex_doc(d)
+        a, roots = _codex_doc(d), _share_root(d, dirs)
+        if a and not _share_inside(a, roots):
+            left.append(str(a))
+            continue
         t = _share_read(a) if a else None
         if not t or not t.strip():
             continue
         covered = False
         for c in _claude_docs(d):
             ct = _share_read(c) or ''
-            if _share_same(a, c) or any(p.resolve() == a.resolve() for p, _ in _claude_imports(c, ct, set())):
+            if _share_same(a, c) or any(p.resolve() == a.resolve() for p, _ in _claude_imports(c, ct, set(), roots=roots)):
                 covered = True
         if not covered:
             parts.append(('Project instructions from ' + a.name, a, t))
     have = {n for n, _, _ in _skills_in(cdir / 'skills')}
     skills = [s for s in _skills_in(user_home() / '.agents' / 'skills') + _skills_in(uc / 'skills')
-              + [s for d in dirs for s in _skills_in(d / '.agents' / 'skills')] if s[0] not in have]
+              + _project_skills(dirs, '.agents', left) if s[0] not in have]
     tail = _share_skills(skills, SHARE_SKILLS_ROOM['claude'],
                          '\n## Codex skills on this computer\n\nEach is a SKILL.md for one kind of task. When a task '
                          'matches one, or the user names it (Codex users write "$name"), Read its whole SKILL.md first '
                          'and follow it; paths in it are relative to its folder.\n\n')
-    if not parts and not tail:
+    if not parts and not tail and not left:
         return None
     head = ('# Shared with Codex\n\nThe user also works in this folder with Codex. Follow these as you would '
-            'CLAUDE.md; where they speak of Codex, that means you.\n\n')
+            'CLAUDE.md; where they speak of Codex, that means you.\n\n') + _share_left(left, 'the project')
     return head + _share_pack(parts, SHARE_ROOM['claude'] - len(head), tail)
 
 
@@ -16722,47 +23753,105 @@ def codex_mb(pid, procs):
     return int(sum(procs[p].get('mb') or 0 for p in seen))
 
 
-def codex_rows(now, alive=None, procs=None):
+CODEX_STAND_IN = '000000000000'  # how the id of a chat ends that has none of its own yet
+CODEX_ID_WAIT = 15  # seconds a chat started with a message has to say its id before a stand-in is shown
+
+
+def codex_stand_in(run):
+    """An id for a chat Codex has not named yet (it does at the first message), so it can be shown and stopped like
+    any other: the run id in the shape of a chat's. codex_find finds the run by it."""
+    return f'{run[:8]}-{run[8:12]}-{run[12:16]}-{run[16:20]}-{CODEX_STAND_IN}'
+
+
+CODEX_INFO_V = 1  # bump when codex_tail_info says more or reads differently, so what was kept is read again
+
+
+def _codex_over(path, r):
+    """A run or a terminal chat that ended without saying so (a restart, a crash): written down, as of when it was last
+    heard of. Left alone when it was heard of since r was read."""
+    at = max([x for x in (r.get('hook_at'), r.get('created')) if isinstance(x, (int, float))] or [0])
+    new = {'status': 'stopped', 'ended': at or 1}
+    return locked_update(path, lambda d: dict(d, **new) if (d.get('sid'), d.get('hook_at'), d.get('ended')) ==
+                         (r.get('sid'), r.get('hook_at'), r.get('ended')) else None) or _jget(path) or r
+
+
+def codex_rows(now, alive=None, procs=None, up=None):
     """Rows for `list`, the same shape list_sessions gives Claude Code's, agent 'codex': the newest run of each chat
-    (background, in Switchboard's tmux), and chats Switchboard did not start that its hooks saw (interactive)."""
+    (background, in Switchboard's tmux), and chats Switchboard did not start that its hooks saw (interactive).
+    A chat's file is read only when the chat is shown and the file changed since the last list."""
     alive = codex_alive() if alive is None else alive
     newest = {}
     for r in codex_runs():
+        # (a minute: one being started right now has its record before it has its tmux session)
+        if not r.get('ended') and not codex_running(r, alive) and now - (r.get('created') or 0) > 60:
+            r = _codex_over(_codex_run_path(r['run']), r)
+        if not r.get('sid') and (r.get('unclear') or codex_running(r, alive) and (
+                not r.get('prompt') or now - (r.get('created') or 0) > CODEX_ID_WAIT)):
+            r = dict(r, sid=codex_stand_in(r['run']), unsent=True)
         sid = r.get('sid')
         if not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
             continue
         cur = newest.get(sid)
         if cur is None or (r.get('created') or 0) > (cur.get('created') or 0):
             newest[sid] = r
-    rows = [(r, 'background') for r in newest.values()]
+    rows = []
     for p in (codex_state() / 'ext').glob('*.json'):
         d = _jget(p)
-        if isinstance(d, dict) and isinstance(d.get('sid'), str) and d['sid'] not in newest:
+        if isinstance(d, dict) and isinstance(d.get('sid'), str):
+            if d.get('status') not in ('stopped', None) and codex_ext_gone(d, now, procs, up):
+                d = _codex_over(p, d)
+            r = newest.get(d['sid'])
+            if r and not codex_reopened(d, r, now, procs, up):
+                continue
+            if r:  # it ran here before: the same chat, with the name it had
+                del newest[d['sid']]
+                d = dict(d, name=r.get('name'))
             rows.append((d, 'interactive'))
-    out = []
+    rows += [(r, 'background') for r in newest.values()]
+    accts, found = {a['id']: a for a in codex_accounts()}, []
+    hidden = _jdict(paths()['state'] / 'dismissed.json')
     for r, kind in rows:
-        a = any_account(r.get('account'))
-        if not a or a.get('agent') != AGENT_CODEX:
+        if r.get('account') not in accts:
             continue
-        tp = r.get('transcript')
+        mark = hidden.get(r['sid'])
+        mark = mark.get('at') if isinstance(mark, dict) else mark
+        # hidden until it is started or written to again (its end comes after the mark, so that does not count)
+        if isinstance(mark, (int, float)) and max(r.get('created') or 0, r.get('prompt_at') or 0) <= mark:
+            continue
         try:
-            mtime = Path(tp).stat().st_mtime if tp else None
+            st = Path(r['transcript']).stat() if r.get('transcript') else None
         except OSError:
-            mtime = None
-        last = max(x for x in (mtime, r.get('hook_at'), r.get('created'), r.get('ended')) if isinstance(x, (int, float))) \
-            if any(isinstance(x, (int, float)) for x in (mtime, r.get('hook_at'), r.get('created'))) else now
+            st = None
+        last = max([x for x in (st and st.st_mtime, r.get('hook_at'), r.get('created'), r.get('ended')) if isinstance(x, (int, float))] or [now])
         if kind == 'background':
-            live = r.get('run') in alive
+            live = codex_running(r, alive)
             status = (r.get('status') if r.get('status') in ('idle', 'busy', 'waiting') else 'idle') if live else 'stopped'
         else:
             live = r.get('status') not in ('stopped', None)
             status = r.get('status') if live else 'stopped'
-        if not live and now - last > CODEX_KEEP_S:
+        if live or now - last <= CODEX_KEEP_S:
+            found.append((last, r, kind, live, status, st))
+    found.sort(key=lambda x: -x[0])
+    ended = {id(x[1]) for x in [x for x in found if not x[3]][CODEX_LIST_MAX:]}
+    kept = _jdict(codex_state() / 'info.json')
+    was = kept.get('files') if kept.get('v') == CODEX_INFO_V and isinstance(kept.get('files'), dict) else {}
+    files, names, out = {}, {}, []
+    for last, r, kind, live, status, st in found:
+        if id(r) in ended:
             continue
-        info = codex_tail_info(tp)
+        a, tp, mtime = accts[r['account']], r.get('transcript'), st and st.st_mtime
+        c = was.get(tp) if st else None
+        if st and not (isinstance(c, dict) and c.get('at') == [st.st_mtime_ns, st.st_size] and isinstance(c.get('info'), dict)):
+            c = {'at': [st.st_mtime_ns, st.st_size], 'info': dict(codex_tail_info(tp), rl=None)}
+        if c:
+            files[tp] = c
+        info = c['info'] if c else codex_tail_info(None)
+        if not r.get('name') and a['id'] not in names:
+            names[a['id']] = codex_thread_names(a['home'])
         if status in ('busy', 'waiting'):
             status = codex_status_now(r, mtime, info)
-        title = r.get('name') or codex_thread_name(a['home'], r['sid']) or info['first_prompt'] or 'Codex chat'
+        title = r.get('name') or names[a['id']].get(r['sid']) or info['first_prompt'] or \
+            (r.get('prompt') or ('Codex chat' if r.get('unclear') else 'New Codex chat') if r.get('unsent') else 'Codex chat')
         model = info['model'] or r.get('model') or (r.get('opts') or {}).get('model')
         opts = r.get('opts') or {}
         flags = {k: v for k, v in (('model', model), ('effort', info['effort'] or opts.get('effort')),
@@ -16793,14 +23882,22 @@ def codex_rows(now, alive=None, procs=None):
              'account': a['id'], 'agent': AGENT_CODEX}
         if status == 'waiting' and r.get('needs'):
             s['needs'] = r['needs']
+        if r.get('unclear') and live:
+            s['status_note'] = CODEX_UNCLEAR_WHY  # (the server says it in the title, for apps that don't show it)
+        if r.get('unsent'):
+            s['unsent'] = True  # sid is a stand-in: the server remembers nothing under it
         if kind == 'background' and live and isinstance(r.get('pid'), int):
             s['pid'] = r['pid']
             mb = codex_mb(r['pid'], procs)
             if mb:
                 s['mb'] = mb  # what stopping it gives back
         out.append(s)
-    out.sort(key=lambda s: -(s['active'] or 0))
-    return out[:CODEX_LIST_MAX]
+    if files != was:
+        try:
+            _jput(codex_state() / 'info.json', {'v': CODEX_INFO_V, 'files': files})
+        except OSError:
+            pass
+    return out
 
 
 def codex_prune(now):
@@ -16809,52 +23906,100 @@ def codex_prune(now):
         for p in (codex_state() / sub).glob('*.json'):
             d = _jget(p)
             at = max([x for x in ((d or {}).get('ended'), (d or {}).get('hook_at'), (d or {}).get('created')) if isinstance(x, (int, float))] or [0])
-            if isinstance(d, dict) and (sub == 'ext' or d.get('status') == 'stopped') and now - at > CODEX_KEEP_S:
+            if not isinstance(d, dict):
+                continue
+            # a run goes once its end is written down, a terminal chat unless its program is known to be in a terminal
+            over = d.get('ended') if sub == 'runs' else d.get('status') == 'stopped' or not d.get('tty')
+            if over and now - at > CODEX_KEEP_S:
+                x = _jget(_codex_ext_path(d['sid'])) if sub == 'runs' and isinstance(d.get('sid'), str) else None
+                if isinstance(x, dict) and x.get('tty') and x.get('status') not in ('stopped', None):
+                    procs = codex_procs()  # (open in a terminal, or nobody can say: its name is only in here)
+                    if not procs or codex_reopened(x, d, now, procs, uptime_s()):
+                        continue
                 try:
                     p.unlink()
                 except OSError:
                     pass
 
 
-def codex_find(sid):
-    """The newest run of a Codex chat, else its record from the hooks; None when it is not a Codex chat here."""
+def codex_find(sid, now=None):
+    """The newest run of a Codex chat, or its record from the hooks when it has none or is open in the user's own terminal
+    since; None when it is not a Codex chat here."""
     if not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
         return None
+    if sid.endswith(CODEX_STAND_IN):
+        r = codex_run_get(sid.replace('-', '')[:20])
+        if r and not r.get('sid'):
+            return dict(r, sid=sid, unsent=True)
+        if r:  # it has its own id by now: that chat, also when the run went on to another one
+            sid = r.get('first_sid') or r['sid']
     runs = [r for r in codex_runs() if r.get('sid') == sid]
-    if runs:
-        return max(runs, key=lambda r: r.get('created') or 0)
     d = _jget(_codex_ext_path(sid))
-    return dict(d, ext=True) if isinstance(d, dict) and d.get('sid') == sid else None
+    d = dict(d, ext=True) if isinstance(d, dict) and d.get('sid') == sid else None
+    if not runs:
+        return d
+    r = max(runs, key=lambda r: r.get('created') or 0)
+    if d and r.get('ended') and d.get('tty') and codex_reopened(d, r, time.time() if now is None else now, codex_procs(), uptime_s()):
+        return dict(d, name=r.get('name'), opts=r.get('opts'))
+    return r
 
 
 def codex_pids(alive=None):
     """The wrappers of the Codex chats Switchboard runs (the reaper keeps them and everything under them)."""
     alive = codex_alive() if alive is None else alive
-    return {r['pid'] for r in codex_runs() if r.get('run') in alive and isinstance(r.get('pid'), int) and r['pid'] > 1}
+    return {r['pid'] for r in codex_runs() if codex_running(r, alive) and isinstance(r.get('pid'), int) and r['pid'] > 1}
+
+
+def codex_procs():
+    try:
+        return claude_procs()
+    except Exception:
+        return None
+
+
+def codex_ext_open(rec, now):
+    """Is this a chat Switchboard did not start, that is still open in its terminal as far as anyone can tell?"""
+    if not rec.get('ext') or rec.get('status') in ('stopped', None):
+        return False
+    return not codex_ext_gone(rec, now, codex_procs(), uptime_s())
 
 
 def rpc_codex(verb, req, now, rec, alive=None, runner=None):
     """A verb about a Codex chat (rec: codex_find's answer)."""
     sid = rec['sid']
     alive = codex_alive(runner) if alive is None else alive
-    running = not rec.get('ext') and rec.get('run') in alive
+    if verb == 'summary':
+        return rpc_summary(req)
+    if verb in ('stop', 'dismiss', 'resume'):
+        sure_codex(alive)
+    running = not rec.get('ext') and codex_running(rec, alive)
+    if verb == 'resume' and rec.get('unsent') and (not running or req.get('relaunch') or req.get('fork')):
+        if rec.get('unclear'):
+            raise ValueError("Switchboard doesn't know this chat's id, so it can't open it again. Use codex resume in a terminal on that computer.")
+        raise ValueError('Nothing was sent in this chat yet, so there is nothing to carry on. Send a message in it, or start a new one.')
     if verb == 'busy':
         busy = running and codex_status_now(rec) in ('busy', 'waiting')
         return {'ok': True, 'live': busy, 'subagents': [], 'commands': [], 'replying': busy, 'pending': [], 'lasting': [],
                 'summary': 'Codex is still replying.' if busy else ''}
+    if verb == 'subagents':  # Codex keeps no transcripts of its own helpers
+        return {'ok': True, 'sid': sid, 'agents': [], 'counts': dict.fromkeys(('running', 'finished', 'failed', 'stopped'), 0),
+                'more': 0, 'now': now}
     if verb in ('stop', 'dismiss'):
         if verb == 'stop' and req.get('if_idle'):
             raise RpcError('Codex chats are only stopped when you ask.')
-        if verb == 'dismiss':
+        if running and not codex_stop_run(rec['run'], runner):
+            raise RpcError(CODEX_NOT_STOPPED)
+        if verb == 'dismiss':  # only now: a chat that could not be stopped stays on the board
             mark = {'at': now} if rec.get('status') == 'busy' else now
             locked_update(paths()['state'] / 'dismissed.json', lambda d: dict(d, **{sid: mark}))
         if running:
-            codex_stop_run(rec['run'], runner)
             log_event('stop', now, sid=sid, by='user')
             return {'ok': True}
-        if verb == 'stop' and rec.get('ext') and rec.get('status') not in ('stopped', None):
+        if verb == 'stop' and codex_ext_open(rec, now):
             raise RpcError('This session is open in a terminal on that computer. Close it there.')
         return {'ok': True, 'note': 'not running'} if verb == 'stop' else {'ok': True}
+    if verb == 'resume' and rec.get('file') and not rec.get('account'):
+        raise ValueError("This chat is in your own Codex, not in an account Switchboard has. Go on with it in a terminal: codex resume.")
     if verb == 'resume' and req.get('fork') is True:  # a copy under a new id (its hooks name it): running or not
         a = any_account(rec.get('account'))
         if not a:
@@ -16867,12 +24012,12 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
         return codex_launch({'account': a['id'], 'cwd': rec['cwd'], 'name': name, 'opts': dict(rec.get('opts') or {}),
                              'fork': sid, 'prompt': ''}, now, runner, wait_sid=0)
     if verb == 'resume':
-        if running and not req.get('relaunch'):
+        if running and not req.get('relaunch') and codex_in_tmux(rec, alive):
             jid = os.urandom(6).hex()
             _jput(paths_q()['queue'] / f'{jid}.result.json', {'state': 'done', 'bg_id': rec['run'], 'sid': sid, 'cwd': rec.get('cwd'),
                                                              'agent': AGENT_CODEX, 'finished': now})
             return {'ok': True, 'job': jid}
-        if rec.get('ext') and rec.get('status') not in ('stopped', None):
+        if codex_ext_open(rec, now):
             raise ValueError('This chat is open in a terminal. Close it there first.')
         a = any_account(rec.get('account'))
         if not a:
@@ -16885,47 +24030,58 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
             if req.get('model'):
                 new.update(codex_opts({'model': req['model']}, account=a['id']))
             opts.update(new)
-            if running:
-                codex_stop_run(rec['run'], runner)
+        if running and not codex_stop_run(rec['run'], runner):  # (or what a stop left of it: never two on one chat)
+            raise RpcError(CODEX_NOT_STOPPED)
         prompt = req.get('prompt')
         if prompt is not None and (not isinstance(prompt, str) or len(prompt) > 20_000):
             raise ValueError('message too long')
         return codex_launch({'account': a['id'], 'cwd': rec['cwd'], 'name': rec.get('name'), 'opts': opts, 'resume': sid,
                              'prompt': ' '.join(prompt.split()) if prompt else ''}, now, runner, wait_sid=0)
     if verb == 'rename':
-        name = req.get('name')
-        if name is not None and not (isinstance(name, str) and SESSION_NAME_RE.fullmatch(name) and name == name.strip()):
-            raise ValueError("name may use letters, digits, spaces and . , : ' + # ( ) - _ (max 64)")
-        if rec.get('ext'):
+        name = req.get('name') or None  # '' clears it, as for a Claude chat
+        if name is not None:
+            need_name(name)
+        # Each place a name can be, the older runs of the chat too: one left behind would show again once this is cleared.
+        for r in codex_runs():
+            if r.get('sid') == sid or r['run'] == rec.get('run'):  # (its own id is not in it before the first message)
+                codex_run_update(r['run'], {'name': name or None})
+        if _codex_ext_path(sid).exists():
             locked_update(_codex_ext_path(sid), lambda d: dict(d, name=name or None))
-        else:
-            codex_run_update(rec['run'], {'name': name or None})
+        if rec.get('file') or sid in _jdict(_names_files()[0]):  # with no run and no record it is kept here
+            with held(_names_files()[0]):
+                names = _jsafe(_names_files()[0])
+                if _unopened(_names_files()[0]):
+                    raise RpcError('The names could not be read right now. Try again.')
+                names.pop(sid, None)
+                _jput(_names_files()[0], dict(names, **({sid: name} if name and rec.get('file') else {})), keep=True)
         return {'ok': True, 'name': name or None}
     raise ValueError('Codex chats do not do that yet.')
 
 
-CODEX_VERBS = ('busy', 'stop', 'dismiss', 'resume', 'rename', 'fresh', 'handoff', 'compact', 'summary', 'tail')
+CODEX_VERBS = ('busy', 'stop', 'dismiss', 'resume', 'rename', 'fresh', 'handoff', 'compact', 'summary', 'tail', 'subagents')
 
 
 def codex_budget_stop(account, runner=None):
     """The hard limit for a Codex account: its busy chats are ended (each can be resumed); the hook blocks the rest."""
-    alive = codex_alive(runner)
-    stopped = []
+    alive = sure_codex(codex_alive(runner))
+    stopped, failed = [], []
     for r in codex_runs():
-        if r.get('account') == account and r.get('run') in alive and r.get('status') in ('busy', 'waiting'):
-            codex_stop_run(r['run'], runner)
+        if r.get('account') == account and codex_running(r, alive) and r.get('status') in ('busy', 'waiting'):
+            if not codex_stop_run(r['run'], runner):
+                failed.append({'sid': r.get('sid'), 'bg_id': r['run'], 'error': CODEX_NOT_STOPPED})
+                continue
             stopped.append({'sid': r.get('sid'), 'bg_id': r['run']})
             log_event('stop', time.time(), sid=r.get('sid'), by='budget')
-    log(f'budget: hard limit stopped {len(stopped)} Codex chats')
-    return {'ok': True, 'stopped': stopped, 'failed': []}
+    log(f'budget: hard limit stopped {len(stopped)} Codex chats' + (f', {len(failed)} failed' if failed else ''))
+    return {'ok': True, 'stopped': stopped, 'failed': failed}
 
 
 def codex_account_remove(a, req, now, runner=None):
     """Take a Codex account off the list. Its folder stays (Switchboard's hooks come out of it) unless delete is
     true; its running chats must be stopped first."""
     aid = a['id']
-    alive = codex_alive(runner)
-    busy = [r for r in codex_runs() if r.get('account') == aid and r.get('run') in alive]
+    alive = sure_codex(codex_alive(runner))
+    busy = [r for r in codex_runs() if r.get('account') == aid and codex_running(r, alive)]
     if busy:
         raise ValueError(f'Stop the {len(busy)} running chat{"s" if len(busy) != 1 else ""} on this account first.')
     home = Path(a['home'])
@@ -16933,8 +24089,11 @@ def codex_account_remove(a, req, now, runner=None):
         codex_uninstall_home(home)
     except Exception:
         log(f'account remove {aid}: taking Switchboard out of its folder failed: {traceback.format_exc(limit=2)}')
+    left = None
     try:
         account_key_put(aid, None)
+    except SecretLeft as e:
+        left = e
     except Exception:
         pass
     accounts_update(lambda rows: [r for r in rows if r['id'] != aid])
@@ -16954,12 +24113,1264 @@ def codex_account_remove(a, req, now, runner=None):
                 deleted = True
         except (OSError, ValueError) as e:
             log(f'account remove {aid}: folder not deleted ({type(e).__name__})')
+    search_tidy()
     log(f'account removed: {aid} (codex)' + (' (folder deleted)' if deleted else ''))
+    if left:
+        raise ValueError(f'The account is removed. {left}')
     return {'ok': True, 'removed': aid, 'deleted': deleted, 'home': str(home)}
+
+
+# ---------------------------------------------------------------- Code changes and the pull request of a chat (#168)
+# What a chat's folder holds that its base branch does not, read with git, and the branch's pull request, read with the
+# GitHub CLI (`gh`) and the sign-in it already has here: no token is ever read or sent on. A checkout is someone
+# else's data: its own settings can name programs for git to run and files on other computers to read. So git never sees
+# its .git folder: it gets a small one of ours (_Git), nothing is fetched, and nothing here writes to the project.
+import unicodedata
+import urllib.parse
+
+CHANGE_VERBS = ('changes', 'change_diff', 'pr', 'pr_again', 'pr_open')
+CHANGES_S, GH_S = 20, 20           # seconds one answer may take: under the 40 s the server gives a verb
+FOLDER_S = 5                       # ... and the first look at the chat's folder
+CHANGES_FILES, CHANGES_COMMITS = 300, 50
+CHANGES_PATHS = 200_000            # characters of file names one answer carries
+GIT_OUT = 8 * 1024 * 1024          # the most one git command may print
+DIFF_OUT = 2 * 1024 * 1024         # ... for one file's changes
+DIFF_ROWS, DIFF_LINE, DIFF_TEXT = 3000, 1000, 400_000
+NEW_READ, NEW_READ_ALL = 1024 * 1024, 8 * 1024 * 1024  # new files read to count their lines: each, and together
+KEY_DIRS = {'.ssh', '.aws', '.gnupg', '.kube', '.docker'}
+DIFF_KEY_RE = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY|openssh-key-v1')
+GIT_SAFE = ('--no-optional-locks', '--no-pager', '--literal-pathspecs', '-c', 'core.fsmonitor=', '-c', f'core.hooksPath={os.devnull}',
+            '-c', 'core.quotePath=false', '-c', 'core.bigFileThreshold=8m', '-c', 'core.untrackedCache=false',
+            '-c', 'status.renames=false', '-c', 'diff.autoRefreshIndex=false', '-c', 'log.showSignature=false', '-c', 'log.mailmap=false',
+            '-c', 'maintenance.auto=false', '-c', 'gc.auto=0')  # git's own upkeep of the project is never started from here
+DIFF_SAFE = ('--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--no-color')
+
+
+class _Slow(Exception):
+    """A program ran out of its time."""
+
+
+def _run_capped(argv, cwd, env, until, cap, stdin=None):
+    """(exit code, output, error text, cut) of a program that gets until `until` (time.monotonic) and `cap` bytes.
+    Past either it is stopped with everything it started: _Slow, or `cut` and what it had printed."""
+    kw = {'creationflags': 0x08000000} if IS_WIN else {'start_new_session': True}
+    p = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+    out, err, cut = bytearray(), bytearray(), []
+
+    def read(f, buf, most, stop):
+        try:
+            while True:
+                b = f.read1(65536)
+                if not b:
+                    return
+                room = most - len(buf)
+                buf += b[:max(0, room)]
+                if stop and len(b) > room:
+                    cut.append(True)
+                    return kill_tree(p)  # (Windows: git.exe on the PATH only starts the real one)
+        except (OSError, ValueError):
+            pass
+
+    def feed():
+        try:
+            p.stdin.write(stdin)
+            p.stdin.close()
+        except (OSError, ValueError):
+            pass
+    ts = [threading.Thread(target=read, args=(p.stdout, out, cap, True), daemon=True),
+          threading.Thread(target=read, args=(p.stderr, err, 16384, False), daemon=True)]
+    if stdin is not None:
+        ts.append(threading.Thread(target=feed, daemon=True))
+    for t in ts:
+        t.start()
+    try:
+        for t in ts:
+            t.join(max(0.0, until - time.monotonic()))
+        try:
+            rc = p.wait(max(0.01, until - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise _Slow()
+        if any(t.is_alive() for t in ts):
+            raise _Slow()
+        return rc, bytes(out), err.decode('utf-8', 'replace'), bool(cut)
+    finally:
+        if p.poll() is None or any(t.is_alive() for t in ts):
+            kill_tree(p)
+            try:
+                p.wait(2)
+            except subprocess.TimeoutExpired:
+                pass
+        for t, f in zip(ts, (p.stdout, p.stderr)):
+            t.join(1)
+            if not t.is_alive():  # closing one that is still being read would wait for it
+                f.close()
+
+
+def _git_exe():
+    exe = _which('git')
+    return None if exe and _apple_stand_in(exe) else exe
+
+
+class _BadGit(ValueError):
+    """A project's .git isn't read, with the words for why."""
+
+
+GIT_ODD = "This project's .git folder has links or files that Switchboard doesn't follow, so its changes aren't read."
+GIT_REF_RE = re.compile(r'refs/(?!.*\.\.)[^\x00-\x20\x7f\\:*?\[~^]+')
+# The settings of a project that are passed on: how its files are written, and where its branches go. Any other can name
+# a program or a file, so it is left out.
+GIT_KEEP = re.compile(r'core\.(?:filemode|ignorecase|symlinks|precomposeunicode|autocrlf|eol|longpaths)|extensions\.objectformat|remote\.pushdefault|'
+                      r'remote\..+\.(?:url|pushurl|fetch|gh-resolved)|branch\..+\.(?:remote|merge|pushremote)|url\..+\.(?:insteadof|pushinsteadof)', re.S)
+
+
+def _git_file(folder, name, most=PLAIN_MAX):
+    """The bytes of a file in a git folder, b'' when there is none. _BadGit when it isn't a normal file here."""
+    p = _follow(folder, name)
+    try:
+        if p is not None and not os.path.lexists(p):
+            return b''
+        if p is not None:
+            return read_plain(p, most)
+    except PermissionError:
+        raise
+    except OSError:
+        pass
+    raise _BadGit(GIT_ODD)
+
+
+def _git_tree(folder, until):
+    """The files in a folder of .git and in all folders below it. Git opens these by itself, so a link, a pipe or a
+    device anywhere in there is _BadGit."""
+    todo = [str(folder)]
+    while todo:
+        with os.scandir(todo.pop()) as it:
+            for e in it:
+                if time.monotonic() > until:
+                    raise _Slow()
+                if e.is_dir(follow_symlinks=False):
+                    try:
+                        os.readlink(e.path)  # a Windows junction says it is a folder
+                    except (OSError, ValueError):
+                        todo.append(e.path)
+                        continue
+                elif e.is_file(follow_symlinks=False):
+                    yield e.path
+                    continue
+                raise _BadGit(GIT_ODD)
+
+
+def _git_objects(folder, until, depth=0):
+    """The history folder git may read: it, and the ones it borrows from, are normal files on this computer."""
+    if folder is None or depth > 5:
+        raise _BadGit(GIT_ODD)
+    if not folder.is_dir():
+        return  # one it borrowed from is gone: git says so when it needs it
+    for _ in _git_tree(folder, until):
+        pass
+    _git_borrowed(folder, until, depth)
+
+
+def _git_borrowed(folder, until, depth):
+    """The history folders this one names, as git reads the list: one a line, spaces and all. A name with a control or
+    line separator character could be read differently, so it is refused."""
+    for ln in _git_file(folder, 'info/alternates', 65536).decode('utf-8', 'surrogateescape').split('\n'):
+        if ln.startswith('"') or any(unicodedata.category(c) in ('Cc', 'Cs', 'Zl', 'Zp') for c in ln):
+            raise _BadGit(GIT_ODD)
+        if ln and ln[0] != '#':
+            _git_objects(_follow(folder, ln), until, depth + 1)
+
+
+def _no_sign_in(text, known):
+    """An address without the name, password or token in it: `sb0` and so on stands there, the same one for the same
+    sign-in, so a rule for addresses that start in some way (insteadOf) still fits the ones it did. `known`: those so far."""
+    m = re.match(r'(.*?[A-Za-z][A-Za-z0-9+.-]*://)([^/?#]*@)?(.*)', text, re.S)
+    if not m:
+        return text
+    stand = lambda x: f'sb{known.setdefault(x, len(known))}'
+    if re.search('[@?#]', m[3]):  # one can be anywhere in such an address, and none of GitHub's looks like it
+        return f'{m[1]}{stand(text)}.invalid/'
+    return m[1] + (stand(m[2]) + '@' if m[2] else '') + m[3]
+
+
+class _Git:
+    """git for reading one checkout, and the only place Switchboard starts git (run). It works in `own`, a git folder of
+    ours: HEAD, the branches, the index and a few settings (GIT_KEEP) are copied there, and the history is read where it
+    is, once everything in it is a normal file."""
+
+    def __init__(self, exe, top, gdir, tree, own, seconds=CHANGES_S):
+        self.exe, self.top, self.own, self.until, self.cut = exe, Path(top), Path(own), time.monotonic() + seconds, False
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+        self.env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_NO_LAZY_FETCH='1', LC_ALL='C', GIT_DIR=str(own),
+                        GIT_NO_REPLACE_OBJECTS='1', GIT_ALLOW_PROTOCOL='none')  # a partial clone fetches what it lacks: not here
+        self.pre, self.unsure, self.subs = list(GIT_SAFE), None, []
+        self._copy(gdir, tree)
+        rc, out, _ = self.run('config', '-z', '--name-only', '--get-regexp', r'^filter\.', cap=256 * 1024)
+        if rc not in (0, 1) or self.cut:
+            raise RpcError("This folder's git settings could not be read.")
+        for name in {k.decode('utf-8', 'surrogateescape').rpartition('.')[0] for k in out.split(b'\0') if k}:  # the person's own (Git LFS)
+            if '=' in name or '\n' in name:  # `-c` cannot name it, so it could not be turned off
+                raise RpcError("Your git settings name a filter Switchboard can't turn off, so changes aren't read.")
+            for k, v in (('clean', ''), ('smudge', ''), ('process', ''), ('required', 'false')):
+                self.pre += ['-c', f'{name}.{k}={v}']
+        self._index()
+
+    def _copy(self, gdir, tree):
+        own, up = self.own, _git_file(gdir, 'commondir', 4096).decode('utf-8', 'surrogateescape').strip()
+        common = _follow(gdir, up) if up else gdir
+        if common is None:
+            raise _BadGit(GIT_ODD)
+        for d in ('refs', 'objects', 'info'):
+            (own / d).mkdir()
+        (own / 'HEAD').write_bytes(b'ref: refs/heads/none\n')
+        (own / 'config').write_bytes(b'[core]\n\trepositoryformatversion = 0\n')
+        conf = self._settings(common, 'config')
+        mine = self._settings(gdir, 'config.worktree') if (conf.get('extensions.worktreeconfig') or [''])[-1].lower() in ('true', 'yes', 'on', '1') else {}
+        at = (mine if tree else conf).get('core.worktree')
+        at = _follow(gdir, at[-1]) if at else self.top
+        if at is None or not os.path.samefile(at, self.top):
+            raise _BadGit("This project's git settings point at another folder, so its changes aren't read.")
+        if (conf.get('extensions.refstorage') or ['files'])[-1] != 'files':
+            raise _BadGit("This project keeps its branches in a form Switchboard can't read yet.")
+        conf = {k: conf.get(k, []) + mine.get(k, []) for k in {**conf, **mine}}
+        if any(k == 'include.path' or k.startswith('includeif.') for k in conf):  # not followed, and it can say where the branch goes
+            self.unsure = "This project's git settings include another file, so Switchboard can't tell for certain where a pull request would go."
+        elif any(k.startswith('remote.') and k.endswith(('.push', '.vcs')) for k in conf):
+            self.unsure = "This project's git settings say in their own way where a push goes, so Switchboard can't tell for certain where a pull request would go."
+        text = '[core]\n\trepositoryformatversion = 1\n\tbare = false\n'
+        known = {}
+        for k, vs in conf.items():
+            sec, _, key = k.rpartition('.')
+            sec, _, name = sec.partition('.')
+            if GIT_KEEP.fullmatch(k) and '\n' not in name:
+                name, vs = _no_sign_in(name, known), [_no_sign_in(v, known) for v in vs]
+                esc = lambda x: x.replace('\\', '\\\\').replace('"', '\\"')
+                text += f'[{sec}' + (f' "{esc(name)}"' if name else '') + ']\n' + ''.join('\t{} = "{}"\n'.format(key, esc(v).replace('\n', '\\n')) for v in vs)
+        (own / 'config').write_bytes(text.encode('utf-8', 'surrogateescape'))
+        head = _git_file(gdir, 'HEAD', 4096).decode('utf-8', 'replace').strip()
+        if not re.fullmatch(r'[0-9a-f]{40,64}', head) and not (head.startswith('ref: ') and GIT_REF_RE.fullmatch(head[5:])):
+            raise _BadGit("Git can't read this project.")
+        refs, heads = {}, _follow(common, 'refs')
+        for ln in _git_file(common, 'packed-refs', 32 * 1024 * 1024).decode('utf-8', 'replace').split('\n'):
+            m = re.fullmatch(r'([0-9a-f]{40,64}) (refs/(?:heads|remotes)/\S+)', ln)
+            if m and GIT_REF_RE.fullmatch(m.group(2)):
+                refs[m.group(2)] = m.group(1)
+        if heads is None:
+            raise _BadGit(GIT_ODD)
+        for f in _git_tree(heads, self.until) if heads.is_dir() else ():
+            name = 'refs/' + Path(f).relative_to(heads).as_posix()
+            if not name.startswith(('refs/heads/', 'refs/remotes/')) or not GIT_REF_RE.fullmatch(name):
+                continue
+            said = _git_file(heads, name[5:], 4096).decode('utf-8', 'replace').strip()
+            if re.fullmatch(r'[0-9a-f]{40,64}', said):
+                refs[name] = said
+            elif name.endswith('/HEAD') and name.startswith('refs/remotes/') and said.startswith('ref: ') and GIT_REF_RE.fullmatch(said[5:]):
+                (own / name).parent.mkdir(parents=True, exist_ok=True)
+                (own / name).write_bytes(said.encode() + b'\n')
+        (own / 'packed-refs').write_bytes(''.join(f'{refs[k]} {k}\n' for k in sorted(refs)).encode())
+        for name in ('info/exclude', 'info/attributes', 'shallow'):
+            raw = _git_file(common, name)
+            if raw:
+                (own / name).write_bytes(raw)
+        objects = _follow(common, 'objects')
+        _git_objects(objects, self.until)
+        (own / 'HEAD').write_bytes(head.encode() + b'\n')
+        raw = _git_file(gdir, 'index', 256 * 1024 * 1024)
+        if raw:
+            (own / 'index').write_bytes(raw)
+            st = os.stat(_follow(gdir, 'index'))
+            os.utime(own / 'index', ns=(st.st_atime_ns, st.st_mtime_ns))  # git looks into files that are as new as its index
+        self.env.update(GIT_OBJECT_DIRECTORY=str(objects), GIT_WORK_TREE=str(self.top))
+
+    def _settings(self, folder, name):
+        """{key: [values]} of one of the project's settings files, without what it includes. Git gets the text, not the
+        file: there can be a password in it, and that is never written anywhere."""
+        rc, out, _ = self.run('config', '--file', '-', '--no-includes', '--list', '-z', cwd=self.own, stdin=_git_file(folder, name))
+        if rc != 0 or self.cut:
+            raise _BadGit("This folder's git settings could not be read.")
+        got = {}
+        for e in out.decode('utf-8', 'surrogateescape').split('\0'):
+            k, sep, v = e.partition('\n')
+            if k:
+                got.setdefault(k, []).append(v if sep else 'true')
+        return got
+
+    def _index(self):
+        """What the index names stays in the project. A project within it (submodule) has a .git of its own, which git
+        would open, so those are taken out of our copy. `whole` commands get the index that still has them."""
+        rc, out, _ = self.run('ls-files', '-s', '-z', cap=128 * 1024 * 1024)
+        if rc != 0:
+            raise _BadGit("Git can't read this project.")
+        if self.cut:
+            raise _Slow()
+        rows = [(e[:6], e.partition('\t')[2]) for e in out.decode('utf-8', 'surrogateescape').split('\0') if '\t' in e]
+        self.files, self.subs = {f for _, f in rows}, sorted({f for m, f in rows if m == '160000'})
+        for d in {os.path.dirname(f) for f in self.files}:
+            if d and _follow(self.top, d) is None:
+                raise _BadGit(GIT_ODD)
+        self.env['GIT_INDEX_FILE'] = str(self.own / 'index')
+        if self.subs:
+            shutil.copy2(self.own / 'index', self.own / 'index.whole')
+            rc, _, _ = self.run('update-index', '-z', '--force-remove', '--stdin', stdin='\0'.join(self.subs + ['']).encode('utf-8', 'surrogateescape'))
+            if rc != 0:
+                raise _BadGit("Git can't read this project.")
+
+    def run(self, *args, cap=None, until=None, stdin=None, cwd=None, whole=False):
+        """(exit code, output, error text). self.cut says whether the output was longer than cap."""
+        env = dict(self.env, GIT_INDEX_FILE=str(self.own / 'index.whole')) if whole and self.subs else self.env
+        rc, out, err, self.cut = _run_capped([self.exe, *(x for x in self.pre if x != '--literal-pathspecs' or args[0] != 'check-ignore'), *args],  # (which refuses it)
+                                             cwd or self.top, env, min(self.until, until or self.until), cap or GIT_OUT, stdin)
+        return (0 if self.cut else rc), out, err
+
+    def text(self, *args):
+        """What a command printed, or None when it failed or printed nothing."""
+        rc, out, _ = self.run(*args, cap=65536)
+        return out.decode('utf-8', 'replace').strip('\r\n') or None if rc == 0 else None
+
+    def ignored(self, paths, until=None):
+        """Those of `paths` git is told to leave out."""
+        if not paths:
+            return set()
+        rc, out, _ = self.run('check-ignore', '-z', '--stdin', stdin=''.join(f'./{x}\0' for x in paths).encode('utf-8', 'surrogateescape'), until=until, cap=64 * 1024 * 1024)
+        if rc not in (0, 1) or self.cut:
+            raise RpcError("Git can't read this project.")
+        return {x[2:] for x in out.decode('utf-8', 'surrogateescape').split('\0') if x}
+
+
+def _git_lists(top, folder):
+    """Git reads .gitignore and .gitattributes of every folder on the way: a pipe there would never answer."""
+    if _follow(top, Path(folder).relative_to(top)) is None:
+        raise _BadGit(GIT_ODD)
+    for d in (Path(folder), *Path(folder).parents):
+        for name in ('.gitignore', '.gitattributes'):
+            try:
+                if not stat.S_ISREG(os.lstat(d / name).st_mode) and not stat.S_ISLNK(os.lstat(d / name).st_mode):  # (git follows no link here)
+                    raise _BadGit(GIT_ODD)
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+        if d == top:
+            return
+
+
+def _git_new(g, until):
+    """The files git does not know and is not told to ignore. Git would look into a project within the project to list
+    these, and its .git can name another computer, so the folders are read here. Such a project ends in a slash."""
+    fold = (lambda x: unicodedata.normalize('NFC', x)) if IS_MAC else (lambda x: x)
+    if (g.text('config', '--get', 'core.ignorecase') or '').lower() == 'true':
+        fold = (lambda x, f=fold: f(x).casefold())
+    known = {fold(f) for f in g.files}
+    dirs = {'/'.join(f.split('/')[:i]) for f in known for i in range(1, f.count('/') + 1)}
+    new, todo = [], ['']
+    while todo:
+        maybe, after = {}, []
+        for d in todo:
+            if time.monotonic() > until:
+                raise _Slow()
+            try:
+                with os.scandir(g.top / d) as it:
+                    rows = [(e.name, e.is_dir(follow_symlinks=False), e.is_file(follow_symlinks=False) or e.is_symlink()) for e in it]
+            except OSError:  # not ours to read, or gone meanwhile: git leaves it out as well
+                continue
+            if any(n in ('.gitignore', '.gitattributes') and not plain for n, _, plain in rows):
+                raise _BadGit(GIT_ODD)
+            for n, folder, plain in rows:
+                rel = f'{d}/{n}' if d else n
+                if n.lower() == '.git' or fold(rel) in known or not (folder or plain):
+                    continue
+                if folder and fold(rel) in dirs:
+                    after.append(rel)
+                else:
+                    maybe[rel] = folder
+        skip = g.ignored(list(maybe), until)
+        for rel, folder in maybe.items():
+            if rel in skip:
+                continue
+            if not folder:
+                new.append(rel)
+            elif os.path.lexists(g.top / rel / '.git'):
+                new.append(rel + '/')
+            else:
+                after.append(rel)
+        todo = after
+    return new
+
+
+def _checkout(cwd):
+    """(top folder, git folder, worktree?) of the checkout a folder is in, from the files alone: no program runs. The
+    project wrote every path in there, so none is followed to another computer (_follow)."""
+    try:
+        p = Path(cwd).resolve()
+        for d in (p, *p.parents):
+            if not os.path.lexists(d / '.git'):
+                continue
+            g, tree = _follow(d, '.git'), False
+            if g is not None and not g.is_dir():
+                m = re.match(r'gitdir:[ \t]*([^\r\n]+)', plain_text(g, 4096) or '')
+                g = _follow(d, m.group(1).strip()) if m else None
+                tree = g is not None and g.parent.name == 'worktrees'
+            return (d, g, tree) if g is not None and plain_text(g / 'HEAD', 4096) else None
+    except (OSError, RuntimeError, ValueError, TypeError):
+        pass
+    return None
+
+
+def git_mark(got):
+    """What there is to say of a checkout (_checkout): {id, branch, head?, worktree?}. `id` is the same for two chats in
+    one checkout. Read when a person opens a chat's changes, never by the poll."""
+    top, gdir, tree = got
+    ref = (plain_text(gdir / 'HEAD', 4096) or '').strip()
+    out = {'id': hashlib.sha256(os.path.normcase(str(top)).encode('utf-8', 'replace')).hexdigest()[:12], 'branch': None}
+    if ref.startswith('ref: refs/heads/'):
+        out['branch'] = ref[16:][:250] if ref != 'ref: refs/heads/.invalid' else None  # .invalid: kept elsewhere (reftable)
+    elif re.fullmatch(r'[0-9a-f]{40,64}', ref):
+        out['head'] = ref[:7]
+    if tree:
+        out['worktree'] = True
+    return out
+
+
+def _in_time(fn, seconds):
+    """fn() on a thread of its own, or RpcError after `seconds`: a folder on a computer that is away can hang any look."""
+    got = []
+
+    def run():
+        try:
+            got.append((fn(), None))
+        except Exception as e:
+            got.append((None, e))
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    if not got:
+        raise RpcError("This chat's folder didn't answer in time.")
+    if got[0][1]:
+        raise got[0][1]
+    return got[0][0]
+
+
+def _same_checkout(cwd, top, folders):
+    """The chat's folder, and those of `folders` (the other running chats') that are in the same checkout. Only folders
+    inside it are looked at."""
+    out = [cwd]
+    for f in folders if isinstance(folders, list) else ():
+        if isinstance(f, str) and f not in out and len(out) < 50 and any(d in (top, Path(cwd)) for d in (Path(f), *Path(f).parents)):
+            if (_checkout(f) or (None,))[0] == top:
+                out.append(f)
+    return out
+
+
+def _change_open(req, own):
+    """(git, top folder, mark) for the chat a request names, or (None, why, words) when there is nothing to read."""
+    sid = _need_sid(req)
+    crec = codex_find(sid)
+    cwd = crec.get('cwd') if crec else find_session(sid)[1].get('cwd')
+    def look():
+        if not cwd or not Path(cwd).is_dir():
+            return None, 'gone', "This chat's folder isn't there anymore."
+        try:
+            with os.scandir(cwd):
+                pass
+        except PermissionError:
+            return None, 'privacy', privacy_hint(cwd)
+        got = _checkout(cwd)
+        if not got:
+            return None, 'none', "This chat's folder isn't in a git project."
+        if _is_home(got[0]) or got[0] in user_home().parents:  # reading it would go through everything the person has
+            return None, 'home', "This project is the whole home folder, so its changes aren't read."
+        return got, git_mark(got), _same_checkout(cwd, got[0], req.get('folders'))
+    got, mark, near = _in_time(look, FOLDER_S)
+    if got is None:
+        return got, mark, near
+    exe = _git_exe()
+    if not exe:
+        return None, 'no_git', "Git isn't installed on this computer."
+    try:
+        g = _in_time(lambda: _Git(exe, *got, own), CHANGES_S)
+    except _BadGit as e:
+        return None, 'broken', str(e)
+    except PermissionError:
+        return None, 'privacy', privacy_hint(got[0])
+    except OSError:
+        return None, 'broken', "Git can't read this project."
+    return g, got[0], dict(mark, folders=near)
+
+
+def _ref_ok(name):
+    """A branch name as git takes it (git check-ref-format), and never one that reads as an option."""
+    return isinstance(name, str) and 0 < len(name) <= 200 and not re.search(r'[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(/|$)', name) \
+        and name[0] not in '-/.' and name[-1] not in '/.' and name != '@' \
+        and not any(unicodedata.category(c) in ('Cc', 'Cf', 'Cn', 'Co', 'Cs', 'Zl', 'Zp', 'Zs') for c in name)  # shows nothing, or turns text around
+
+
+def _git_config(g):
+    """{key: last value} of the checkout's remotes and branches."""
+    rc, out, _ = g.run('config', '-z', '--get-regexp', r'^(remote|branch)\.', cap=1024 * 1024)
+    cfg = {}
+    for item in out.decode('utf-8', 'replace').split('\0') if rc == 0 else ():
+        k, sep, v = item.partition('\n')
+        if sep:
+            cfg[k] = v
+    return cfg
+
+
+def _remotes(cfg):
+    return sorted({k[7:].rpartition('.')[0] for k in cfg if k.startswith('remote.') and k.endswith('.url')})
+
+
+def _branch_remote(cfg, branch):
+    """(where a push of the branch goes: a remote or an address, why that isn't certain). As git picks it: the first of
+    these settings that is there, whatever it says, then the only remote, then origin."""
+    remotes = _remotes(cfg)
+    for k in (f'branch.{branch}.pushremote', 'remote.pushdefault', f'branch.{branch}.remote'):
+        r = cfg.get(k)
+        if r is None or r == '.':  # (. is this checkout: the branch was made from another one here)
+            continue
+        if _ref_ok(r) if r in remotes else github_repo(r):
+            return r, None
+        return None, "This branch belongs to a remote that isn't set up here or isn't on GitHub, so Switchboard can't tell for certain where a pull request would go."
+    if len(remotes) > 1 and 'origin' not in remotes:
+        return None, "This project has several remotes, and nothing says which one this branch goes to. Push it once with git push -u and the remote's name."
+    r = 'origin' if 'origin' in remotes else remotes[0] if remotes else None
+    return (r, None) if r is None or _ref_ok(r) else (None, "This project's remote has a name that can't be shown or used safely.")
+
+
+def _default_branch(g, remote):
+    """The name of the branch work goes into, as this checkout knows it."""
+    if remote:
+        ref = g.text('symbolic-ref', '-q', f'refs/remotes/{remote}/HEAD')
+        if ref and ref.startswith(f'refs/remotes/{remote}/') and _ref_ok(ref[len(f'refs/remotes/{remote}/'):]):
+            return ref[len(f'refs/remotes/{remote}/'):]
+    for name in ('main', 'master'):
+        for ref in ([f'refs/remotes/{remote}/{name}'] if remote else []) + [f'refs/heads/{name}']:
+            if g.text('rev-parse', '-q', '--verify', f'{ref}^{{commit}}'):
+                return name
+    return None
+
+
+def _change_base(g, scope, branch, want=None):
+    """(commit or tree to compare with, its name for people or None): where the branch left the one it goes into.
+    None as the name: only what is not committed."""
+    if not g.text('rev-parse', '-q', '--verify', 'HEAD^{commit}'):
+        return g.text('hash-object', '-t', 'tree', '--stdin'), None  # no commit yet: against nothing (this writes nothing)
+    if scope != 'uncommitted':
+        cfg = _git_config(g)
+        remote = _branch_remote(cfg, branch or '')[0]
+        if remote not in _remotes(cfg):  # an address: nothing of it is kept here, so what the project itself has
+            remote = 'origin'
+        for name in (want, _default_branch(g, remote)):  # the one asked for may never have been fetched here
+            refs = [(f'refs/remotes/{remote}/{name}', f'{remote}/{name}')] if name and remote else []
+            if name and name != branch:
+                refs.append((f'refs/heads/{name}', name))
+            for ref, shown in refs:
+                at = g.text('merge-base', 'HEAD', ref)
+                if at and re.fullmatch(r'[0-9a-f]{40,64}', at):
+                    return at, shown
+    return 'HEAD', None
+
+
+def _change_raw(out):
+    """git's --raw -z list: [{path, old, letter, modes, unread}]. unread: git did not look at the file itself."""
+    parts, i, rows = out.decode('utf-8', 'replace').split('\0'), 0, []
+    while i < len(parts):
+        f = parts[i].split(' ')
+        if not parts[i].startswith(':') or len(f) != 5 or i + 1 >= len(parts):
+            break
+        two = f[4][:1] in ('R', 'C')
+        if two and i + 2 >= len(parts):
+            break
+        rows.append({'path': parts[i + (2 if two else 1)], 'old': parts[i + 1] if two else None, 'letter': f[4][:1],
+                     'modes': (f[0][1:], f[1]), 'unread': not f[3].strip('0')})
+        i += 3 if two else 2
+    return rows
+
+
+def _change_status(out):
+    """git's status --porcelain=v2 -z --branch: (branch facts, {path: letters}, [new paths])."""
+    head, dirty, new, it = {}, {}, [], iter(out.decode('utf-8', 'replace').split('\0'))
+    for x in it:
+        if x.startswith('# branch.'):
+            k, _, v = x[9:].partition(' ')
+            head[k] = v
+        elif x.startswith('? '):
+            new.append(x[2:])
+        elif x[:2] in ('1 ', '2 ', 'u '):
+            f = x.split(' ', {'1': 8, '2': 9, 'u': 10}[x[0]])
+            if len(f) == {'1': 9, '2': 10, 'u': 11}[x[0]]:
+                dirty[f[-1]] = 'u' if x[0] == 'u' else f[1]
+            if x[0] == '2':
+                next(it, None)
+    return head, dirty, new
+
+
+def _key_path(path):
+    """A file whose text is not shown, by the file browser's own rule (SECRET_RE)."""
+    parts = path.replace('\\', '/').split('/')
+    return bool(SECRET_RE.search(parts[-1].rstrip('. '))) or any(p.lower() in KEY_DIRS for p in parts[:-1])
+
+
+def _new_file(top, rel, cap):
+    """(first bytes, size) of a file git does not know yet; a symlink reads as where it points. (None, None) when it
+    is no plain file, or a folder on the way leads out of the checkout."""
+    try:
+        p = Path(top) / rel
+        if Path(top) not in (p.parent.resolve(), *p.parent.resolve().parents):
+            return None, None
+        if p.is_symlink():
+            b = os.fsencode(os.readlink(p))
+            return b[:cap], len(b)
+        fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None, None
+            return f.read(cap), st.st_size
+    except (OSError, RuntimeError, ValueError):
+        return None, None
+
+
+def _line_count(b):
+    return b.count(b'\n') + (not b.endswith(b'\n')) if b else 0
+
+
+def _scope(req):
+    scope = req.get('scope') or 'all'
+    if scope not in ('all', 'uncommitted'):
+        raise ValueError('scope is "all" or "uncommitted"')
+    base = req.get('base')
+    if base is not None and not _ref_ok(base):
+        raise ValueError('bad branch name')
+    return scope, base
+
+
+def change_list(req, own):
+    """The branch of a chat and the files that differ, without their text: what the server's /api/changes answers."""
+    scope, want = _scope(req)
+    g, top, mark = _change_open(req, own)
+    if g is None:
+        return {'ok': True, 'sid': req['sid'], 'repo': False, 'why': top, 'text': mark}
+    notes, end = [], g.until
+    try:
+        new = _git_new(g, time.monotonic() + (end - time.monotonic()) * 0.4)
+    except _Slow:  # most often a folder of downloads nobody told git to leave out
+        notes.append('new_skipped')
+        new = []
+    rc, out, _ = g.run('status', '--porcelain=v2', '-z', '--branch', '--untracked-files=no', '--ignore-submodules=all')
+    if rc != 0:
+        raise RpcError("Git can't read this project.")
+    part = g.cut
+    head, dirty, _ = _change_status(out[:out.rfind(b'\0') + 1])
+    for x in g.subs:
+        dirty.pop(x, None)  # gone only from our copy of the index
+    branch = None if head.get('head') in (None, '(detached)') else head['head']
+    base, name = _change_base(g, scope, branch, want)
+    if not base:
+        raise RpcError("Git can't read this project.")
+    rc, out, _ = g.run('diff-index', '--raw', '-z', '-M', '-l400', '--no-abbrev', *DIFF_SAFE, base, '--')
+    if rc != 0:
+        raise RpcError("Git can't read this project.")
+    part = part or g.cut
+    raw = _change_raw(out[:out.rfind(b'\0') + 1])
+    if not part and any(r['unread'] and r['letter'] == 'M' and r['path'] not in dirty for r in raw):
+        # touched but the same as what git keeps: only the kept copy can differ from the base
+        rc, out, _ = g.run('diff-index', '--cached', '--raw', '-z', '--no-renames', *DIFF_SAFE, base, '--')
+        if rc == 0 and not g.cut:
+            kept = {r['path'] for r in _change_raw(out)}
+            raw = [r for r in raw if not (r['unread'] and r['letter'] == 'M' and r['path'] not in dirty and r['path'] not in kept)]
+    if g.subs or any('160000' in r['modes'] for r in raw):  # projects within this one: which commit the index names
+        inner = lambda at: [r for r in _change_raw(g.run('diff-index', '--cached', '--raw', '-z', '--no-renames', *DIFF_SAFE, at, '--', whole=True)[1])
+                            if '160000' in r['modes']]
+        raw = [r for r in raw if '160000' not in r['modes']] + inner(base)
+        dirty.update({r['path']: 'M' for r in (inner('HEAD') if g.text('rev-parse', '-q', '--verify', 'HEAD^{commit}') else raw) if '160000' in r['modes']})
+    counts, counted = {}, False
+    try:
+        rc, out, _ = g.run('diff-index', '--numstat', '-z', '-M', '-l400', *DIFF_SAFE, base, '--', until=end - 3)
+        parts, i = out.decode('utf-8', 'replace').split('\0'), 0
+        while rc == 0 and i < len(parts):
+            f = parts[i].split('\t', 2)
+            if len(f) != 3 or (not f[2] and i + 2 >= len(parts)):
+                break
+            counts[f[2] or parts[i + 2]] = None if f[0] == '-' else (int(f[0]), int(f[1]))
+            i += 1 if f[2] else 3
+        counted = rc == 0 and not g.cut
+    except _Slow:
+        notes.append('counts_skipped')
+    words = {'A': 'new', 'D': 'deleted', 'R': 'renamed', 'C': 'new', 'U': 'conflict'}
+    files, news = {}, set(new)
+    for r in raw:
+        p, n = r['path'], counts.get(r['path'], ())
+        if '160000' in r['modes']:
+            n = ()
+        elif r['letter'] == 'M' and r['modes'][0] == r['modes'][1] and (n == (0, 0) or counted and n == () and dirty.get(p) != 'u'):
+            continue  # put back to what the base has
+        if p in news or (p in files and files[p]['state'] == 'conflict'):
+            continue
+        f = {'path': p, 'state': 'conflict' if dirty.get(p) == 'u' else words.get(r['letter'], 'changed')}
+        if r['old'] and r['letter'] == 'R':
+            f['old'] = r['old']
+        if n:
+            f['add'], f['del'] = n
+        elif n is None:
+            f['binary'] = True
+        if '160000' in r['modes']:
+            f['project'] = True  # a git project inside this one (submodule)
+        if p in dirty or (r['old'] and r['old'] in dirty):
+            f['uncommitted'] = True
+        files[p] = f
+    left = NEW_READ_ALL
+    for p in new:
+        f = files[p] = {'path': p.rstrip('/'), 'state': 'new', 'uncommitted': True}
+        if p.endswith('/'):
+            f['project'] = True
+        elif left > 0 and not _key_path(p) and time.monotonic() < end - 1:
+            b, size = _new_file(top, p, NEW_READ)
+            left -= len(b or b'')
+            if b is not None and b'\0' in b[:8192]:
+                f['binary'] = True
+            elif b is not None and size <= len(b):
+                f['add'], f['del'] = _line_count(b), 0
+    rows = sorted(files.values(), key=lambda f: f['path'])
+    show, room = [], CHANGES_PATHS
+    for f in rows[:CHANGES_FILES]:
+        room -= len(f['path']) + len(f.get('old') or '')
+        if room < 0:
+            break
+        if _key_path(f['path']) or _key_path(f.get('old') or ''):
+            f['secret'] = True  # named, and its text stays here
+        show.append(f)
+    commits = []
+    if name:
+        rc, out, _ = g.run('log', '-z', f'-n{CHANGES_COMMITS + 1}', '--no-show-signature', '--no-color', '--format=%h%x1f%ct%x1f%s', f'{base}..HEAD', '--', cap=1024 * 1024)
+        for x in out.decode('utf-8', 'replace').split('\0') if rc == 0 else ():
+            c = x.strip('\n').split('\x1f', 2)
+            if len(c) == 3 and c[1].isdigit():
+                commits.append({'id': c[0], 'at': int(c[1]), 'text': c[2][:200]})
+    out = {'ok': True, 'sid': req['sid'], 'repo': True, 'shown': shown_path(top), 'checkout': mark.get('id'), 'folders': mark['folders'], 'branch': branch,
+           'scope': scope, 'base': name, 'files': show, 'count': len(rows), 'more': part or len(show) < len(rows),
+           'add': sum(f.get('add') or 0 for f in rows), 'del': sum(f.get('del') or 0 for f in rows),
+           'uncommitted': sum(1 for f in rows if f.get('uncommitted')),
+           'commits': commits[:CHANGES_COMMITS], 'commits_more': len(commits) > CHANGES_COMMITS, 'notes': notes}
+    if mark.get('worktree'):
+        out['worktree'] = True
+    if not branch and mark.get('head'):
+        out['head'] = mark['head']
+    ab = re.fullmatch(r'\+(\d+) -(\d+)', head.get('ab') or '')
+    if head.get('upstream') and ab:
+        out.update(upstream=head['upstream'], ahead=int(ab.group(1)), behind=int(ab.group(2)))
+    return out
+
+
+def _diff_rows(text):
+    """git's patch text as the rows an edit has on the chat page (_chat_patch): [kind, old line, new line, text] with
+    kind a, d, c or gap. (rows, added, deleted, lines left out, whether the end-of-file line break changed)."""
+    rows, add, cut, left, eof, room = [], 0, 0, 0, False, DIFF_TEXT
+    old = new = old_left = new_left = 0
+    for line in text.split('\n'):
+        if old_left <= 0 and new_left <= 0:
+            m = re.match(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', line)
+            if m:
+                old, new = int(m.group(1)), int(m.group(3))
+                old_left, new_left = int(m.group(2) or 1), int(m.group(4) or 1)
+                if rows and not left:
+                    rows.append(['gap', 0, 0, ''])
+            elif line.startswith('\\'):
+                eof = True
+            continue
+        if line.startswith('\\'):
+            eof = True
+            continue
+        kind = 'a' if line[:1] == '+' else 'd' if line[:1] == '-' else 'c'
+        add, cut = add + (kind == 'a'), cut + (kind == 'd')
+        if len(rows) < DIFF_ROWS and room > 0:
+            rows.append([kind, 0 if kind == 'a' else old, 0 if kind == 'd' else new, line[1:DIFF_LINE + 1]])
+            room -= len(rows[-1][3]) + 16
+        else:
+            left += 1
+        if kind != 'a':
+            old, old_left = old + 1, old_left - 1
+        if kind != 'd':
+            new, new_left = new + 1, new_left - 1
+    return rows, add, cut, left, eof
+
+
+def change_diff(req, own):
+    """One changed file's text, as rows. `path` (and `old`, when it was renamed) as change_list named them."""
+    scope, want = _scope(req)
+    path, was = req.get('path'), req.get('old')
+    for p in (path, was):
+        if p is None and p is was:
+            continue
+        if not isinstance(p, str) or not 0 < len(p) <= 4096 or '\0' in p or p.startswith('/') or '..' in p.split('/'):
+            raise ValueError('bad file name')
+    g, top, mark = _change_open(req, own)
+    if g is None:
+        raise RpcError(mark)
+    out = {'ok': True, 'sid': req['sid'], 'path': path, 'patch': [], 'add': 0, 'del': 0, 'left': 0}
+    if was:
+        out['old'] = was
+    if _key_path(path) or _key_path(was or ''):
+        return dict(out, secret=True)
+    for x in (path, was):
+        if x:
+            _git_lists(top, (top / x).parent)
+    b, size = _new_file(top, path, DIFF_OUT) if path not in g.files else (None, None)
+    if b is not None and not g.ignored([path]) and not any(os.path.lexists(d / '.git') for d in (top / path).parents if top in d.parents):
+        if b'\0' in b[:8192]:
+            return dict(out, state='new', binary=True, size=size)
+        text = b.decode('utf-8', 'replace')
+        if DIFF_KEY_RE.search(text) or text.lstrip().startswith('-----BEGIN'):
+            return dict(out, secret=True)
+        n = _line_count(b)
+        lines = text.split('\n')[:n]
+        rows, _, _, left, _ = _diff_rows(f'@@ -0,0 +1,{n} @@\n' + '\n'.join('+' + x for x in lines)) if n else ([], 0, 0, 0, False)
+        return dict(out, state='new', patch=rows, add=n, left=left, more=size > len(b), size=size)
+    base, _ = _change_base(g, scope, (mark or {}).get('branch'), want)
+    paths, kept = [p for p in (was, path) if p], {'whole': path in g.subs}
+    diff = ['diff-index', *(['--cached'] if kept['whole'] else [])]  # a project within this one: only the commit the index names
+    rc, raw, _ = g.run(*diff, '--raw', '-z', '-M', '--no-abbrev', *DIFF_SAFE, base or 'HEAD', '--', *paths, **kept)
+    rows = [r for r in _change_raw(raw) if r['letter'] != 'U'] if rc == 0 else []
+    clash = bool(g.text('ls-files', '-z', '--unmerged', '--', path))
+    hit = next((i for i, r in enumerate(rows) if r['path'] == path), None)
+    if hit is None:
+        raise RpcError('That file has no changes now.')
+    r = rows[hit]
+    out['state'] = 'conflict' if clash else {'A': 'new', 'D': 'deleted', 'R': 'renamed'}.get(r['letter'], 'changed')
+    if r['modes'][0] != r['modes'][1] and r['letter'] in 'MR':
+        out['mode'] = list(r['modes'])  # 100644 to 100755: it can be run now
+    rc, raw, _ = g.run(*diff, '-p', '-M', '-U3', *DIFF_SAFE, '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/', base or 'HEAD', '--', *paths, cap=DIFF_OUT, **kept)
+    if rc != 0:
+        raise RpcError("Git can't read this project.")
+    more, text = g.cut, raw.decode('utf-8', 'replace')
+    if len(rows) > 1:  # a file that became a folder of the same name brings the folder's files along
+        parts = re.split(r'^(?=diff --git )', text, flags=re.M)[1:]
+        text = parts[hit] if len(parts) == len(rows) else ''
+    if DIFF_KEY_RE.search(text):
+        return dict(out, secret=True)
+    if re.search(r'^Binary files .* differ$', text.split('\n@@ ', 1)[0], re.M):
+        return dict(out, binary=True)
+    got, add, cut, left, eof = _diff_rows(text)
+    return dict(out, patch=got, add=add, left=left, more=more, **{'del': cut}, **({'eof': True} if eof else {}))
+
+
+GITHUB_RE = re.compile(r'(?:https?://(?:[^@/\s]*@)?|(?:ssh|git)://(?:[^@/\s]*@)?|(?:[^@/\s:]+@)?)(?:www\.)?(?:ssh\.)?github\.com(?::\d+(?=/))?[/:]/?'
+                       r'([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100}?)(?:\.git)?/?', re.I)
+PR_FIELDS = 'number,url,title,state,isDraft,reviewDecision,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,updatedAt,mergeable'
+PR_CHECKS = 50
+
+
+def github_repo(url):
+    """owner/name of a github.com address, or None. The address itself may hold a password and goes nowhere."""
+    m = GITHUB_RE.fullmatch(url.strip()) if isinstance(url, str) and len(url) <= 1000 else None
+    return f'{m.group(1)}/{m.group(2)}' if m and m.group(2) not in ('.', '..') else None
+
+
+def _gh_exe():
+    return _which('gh') or (IS_WIN and shutil.which('gh', path=str(Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'GitHub CLI'))) or None
+
+
+class GhError(RpcError):
+    def __init__(self, why, text):
+        super().__init__(text)
+        self.why = why
+
+
+def _gh(args, until, body=None):
+    """The JSON a `gh` command printed, on github.com with the sign-in it has here. It runs outside every checkout and
+    is told the repository by name, so it never runs git in the chat's folder. What it prints on failure stays here."""
+    exe = _gh_exe()
+    if not exe:
+        raise GhError('missing', "The GitHub CLI (gh) isn't installed on this computer.")
+    drop = ('GH_HOST', 'GH_REPO', 'GH_DEBUG', 'DEBUG', 'GH_FORCE_TTY', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN')
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_') and k.upper() not in drop}
+    env.update(GH_PROMPT_DISABLED='1', GH_NO_UPDATE_NOTIFIER='1', GH_NO_EXTENSION_UPDATE_NOTIFIER='1', NO_COLOR='1', GIT_DIR=os.devnull,
+               GIT_TERMINAL_PROMPT='0')
+    SB_HOME.mkdir(parents=True, exist_ok=True)
+    try:
+        rc, out, err, cut = _run_capped([exe, *args], SB_HOME, env, until, 4 * 1024 * 1024,
+                                        None if body is None else json.dumps(body).encode())
+    except _Slow:
+        raise GhError('slow', "GitHub didn't answer in time.")
+    except OSError:
+        raise GhError('missing', "The GitHub CLI (gh) could not be started on this computer.")
+    if rc == 4 or 'gh auth login' in err or 'HTTP 401' in err:
+        raise GhError('signed_out', "The GitHub CLI isn't signed in on this computer. Run gh auth login there.")
+    if rc != 0:
+        if 'HTTP 404' in err or 'Could not resolve to a Repository' in err:
+            raise GhError('not_found', "The GitHub account on this computer can't see that repository.")
+        if 'rate limit' in err.lower():
+            raise GhError('limit', 'GitHub asks this computer to wait before it asks again.')
+        if 'HTTP 403' in err or 'not accessible' in err:
+            raise GhError('refused', "The GitHub account on this computer isn't allowed to do that.")
+        if 'pull request already exists' in err:
+            raise GhError('exists', 'This branch already has a pull request.')
+        if 'No commits between' in err:
+            raise GhError('empty', 'This branch has nothing the other one lacks.')
+        if '"errors"' in out.decode('utf-8', 'replace'):  # (GraphQL: it was asked, and said no)
+            raise GhError('refused', "GitHub didn't accept that pull request.")
+        raise GhError('error', "GitHub couldn't be asked. Check the connection on that computer.")
+    try:
+        if cut:
+            raise ValueError
+        return json.loads(out.decode('utf-8', 'replace'))
+    except ValueError:
+        raise GhError('error', "GitHub's answer could not be read.")
+
+
+def pr_checks(roll):
+    """GitHub's list of checks as {state, passed, failed, running, skipped, items}. state: failed, running, passed or
+    none (nothing ran). A check that ran again counts once, by its newest run."""
+    newest = {}
+    for c in roll if isinstance(roll, list) else ():
+        if not isinstance(c, dict):
+            continue
+        name = c.get('name') or c.get('context')
+        if not isinstance(name, str) or not name:
+            continue
+        if 'context' in c and 'name' not in c:
+            st = {'SUCCESS': 'passed', 'PENDING': 'running', 'EXPECTED': 'running'}.get(c.get('state'), 'failed')
+        elif c.get('status') != 'COMPLETED':
+            st = 'running'
+        else:
+            st = {'SUCCESS': 'passed', 'NEUTRAL': 'skipped', 'SKIPPED': 'skipped'}.get(c.get('conclusion'), 'failed')
+        at = c.get('startedAt') if isinstance(c.get('startedAt'), str) else ''
+        flow = c.get('workflowName') if isinstance(c.get('workflowName'), str) else ''
+        url = c.get('detailsUrl') or c.get('targetUrl')
+        row = {'name': name[:200], 'state': st}
+        if flow:
+            row['group'] = flow[:200]
+        if isinstance(url, str) and url.startswith('https://') and len(url) <= 1000:
+            row['url'] = url
+        if (flow, name) not in newest or at >= newest[flow, name][0]:
+            newest[flow, name] = (at, row)
+    rows = [r for _, r in newest.values()]
+    n = {k: sum(1 for r in rows if r['state'] == k) for k in ('passed', 'failed', 'running', 'skipped')}
+    order = ('failed', 'running', 'passed', 'skipped')
+    rows.sort(key=lambda r: (order.index(r['state']), r['name'].lower()))
+    state = 'failed' if n['failed'] else 'running' if n['running'] else 'passed' if n['passed'] else 'none'  # all skipped: nothing was checked
+    return dict(n, state=state, items=rows[:PR_CHECKS])
+
+
+def _pr_view(d):
+    """One pull request as the apps get it, or None when the answer is not one."""
+    if not isinstance(d, dict) or not isinstance(d.get('number'), int) or not str(d.get('url') or '').startswith('https://github.com/'):
+        return None
+    return {'number': d['number'], 'url': d['url'][:500], 'title': str(d.get('title') or '')[:300],
+            'state': {'OPEN': 'open', 'MERGED': 'merged', 'CLOSED': 'closed'}.get(d.get('state'), 'open'), 'draft': d.get('isDraft') is True,
+            'review': {'APPROVED': 'approved', 'CHANGES_REQUESTED': 'changes', 'REVIEW_REQUIRED': 'needed'}.get(d.get('reviewDecision'), 'none'),
+            'conflicts': d.get('mergeable') == 'CONFLICTING', 'base': str(d.get('baseRefName') or '')[:250],
+            'updated': d.get('updatedAt') if isinstance(d.get('updatedAt'), str) else None,
+            'checks': {'state': 'unknown', 'passed': 0, 'failed': 0, 'running': 0, 'skipped': 0, 'items': []}}
+
+
+def _pr_checks_of(repo, number, until):
+    """A pull request's checks, asked by themselves: an account that may not read them still gets the rest."""
+    try:
+        more = _gh(['pr', 'view', str(number), '-R', f'github.com/{repo}', '--json=statusCheckRollup'], until)
+        return pr_checks(more.get('statusCheckRollup') if isinstance(more, dict) else None)
+    except GhError:
+        return {'state': 'unknown', 'passed': 0, 'failed': 0, 'running': 0, 'skipped': 0, 'items': []}
+
+
+def _gh_repo(name, until):
+    """{'name', 'id', 'base'} of a repository as GitHub has it now: it follows an old name without saying so."""
+    d = _gh(['api', '--hostname=github.com', f'repos/{name}'], until)
+    d = d if isinstance(d, dict) else {}
+    now = d.get('full_name')
+    if not isinstance(now, str) or github_repo(f'https://github.com/{now}') != now or not isinstance(d.get('node_id'), str) or not d['node_id']:
+        raise GhError('error', "GitHub's answer could not be read.")
+    return {'name': now, 'id': d['node_id'], 'base': d['default_branch'] if _ref_ok(d.get('default_branch')) else None,
+            'fork': d.get('fork') is True}
+
+
+def _pr_find(repo, src, branch, until, states=('open', 'closed')):
+    """(the pull request of `branch` in the repository `src`, the commit it is at): the open one, else the newest.
+    (None, None) without one. GitHub is asked for this owner and branch only, since others can use the same name. The
+    same branch name in another repository is other work, also when the owner is the same."""
+    head = urllib.parse.quote(f"{src.split('/')[0]}:{branch}", safe='')
+    for state in states:
+        got = _gh(['api', '--hostname=github.com', f'repos/{repo}/pulls?head={head}&state={state}&per_page=100'], until)
+        if not isinstance(got, list) or not all(isinstance(d, dict) and isinstance(d.get('head'), dict) and type(d.get('number')) is int for d in got):
+            raise GhError('error', "GitHub's answer could not be read.")
+        mine = [d['number'] for d in got if d['head'].get('ref') == branch
+                and str((d['head'].get('repo') or {}).get('full_name')).lower() == src.lower()]
+        if mine:
+            d = _gh(['pr', 'view', str(max(mine)), '-R', f'github.com/{repo}', f'--json={PR_FIELDS}'], until)
+            pr = _pr_view(d)
+            if not pr:
+                raise GhError('error', "GitHub's answer could not be read.")
+            pr['checks'] = _pr_checks_of(repo, pr['number'], until)
+            return pr, d.get('headRefOid')
+        if state == 'open' and len(got) >= 100:
+            raise GhError('unsure', "GitHub has too many open pull requests from branches with this name, so Switchboard can't tell whether one is this branch's.")
+    return None, None
+
+
+def _pr_where(g, branch):
+    """Where a branch's pull request lives: (repository it goes into, does something here say so, repository it comes
+    from, branch name there, its remote or None for an address, the default branch), or None when no remote is on
+    github.com. g.unsure is set when that isn't certain."""
+    cfg = _git_config(g)
+    remotes, (remote, why) = _remotes(cfg), _branch_remote(cfg, branch)
+
+    def unsure(words):
+        g.unsure = g.unsure or words
+
+    def repos(r, *how):
+        """The repositories git fetches a remote from, or pushes to (--push), as its own rules for addresses have it."""
+        _, out, _ = g.run('remote', 'get-url', *how, '--all', r if r in remotes else 'sb-address', cap=65536)
+        return [github_repo(x) for x in out.decode('utf-8', 'replace').split('\n') if x]
+    if why:
+        return unsure(why)
+    if remote and remote not in remotes:  # an address of github.com: git says what its rules make of a remote's address, so it gets one in our copy
+        with open(g.own / 'config', 'a', encoding='utf-8') as f:
+            f.write(f'[remote "sb-address"]\n\turl = "{remote.strip()}"\n')
+    to = repos(remote, '--push') if remote else []
+    if len(set(to)) > 1:
+        unsure(f'A push to {remote if remote in remotes else "this address"} goes to more than one address, so Switchboard can\'t tell for certain where a pull request would go.')
+    src = to[0] if to else None
+    if not src:
+        return None
+    # into: what `gh repo set-default` wrote (a remote, or a repository that is none), then a remote called upstream
+    said = [(k[7:].rpartition('.')[0], v) for k, v in cfg.items() if k.startswith('remote.') and k.endswith('.gh-resolved')]
+    into = None
+    if len(said) > 1:
+        unsure("This project's settings name more than one repository for pull requests. Run gh repo set-default there to pick one.")
+    elif said:
+        into = (repos(said[0][0])[:1] if said[0][1] == 'base' and said[0][0] in remotes else [github_repo(f'https://github.com/{said[0][1]}')] or [None])[0]
+        if not into:
+            unsure("This project's settings name a repository for pull requests that Switchboard can't find. Run gh repo set-default there to pick one.")
+    elif 'upstream' in remotes:
+        into = (repos('upstream') or [None])[0]
+    clear = bool(into)
+    if not into:
+        every = {x.lower(): x for r in remotes for x in repos(r) if x}
+        if remote in remotes:
+            every[src.lower()] = src
+        if len(every) > 1:
+            unsure(f"This project knows several repositories ({', '.join(sorted(every.values())[:5])}), and nothing says which one pull requests go into. "
+                   'Run gh repo set-default there to pick one.')
+        into = next(iter(every.values()), src)
+    ours = remote if remote in remotes else None
+    default = _default_branch(g, ours)
+    merge = cfg.get(f'branch.{branch}.merge') or ''
+    if merge and not merge.startswith('refs/heads/'):
+        unsure('This branch was made from another pull request, so Switchboard can\'t tell for certain where it goes.')
+    there = merge[11:] if merge.startswith('refs/heads/') and cfg.get(f'branch.{branch}.remote') == remote else branch
+    if not _ref_ok(there) or ours and (there in (default, 'main', 'master') or g.text('rev-parse', '-q', '--verify', f'refs/remotes/{ours}/{branch}^{{commit}}')):
+        there = branch  # what git remembers is then the branch it was made from, not where it goes
+    return into, clear, src, there, ours, default
+
+
+def _pr_repos(where, until):
+    """(the repository a pull request goes into, the one it comes from) as GitHub has them now (_gh_repo)."""
+    into, clear, src = where[:3]
+    to = _gh_repo(into, until)
+    if to['fork'] and not clear:
+        raise GhError('unsure', f"{to['name']} is a fork, and nothing says whether pull requests go there or into the project it came from. "
+                                'Run gh repo set-default there to pick one.')
+    return to, to if src.lower() == into.lower() else _gh_repo(src, until)
+
+
+PR_CREATE = ('mutation($input: CreatePullRequestInput!) { createPullRequest(input: $input) { pullRequest '
+             '{ number url title isDraft updatedAt baseRefName headRepository { nameWithOwner } } } }')
+PR_SEEN = ('github', 'from', 'branch', 'base', 'head', 'account')  # what the person was shown, and a press has to send back
+
+
+def _gh_on(repo, branch, until):
+    """The commit a branch is at on GitHub, or None when it isn't there."""
+    try:
+        ref = _gh(['api', '--hostname=github.com', f'repos/{repo}/git/ref/heads/{urllib.parse.quote(branch)}'], until)
+    except GhError as e:
+        if e.why != 'not_found':
+            raise
+        return None
+    return (ref.get('object') or {}).get('sha') if isinstance(ref, dict) else None
+
+
+def _gh_account(until):
+    """The GitHub name a pull request from this computer is opened under."""
+    d = _gh(['api', '--hostname=github.com', 'user'], until)
+    if not isinstance(d, dict) or not isinstance(d.get('login'), str) or not d['login']:
+        raise GhError('error', "GitHub's answer could not be read.")
+    return d['login'][:100]
+
+
+def _pr_unsure(g, branch, head):
+    """Why this chat can't have a pull request opened for it here, or None: anything that isn't certain gets no button."""
+    if not branch:
+        return "This chat isn't on a branch."
+    if not _ref_ok(branch):
+        return "This branch's name has characters that can't be shown or sent safely."
+    return g.unsure or (None if head else 'This branch has no commit yet.')
+
+
+def pull_request(req, own):
+    """The pull request of a chat's branch. {repo, branch, github, default, pushed, pr}; `gh` says when it can't be asked,
+    or that it isn't certain what to ask about (unsure), and `error` says it in words. Without an open one: everything a
+    press would do (PR_SEEN), and `confirm`, the words to show before it. Without `confirm` there is no button."""
+    g, top, mark = _change_open(req, own)
+    if g is None:
+        return {'ok': True, 'sid': req['sid'], 'repo': False, 'why': top, 'text': mark}
+    branch = mark.get('branch')
+    out = {'ok': True, 'sid': req['sid'], 'repo': True, 'checkout': mark.get('id'), 'folders': mark['folders'], 'branch': branch, 'github': None,
+           'default': False, 'gh': 'ok', 'pr': None}
+    head = g.text('rev-parse', '-q', '--verify', 'HEAD^{commit}')
+    where = _pr_where(g, branch) if branch and _ref_ok(branch) else None
+    unsure = _pr_unsure(g, branch, head)
+    if unsure:
+        return dict(out, gh='unsure', error=unsure)
+    if not where:
+        return out
+    into, _, src, there, remote, default = where
+    until = time.monotonic() + GH_S
+    out.update(github=into, base=default)
+    if there == default and into == src:
+        return dict(out, default=True)  # work on the branch others go into has no pull request
+    out['head'] = head
+    sent = g.text('rev-parse', '-q', '--verify', f'refs/remotes/{remote}/{there}^{{commit}}') if remote else None
+    out['title'] = (g.text('log', '-n1', '--no-show-signature', '--no-color', '--format=%s', 'HEAD', '--') or branch)[:200]  # to start the form with
+    try:
+        to, of = _pr_repos(where, until)
+        into, src, base = to['name'], of['name'], to['base'] or default
+        out.update({'github': into, 'base': base, 'from': f'{src}:{there}', 'outside': into.split('/')[0].lower() != src.split('/')[0].lower()})
+        if there == base and into == src:
+            return dict(out, default=True)
+        out['pr'], at = _pr_find(into, src, there, until)
+        if out['pr'] and out['pr']['state'] == 'open':
+            sent = at or sent
+        else:
+            sent = _gh_on(src, there, until)
+            out['account'] = _gh_account(until)
+            out['confirm'] = f"This opens a pull request in {into} from the branch {there}{f' of {src}' if into != src else ''}, under the GitHub name " \
+                             f"{out['account']}.{' That project belongs to someone else.' if out['outside'] else ''}"
+    except GhError as e:
+        if e.why == 'unsure':
+            return dict({k: v for k, v in out.items() if k not in ('from', 'outside', 'base', 'title', 'head')}, github=None, pr=None, gh='unsure', error=str(e))
+        out.update(gh=e.why, error=str(e))
+    out['sent'] = sent
+    out['pushed'] = 'no' if not sent else 'yes' if sent == head else 'behind'
+    return out
+
+
+def pull_request_again(req, own):
+    """A known pull request, asked of GitHub by its number. The chat's folder isn't opened: nobody is looking at it."""
+    repo, number = req.get('github'), req.get('number')
+    if not isinstance(repo, str) or github_repo(f'https://github.com/{repo}') != repo or type(number) is not int or number < 1:
+        raise ValueError('bad pull request')
+    out, until = {'ok': True, 'sid': req.get('sid'), 'gh': 'ok', 'pr': None}, time.monotonic() + GH_S
+    try:
+        out['pr'] = _pr_view(_gh(['pr', 'view', str(number), '-R', f'github.com/{repo}', f'--json={PR_FIELDS}'], until))
+        if out['pr']:
+            out['pr']['checks'] = _pr_checks_of(repo, number, until)
+    except GhError as e:
+        out.update(gh=e.why, error=str(e))
+    return out
+
+
+def pull_request_open(req, own):
+    """Open the pull request the person was shown: PR_SEEN as pull_request gave it (`base` may be another branch they
+    picked, and is used as sent). When any of it is different now, nothing is opened and the answer is need: look.
+    Nothing is pushed: a push writes to the checkout and runs its hooks, which is the chat's own work. Without the
+    branch on GitHub the answer is need: push."""
+    title, text = req.get('title'), req.get('body') or ''
+    if not isinstance(title, str) or not title.strip() or len(title) > 256 or re.search(r'[\x00-\x1f]', title):
+        raise ValueError('Give the pull request a title of one line, up to 256 characters.')
+    if not isinstance(text, str) or len(text) > 60_000:
+        raise ValueError('The description can be up to 60,000 characters.')
+    seen = {k: req.get(k) for k in PR_SEEN}
+    if not all(isinstance(v, str) and v for v in seen.values()):
+        raise ValueError('Look at the pull request first: where it goes has to be shown before it is opened.')
+    if not _ref_ok(seen['base']):
+        raise ValueError('bad branch name')
+    g, top, mark = _change_open(req, own)
+    if g is None:
+        raise RpcError(mark)
+    base, branch = seen['base'], mark.get('branch')
+
+    def changed(what):
+        return {'ok': True, 'sid': req['sid'], 'opened': False, 'need': 'look', 'text': f'{what} Nothing was opened. Look at it again first.'}
+    head = g.text('rev-parse', '-q', '--verify', 'HEAD^{commit}')
+    if branch and _ref_ok(branch) and branch != seen['branch']:
+        return changed(f"This chat is on the branch {branch} now, not {seen['branch']}.")
+    where = _pr_where(g, branch) if branch and _ref_ok(branch) else None
+    unsure = _pr_unsure(g, branch, head)
+    if unsure:
+        return changed(unsure)
+    if not where:
+        return changed("This project isn't on GitHub now.")
+    there, until = where[3], time.monotonic() + GH_S * 1.5
+    try:
+        to, of = _pr_repos(where, until)
+    except GhError as e:
+        if e.why == 'unsure':
+            return changed(str(e))
+        raise
+    into, src = to['name'], of['name']
+    if into != seen['github']:
+        return changed(f"The pull request would go to {into} now, not {seen['github']}.")
+    if f'{src}:{there}' != seen['from']:
+        return changed(f"The pull request would come from {src}:{there} now, not {seen['from']}.")
+    if head != seen['head']:
+        return changed('The branch is at another commit now.')
+    if base == there and into == src:
+        raise RpcError(f'This chat works on {base} itself. A pull request needs a branch of its own.')
+    account, sent = _gh_account(until), _gh_on(src, there, until)
+    try:
+        pr, _ = _pr_find(into, src, there, until, ('open',))  # last, so nothing is asked between this and the press going out
+    except GhError as e:
+        if e.why == 'unsure':
+            return changed(str(e))
+        raise
+    known = {'ok': True, 'sid': req['sid'], 'checkout': mark.get('id'), 'folders': mark['folders'], 'branch': branch}
+    if pr and pr['state'] == 'open':
+        return dict(known, existed=True, pr=pr)
+    if account != seen['account']:
+        return changed(f"It would be opened under the GitHub name {account} now, not {seen['account']}.")
+    if not sent:
+        return {'ok': True, 'sid': req['sid'], 'opened': False, 'need': 'push', 'pushed': 'no', 'text': "This branch isn't on GitHub yet. Ask the chat to push it."}
+    if sent != head:
+        if req.get('partial') is not True:
+            return {'ok': True, 'sid': req['sid'], 'opened': False, 'need': 'push', 'pushed': 'behind',
+                    'text': 'The newest commits of this branch are not on GitHub yet. Ask the chat to push them.'}
+        if sent != req.get('sent'):
+            return changed('The branch is at another commit on GitHub now.')
+    owner = src.split('/')[0]
+    try:  # both repositories by GitHub's own id: "owner:branch" alone can be either one when the same owner has both
+        d = _gh(['api', '--hostname=github.com', 'graphql', '--input=-'], until, {'query': PR_CREATE, 'variables': {'input': {
+            'repositoryId': to['id'], 'headRepositoryId': of['id'], 'baseRefName': base, 'headRefName': there if into == src else f'{owner}:{there}',
+            'title': title.strip(), 'body': text, 'draft': req.get('draft') is True}}})
+    except GhError as e:
+        if e.why == 'slow':
+            raise RpcError("GitHub didn't answer in time. It may be open already: look again before you try once more.")
+        raise
+    for k in ('data', 'createPullRequest', 'pullRequest'):
+        d = d.get(k) if isinstance(d, dict) else None
+    pr = _pr_view(dict(d, state='OPEN')) if isinstance(d, dict) else None
+    if not pr:
+        raise RpcError("GitHub's answer could not be read. Look at the pull request there.")
+    got = (d.get('headRepository') or {}).get('nameWithOwner')
+    if got != src:
+        raise RpcError(f"GitHub opened pull request {pr['number']} from {got or 'another repository'}, not from {src}. Look at it there and close it if it's wrong.")
+    log(f'pull request opened for {req["sid"]}')
+    return dict(known, opened=True, existed=False, pr=pr)
+
+
+def rpc_changes(verb, req):
+    sweep_git()
+    own = Path(tempfile.mkdtemp(prefix='sb-git-')).resolve()
+    try:
+        return {'changes': change_list, 'change_diff': change_diff, 'pr': pull_request, 'pr_again': pull_request_again,
+                'pr_open': pull_request_open}[verb](req, own)
+    except _Slow:
+        raise RpcError('This project is too large to read its changes in time.')
+    except _BadGit as e:
+        raise RpcError(str(e))
+    finally:
+        shutil.rmtree(own, ignore_errors=True)
 
 
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ''
+    os.environ.pop(ACP_MARK, None)  # called by a chat's agent: what this starts is Switchboard's, and doesn't end with that chat
     for stream in (sys.stdin, sys.stdout):
         try:
             stream.reconfigure(encoding='utf-8', newline='\n') if stream is sys.stdout else stream.reconfigure(encoding='utf-8')  # Windows pipes default to cp1252
@@ -16967,6 +25378,7 @@ def main(argv):
             pass
     try:
         if cmd == 'hook':
+            hook_lock_wait(HOOK_LOCK_WAIT)
             raw = sys.stdin.read()
             inp = json.loads(raw) if raw.strip() else {}
             if not isinstance(inp, dict):
@@ -16987,7 +25399,15 @@ def main(argv):
             except Exception:
                 pass
             return 0
+        if cmd == 'hook-ask':  # Claude Code asks the user something: waits for an answer from Switchboard
+            inp = json.loads(sys.stdin.read())
+            out = gate_hook(inp) if isinstance(inp, dict) else None
+            if out:
+                sys.stdout.write(json.dumps(out))
+                sys.stdout.flush()
+            return 0
         if cmd == 'statusline':
+            hook_lock_wait(HOOK_LOCK_WAIT_SHORT)
             try:
                 data = json.loads(sys.stdin.read() or '{}')
             except ValueError:
@@ -17028,6 +25448,8 @@ def main(argv):
                 inp = json.loads(raw) if raw.strip() else {}
             except ValueError:
                 inp = {}
+            short = isinstance(inp, dict) and inp.get('hook_event_name') in CODEX_HOOK_SHORT
+            hook_lock_wait(HOOK_LOCK_WAIT_SHORT if short else HOOK_LOCK_WAIT)
             out = None
             try:
                 out = codex_hook(inp if isinstance(inp, dict) else {}, time.time())
@@ -17040,9 +25462,14 @@ def main(argv):
             return 0
         if cmd == 'codex-run':  # what a Codex chat's tmux pane runs (codex_launch)
             return codex_run_main(argv[2] if len(argv) > 2 else '')
+        if cmd == 'acp-run':  # a chat's keeper (acp_spawn)
+            return acp_run_main(argv[2] if len(argv) > 2 else '', own=True)
         if cmd == 'need-ask':  # the background Haiku pass behind a waiting chat's ask card
             with as_account(account_of_path(argv[2])):
                 run_need_ask(argv[2], argv[3], argv[4] if len(argv) > 4 else '')
+            return 0
+        if cmd == 'search-index':  # the background pass behind a search
+            run_search_index(argv[2:] == ['tidy'])
             return 0
         if cmd == 'launch-queue':  # Windows scheduled task; on a Mac a retired LaunchAgent may still fire it
             if not IS_WIN:
@@ -17108,7 +25535,7 @@ def lean_argv(argv, environ=None, exe=None):
     not named sb.py, or a folder Python cannot keep bytecode in."""
     environ = os.environ if environ is None else environ
     cmd = argv[1] if len(argv) > 1 else ''
-    long_lived = cmd in ('mcp', 'launcher', 'codex-run') or (cmd == 'rpc' and bool(term_request(environ.get('SSH_ORIGINAL_COMMAND'))))
+    long_lived = cmd in ('mcp', 'launcher', 'codex-run', 'acp-run', 'hook-ask') or (cmd == 'rpc' and bool(term_request(environ.get('SSH_ORIGINAL_COMMAND'))))
     exe = sys.executable if exe is None else exe
     me = Path(__file__).resolve()
     if IS_WIN or not long_lived or not exe or me.name != 'sb.py' or sys.dont_write_bytecode or environ.get('PYTHONDONTWRITEBYTECODE'):

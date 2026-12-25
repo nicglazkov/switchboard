@@ -10,6 +10,7 @@ use gpui::{
 use gpui_base::input::{InputEvent, InputState, TextareaState};
 use sb_core::api::ApiNamed;
 use sb_core::flags::{self, STYLES};
+use sb_core::names;
 
 use super::NewSheet;
 use crate::theme::{NUM, Theme};
@@ -142,18 +143,18 @@ impl More {
 
 impl NewSheet {
     /// The name typed for the chat: None when empty, Err when it can't be one.
-    pub(super) fn chat_name(&self, cx: &App) -> Option<Result<String, ()>> {
+    pub(super) fn chat_name(&self, cx: &App) -> Option<Result<String, &'static str>> {
         let v = self.more.name.read(cx).value().trim().to_string();
         if v.is_empty() {
             return None;
         }
-        Some(if flags::name_ok(&v) { Ok(v) } else { Err(()) })
+        Some(names::name_wrong(&v).map_or(Ok(v), Err))
     }
 
     /// What is wrong with the More options (or a Codex chat's), in words, or None.
     pub(super) fn more_error(&self, cx: &App) -> Option<String> {
-        if matches!(self.chat_name(cx), Some(Err(()))) {
-            return Some("A name uses letters, digits, spaces and . , : ' + # ( ) - _ (64 at most).".into());
+        if let Some(Err(why)) = self.chat_name(cx) {
+            return Some(why.into());
         }
         if self.codex_account(cx).is_some() {
             let p = self.more.profile.read(cx).value().trim().to_string();
@@ -390,7 +391,7 @@ impl NewSheet {
         let metered = self.metered_account(cx).is_some();
         let settings_ok = self.settings_ok(cx);
         let mut body = div().flex().flex_col().gap(px(9.)).child(head);
-        let bad_name = matches!(self.chat_name(cx), Some(Err(())));
+        let bad_name = matches!(self.chat_name(cx), Some(Err(_)));
         body = body.child(Self::row(
             t,
             "Name",
@@ -609,7 +610,7 @@ impl NewSheet {
         };
         let foc = m.profile.focus_handle(cx).is_focused(window);
         let name_foc = m.name.focus_handle(cx).is_focused(window);
-        let bad_name = matches!(self.chat_name(cx), Some(Err(())));
+        let bad_name = matches!(self.chat_name(cx), Some(Err(_)));
         let p = m.profile.read(cx).value().trim().to_string();
         let p_bad = !p.is_empty() && self.more_error(cx).is_some();
         div()

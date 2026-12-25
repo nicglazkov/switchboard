@@ -40,6 +40,8 @@ pub struct SignIn {
     pub state: SignInState,
     /// Which try this is: a login tab or a poll from an earlier try leaves this one alone.
     pub attempt: u64,
+    /// Its tab is gone or its login ended: one last look says how it went, and a new try need not wait for that.
+    pub over: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -133,8 +135,10 @@ impl SettingsTrouble {
 
 /// settings.json as a store (sb-core durable.rs). Its copy always matches the last save, so a server or a tab
 /// that was removed never comes back from the copy.
+const SETTINGS_BAK: durable::Bak = durable::Bak::Fresh;
+
 fn settings_store(path: &std::path::Path) -> durable::Store {
-    durable::Store::new(path).bak(durable::Bak::Fresh)
+    durable::Store::new(path).bak(SETTINGS_BAK)
 }
 
 /// Reads the settings file.
@@ -180,11 +184,17 @@ fn load_settings(path: &std::path::Path) -> (Settings, Option<SettingsTrouble>) 
 /// Writes the settings. `asked`: the user changed something, which also starts a settings file that was lost
 /// over again; without it, a save the app makes by itself is refused while the file is lost (durable.rs), so
 /// the defaults are not written down as if they had been chosen.
+///
+/// The writing is done in the background (save.rs), so the window never waits for the disk.
 fn write_settings(path: &std::path::Path, settings: &Settings, asked: bool) {
-    match settings_store(path).put_json(settings, asked) {
-        Err(e) if durable::is_refused(&e) => log::debug!("settings not saved: {e}"),
+    match serde_json::to_vec_pretty(settings) {
+        Ok(b) => crate::save::save(crate::save::Write {
+            path: path.to_path_buf(),
+            bytes: Some(b),
+            bak: SETTINGS_BAK,
+            force: asked,
+        }),
         Err(e) => log::warn!("could not save settings: {e}"),
-        Ok(()) => {}
     }
 }
 
@@ -274,6 +284,39 @@ const JOB_READY_WAITS: [Duration; 5] = [
     Duration::from_secs(8),
 ];
 
+/// A list the server takes whole, with a change on its way. One request is out at a time: a change made meanwhile
+/// builds on what was asked for, not on the last answer, and goes out once that one is saved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListSave {
+    pub want: Vec<String>,
+    sent: Vec<String>,
+}
+
+impl ListSave {
+    pub fn new(list: Vec<String>) -> ListSave {
+        ListSave { sent: list.clone(), want: list }
+    }
+
+    /// What was sent is saved: the list to send next, when it changed since.
+    pub fn next(&mut self) -> Option<Vec<String>> {
+        (self.sent != self.want).then(|| {
+            self.sent = self.want.clone();
+            self.sent.clone()
+        })
+    }
+}
+
+/// An account's tied folders on one computer, from a change until the accounts list shows it.
+struct TieSave {
+    list: ListSave,
+    /// When the server saved the last of it.
+    saved: Option<f64>,
+}
+
+/// The accounts list is read again right after a change, and the board's own copy with the next poll. A list that
+/// still says something else after this long was changed by someone else.
+const TIES_SHOW: f64 = 20.;
+
 /// When the board is told about the new chat, given when a snapshot first had it (both counted from the job's
 /// end). None: it never showed up in time, and the board stays where it is.
 #[cfg(test)]
@@ -298,10 +341,29 @@ pub fn app(cx: &App) -> Entity<AppState> {
     cx.global::<Shared>().0.clone()
 }
 
-/// The shells on this computer, for local terminal tabs. Found once (main.rs starts it on a thread at launch).
-pub fn profiles() -> &'static [sb_core::term::shells::Profile] {
-    static P: std::sync::OnceLock<Vec<sb_core::term::shells::Profile>> = std::sync::OnceLock::new();
-    P.get_or_init(sb_core::term::shells::detect)
+/// The shells on this computer, for local terminal tabs, as far as they are found (`find_shells`).
+pub fn profiles() -> Arc<[sb_core::term::shells::Profile]> {
+    sb_core::term::shells::profiles()
+}
+
+/// Looks for the shells on a thread of its own, and draws the windows again when the list changed. At launch, and
+/// when a list of them opens, so one installed since shows up.
+pub fn find_shells(cx: &mut App) {
+    if cfg!(test) {
+        return; // (a test's windows are not woken from a real thread)
+    }
+    let (tx, rx) = smol::channel::unbounded();
+    std::thread::spawn(move || {
+        sb_core::term::shells::find_all(|| {
+            let _ = tx.try_send(());
+        })
+    });
+    cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            cx.update(|cx| cx.refresh_windows());
+        }
+    })
+    .detach();
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -312,6 +374,9 @@ pub struct Settings {
     /// Setup notices closed with their X: out of the corner, still in the Notices tray.
     #[serde(default)]
     pub setup_parked: Vec<String>,
+    /// The question or note about the optional settings was closed here without an answer: it waits in the tray.
+    #[serde(default)]
+    pub optional_closed: bool,
     /// The Notices tray: toasts and job cards that left the corner, newest first.
     #[serde(default)]
     pub notices: Vec<Notice>,
@@ -464,6 +529,8 @@ fn toast_ok(title: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     Select(String),
+    /// Run setup again, from Settings: the board window opens it.
+    Setup,
     /// A job's new chat is on the board (the job began at `started`). A window idle on the board selects it; nothing
     /// comes forward and nothing being typed is cut off.
     JobReady {
@@ -701,6 +768,8 @@ pub struct AppState {
     sign_in_tries: u64,
     /// How many account changes are on their way, and the last one's error.
     pub acct_busy: u32,
+    /// Changes to tied folders on their way, by (computer, account).
+    ties: HashMap<(String, String), TieSave>,
     pub acct_err: Option<String>,
     /// The usage panel's numbers (GET /api/usage), read each time the Week chip's panel opens; whether a read is
     /// under way, and why the last one failed.
@@ -730,8 +799,12 @@ pub struct AppState {
     settings_path: Option<PathBuf>,
     /// The minute last drawn, so ages like "14m" move on without a redraw every second.
     minute: i64,
+    /// The last `tick` found something that counts in seconds: one more redraw when it stops.
+    counted: bool,
     /// When /api/prefs was last read (the synced look is checked every half minute).
     prefs_at: f64,
+    /// The question or note about the optional settings (optional.rs).
+    pub optional: crate::optional::Optional,
     /// Changes to the look made here, and how many of them the server has: while it is behind (the server could
     /// not be reached), its copy is not taken over this one.
     look_edits: u64,
@@ -745,6 +818,8 @@ pub struct AppState {
     pub update_at: Option<f64>,
     /// Why the last look failed, until a look works again.
     pub update_err: Option<String>,
+    /// How many looks have failed since one worked: the next one comes sooner than a day.
+    pub update_fails: u32,
     pub update_started: f64,
     pub update_busy: bool,
     /// The tool library (Settings > Library, the New sheet's Tools, a chat's Tools), once asked for.
@@ -789,6 +864,11 @@ fn keys_after(
 impl EventEmitter<AppEvent> for AppState {}
 
 /// The card's id for a row: "machine/sid", or "machine/pid:123" for a leftover process.
+/// From Settings: the board window opens setup again.
+pub fn open_setup_in_board(cx: &mut App) {
+    app(cx).update(cx, |_, cx| cx.emit(AppEvent::Setup));
+}
+
 /// From a terminal in a window of its own: the board window opens the flags drawer.
 pub fn open_flags_in_board(key: String, cx: &mut App) {
     app(cx).update(cx, |_, cx| cx.emit(AppEvent::Flags(key)));
@@ -798,6 +878,14 @@ fn remember_os(snap: &Snapshot) {
     crate::ui::set_machine_os(
         snap.machines.iter().map(|m| (m.name.clone(), m.os.clone().unwrap_or_default())).collect(),
     );
+}
+
+/// What a view needs before a test can build it: the look, the text fields, and an AppState that talks to nobody.
+#[cfg(test)]
+pub fn init_for_test(cx: &mut App) -> Entity<AppState> {
+    gpui_base::init(cx);
+    crate::theme::Theme::dark().install(cx);
+    AppState::init(cx)
 }
 
 #[cfg(test)]
@@ -843,10 +931,15 @@ impl AppState {
     pub fn init(cx: &mut App) -> Entity<AppState> {
         let settings_path = match std::env::var_os("SB_SETTINGS") {
             Some(p) => Some(std::path::PathBuf::from(p)),
+            None if cfg!(test) => None,
             None => cache::settings_dir().map(|d| d.join("settings.json")),
         };
         let (mut settings, settings_trouble) = settings_path.as_deref().map(load_settings).unwrap_or_default();
-        let cache_dir = std::env::var("SWITCHBOARD_CACHE").ok().filter(|s| !s.is_empty());
+        let mut cache_dir = std::env::var("SWITCHBOARD_CACHE").ok().filter(|s| !s.is_empty());
+        if cfg!(test) {
+            // never this computer's own cache: a folder that isn't there
+            cache_dir = Some(std::env::temp_dir().join("sb-desktop-tests-none").display().to_string());
+        }
         // Where the server is: SWITCHBOARD_URL, else the saved addresses (the last one that worked first), else
         // nothing (Core looks on the local network, and the board asks for an address if that finds none).
         let mut servers: Vec<String> = std::env::var("SWITCHBOARD_URL")
@@ -929,6 +1022,7 @@ impl AppState {
                 sign_in: None,
                 sign_in_tries: 0,
                 acct_busy: 0,
+                ties: HashMap::new(),
                 acct_err: None,
                 usage: None,
                 usage_loading: false,
@@ -946,7 +1040,9 @@ impl AppState {
                 seq: 0,
                 settings_path,
                 minute: 0,
+                counted: false,
                 prefs_at: 0.0,
+                optional: Default::default(),
                 look_edits: 0,
                 look_sent: 0,
                 rolled_back: None,
@@ -954,6 +1050,7 @@ impl AppState {
                 upd: Default::default(),
                 update_at: None,
                 update_err: None,
+                update_fails: 0,
                 update_started: AppState::now(),
                 update_busy: false,
                 library: None,
@@ -970,6 +1067,10 @@ impl AppState {
             if let Some(trouble) = settings_trouble {
                 let (title, sub) = trouble.words();
                 s.toast(title, Some(sub), true, cx);
+            }
+            // Tests build views on this state: nothing of it may reach a server or the link program.
+            if cfg!(test) {
+                return s;
             }
             s.refresh(cx);
             s.listen(cx);
@@ -1160,6 +1261,7 @@ impl AppState {
                     self.prefs_at = now;
                     self.load_prefs(|_, _| {}, cx);
                 }
+                self.take_optional(cx);
                 self.check_update(cx);
                 self.synced = now;
                 self.error = None;
@@ -1342,11 +1444,9 @@ impl AppState {
             self.save_settings_quietly();
         }
         let minute = (now / 60.0).floor() as i64;
-        let since = now - self.synced;
-        let seconds = !self.jobs.is_empty()
-            || (self.synced > 0.0 && (15.0..90.0).contains(&since))
-            || self.snap.sessions().iter().any(|s| !self.is_hidden(&s.key) && s.lamp(now) == Lamp::Warm);
-        if seconds || minute != self.minute || nt != self.toasts.len() || nj != self.jobs.len() {
+        let counts = self.counts_seconds(now);
+        let counting = std::mem::replace(&mut self.counted, counts) || counts;
+        if counting || minute != self.minute || nt != self.toasts.len() || nj != self.jobs.len() {
             self.minute = minute;
             cx.notify();
         }
@@ -1363,6 +1463,13 @@ impl AppState {
         if self.live && now - self.accounts_at >= if open { ACCOUNTS_OPEN_EVERY } else { ACCOUNTS_EVERY } {
             self.load_accounts(cx);
         }
+    }
+
+    /// Something on the board counts in seconds, so `tick` redraws it once a second.
+    pub fn counts_seconds(&self, now: f64) -> bool {
+        !self.jobs.is_empty()
+            || (self.synced > 0.0 && (15.0..90.0).contains(&(now - self.synced)))
+            || self.snap.sessions().iter().any(|s| !self.is_hidden(&s.key) && s.lamp(now) == Lamp::Warm)
     }
 
     pub fn is_hidden(&self, key: &str) -> bool {
@@ -1570,7 +1677,8 @@ impl AppState {
     /// (everything in the tray, not looked at yet).
     pub fn tray_count(&self) -> (usize, usize) {
         let parked = self.setup_parked().len();
-        (self.settings.notices.len() + parked, self.settings.notices.iter().filter(|n| n.new).count())
+        let optional = usize::from(self.optional_waits());
+        (self.settings.notices.len() + parked + optional, self.settings.notices.iter().filter(|n| n.new).count())
     }
 
     /// The tray was opened: nothing in it is new any more.
@@ -2455,6 +2563,75 @@ impl AppState {
         }
     }
 
+    /// Ties `folder` to the account on `machine`.
+    pub fn tie_folder(&mut self, a: &sb_core::accounts::Account, machine: &str, folder: &str, cx: &mut Context<Self>) {
+        let op = self.with_ties(a).tie_op(machine, folder);
+        self.set_ties(&a.id, vec![op], cx);
+    }
+
+    /// Unties `folder` on each computer that has it.
+    pub fn untie_folder(&mut self, a: &sb_core::accounts::Account, folder: &str, cx: &mut Context<Self>) {
+        let ops = self.with_ties(a).untie_ops(folder);
+        self.set_ties(&a.id, ops, cx);
+    }
+
+    /// The account with its tied folders as last asked for, where a change is on its way or not listed yet.
+    fn with_ties(&mut self, a: &sb_core::accounts::Account) -> sb_core::accounts::Account {
+        let mut a = a.clone();
+        let sorted = |v: &[String]| {
+            let mut v = v.to_vec();
+            v.sort();
+            v
+        };
+        for m in &mut a.machines {
+            let k = (m.machine.clone(), a.id.clone());
+            let Some(s) = self.ties.get(&k) else { continue };
+            let shown = sorted(&s.list.want) == sorted(&m.folders);
+            if s.saved.is_some_and(|at| shown || Self::now() - at > TIES_SHOW) {
+                self.ties.remove(&k);
+            } else {
+                m.folders = s.list.want.clone();
+            }
+        }
+        a
+    }
+
+    /// Sends each computer its own tied folders (op set): a folder is a path on one computer, so one computer's
+    /// list never goes to another.
+    fn set_ties(&mut self, account: &str, ops: Vec<(String, Vec<String>)>, cx: &mut Context<Self>) {
+        for (m, folders) in ops {
+            let k = (m, account.to_string());
+            match self.ties.get_mut(&k).filter(|s| s.saved.is_none()) {
+                Some(s) => s.list.want = folders,
+                None => {
+                    self.ties.insert(k.clone(), TieSave { list: ListSave::new(folders.clone()), saved: None });
+                    self.send_ties(k, folders, cx);
+                }
+            }
+        }
+    }
+
+    fn send_ties(&mut self, k: (String, String), folders: Vec<String>, cx: &mut Context<Self>) {
+        let body = serde_json::json!({"op": "set", "machine": k.0, "account": k.1, "folders": folders});
+        let me = cx.entity().downgrade();
+        self.account_op(body, cx, move |res, cx| {
+            let _ = me.update(cx, |s, cx| s.ties_answered(k, res.is_ok(), cx));
+        });
+    }
+
+    /// The server's answer to a change of tied folders. After a failure (`acct_err` says why) the list is the
+    /// server's again, and what waited behind it is not sent.
+    fn ties_answered(&mut self, k: (String, String), ok: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.ties.get_mut(&k) else { return };
+        if !ok {
+            self.ties.remove(&k);
+        } else if let Some(folders) = s.list.next() {
+            self.send_ties(k, folders, cx);
+        } else {
+            s.saved = Some(Self::now());
+        }
+    }
+
     /// POST /api/accounts with `body`; `done` hears the answer.
     pub fn account_op(
         &mut self,
@@ -2544,6 +2721,7 @@ impl AppState {
             method,
             state: SignInState::Waiting,
             attempt,
+            over: false,
         });
         cx.notify();
         let mut body = serde_json::json!({"op": "login", "machine": machine, "account": account});
@@ -2573,7 +2751,7 @@ impl AppState {
 
     /// A sign-in for this account is waiting for its login to finish.
     pub fn sign_in_waiting(&self, account: &str) -> bool {
-        self.sign_in.as_ref().is_some_and(|s| s.account == account && s.state == SignInState::Waiting)
+        self.sign_in.as_ref().is_some_and(|s| s.account == account && s.state == SignInState::Waiting && !s.over)
     }
 
     /// Asks the sign-in's machine again (op status, refresh) every 5 seconds while that try waits.
@@ -2643,7 +2821,45 @@ impl AppState {
     /// A sign-in or sign-out tab ended: the account is read again now. Only the try that opened the tab can fail
     /// by it; a tab from an earlier try (or a sign-out, attempt 0) leaves a newer one waiting.
     pub fn login_closed(&mut self, machine: &str, account: &str, attempt: u64, cx: &mut Context<Self>) {
+        if let Some(si) = self.sign_in.as_mut().filter(|s| s.attempt == attempt) {
+            si.over = true;
+        }
         self.check_sign_in(machine.to_string(), account.to_string(), attempt, true, cx);
+    }
+
+    /// Try again on a sign-in or sign-out tab whose link dropped: the same thing from the start, in a new tab.
+    /// `attempt` is that tab's (0: a sign-out). False when another try for the account is already waiting.
+    pub fn login_again(&mut self, machine: String, account: &str, attempt: u64, cx: &mut Context<Self>) -> bool {
+        use sb_core::accounts::{Account, Agent};
+        let si = self.sign_in.clone().filter(|s| s.account == account);
+        let a = self.accounts().into_iter().find(|a| a.id == account).unwrap_or_else(|| {
+            let mut a: Account = crate::accounts::blank(account);
+            if let Some(si) = &si {
+                (a.name, a.agent) = (si.name.clone(), si.agent);
+            }
+            a
+        });
+        if attempt == 0 {
+            self.sign_out(machine, &a, cx);
+            return true;
+        }
+        if self.sign_in_waiting(account) {
+            return false;
+        }
+        let method = si.and_then(|s| s.method).or((a.agent == Agent::Codex).then_some("chatgpt"));
+        self.start_sign_in(machine, &a, method, cx);
+        true
+    }
+
+    /// Why the last sign-in (or, with `attempt` 0, sign-out) of this account wouldn't start, if it wouldn't.
+    pub fn login_refused(&self, account: &str, attempt: u64) -> Option<String> {
+        if attempt == 0 {
+            return self.acct_err.clone();
+        }
+        match self.sign_in.as_ref().filter(|s| s.account == account).map(|s| &s.state) {
+            Some(SignInState::Failed(why)) => Some(why.clone()),
+            _ => None,
+        }
     }
 
     /// Sign out: the agent's own logout runs in a terminal tab; the account is read again when it ends.
@@ -3895,8 +4111,7 @@ mod tests {
     #[test]
     fn settings_that_do_not_parse_are_kept_aside() {
         use super::SettingsTrouble;
-        let dir = std::env::temp_dir().join(format!("sb-settings-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testdir::path("sb-settings");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
         let text = r#"{"theme": "dark", "tabs": "not a list", "servers": ["http://192.0.2.10:8130"]}"#;
@@ -3922,9 +4137,12 @@ mod tests {
 
     #[test]
     fn a_settings_file_of_zeros_goes_back_to_the_last_save() {
-        use super::{Settings, SettingsTrouble, load_settings, write_settings};
-        let dir = std::env::temp_dir().join(format!("sb-settings-zeros-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        use super::{Settings, SettingsTrouble, load_settings};
+        let write_settings = |p: &std::path::Path, s: &Settings, asked: bool| {
+            super::write_settings(p, s, asked);
+            crate::save::wait(std::time::Duration::from_secs(20));
+        };
+        let dir = crate::testdir::path("sb-settings-zeros");
         let p = dir.join("settings.json");
         let mut s = Settings { theme: Some("dark".into()), ..Settings::default() };
         s.shut = vec!["studio".into(), "tower".into()];
@@ -3997,5 +4215,64 @@ mod tests {
         assert_eq!(tag_chat("job:j1", &jobs, known).as_deref(), Some("studio:b"), "the chat it made");
         assert_eq!(tag_chat("job:j2", &jobs, known), None, "its chat was removed");
         assert_eq!(tag_chat("job:j9", &jobs, known), None);
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use sb_core::accounts::{Account, OnMachine, State};
+
+    fn work(folders: &[&str]) -> Account {
+        let mut a = crate::accounts::blank("work");
+        let folders = folders.iter().map(|f| f.to_string()).collect();
+        a.machines =
+            vec![OnMachine { machine: "studio".into(), label: "Studio".into(), state: State::SignedIn, folders }];
+        a
+    }
+
+    fn key() -> (String, String) {
+        ("studio".into(), "work".into())
+    }
+
+    #[gpui::test]
+    fn two_folders_untied_quickly_are_both_untied(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            // the answer to the first is not in, so the list still shows both
+            let a = work(&["/a", "/b", "/c"]);
+            s.untie_folder(&a, "/a", cx);
+            s.untie_folder(&a, "/b", cx);
+            assert_eq!(s.ties[&key()].list, ListSave { want: vec!["/c".into()], sent: vec!["/b".into(), "/c".into()] });
+            s.ties_answered(key(), true, cx);
+            assert_eq!(s.ties[&key()].list, ListSave::new(vec!["/c".into()]), "the second goes out now");
+            s.ties_answered(key(), true, cx);
+
+            // saved, and the list on screen is still the old one
+            s.tie_folder(&a, "studio", "/d", cx);
+            assert_eq!(s.ties[&key()].list.want, ["/c", "/d"]);
+            s.ties_answered(key(), true, cx);
+
+            // shown: from here on the list counts again
+            assert_eq!(s.with_ties(&work(&["/d", "/c"])).folders_on("studio"), ["/d", "/c"]);
+            assert!(s.ties.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_change_to_tied_folders_that_fails_puts_the_list_back(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        let a = work(&["/a", "/b"]);
+        app.update(cx, |s, cx| {
+            s.untie_folder(&a, "/a", cx);
+            s.untie_folder(&a, "/b", cx);
+        });
+        // there is no server in a test, so it fails
+        cx.run_until_parked();
+        app.update(cx, |s, _| {
+            assert!(s.acct_err.is_some());
+            assert_eq!(s.with_ties(&a).folders_on("studio"), ["/a", "/b"]);
+        });
     }
 }

@@ -5,6 +5,7 @@ Go tests read, so the two sides cannot drift apart unnoticed."""
 import base64, hashlib, json, os, sys, tempfile, threading, unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import apns, pushcrypto, server  # noqa: E402
 
@@ -314,6 +315,10 @@ class Config(unittest.TestCase):
             a = server.push_sender(self.cfg, conf)
             self.assertIsInstance(a, apns.Apns)
             self.assertEqual((a.key_id, a.team, a.topic, a.sandbox), ('KID', 'TEAM', 'com.example.sb', conf.get('sandbox', True)))
+
+        with mock.patch.object(apns, 'cannot_send', lambda: 'curl is missing.'):  # Settings shows this (load_push)
+            with self.assertRaisesRegex(ValueError, 'curl is missing'):
+                server.push_sender(self.cfg, conf)
 
     def test_direct_mode_without_its_fields_is_still_an_error(self):
         with self.assertRaises(KeyError):

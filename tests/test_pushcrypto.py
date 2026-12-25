@@ -165,7 +165,7 @@ class Hpke(unittest.TestCase):
 
     def test_the_wrong_key_info_or_bytes_do_not_open(self):
         sealed = pc.hpke_seal(self.PK_R, b'i', b'hello')
-        for args in ((self.SK_E, b'i', sealed), (self.SK_R, b'other', sealed), (self.SK_R, b'i', sealed[:-1] + b'\x00'),
+        for args in ((self.SK_E, b'i', sealed), (self.SK_R, b'other', sealed), (self.SK_R, b'i', sealed[:-1] + bytes([sealed[-1] ^ 1])),
                      (self.SK_R, b'i', sealed[:40])):
             with self.assertRaises(ValueError):
                 pc.hpke_open(*args)

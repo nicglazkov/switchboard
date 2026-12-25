@@ -137,6 +137,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../../testdir.rs"]
+mod testdir;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

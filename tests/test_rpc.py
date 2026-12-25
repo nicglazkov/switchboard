@@ -1,5 +1,6 @@
 import json, os, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 from tests.helpers import fresh_sb, user, assistant, entry, write_transcript
 
 NOW = 1_800_000_000.0
@@ -38,6 +39,63 @@ class RpcBase(unittest.TestCase):
         p = write_transcript(self.cdir / 'projects' / 'p1', rows, name=f'{sid}.jsonl')
         os.utime(p, (mtime, mtime))
         return p
+
+
+class StartIdTest(RpcBase):
+    def test_a_start_takes_the_servers_job_id(self):
+        self.sb.trigger_launcher = lambda: None
+        r = self.sb.rpc({'verb': 'start', 'folder': 'proj', 'job': '0123456789ab'}, NOW, agents=[])
+        self.assertEqual(r['job'], '0123456789ab')
+        self.assertEqual(self.sb._jget(self.sb.paths_q()['queue'] / '0123456789ab.json')['id'], '0123456789ab')
+        self.assertFalse(self.sb.rpc({'verb': 'start', 'folder': 'proj', 'job': '../../x'}, NOW, agents=[])['ok'])
+        self.assertIn('start_id', self.sb.AGENT_FEATURES)
+
+    def ask(self, verb='job', **kw):
+        kw = {'id': '0123456789ab', 'drop': True} if verb == 'job' else dict({'folder': 'proj', 'job': '0123456789ab'}, **kw)
+        return self.sb.rpc(dict(kw, verb=verb), NOW, agents=[])
+
+    def test_a_start_that_comes_after_its_id_was_called_off_is_refused(self):
+        self.sb.trigger_launcher = lambda: None
+        for _ in range(2):  # the answer may be lost: asked again, it says the same
+            self.assertEqual(self.ask()['error'], 'unknown job')
+        r = self.ask('start')
+        self.assertFalse(r['ok'])
+        self.assertIn('called off', r['error'])
+        self.assertEqual(list(self.sb.paths_q()['queue'].glob('*.json')), [])
+        q = self.sb.paths_q()['queue'] / '0123456789ab.start'
+        os.utime(q, (NOW - 2 * 86400,) * 2)
+        self.sb.prune_state(NOW)
+        self.assertFalse(q.exists(), 'kept as long as a result')
+
+    def test_a_start_that_came_first_is_never_called_off(self):
+        self.sb.trigger_launcher = lambda: None
+        self.assertTrue(self.ask('start')['ok'])
+        jp = self.sb.paths_q()['queue'] / '0123456789ab.json'
+        self.assertEqual(self.ask()['state'], 'queued')
+        jp.rename(jp.with_suffix('.claimed'))  # its launcher is just taking it
+        self.assertNotIn('unknown job', self.ask()['error'])
+        self.assertEqual(self.ask('start')['job'], '0123456789ab')  # sent twice: the same job
+        self.assertFalse(jp.exists())
+
+    def test_an_id_that_could_not_be_called_off_is_not_unknown(self):
+        q = self.sb.paths_q()['queue']
+        q.mkdir(parents=True, exist_ok=True)
+        real = self.sb.os.open
+        def full(f, *a, **k):
+            if str(f).endswith('.start'):
+                raise OSError(28, 'No space left on device')
+            return real(f, *a, **k)
+        with mock.patch.object(self.sb.os, 'open', full):
+            r = self.ask()
+        self.assertFalse(r['ok'])
+        self.assertNotIn('unknown job', r['error'])
+
+    def test_codex_checks_it_too(self):
+        ran = []
+        self.assertEqual(self.ask()['error'], 'unknown job')
+        with self.assertRaisesRegex(self.sb.RpcError, 'called off'):
+            self.sb.codex_launch({'account': 'x', 'cwd': str(self.root)}, NOW, lambda *a, **k: ran.append(a), 0, '0123456789ab')
+        self.assertEqual(ran, [])
 
 
 class SafePathTest(RpcBase):

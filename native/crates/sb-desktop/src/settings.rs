@@ -13,7 +13,9 @@ use gpui::{
 };
 use gpui_base::input::{InputEvent, InputState, TextareaState};
 use sb_core::api::{ApiCapsView, ApiMachineRow, ApiMachines, ApiMcp, ApiRootDirs};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 #[path = "settings_devices.rs"]
 mod devices_ui;
@@ -23,7 +25,7 @@ mod library_ui;
 mod server_ui;
 
 use crate::settings_context::ContextPage;
-use crate::state::AppState;
+use crate::state::{AppState, ListSave};
 use crate::term::colors;
 use crate::theme::{Mode, NUM, Theme};
 use crate::ui;
@@ -296,6 +298,9 @@ pub struct SettingsView {
     /// A machine added over SSH: its page opens once the list has it.
     select_after: Option<String>,
     machines: Option<Result<ApiMachines, String>>,
+    /// A new order of the computers on its way, shared with the task that sends it: it goes out also when Settings
+    /// closes meanwhile.
+    order: Option<Rc<RefCell<ListSave>>>,
     edit: Option<Edit>,
     /// Remove asks twice (the second click within a few seconds).
     removing: Option<(String, f64)>,
@@ -375,6 +380,7 @@ impl SettingsView {
                 _ => {}
             }),
             cx.observe(&app, |_, _, cx| cx.notify()),
+            cx.on_release(|_, cx| colors::set_preview(None, cx)),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             cx.subscribe_in(&field, window, |this, _, ev: &InputEvent, _, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -409,6 +415,7 @@ impl SettingsView {
             extra,
             select_after: None,
             machines: None,
+            order: None,
             edit: None,
             removing: None,
             addr,
@@ -455,6 +462,8 @@ impl SettingsView {
     }
 
     pub fn go(&mut self, s: Section, cx: &mut Context<Self>) {
+        // a scheme the pointer rests on is only shown while its row is
+        colors::set_preview(None, cx);
         if self.section == Section::Server && s != Section::Server {
             self.server_close();
         }
@@ -468,6 +477,9 @@ impl SettingsView {
             self.devices_open(cx);
         }
         self.section = s;
+        if s == Section::Terminal {
+            crate::state::find_shells(cx);
+        }
         self.machine = None;
         self.picker = None;
         self.edit = None;
@@ -479,6 +491,7 @@ impl SettingsView {
     }
 
     pub fn open_machine(&mut self, name: String, cx: &mut Context<Self>) {
+        colors::set_preview(None, cx);
         if self.section == Section::Devices {
             self.devices_close();
         }
@@ -622,7 +635,10 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.machines() }).await;
             let _ = this.update(cx, |v, cx| {
-                v.machines = Some(res.map_err(|e| e.to_string()));
+                // a list on screen stays when reading it again fails
+                if res.is_ok() || !matches!(v.machines, Some(Ok(_))) {
+                    v.machines = Some(res.map_err(|e| e.to_string()));
+                }
                 cx.notify();
             });
         })
@@ -704,14 +720,54 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn move_machine(&mut self, i: usize, up: bool, cx: &mut Context<Self>) {
+    /// Moves a computer one place, from where the last click put it: the answer to that one may not be in yet.
+    fn move_machine(&mut self, name: &str, up: bool, cx: &mut Context<Self>) {
         let Some(Ok(m)) = &self.machines else { return };
-        let mut names: Vec<String> = m.machines.iter().map(|x| x.name.clone()).collect();
+        let mut names: Vec<String> = match &self.order {
+            Some(o) => o.borrow().want.clone(),
+            None => m.machines.iter().map(|x| x.name.clone()).collect(),
+        };
+        let Some(i) = names.iter().position(|n| n == name) else { return };
         let j = if up { i.checked_sub(1) } else { (i + 1 < names.len()).then_some(i + 1) };
-        if let Some(j) = j {
-            names.swap(i, j);
-            self.send(serde_json::json!({"op": "order", "names": names}), cx);
+        let Some(j) = j else { return };
+        names.swap(i, j);
+        if let Some(o) = &self.order {
+            o.borrow_mut().want = names;
+            return;
         }
+        let order = Rc::new(RefCell::new(ListSave::new(names.clone())));
+        self.order = Some(order.clone());
+        self.error = None;
+        let core = self.app.read(cx).core.clone();
+        cx.spawn(async move |this, cx| {
+            let mut names = names;
+            let res = loop {
+                let (core, body) = (core.clone(), serde_json::json!({"op": "order", "names": names}));
+                let res = cx.background_executor().spawn(async move { core.machines_edit(&body) }).await;
+                let next = if res.is_ok() { order.borrow_mut().next() } else { None };
+                match next {
+                    Some(n) => names = n,
+                    None => break res,
+                }
+            };
+            let _ = this.update(cx, |v, cx| {
+                v.order = None;
+                match res {
+                    Ok(m) => {
+                        v.machines = Some(Ok(m));
+                        v.app.update(cx, |s, cx| s.refresh_in(std::time::Duration::from_millis(300), cx));
+                    }
+                    Err(e) => {
+                        // one of two may be saved: show the order the server has
+                        v.error = Some(e.to_string());
+                        v.load(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn add(&mut self, cx: &mut Context<Self>) {
@@ -850,7 +906,7 @@ impl SettingsView {
         // The shell a new local terminal runs (Cmd+T, the "+" chevron's default).
         let profiles = crate::state::profiles();
         let saved = self.app.read(cx).settings.term_profile.clone();
-        let def = sb_core::term::shells::pick_default(profiles, saved.as_deref()).map(|p| p.id.clone());
+        let def = sb_core::term::shells::pick_default(&profiles, saved.as_deref()).map(|p| p.id.clone());
         let open = self.drop.is_open("st-shell");
         let cur =
             profiles.iter().find(|p| def.as_deref() == Some(p.id.as_str())).map(|p| p.name.clone()).unwrap_or_default();
@@ -1156,6 +1212,7 @@ impl SettingsView {
         for (i, m) in list.into_iter().enumerate() {
             let os = Self::os_name(m.os.as_deref());
             let open = m.name.clone();
+            let (up, down) = (m.name.clone(), m.name.clone());
             let folder = m.root_shown.clone().unwrap_or_else(|| "Its home folder".into());
             card = card.child(
                 div()
@@ -1246,7 +1303,7 @@ impl SettingsView {
                                     .when(i == 0, |d| d.opacity(0.35))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
-                                        this.move_machine(i, true, cx)
+                                        this.move_machine(&up, true, cx)
                                     })),
                             )
                             .child(
@@ -1254,7 +1311,7 @@ impl SettingsView {
                                     .when(i + 1 == n, |d| d.opacity(0.35))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
-                                        this.move_machine(i, false, cx)
+                                        this.move_machine(&down, false, cx)
                                     })),
                             )
                             .child(div().ml(px(4.)).child(ui::icon("chev", 14., t.faint))),
@@ -3327,5 +3384,58 @@ mod tests {
     fn when_to_use_fits_what_the_server_takes() {
         assert_eq!(when_problem(&"x".repeat(300)), None);
         assert!(when_problem(&"\u{e9}".repeat(301)).unwrap().ends_with("This is 301."));
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn settings(section: Section, cx: &mut TestAppContext) -> gpui::WindowHandle<SettingsView> {
+        cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| SettingsView::new(section, window, cx));
+        cx.run_until_parked();
+        w
+    }
+
+    #[gpui::test]
+    fn two_quick_clicks_move_a_computer_two_places(cx: &mut TestAppContext) {
+        let w = settings(Section::Machines, cx);
+        w.update(cx, |v, _, cx| {
+            let row = |n: &str| ApiMachineRow { name: n.into(), ..Default::default() };
+            let list = ApiMachines { machines: vec![row("studio"), row("laptop"), row("tower")], ..Default::default() };
+            v.machines = Some(Ok(list));
+            // the answer to the first is not in at the second
+            v.move_machine("studio", false, cx);
+            v.move_machine("studio", false, cx);
+            let order = v.order.clone().unwrap();
+            assert_eq!(order.borrow().want, ["laptop", "tower", "studio"]);
+            assert_eq!(order.borrow_mut().next().unwrap(), ["laptop", "tower", "studio"], "it goes out next");
+        })
+        .unwrap();
+        // there is no server in a test, so it fails: said, and the list is as it was
+        cx.run_until_parked();
+        w.update(cx, |v, _, _| {
+            assert!(v.error.is_some() && v.order.is_none());
+            let Some(Ok(m)) = &v.machines else { panic!("the list is gone") };
+            assert_eq!(m.machines[0].name, "studio");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_scheme_only_pointed_at_goes_with_the_page_and_the_window(cx: &mut TestAppContext) {
+        let w = settings(Section::Terminal, cx);
+        let shown =
+            |cx: &mut TestAppContext| cx.update(|cx| cx.try_global::<colors::Preview>().and_then(|p| p.0.clone()));
+        let point = |cx: &mut TestAppContext| cx.update(|cx| colors::set_preview(Some("light".into()), cx));
+        point(cx);
+        w.update(cx, |v, _, cx| v.go(Section::Appearance, cx)).unwrap();
+        assert_eq!(shown(cx), None, "another page");
+        point(cx);
+        w.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown(cx), None, "the window closed");
     }
 }

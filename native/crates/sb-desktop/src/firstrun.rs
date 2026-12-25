@@ -10,16 +10,19 @@
 //! With a node on this computer that can join a home with a code (sb_core::keys), the first run asks for the code
 //! instead: "Join your home computer", with the address flow under Advanced as "Connect by address". Without such a
 //! node none of that shows and the screens are the ones above.
+//!
+//! All but the saved address's card are the strip under setup's picture (setupscene.rs).
 
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled,
     Window, div, prelude::*, px, relative,
 };
 use sb_core::firstrun::{Found, SEARCH_FOR, Show};
 use sb_core::keys::{self, JoinStep, Keys, Tone};
 
+use crate::setupscene::{Held, Strip, Who, named, side_btn};
 use crate::theme::{NUM, Theme};
 use crate::ui;
 use crate::view::{BoardView, Ctx};
@@ -29,17 +32,44 @@ fn guide() -> String {
     ui::install_guide()
 }
 
-/// What the search thread reports.
-enum Heard {
+/// What the search reports.
+pub(crate) enum Heard {
     Found(sb_core::discover::Announced),
     Here(String, Vec<String>),
     Done(Option<String>),
 }
 
+/// Looks for servers and reports each one as it answers, then `Done`. It is given the app's name for the servers.
+pub(crate) type Finder = fn(String) -> std::io::Result<smol::channel::Receiver<Heard>>;
+
+/// The network search. In tests nobody is asked and nobody answers: a test puts its own in `BoardView::finder`.
+pub(crate) fn finder() -> Finder {
+    if cfg!(test) { |_| Ok(smol::channel::unbounded().1) } else { search_network }
+}
+
+/// Bonjour on the network, and this computer's own port, at once, on threads of their own.
+fn search_network(ua: String) -> std::io::Result<smol::channel::Receiver<Heard>> {
+    let (tx, rx) = smol::channel::unbounded::<Heard>();
+    std::thread::Builder::new().name("sb-find".into()).spawn(move || {
+        let here_tx = tx.clone();
+        let here = std::thread::spawn(move || {
+            let url = format!("http://127.0.0.1:{}", sb_core::net::PORT);
+            if let Some(s) = sb_core::net::summary_at(&url, &ua) {
+                let addrs = s.addresses.map(|a| a.list.into_iter().map(|x| x.url).collect()).unwrap_or_default();
+                let _ = here_tx.send_blocking(Heard::Here(url, addrs));
+            }
+        });
+        let res = sb_core::discover::browse_each(SEARCH_FOR, |a| {
+            let _ = tx.send_blocking(Heard::Found(a));
+        });
+        let _ = here.join();
+        let _ = tx.send_blocking(Heard::Done(res.err().map(|e| sb_core::firstrun::search_error(&e))));
+    })?;
+    Ok(rx)
+}
+
 /// The width of the empty board's column.
 const COL: f32 = 600.;
-/// The join screen's column: one field and one button.
-const JOIN_COL: f32 = 520.;
 /// The Join button's width: the widest of "Join", "Joining" and "Paired" with its mark.
 const JOIN_BTN: f32 = 118.;
 /// "Paired with studio1. Opening the board." stays this long when the home computer does not answer after all;
@@ -54,6 +84,18 @@ pub fn show_join(first: bool, keys: &Keys, asked: bool, step: &JoinStep) -> bool
         return true;
     }
     keys.offer_join() && (first || asked)
+}
+
+/// How many characters of the code are in the field: that many buoys are lit. A pasted link has the whole code, and
+/// something that can't be a code has none.
+fn code_count(field: &str) -> u8 {
+    if keys::read_input(field).is_ok() {
+        return keys::CODE_LEN as u8;
+    }
+    let typed: Vec<char> =
+        field.chars().filter(|c| !c.is_whitespace() && *c != '-').map(|c| c.to_ascii_uppercase()).collect();
+    let good = typed.len() <= keys::CODE_LEN && typed.iter().all(|c| keys::CODE_ALPHABET.contains(*c));
+    if good { typed.len() as u8 } else { 0 }
 }
 
 /// Whether the code field takes the keyboard on this frame: when the join screen has just come up (`was`: it
@@ -196,6 +238,8 @@ impl BoardView {
             .child(div().flex_1().min_w_0().child(gpui_base::Input::new(&self.join_field)));
         // One width for all three labels, so the field beside it does not move when the label changes.
         let join = ui::primary_btn(&t, "join-go", 44.)
+            .role(Role::Button)
+            .aria_label(if self.join.replaces() { "Replace" } else { "Join" })
             .px(px(20.))
             .min_w(px(JOIN_BTN))
             .justify_center()
@@ -229,69 +273,106 @@ impl BoardView {
             }
         });
         let adv = self.adv_open;
-        let links = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_center()
-            .gap_x(px(18.))
-            .gap_y(px(8.))
-            .when(first, |d| {
-                d.child(
-                    ui::link(&t, "join-run-here", "Make this the home computer")
-                        .text_size(px(12.5))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_here(cx))),
-                )
-            })
-            .when(!first && !done, |d| {
-                d.child(ui::link(&t, "join-back", "Back to the saved address").text_size(px(12.5)).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.join_view = false;
-                        this.join.reset();
-                        cx.notify();
-                    }),
-                ))
-            })
-            .when(first, |d| {
-                d.child(
-                    ui::ghost(&t, "join-adv", Some("Advanced"), None)
-                        .h(px(26.))
-                        .px(px(8.))
-                        .gap(px(5.))
-                        .text_size(px(12.5))
-                        .child(ui::icon(if adv { "up" } else { "down" }, 11., t.dim))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.adv_open = !this.adv_open;
-                            cx.notify();
-                        })),
-                )
-            });
+        let mut buttons = vec![];
+        if first {
+            let adv_btn = ui::ghost(&t, "join-adv", None, None)
+                .h(px(36.))
+                .px(px(10.))
+                .gap(px(5.))
+                .text_size(px(13.))
+                .role(Role::Button)
+                .aria_label("Advanced")
+                .aria_expanded(adv)
+                .child("Advanced")
+                .child(ui::icon(if adv { "up" } else { "down" }, 11., t.dim))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.adv_open = !this.adv_open;
+                    cx.notify();
+                }));
+            buttons.push(adv_btn.into_any_element());
+            let home = side_btn(&t, "join-run-here", "Make this the home computer")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_here(cx)));
+            buttons.push(home.into_any_element());
+        } else if !done {
+            let back = side_btn(&t, "join-back", "Back to the saved address").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.join_view = false;
+                    this.join.reset();
+                    cx.notify();
+                },
+            ));
+            buttons.push(back.into_any_element());
+        }
         let body = div()
             .w_full()
+            .max_w(px(COL))
             .flex()
             .flex_col()
-            .items_center()
-            .gap(px(18.))
-            .child(sonar(&t, busy))
-            .child(heading(
-                &t,
-                "Join your home computer",
-                "On your home computer, open Settings, then Devices, and choose Add a device. Type the code it shows, or paste the link.",
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(div().w_full().flex().flex_wrap().items_center().gap(px(8.)).child(field).child(join))
-                    .children(said)
-                    .when(self.join.needs_address(), |d| d.child(self.join_address(c, busy || done))),
-            )
-            .child(links)
+            .gap(px(10.))
+            .child(div().w_full().flex().flex_wrap().items_center().gap(px(8.)).child(field).child(join))
+            .children(said)
+            .when(self.join.needs_address(), |d| d.child(self.join_address(c, busy || done)))
             .when(first && adv, |d| d.child(self.by_address(c)));
-        column(&t, div().w_full().max_w(px(JOIN_COL)).child(body))
+        self.first_screen(
+            c,
+            Strip {
+                title: "Join your home computer".into(),
+                sub: "On your home computer, open Settings, then Devices, and choose Add a device. Type the code it \
+                      shows, or paste the link."
+                    .into(),
+                body: Some(body.into_any_element()),
+                buttons,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// One of these screens, under the picture.
+    fn first_screen(&self, c: &Ctx, s: Strip) -> AnyElement {
+        self.scene_screen(c, s, Held { focus: None, scroll: None, over: vec![] })
+    }
+
+    /// What the picture shows now: setup's page, or the first run's screen. None where there's no picture. It follows
+    /// lanes.rs `board_area`, which chooses the same screens.
+    pub fn scene_now(&self, cx: &gpui::App) -> Option<(sb_scene::Setup, Who)> {
+        use sb_scene::{Link, Setup, Step};
+        let app = self.app.read(cx);
+        if let Some(s) = &self.setup {
+            return Some(self.setup_scene(app, s));
+        }
+        if !app.snap.machines.is_empty() || self.tab != 0 || self.main != crate::view::Main::Board {
+            return None;
+        }
+        let going = Setup { step: Step::Home, here: Link::Working(0.), ..Default::default() };
+        let connecting = |f: &Found| {
+            let host = if f.here { Link::Off } else { Link::Working(0.) };
+            (Setup { host, ..going.clone() }, Who { host: Some(f.name.clone()), ..Default::default() })
+        };
+        let first = self.find_shot || app.core.needs_server();
+        let join = self.join_shot || show_join(first, &app.keys, self.join_view, self.join.step());
+        if join && (first || !app.live || app.error.is_some()) {
+            let mut now = Setup { code: Some(code_count(&self.join_field.read(cx).value())), ..going };
+            let mut who = Who::default();
+            match self.join.step() {
+                JoinStep::Joining => now.host = Link::Working(0.),
+                JoinStep::Joined(j) => {
+                    (now.host, now.here) = (Link::On, Link::On);
+                    who.host = j.clone();
+                }
+                _ => {}
+            }
+            return Some((now, who));
+        }
+        if first || (app.error.is_some() && self.find_view) {
+            return Some(match self.find.show() {
+                Show::Connecting(f) => connecting(&f),
+                _ => (Setup { step: Step::Open, ..Default::default() }, Who::default()),
+            });
+        }
+        if app.error.is_none() && !app.live {
+            return self.joining.as_ref().map(connecting);
+        }
+        None
     }
 
     /// Advanced, on the join screen: the address flow as it was, and the servers the search heard.
@@ -500,8 +581,7 @@ impl BoardView {
             .text_color(t.ink)
             .overflow_hidden()
             .child(div().flex_1().min_w_0().child(gpui_base::Input::new(&self.server_field)));
-        let connect = ui::primary_btn(&t, "server-connect", 32.)
-            .child("Connect")
+        let connect = named(ui::primary_btn(&t, "server-connect", 32.), "Connect")
             .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| this.connect_server(window, cx)));
         div().w_full().flex().items_center().gap(px(8.)).child(field).child(connect)
     }
@@ -514,62 +594,51 @@ impl BoardView {
             Show::Idle => Show::Searching(Vec::new()),
             s => s,
         };
-        let back = (!first).then(|| {
-            ui::link(&t, "find-back", "Back to the saved address").text_size(px(12.5)).on_click(cx.listener(
+        let mut buttons = vec![];
+        if !first {
+            let back = side_btn(&t, "find-back", "Back to the saved address").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.find_view = false;
                     cx.notify();
                 },
-            ))
-        });
-        let body = match show {
-            Show::Searching(found) => {
-                let n = found.len();
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(18.))
-                    .child(sonar(&t, true))
-                    .child(heading(
-                        &t,
-                        "Searching for local servers",
-                        "Looking for the computer on this network that runs Switchboard.",
-                    ))
-                    .when(n > 0, |d| d.child(self.server_list(c, &found, None)))
-                    .into_any_element()
+            ));
+            buttons.push(back.into_any_element());
+        }
+        let again = || {
+            side_btn(&t, "find-again", "Search again")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_search(cx)))
+                .into_any_element()
+        };
+        let strip = match show {
+            Show::Searching(found) => Strip {
+                title: "Searching for local servers".into(),
+                sub: "Looking for the computer on this network that runs Switchboard.".into(),
+                body: Some(if found.is_empty() {
+                    ui::loading(&t, "find-spin", "Searching this network").into_any_element()
+                } else {
+                    self.server_list(c, &found, None)
+                }),
+                buttons,
+                ..Default::default()
+            },
+            Show::Connecting(f) => Strip {
+                title: format!("Connecting to {}", f.name),
+                sub: "Found one Switchboard server on this network.".into(),
+                body: Some(self.server_list(c, std::slice::from_ref(&f), Some(&f.url))),
+                buttons,
+                ..Default::default()
+            },
+            Show::Pick(found) => {
+                buttons.push(again());
+                Strip {
+                    title: format!("Found {} Switchboard servers", found.len()),
+                    sub: "Pick one. It's usually the computer that stays on at home.".into(),
+                    body: Some(self.server_list(c, &found, None)),
+                    buttons,
+                    ..Default::default()
+                }
             }
-            Show::Connecting(f) => div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(18.))
-                .child(sonar(&t, false))
-                .child(heading(
-                    &t,
-                    &format!("Connecting to {}", f.name),
-                    "Found one Switchboard server on this network.",
-                ))
-                .child(self.server_list(c, std::slice::from_ref(&f), Some(&f.url)))
-                .into_any_element(),
-            Show::Pick(found) => div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(18.))
-                .child(sonar(&t, false))
-                .child(heading(
-                    &t,
-                    &format!("Found {} Switchboard servers", found.len()),
-                    "Pick one. It's usually the computer that stays on at home.",
-                ))
-                .child(self.server_list(c, &found, None))
-                .child(self.find_footer(c, false, back))
-                .into_any_element(),
-            Show::None | Show::Error(_) => {
+            Show::None | Show::Error(_) | Show::Idle => {
                 let (title, sub) = match self.find.show() {
                     Show::Error(e) => ("Couldn't search this network".to_string(), e),
                     _ => (
@@ -579,34 +648,19 @@ impl BoardView {
                             .to_string(),
                     ),
                 };
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(18.))
-                    .child(sonar(&t, false))
-                    .child(heading(&t, &title, &sub))
-                    .child(self.choices(c))
-                    .when(self.type_open, |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(self.address_row(c))
-                                .when_some(self.server_err.clone(), |d, e| {
-                                    d.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad))
-                                }),
-                        )
-                    })
-                    .child(self.find_footer(c, true, back))
-                    .into_any_element()
+                let body =
+                    div().w_full().flex().flex_col().gap(px(12.)).child(self.choices(c)).when(self.type_open, |d| {
+                        d.child(self.address_row(c)).when_some(self.server_err.clone(), |d, e| {
+                            d.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad))
+                        })
+                    });
+                let guide_btn = side_btn(&t, "find-guide", "Setup guide")
+                    .on_click(|_: &ClickEvent, _, cx| crate::state::open_link(cx, &guide()));
+                buttons.extend([guide_btn.into_any_element(), again()]);
+                Strip { title, sub, body: Some(body.into_any_element()), buttons, ..Default::default() }
             }
-            Show::Idle => div().into_any_element(),
         };
-        column(&t, div().w_full().max_w(px(COL)).child(body))
+        self.first_screen(c, strip)
     }
 
     /// The servers found, each with Connect. `joining`: the one being connected to, with a spinner instead.
@@ -628,6 +682,8 @@ impl BoardView {
             } else {
                 ui::line_btn(&t, gpui::ElementId::from(format!("find-use-{i}")), 28.)
                     .px(px(12.))
+                    .role(Role::Button)
+                    .aria_label(format!("Connect to {}", f.name))
                     .child("Connect")
                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.use_found(&url, cx)))
                     .into_any_element()
@@ -696,6 +752,9 @@ impl BoardView {
             |id: &'static str, ic: &str, title: String, body: &str, primary: bool| {
                 let (hover, press) = (t.hover, t.press);
                 ui::focusable(div().id(id), &t)
+                    .role(Role::Button)
+                    .aria_label(title.clone())
+                    .aria_description(body.to_string())
                     .flex_1()
                     .min_w(px(220.))
                     .p(px(14.))
@@ -741,35 +800,7 @@ impl BoardView {
         div().w_full().flex().flex_wrap().gap(px(10.)).child(here).child(typed).into_any_element()
     }
 
-    /// Search again and the guide, under the choices.
-    fn find_footer(&self, c: &Ctx, guide_link: bool, back: Option<gpui::Stateful<gpui::Div>>) -> AnyElement {
-        let t = c.t;
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_center()
-            .gap(px(16.))
-            .child(
-                ui::line_btn(&t, "find-again", 30.)
-                    .px(px(12.))
-                    .child(ui::icon("search", 13., t.dim))
-                    .child("Search again")
-                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.start_search(cx))),
-            )
-            .when(guide_link, |d| {
-                d.child(
-                    ui::link(&t, "find-guide", "Setup guide")
-                        .text_size(px(12.5))
-                        .on_click(|_: &ClickEvent, _, cx| crate::state::open_link(cx, &guide())),
-                )
-            })
-            .children(back)
-            .into_any_element()
-    }
-
-    /// Starts a search (again): Bonjour on the network, and this computer's own port, at once.
+    /// Starts a search (again).
     pub fn start_search(&mut self, cx: &mut Context<Self>) {
         let run = self.find.start();
         self.type_open = false;
@@ -778,26 +809,13 @@ impl BoardView {
             return;
         }
         let ua = self.app.read(cx).core.user_agent();
-        let (tx, rx) = smol::channel::unbounded::<Heard>();
-        let spawned = std::thread::Builder::new().name("sb-find".into()).spawn(move || {
-            let here_tx = tx.clone();
-            let here = std::thread::spawn(move || {
-                let url = format!("http://127.0.0.1:{}", sb_core::net::PORT);
-                if let Some(s) = sb_core::net::summary_at(&url, &ua) {
-                    let addrs = s.addresses.map(|a| a.list.into_iter().map(|x| x.url).collect()).unwrap_or_default();
-                    let _ = here_tx.send_blocking(Heard::Here(url, addrs));
-                }
-            });
-            let res = sb_core::discover::browse_each(SEARCH_FOR, |a| {
-                let _ = tx.send_blocking(Heard::Found(a));
-            });
-            let _ = here.join();
-            let _ = tx.send_blocking(Heard::Done(res.err().map(|e| sb_core::firstrun::search_error(&e))));
-        });
-        if let Err(e) = spawned {
-            self.find.finish(run, Some(format!("Switchboard couldn't start the search ({e}).")));
-            return;
-        }
+        let rx = match (self.finder)(ua) {
+            Ok(rx) => rx,
+            Err(e) => {
+                self.find.finish(run, Some(format!("Switchboard couldn't start the search ({e}).")));
+                return;
+            }
+        };
         cx.spawn(async move |this, cx| {
             while let Ok(h) = rx.recv().await {
                 let done = matches!(h, Heard::Done(_));
@@ -870,19 +888,14 @@ impl BoardView {
 
     /// "Connecting to studio1" while the server the search found is tried.
     pub fn joining_screen(&self, c: &Ctx, f: &Found) -> AnyElement {
-        let t = c.t;
-        column(
-            &t,
-            div()
-                .w_full()
-                .max_w(px(COL))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(18.))
-                .child(sonar(&t, false))
-                .child(heading(&t, &format!("Connecting to {}", f.name), "The board shows up as soon as it answers."))
-                .child(self.server_list(c, std::slice::from_ref(f), Some(&f.url))),
+        self.first_screen(
+            c,
+            Strip {
+                title: format!("Connecting to {}", f.name),
+                sub: "The board shows up as soon as it answers.".into(),
+                body: Some(self.server_list(c, std::slice::from_ref(f), Some(&f.url))),
+                ..Default::default()
+            },
         )
     }
 
@@ -1020,79 +1033,6 @@ fn column(t: &Theme, inner: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
-/// The title and the line under it, centered.
-fn heading(t: &Theme, title: &str, sub: &str) -> AnyElement {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(6.))
-        .child(
-            ui::wrap(title.to_string())
-                .text_center()
-                .text_size(px(18.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.ink),
-        )
-        .child(
-            ui::wrap(sub.to_string())
-                .max_w(px(440.))
-                .text_center()
-                .text_size(px(13.))
-                .line_height(relative(1.45))
-                .text_color(t.dim),
-        )
-        .into_any_element()
-}
-
-/// The mark with rings going out from it while the search listens; still rings once it is over.
-pub fn sonar(t: &Theme, moving: bool) -> AnyElement {
-    use gpui::AnimationExt;
-    const BOX: f32 = 112.;
-    const MARK: f32 = 30.;
-    let accent = t.accent;
-    let ring = |size: f32, alpha: f32| {
-        div()
-            .absolute()
-            .top(px((BOX - size) / 2.))
-            .left(px((BOX - size) / 2.))
-            .size(px(size))
-            .rounded_full()
-            .border_1()
-            .border_color(accent.alpha(alpha))
-    };
-    let mut d = div().relative().flex_none().size(px(BOX));
-    if moving {
-        for (i, phase) in [0.0f32, 0.5].into_iter().enumerate() {
-            d = d.child(ring(BOX, 0.).with_animation(
-                gpui::ElementId::from(format!("sonar-{i}")),
-                gpui::Animation::new(Duration::from_millis(2400)).repeat().with_max_fps(crate::ui::SPIN_FPS),
-                move |r, k| {
-                    let k = (k + phase) % 1.0;
-                    let size = MARK + 14. + (BOX - MARK - 14.) * k;
-                    r.top(px((BOX - size) / 2.))
-                        .left(px((BOX - size) / 2.))
-                        .size(px(size))
-                        .border_color(accent.alpha(0.55 * (1. - k)))
-                },
-            ));
-        }
-    } else {
-        d = d.child(ring(BOX - 28., 0.18)).child(ring(BOX, 0.08));
-    }
-    let halo = div()
-        .absolute()
-        .top(px((BOX - MARK - 22.) / 2.))
-        .left(px((BOX - MARK - 22.) / 2.))
-        .size(px(MARK + 22.))
-        .rounded_full()
-        .bg(accent.alpha(if t.dark { 0.12 } else { 0.08 }));
-    d.child(halo)
-        .child(div().absolute().top(px((BOX - MARK) / 2.)).left(px((BOX - MARK) / 2.)).child(ui::mark(t, MARK)))
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1101,6 +1041,31 @@ mod tests {
     fn node(keys: bool, role: Role, home: bool) -> Keys {
         let home = home.then(|| Home { id: "h1".into(), name: "studio1".into(), ..Default::default() });
         Keys { server: None, node: Some(NodeStatus { keys, role, home, ..Default::default() }) }
+    }
+
+    #[gpui::test]
+    fn the_first_run_lists_what_its_search_finds(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| {
+            let mut v = BoardView::new(None, window, cx);
+            v.finder = |_| {
+                let (tx, rx) = smol::channel::unbounded();
+                for n in ["studio", "tower"] {
+                    let a = sb_core::discover::Announced { name: n.into(), url: format!("http://{n}.local:8130") };
+                    tx.try_send(Heard::Found(a)).unwrap();
+                }
+                tx.try_send(Heard::Done(None)).unwrap();
+                Ok(rx)
+            };
+            v
+        });
+        cx.run_until_parked();
+        w.update(cx, |v, _, _| {
+            assert!(v.find.started() && !v.find.searching());
+            let names: Vec<_> = v.find.found().iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["studio", "tower"]);
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1119,6 +1084,14 @@ mod tests {
         assert!(!show_join(true, &node(true, Role::Home, false), true, &idle));
         // A computer that has joined already is not asked again.
         assert!(!show_join(true, &node(true, Role::Member, true), true, &idle));
+    }
+
+    #[test]
+    fn a_light_for_each_character_of_the_code() {
+        for (typed, n) in [("", 0), ("k7p", 3), ("K7PM-", 4), ("K7PM-2X", 6), ("K7PM-2XQ9", 8), ("K7PM-0", 0)] {
+            assert_eq!(code_count(typed), n, "{typed}");
+        }
+        assert_eq!(code_count("switchboard"), 0, "half a link is no code");
     }
 
     #[test]

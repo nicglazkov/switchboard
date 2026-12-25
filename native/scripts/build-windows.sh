@@ -10,10 +10,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/hosts.sh
+. scripts/remote-dir.sh
 sb_hosts SB_WINDOWS_BUILD_HOST
 H=$SB_WINDOWS_BUILD_HOST
 # SB_REMOTE: the build folder under the build account's home, so two working copies don't share one.
 REMOTE=${SB_REMOTE:-src/switchboard-native}
+sb_dir_name "$REMOTE" SB_REMOTE || exit 1  # (windows-build.ps1 looks at the folder itself before it empties it)
 sb_update_env
 TMP=$(mktemp -d /tmp/sb-win.XXXXXX)
 trap 'rm -rf "${TMP:?}"' EXIT
@@ -28,12 +30,17 @@ ssh -q $H "New-Item -ItemType Directory -Force -Path '$(dirname "$D")' | Out-Nul
 scp -q "$TMP/src.tar.gz" "$H:$D.tar.gz"
 scp -q scripts/remote/windows-build.ps1 "$H:$D-build.ps1"
 # ---- Signing: passed on only when set (windows-build.ps1 signs only when SB_WIN_SIGN_CERT is set) ----
-SIGN=
-for v in SB_WIN_SIGN_CERT SB_WIN_SIGN_PASSWORD SB_WIN_SIGN_TIMESTAMP SB_WIN_SIGNTOOL; do
-  if [ -n "${!v:-}" ]; then SIGN="$SIGN \$env:$v='${!v}';"; fi
+# The password goes over ssh's input, in base64 so any character survives, and never on a command line: other programs
+# on both computers can read those.
+SIGN= Q="'"  # (a ' inside a PowerShell string is written twice)
+for v in SB_WIN_SIGN_CERT SB_WIN_SIGN_TIMESTAMP SB_WIN_SIGNTOOL; do
+  if [ -n "${!v:-}" ]; then SIGN="$SIGN \$env:$v='${!v//$Q/$Q$Q}';"; fi
 done
+if [ -n "${SB_WIN_SIGN_PASSWORD:-}" ]; then
+  SIGN="$SIGN \$env:SB_WIN_SIGN_PASSWORD=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((@(\$input) -join '').Trim()));"
+fi
 # ---- end of signing ----
-ssh -q $H "\$env:SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY'; \$env:SB_UPDATE_FEED='$SB_UPDATE_FEED'; \$env:SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT';$SIGN powershell -NoProfile -ExecutionPolicy Bypass -File $D-build.ps1 -Root $D"
+printf '%s' "${SB_WIN_SIGN_PASSWORD:-}" | base64 | tr -d '\n' | ssh -q $H "\$env:SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY'; \$env:SB_UPDATE_FEED='$SB_UPDATE_FEED'; \$env:SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT';$SIGN powershell -NoProfile -ExecutionPolicy Bypass -File $D-build.ps1 -Root $D"
 mkdir -p dist
 rm -f dist/Switchboard-Setup-*.exe
 scp -q "$H:$D/dist/Switchboard-Setup-*.exe" dist/

@@ -7,7 +7,7 @@ The hub owns pairing and the links (native/crates/sb-hub/src/nodeapi.rs). The se
 - sends their RPCs through the hub (transport: POST http://127.0.0.1:8132/internal/rpc/<name>), ssh for the rest;
 - answers POST /api/pair (Add a machine) with a code from the hub and the command to run on the new machine.
 """
-import http.client, ipaddress, json, os, re, socket, urllib.error, urllib.request
+import http.client, ipaddress, json, os, re, socket, time, urllib.error, urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -35,7 +35,7 @@ def hub_call(method, path, body=None, timeout=10, hub=None):
     """JSON from the hub's /internal routes; OSError with the hub's own words when it says no.
 
     fleet.MaybeDelivered (an OSError) when the request went out and no answer came back: the hub's 504 (the machine
-    did not answer in time), its 503 for a link that dropped mid-call, or the hub itself going quiet. The machine may
+    did not answer in time), its 503 for a link that dropped mid-call, any other 5xx, or the hub itself going quiet. The machine may
     have acted on those. A machine that is simply not linked (the other 503) never got anything."""
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request((hub or HUB) + path, data=data, method=method, headers={'Content-Type': 'application/json'})
@@ -49,9 +49,11 @@ def hub_call(method, path, body=None, timeout=10, hub=None):
             v = {}
         e.close()
         msg = (v.get('error') if isinstance(v, dict) else None) or f'the hub answered {e.code}'
-        midway = e.code == 504 or (e.code == 503 and 'not linked' not in msg)
+        midway = e.code >= 500 and 'linked to the hub right now' not in msg
         raise (fleet_mod.MaybeDelivered if midway else OSError)(msg)
-    except urllib.error.URLError as e:  # the request never left: nothing listens there, or it could not be sent
+    except urllib.error.URLError as e:  # the request never left: nothing listens there
+        if isinstance(e.reason, (TimeoutError, socket.timeout, BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            raise fleet_mod.MaybeDelivered(f'the hub did not answer ({e.reason})')  # it broke off while it was sent
         raise OSError(f'the hub is not reachable ({getattr(e, "reason", e)})')
     except (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException) as e:
         # Sent, and then the hub went quiet or away. socket.timeout: Python 3.9, where it is not a TimeoutError yet.
@@ -62,11 +64,27 @@ def hub_call(method, path, body=None, timeout=10, hub=None):
         raise fleet_mod.MaybeDelivered("the hub's answer could not be read")
 
 
-def transport(target, req, timeout, hub=None):
-    """fleet.ssh_transport, except "node:<name>" targets, which go over that machine's link through the hub."""
+BUSY_WAITS = (0.5, 1, 2, 4)  # between two tries of a request a busy machine turned away, then the last one again
+LINE_WAIT = 5  # the longest a request waits its turn there (sb-node lanes.rs PATIENCE)
+
+
+def transport(target, req, timeout, hub=None, sleep=time.sleep, clock=time.monotonic):
+    """fleet.ssh_transport, except "node:<name>" targets, which go over that machine's link through the hub. A
+    machine with too many requests answers node_busy and has not started this one (sb-node lanes.rs), so it is sent
+    again, but only while at least half its time would be left to do the work, however long it waits its turn there:
+    one that starts late is stopped halfway. fleet.Busy after that: nothing was started."""
     if target.startswith(PREFIX):
-        return hub_call('POST', f'/internal/rpc/{target[len(PREFIX):]}?timeout={max(1, int(timeout))}', req,
-                        timeout=timeout + 5, hub=hub)
+        end, n = clock() + timeout, 0
+        while True:
+            left = max(1, end - clock())
+            r = hub_call('POST', f'/internal/rpc/{target[len(PREFIX):]}?timeout={round(left)}', req, timeout=left + 5, hub=hub)
+            if not isinstance(r, dict) or not r.get('node_busy'):
+                return r
+            wait = BUSY_WAITS[min(n, len(BUSY_WAITS) - 1)]
+            if end - clock() - wait - LINE_WAIT < timeout / 2:
+                raise fleet_mod.Busy('it has too many requests to answer')
+            sleep(wait)
+            n += 1
     return fleet_mod.ssh_transport(target, req, timeout)
 
 
@@ -100,6 +118,8 @@ def sync(fleet, hub=None):
             text = lambda k: n[k] if isinstance(n.get(k), str) else ''
             m = {'name': name, 'label': text('label') or name, 'target': PREFIX + name, 'os': text('os')}
             changed |= fleet.add_machine(m, by_user=False)
+            if text('version'):  # what its switchboard-node said when it linked, kept while it is away (updates.py)
+                fleet.__dict__.setdefault('node_versions', {})[name] = text('version')
             if n.get('online') and seen.get(name) != n.get('since') and (fleet.machines.get(name) or {}).get('target') == m['target']:
                 seen[name] = n.get('since')
                 fleet.poll_one(name)  # just linked (or linked again): it shows now, not at the next poll
@@ -174,19 +194,30 @@ def agent_lines(host, code):
 
 
 def _loopback(h):
+    """Does this host mean the computer that uses it? 0.0.0.0 and :: do too, and IPv4 written as IPv6."""
+    h = h.strip('[]').lower().rstrip('.')
     try:
-        return h.strip('[]') == 'localhost' or ipaddress.ip_address(h.strip('[]')).is_loopback
+        ip = ipaddress.ip_address(h)
     except ValueError:
-        return False
+        return h == 'localhost'
+    ip = getattr(ip, 'ipv4_mapped', None) or ip
+    return ip.is_loopback or ip.is_unspecified
+
+
+def reach(host, origins=()):
+    """The address another computer can use for this server, for a line to run there: the request's own host or, asked on
+    the server's own machine, an address of ours, because that computer must not dial itself."""
+    h = ws_host(host)
+    if _loopback(h):
+        own = [urlsplit(o).hostname for o in origins if urlsplit(o).hostname and not _loopback(urlsplit(o).hostname)]
+        h = (f'[{own[0]}]' if ':' in own[0] else own[0]) if own else h
+    return h
 
 
 def pair(host, hub=None, cfg_dir=None, origins=(), kit_node=KIT_NODE):
     """POST /api/pair (Add a machine): a code good for 10 minutes and one machine, and the line that links it."""
     r = hub_call('POST', '/internal/pair', {}, hub=hub)
-    h = ws_host(host)
-    if _loopback(h):  # asked on the server's own machine: the new machine must not dial itself, so use an address of ours
-        own = [urlsplit(o).hostname for o in origins if urlsplit(o).hostname and not _loopback(urlsplit(o).hostname)]
-        h = (f'[{own[0]}]' if ':' in own[0] else own[0]) if own else h
+    h = reach(host, origins)
     addr = f'{h}:{HUB_PORT}'
     base, line = downloads_base(cfg_dir, h, kit_node), f'switchboard-node pair {addr} {r["code"]}'
     out = {'ok': True, 'code': r['code'], 'expires': r['expires'], 'hub': addr, 'pair': line}
@@ -291,7 +322,10 @@ def devices(control=None):
     number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
     r = v.get('roster')
     roster = {k: r[k] for k in ROSTER_KEYS} if isinstance(r, dict) and all(number(r.get(k)) for k in ROSTER_KEYS) else None
-    return {'ok': True, 'devices': out, 'roster': roster}
+    answer = {'ok': True, 'devices': out, 'roster': roster}
+    # computers that were removed and that the hub has not forgotten yet, by name: there only while there are any
+    removing = [n[:64] for n in v.get('removing') or [] if isinstance(n, str) and n]
+    return dict(answer, removing=removing) if removing else answer
 
 
 def pair_device(control=None):
@@ -305,6 +339,7 @@ def pair_device(control=None):
 
 
 def device_remove(dev, control=None):
-    """POST /api/keys/devices {"remove": id}: that device's key stops working."""
-    control_call('POST', '/devices/remove', {'id': dev}, control=control)
-    return {'ok': True}
+    """POST /api/keys/devices {"remove": id}: that device's key stops working. "waiting" is true when the hub still
+    has to forget the computer: the node keeps asking it."""
+    v = control_call('POST', '/devices/remove', {'id': dev}, control=control)
+    return {'ok': True, 'waiting': True} if v.get('waiting') is True else {'ok': True}

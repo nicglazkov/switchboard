@@ -1,11 +1,19 @@
 //! The devices home has paired with: the allow list for the tunnel.
 //!
 //! `~/.local/share/switchboard/paired.json` (mode 600), beside the hub's nodes.json:
-//! `{"v":1,"devices":[{"id","name","kind":"computer|phone","machine"?,"paired","via":"code|link|upgrade"}]}`.
+//! `{"v":1,"devices":[{"id","name","kind":"computer|phone","machine"?,"paired","via":"code|link|upgrade"}],
+//! "removing"?:[{"machine","name"}],"gone"?:["id"]}`.
 //!
 //! It is a durable store (sb-core durable.rs) whose copy, `paired.json.bak`, always matches the last save. So a
 //! list a power cut emptied comes back from the copy, and a device that was removed is gone from the copy in the
 //! same save: falling back can never let a removed device in again. The same rule the hub's nodes.rs keeps.
+//!
+//! A computer that is removed still has a token at the hub until the hub forgets it. `removing` names those
+//! computers, saved in the same write that takes the device off the list, so a removal that is only half done is
+//! known after a restart, and after the list has moved to another home computer.
+//!
+//! `gone` names the devices that were removed last. A list from before a restore never lets one of them back in
+//! (sb-node home.rs `adopt`): only pairing it again does. It moves with the home computer too.
 //!
 //! A list that cannot be read allows nobody. One that is there and will not open, or was written by a newer
 //! version, is also not written until it reads, so a list this program could not see is never replaced by an
@@ -21,6 +29,8 @@ use std::sync::{Mutex, MutexGuard};
 /// The file format this version reads and writes.
 pub const VERSION: u32 = 1;
 pub const NAME_MAX: usize = 64;
+/// So many removed devices are remembered.
+const GONE_MAX: usize = 256;
 
 /// Where the list lives for the user whose home folder is `home`.
 pub fn paired_path(home: &Path) -> PathBuf {
@@ -59,16 +69,32 @@ pub struct Device {
     pub via: Via,
 }
 
+/// A computer that was removed and whose token the hub has not forgotten yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removing {
+    /// The hub's name for it.
+    pub machine: String,
+    /// What the person calls it.
+    #[serde(default)]
+    pub name: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PairedFile {
     v: u32,
     #[serde(default)]
     devices: Vec<Device>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removing: Vec<Removing>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gone: Vec<DeviceId>,
 }
 
 #[derive(Default)]
 struct State {
     list: Vec<Device>,
+    removing: Vec<Removing>,
+    gone: Vec<DeviceId>,
     /// Why the list could not be read, while it still cannot be. Nothing is written until it reads.
     unread: Option<String>,
     /// The file was damaged, has been put aside and had no good copy: the next save is the first of a new list.
@@ -123,6 +149,16 @@ impl Paired {
         self.state().list.clone()
     }
 
+    /// The list, or why it could not be read. For whoever takes a device that is not listed for one that was
+    /// removed: `list` is empty in both cases.
+    pub fn read_list(&self) -> Result<Vec<Device>, String> {
+        let s = self.state();
+        match &s.unread {
+            Some(why) => Err(why.clone()),
+            None => Ok(s.list.clone()),
+        }
+    }
+
     pub fn get(&self, id: &DeviceId) -> Option<Device> {
         self.state().list.iter().find(|d| d.id == *id).cloned()
     }
@@ -141,31 +177,79 @@ impl Paired {
         };
         let mut s = self.state();
         let mut next: Vec<Device> = s.list.iter().filter(|d| d.id != device.id).cloned().collect();
+        let gone = s.gone.iter().filter(|id| **id != device.id).copied().collect();
         next.push(device);
-        self.save(&mut s, next)
+        let removing = s.removing.clone();
+        self.save(&mut s, next, removing, gone)
     }
 
     /// Forgets a device: it is refused from now on, and it is gone from the copy too. Ok(false) when it was not
-    /// in the list.
+    /// in the list. Its token at the hub, if it has one, is not this list's to say anything about: see `expel`.
     pub fn remove(&self, id: &DeviceId) -> io::Result<bool> {
+        self.take_off(id, false)
+    }
+
+    /// `remove`, for a device that must not get back in: a computer with a name at the hub is in `removing` from
+    /// the same save on, until `forgotten`.
+    pub fn expel(&self, id: &DeviceId) -> io::Result<bool> {
+        self.take_off(id, true)
+    }
+
+    fn take_off(&self, id: &DeviceId, expel: bool) -> io::Result<bool> {
         let mut s = self.state();
         if s.unread.is_none() && !s.list.iter().any(|d| d.id == *id) {
             return Ok(false);
         }
+        let mut removing = s.removing.clone();
+        if expel
+            && let Some(d) = s.list.iter().find(|d| d.id == *id)
+            && let Some(m) = &d.machine
+            && !removing.iter().any(|r| r.machine == *m)
+        {
+            removing.push(Removing { machine: m.clone(), name: d.name.clone() });
+        }
+        let mut gone = s.gone.clone();
+        if expel {
+            gone.retain(|g| g != id);
+            gone.push(*id);
+            gone.drain(..gone.len().saturating_sub(GONE_MAX));
+        }
         let next: Vec<Device> = s.list.iter().filter(|d| d.id != *id).cloned().collect();
-        self.save(&mut s, next).map(|()| true)
+        self.save(&mut s, next, removing, gone).map(|()| true)
     }
 
-    fn save(&self, s: &mut State, next: Vec<Device>) -> io::Result<()> {
+    /// Whether this device was removed, and not paired again since.
+    pub fn gone(&self, id: &DeviceId) -> bool {
+        self.state().gone.contains(id)
+    }
+
+    /// The computers that were removed and that the hub still has to forget.
+    pub fn removing(&self) -> Vec<Removing> {
+        self.state().removing.clone()
+    }
+
+    /// The hub has forgotten this computer's token: the removal is complete.
+    pub fn forgotten(&self, machine: &str) -> io::Result<()> {
+        let mut s = self.state();
+        if !s.removing.iter().any(|r| r.machine == machine) {
+            return Ok(());
+        }
+        let removing: Vec<Removing> = s.removing.iter().filter(|r| r.machine != machine).cloned().collect();
+        let (list, gone) = (s.list.clone(), s.gone.clone());
+        self.save(&mut s, list, removing, gone)
+    }
+
+    fn save(&self, s: &mut State, next: Vec<Device>, removing: Vec<Removing>, gone: Vec<DeviceId>) -> io::Result<()> {
         if let Some(why) = &s.unread {
             return Err(io::Error::other(format!(
                 "{} could not be read ({why}), so it is not being changed",
                 self.store.path().display()
             )));
         }
-        self.store.put_json(&PairedFile { v: VERSION, devices: next.clone() }, s.lost)?;
+        let file = PairedFile { v: VERSION, devices: next, removing, gone };
+        self.store.put_json(&file, s.lost)?;
         s.lost = false;
-        s.list = next;
+        (s.list, s.removing, s.gone) = (file.devices, file.removing, file.gone);
         Ok(())
     }
 }
@@ -191,6 +275,8 @@ fn read(store: &Store) -> State {
                 )
             }),
             list: f.devices,
+            removing: f.removing,
+            gone: f.gone,
             ..State::default()
         },
         (None, Status::Broken) => match store.kept() {
@@ -314,6 +400,60 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_computer_stays_noted_until_the_hub_has_forgotten_it() {
+        let d = scratch("paired-removing");
+        let path = d.join("paired.json");
+        let p = Paired::load(&path);
+        let mac = Device { machine: Some("laptop".into()), ..device("Laptop", Kind::Computer) };
+        let phone = device("Phone", Kind::Phone);
+        p.add(mac.clone()).unwrap();
+        p.add(phone.clone()).unwrap();
+        p.expel(&phone.id).unwrap();
+        assert!(p.removing().is_empty(), "a phone has no token at the hub");
+        p.remove(&mac.id).unwrap();
+        assert!(p.removing().is_empty(), "a computer that becomes the home computer keeps its link");
+        p.add(mac.clone()).unwrap();
+        p.expel(&mac.id).unwrap();
+        let waiting = vec![Removing { machine: "laptop".into(), name: "Laptop".into() }];
+        assert_eq!(p.removing(), waiting);
+        // it outlives the program, a damaged file and other changes to the list
+        fs::write(&path, [0u8; 300]).unwrap();
+        let p = Paired::load(&path);
+        assert_eq!(p.removing(), waiting);
+        p.add(phone).unwrap();
+        assert_eq!(Paired::load(&path).removing(), waiting);
+        p.forgotten("tower").unwrap();
+        assert_eq!(p.removing(), waiting);
+        p.forgotten("laptop").unwrap();
+        assert!(p.removing().is_empty() && Paired::load(&path).removing().is_empty());
+        assert!(!fs::read_to_string(&path).unwrap().contains("removing"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_removed_device_is_remembered_until_it_is_paired_again() {
+        let path = scratch("paired-gone").join("paired.json");
+        let p = Paired::load(&path);
+        let (phone, mac) = (device("Phone", Kind::Phone), device("Laptop", Kind::Computer));
+        p.add(phone.clone()).unwrap();
+        p.add(mac.clone()).unwrap();
+        p.expel(&phone.id).unwrap();
+        p.remove(&mac.id).unwrap();
+        assert!(p.gone(&phone.id) && !p.gone(&mac.id), "one that becomes the home computer was not removed");
+        let p = Paired::load(&path);
+        assert!(p.gone(&phone.id));
+        p.add(phone.clone()).unwrap();
+        assert!(!p.gone(&phone.id) && !fs::read_to_string(&path).unwrap().contains("gone"));
+        // only so many
+        let mut s = p.state();
+        s.gone = (0..GONE_MAX).map(|_| DeviceKey::generate().id()).collect();
+        let first = s.gone[0];
+        drop(s);
+        p.expel(&phone.id).unwrap();
+        assert!(p.gone(&phone.id) && !p.gone(&first) && p.state().gone.len() == GONE_MAX);
+    }
+
+    #[test]
     fn a_cut_list_with_no_copy_lets_nobody_in_and_starts_over() {
         let d = scratch("paired-lost");
         let path = d.join("paired.json");
@@ -341,6 +481,7 @@ mod tests {
         fs::write(&path, &text).unwrap();
         let p = Paired::load(&path);
         assert!(p.unread() && p.list().is_empty() && !p.allows(&a.id.0));
+        assert!(p.read_list().unwrap_err().contains("version 2"));
         assert!(p.trouble().unwrap().contains("newer version"));
         assert!(p.add(device("b", Kind::Phone)).is_err());
         assert!(p.remove(&a.id).is_err());
@@ -348,6 +489,7 @@ mod tests {
         // the same file at this version reads, with fields this version does not know ignored
         fs::write(&path, text.replace(r#""v":2"#, r#""v":1"#)).unwrap();
         assert!(!p.unread());
+        assert_eq!(p.read_list().unwrap().len(), 1);
         assert_eq!(ids(&p), [a.id]);
         let _ = fs::remove_dir_all(&d);
     }

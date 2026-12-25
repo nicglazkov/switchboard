@@ -202,7 +202,7 @@ class StopEventTest(JobBase):
         self.assertEqual(self.sb.events(), [])
 
     def test_a_budget_stop_is_logged_for_each_chat(self):
-        out = self.sb.budget_stop([dict(self.AGENT)], run=lambda args: 'stopped')
+        out = self.sb.budget_stop([dict(self.AGENT)])
         self.assertEqual(len(out['stopped']), 1)
         r = self.sb.events()[-1]
         self.assertEqual((r['kind'], r['sid'], r['by']), ('stop', SID_A, 'budget'))

@@ -452,7 +452,11 @@ impl Installer {
                     div()
                         .text_size(px(12.5))
                         .text_color(t.faint)
-                        .child("Keep this window open until it finishes.")
+                        .child(if self.closing {
+                            "Closing as soon as it's safe to stop."
+                        } else {
+                            "Keep this window open until it finishes."
+                        })
                         .into_any_element(),
                 );
             }

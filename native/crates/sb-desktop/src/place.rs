@@ -79,6 +79,22 @@ pub fn windows_busy(cx: &App) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The terminals that have a window of their own.
+pub fn window_tabs(cx: &App) -> Vec<Entity<TermTab>> {
+    cx.try_global::<WindowTabs>().map(|w| w.0.iter().filter_map(|t| t.upgrade()).collect()).unwrap_or_default()
+}
+
+/// Closes the window `tab` has to itself, without asking.
+pub fn close_window_of(tab: &Entity<TermTab>, cx: &mut App) {
+    for w in cx.windows().into_iter().filter_map(|w| w.downcast::<TermWindow>()) {
+        let _ = w.update(cx, |v, window, _| {
+            if v.tab == *tab {
+                window.remove_window();
+            }
+        });
+    }
+}
+
 /// A terminal in a window of its own. Closing the window detaches; the chat keeps running.
 pub struct TermWindow {
     tab: Entity<TermTab>,
@@ -87,16 +103,34 @@ pub struct TermWindow {
     _subs: Vec<Subscription>,
 }
 
+/// "<chat>, <computer>".
+fn window_title(tab: &Entity<TermTab>, cx: &App) -> String {
+    let t = tab.read(cx);
+    format!(
+        "{}, {}",
+        sb_core::names::split(&t.title).0,
+        if t.label.is_empty() { t.machine.clone() } else { t.label.clone() }
+    )
+}
+
 impl TermWindow {
+    /// Closing this window would end a program: the board window asks first, and this says true.
+    pub fn ask_before_close(&self, cx: &mut App) -> bool {
+        crate::view::ask_close_window(&self.tab, cx)
+    }
+
+    /// The window's title follows its terminal's.
+    fn retitle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = window_title(&self.tab, cx);
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+            cx.notify();
+        }
+    }
+
     pub fn open(tab: Entity<TermTab>, cx: &mut App) {
-        let title = {
-            let t = tab.read(cx);
-            format!(
-                "{}, {}",
-                sb_core::names::split(&t.title).0,
-                if t.label.is_empty() { t.machine.clone() } else { t.label.clone() }
-            )
-        };
+        let title = window_title(&tab, cx);
         let list = &mut cx.default_global::<WindowTabs>().0;
         list.retain(|t| t.upgrade().is_some());
         list.push(tab.downgrade());
@@ -116,18 +150,33 @@ impl TermWindow {
         };
         let res = cx.open_window(opts, move |window, cx| {
             cx.new(|cx| {
-                let sub = cx.subscribe_in(&tab, window, |_, _, ev: &TermEvent, window, cx| {
+                let sub = cx.subscribe_in(&tab, window, |this: &mut TermWindow, _, ev: &TermEvent, window, cx| {
                     match ev {
                         TermEvent::Close => window.remove_window(),
                         // A terminal in its own window opens the flags drawer in the board window.
                         TermEvent::Flags(k) => crate::state::open_flags_in_board(k.clone(), cx),
-                        TermEvent::Changed => {}
+                        TermEvent::Changed => this.retitle(window, cx),
                     }
                 });
-                let rel = cx.on_release(|this: &mut TermWindow, cx| this.tab.update(cx, |t, _| t.detach()));
+                let rel = cx.on_release(|this: &mut TermWindow, cx| this.tab.update(cx, |t, cx| t.closed(cx)));
+                // A chat renamed anywhere, or moved to a new id by /clear: as the board does for its tabs.
+                let app = crate::state::app(cx);
+                let follow = cx.observe_in(&app, window, |this: &mut TermWindow, _, window, cx| {
+                    this.tab.update(cx, |t, cx| {
+                        let key = t.sync_key(cx);
+                        if t.sync_title(cx) || key {
+                            cx.notify();
+                        }
+                    });
+                    this.retitle(window, cx);
+                });
+                let me = cx.entity().downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    !me.update(cx, |this, cx| this.ask_before_close(cx)).unwrap_or(false)
+                });
                 let f = tab.read(cx).focus.clone();
                 window.focus(&f, cx);
-                TermWindow { tab, title, _subs: vec![sub, rel] }
+                TermWindow { tab, title, _subs: vec![sub, rel, follow] }
             })
         });
         if let Err(e) = res {
@@ -142,7 +191,11 @@ impl Render for TermWindow {
         // Cmd+W here closes this window (the board's own Cmd+W never reaches it).
         let body = div()
             .key_context("TermWindow")
-            .on_action(cx.listener(|_, _: &CloseTab, window, _| window.remove_window()))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if !this.ask_before_close(cx) {
+                    window.remove_window();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -180,7 +233,7 @@ impl BoardView {
         cx.notify();
     }
 
-    fn place(&mut self, tab: Entity<TermTab>, place: Place, cx: &mut Context<Self>) {
+    pub(crate) fn place(&mut self, tab: Entity<TermTab>, place: Place, cx: &mut Context<Self>) {
         match place {
             Place::Window => {
                 // Its window follows it from now on.
@@ -190,8 +243,15 @@ impl BoardView {
             Place::Float => {
                 self.watch_tab(&tab, cx);
                 if let Some(old) = self.float.replace(tab) {
-                    self.unwatch_tab(&old);
-                    old.update(cx, |t, _| t.detach());
+                    if old.read(cx).busy().is_some() {
+                        // a program runs in it: it goes on as a tab
+                        old.update(cx, |t, cx| t.hide(cx));
+                        self.tabs.push(old);
+                        self.remember_tabs(cx);
+                    } else {
+                        self.unwatch_tab(&old);
+                        old.update(cx, |t, cx| t.closed(cx));
+                    }
                 }
                 self.focus_float = true;
             }
@@ -237,10 +297,21 @@ impl BoardView {
         }
     }
 
+    /// Closes the floating sheet. While a program runs in its local terminal, it asks first.
     pub fn close_float(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.float.clone()
+            && let Some(what) = tab.read(cx).busy()
+        {
+            return self.ask_close(tab, &what, "terminal", cx);
+        }
+        self.force_close_float(cx);
+    }
+
+    /// Closes the floating sheet without asking.
+    pub fn force_close_float(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.float.take() {
             self.unwatch_tab(&tab);
-            tab.update(cx, |t, _| t.detach());
+            tab.update(cx, |t, cx| t.closed(cx));
             cx.notify();
         }
     }
@@ -575,5 +646,130 @@ fn sub_off(this: &mut BoardView, hovered: bool, cx: &mut Context<BoardView>) {
     if hovered && this.tab_menu_sub {
         this.tab_menu_sub = false;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+
+    fn board(cx: &mut TestAppContext) -> WindowHandle<BoardView> {
+        cx.update(crate::state::init_for_test);
+        cx.add_window(|window, cx| BoardView::new(None, window, cx))
+    }
+
+    /// A tab for the chat `key`, or a terminal running `busy`.
+    fn tab(key: &str, busy: Option<&str>, cx: &mut App) -> Entity<TermTab> {
+        cx.new(|cx| {
+            let start =
+                Start::Job { id: "j".into(), machine: "studio".into(), label: "Studio".into(), title: "One".into() };
+            let mut t = TermTab::new(start, cx);
+            t.key = Some(key.into());
+            t.test_busy = busy.map(str::to_string);
+            t
+        })
+    }
+
+    fn follows(tab: &Entity<TermTab>, job: &str, cx: &mut TestAppContext) -> bool {
+        tab.read_with(cx, |t, _| t.follows_job(job))
+    }
+
+    #[gpui::test]
+    fn the_sheet_asks_before_it_ends_a_program(cx: &mut TestAppContext) {
+        let w = board(cx);
+        w.update(cx, |v, _, cx| {
+            let build = tab("", Some("cargo"), cx);
+            v.place(build.clone(), Place::Float, cx);
+            v.close_float(cx);
+            assert!(v.confirm.is_some() && v.float.is_some());
+            v.confirm_no(cx);
+            assert!(v.confirm.is_none() && v.float.is_some(), "Cancel leaves it");
+
+            // another terminal in the sheet: the build goes on as a tab
+            let idle = tab("", None, cx);
+            v.place(idle.clone(), Place::Float, cx);
+            assert!(v.confirm.is_none());
+            assert_eq!((v.float.as_ref(), v.tabs.clone()), (Some(&idle), vec![build.clone()]));
+
+            // nothing runs in this one
+            v.close_float(cx);
+            assert!(v.confirm.is_none() && v.float.is_none());
+
+            v.tabs.clear();
+            v.place(build, Place::Float, cx);
+            v.close_float(cx);
+            v.confirm_ok(cx);
+            assert!(v.confirm.is_none() && v.float.is_none(), "Close ends it");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_terminals_own_window_asks_before_it_ends_a_program(cx: &mut TestAppContext) {
+        let w = board(cx);
+        let own =
+            |cx: &TestAppContext| cx.windows().into_iter().filter(|w| w.downcast::<TermWindow>().is_some()).count();
+        let build = cx.update(|cx| tab("", Some("cargo"), cx));
+        cx.update(|cx| TermWindow::open(build.clone(), cx));
+        let tw = cx.windows().into_iter().find(|w| w.downcast::<TermWindow>().is_some()).unwrap();
+        assert!(!VisualTestContext::from_window(tw, cx).simulate_close(), "its close button asks");
+        w.update(cx, |v, _, cx| {
+            assert!(v.confirm.is_some());
+            v.confirm_no(cx);
+        })
+        .unwrap();
+        // the button drawn on Linux, and Cmd+W, go the same way
+        cx.update(|cx| crate::view::request_close(tw, cx));
+        assert_eq!(own(cx), 1);
+        w.update(cx, |v, _, cx| v.confirm_ok(cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(own(cx), 0, "Close ends it");
+
+        let idle = cx.update(|cx| tab("", None, cx));
+        cx.update(|cx| TermWindow::open(idle, cx));
+        let tw = cx.windows().into_iter().find(|w| w.downcast::<TermWindow>().is_some()).unwrap();
+        assert!(VisualTestContext::from_window(tw, cx).simulate_close(), "nothing runs: no question");
+    }
+
+    #[gpui::test]
+    fn start_fresh_and_relaunch_reach_the_sheet_and_a_window(cx: &mut TestAppContext) {
+        let w = board(cx);
+        let (sheet, own) = cx.update(|cx| (tab("studio:a", None, cx), tab("studio:b", None, cx)));
+        w.update(cx, |v, _, cx| {
+            v.place(sheet.clone(), Place::Float, cx);
+            v.place(own.clone(), Place::Window, cx);
+        })
+        .unwrap();
+        let app = cx.update(|cx| crate::state::app(cx));
+        app.update(cx, |_, cx| {
+            cx.emit(crate::state::AppEvent::FreshHere { key: "studio:a".into(), job: "fresh".into() });
+            cx.emit(crate::state::AppEvent::RelaunchStarted { key: "studio:b".into(), job: "again".into() });
+        });
+        cx.run_until_parked();
+        assert!(follows(&sheet, "fresh", cx));
+        assert!(follows(&own, "again", cx));
+    }
+
+    #[gpui::test]
+    fn a_window_follows_its_chat_after_clear(cx: &mut TestAppContext) {
+        board(cx);
+        let own = cx.update(|cx| tab("studio:old", None, cx));
+        own.update(cx, |t, _| {
+            t.bg = Some("bg1".into());
+            t.phase = crate::term::Phase::Open;
+        });
+        cx.update(|cx| TermWindow::open(own.clone(), cx));
+        let app = cx.update(|cx| crate::state::app(cx));
+        app.update(cx, |s, cx| {
+            let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
+                "sessions": [{"sid": "new", "title": "Two", "bg_id": "bg1", "active": 1791782300}]}]});
+            s.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        own.read_with(cx, |t, _| assert_eq!((t.key.as_deref(), t.title.as_str()), (Some("studio:new"), "Two")));
+        let tw = cx.windows().into_iter().find_map(|w| w.downcast::<TermWindow>()).unwrap();
+        tw.update(cx, |v, _, _| assert_eq!(v.title, "Two, Studio")).unwrap();
     }
 }

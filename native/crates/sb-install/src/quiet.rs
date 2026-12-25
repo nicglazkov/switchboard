@@ -41,7 +41,7 @@ fn flows(p: &dyn platform::Platform, args: &Args) -> i32 {
         for i in &plan.keep {
             println!("keep: {}", i.path.display());
         }
-        return match flow::uninstall(p, &plan, &mut ask_force, &mut print) {
+        return match flow::uninstall(p, &plan, &|| false, &mut ask_force, &mut print) {
             Ok(out) => {
                 out.notes.iter().for_each(|n| println!("note: {n}"));
                 println!("done: {NAME} is uninstalled");
@@ -77,7 +77,7 @@ fn flows(p: &dyn platform::Platform, args: &Args) -> i32 {
     if setup.chosen_before() {
         println!("first-run: chosen at an earlier install, left as they are");
     }
-    match flow::install(p, &setup, opts.choices, &mut ask_force, &mut print) {
+    match flow::install(p, &setup, opts.choices, &|| false, &mut ask_force, &mut print) {
         Ok(out) => {
             out.notes.iter().for_each(|n| println!("note: {n}"));
             if opts.open {

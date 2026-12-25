@@ -54,10 +54,12 @@ each ask you to confirm.
 
 ### On your iPhone
 
-The home computer sends four kinds, to every iPhone that is signed in to it, even when the app there is closed.
+The home computer sends six kinds, to every iPhone that is signed in to it, even when the app there is closed.
 
 | Kind | When it fires |
 |---|---|
+| **Questions** | A chat asked you something or needs a permission, and it still waits 10 seconds later. It names the chat, the computer and what it wants. You get one for each question. A task that another chat sent only notifies when it's stopped at a prompt that only you can answer |
+| **Finished chats** | A chat finished working after five minutes or more. Shorter replies, chats you stopped, and chats that other chats sent don't notify |
 | **Held messages** | Switchboard held a message you typed into a large chat that has gone cold. The notification goes out 20 seconds after the hold, unless you answer first. You get one for each held message, and not again for the same chat within 30 minutes of your answer |
 | **Finished tasks** | Something you started from an app finished or failed while no app was showing it. Tasks that a chat sent, and ones you cancelled, don't notify |
 | **Chats not in use** | Chats are open and using memory without doing anything. At most once a day, and only when there is a new one |
@@ -65,11 +67,15 @@ The home computer sends four kinds, to every iPhone that is signed in to it, eve
 
 A notification that can't be delivered within a day is dropped.
 
+When you answer a question or dismiss its alert on one device, the home computer clears it everywhere. iPhones need
+an app update before their notifications clear this way.
+
 ## Use notifications
 
 ### Allow notifications on your computer
 
-Desktop notifications are on when you install the app. Your system may ask once whether Switchboard may show
+Desktop notifications are on when you install the app. If you set up the home computer from the app, it asks about
+them, and they start off. Your system may ask once whether Switchboard may show
 notifications. If you said no, you can allow it in your system's notification settings.
 
 ### Set up iPhone notifications
@@ -78,6 +84,9 @@ The home computer needs a push key from an Apple developer account before it can
 one, **Settings**, **Notifications** says **iPhone notifications aren't set up**. See
 [The apps](../apps.md#iphone-notifications).
 
+On a new home computer the iPhone kinds are off. Setup asks about them, and you can turn each one on in **Settings**,
+**Notifications**.
+
 ## Turn off notifications
 
 Open **Settings** and select **Notifications**.
@@ -85,10 +94,21 @@ Open **Settings** and select **Notifications**.
 | Switch | Group | Default | Applies to |
 |---|---|---|---|
 | **When a chat needs you** | **On this Mac** (**On this computer** on Windows and Linux) | On | This computer only. It covers all three desktop notifications |
-| **Held messages** | **On your iPhone** | On | Every iPhone |
-| **Finished tasks** | **On your iPhone** | On | Every iPhone |
-| **Chats not in use** | **On your iPhone** | On | Every iPhone |
-| **Hard limit** | **On your iPhone** | On | Every iPhone |
+| **Questions** | **On your iPhone** | Off on a new home computer | Every iPhone |
+| **Finished chats** | **On your iPhone** | Off on a new home computer | Every iPhone |
+| **Held messages** | **On your iPhone** | Off on a new home computer | Every iPhone |
+| **Finished tasks** | **On your iPhone** | Off on a new home computer | Every iPhone |
+| **Chats not in use** | **On your iPhone** | Off on a new home computer | Every iPhone |
+| **Hard limit** | **On your iPhone** | Off on a new home computer | Every iPhone |
+
+Two more settings apply to every iPhone. The home computer supports them now, and the apps don't show them yet.
+
+- **Quiet hours** stop phone notifications between two times of day, in the home computer's time zone. A question
+  that is still waiting when they end is sent then. Nothing else is sent later, but you'll see it in the app.
+- **Hide text** leaves chat names and words out of phone notifications, so the lock screen only says that a chat
+  needs you. The home computer can't tell if a phone is locked, so the text is left out when it's unlocked too.
+  It also covers what the home computer sends to a Live Activity. The chat and computer that the iPhone app itself
+  puts in a Live Activity when it starts still show.
 
 You can also turn the desktop switch off from the command palette. Press ++cmd+k++ (++ctrl+k++ on Windows and
 Linux) and select **Turn off needs-you notifications**.

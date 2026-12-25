@@ -16,3 +16,7 @@ pub mod pty;
 pub mod server;
 pub mod shared;
 pub mod ticket;
+
+#[cfg(test)]
+#[path = "../../../testdir.rs"]
+mod testdir;

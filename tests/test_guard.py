@@ -19,6 +19,15 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.d(prompt='/clear'), 'allow')
         self.assertEqual(self.d(prompt='  /compact focus'), 'allow')
 
+    def test_commands_with_a_plugin_or_folder_name_are_allowed(self):
+        for p in ('/code-review:code-review 12', '/apps/web:deploy now', '/mcp__docs__list (MCP)', '/model', '/a_b\nmore'):
+            self.assertEqual(self.d(prompt=p), 'allow', p)
+
+    def test_a_path_at_the_start_is_not_a_command(self):
+        for p in ('/photos/shot.png what is wrong here?', '/photos/My\\ shot.png', '/src/app.py:42 is wrong',
+                  '/etc/hosts', '/shot.png look', '// fix this comment', '/* and this */'):
+            self.assertEqual(self.d(prompt=p), 'block', p)
+
     def test_resend_same_prompt_within_window_allows(self):
         self.assertEqual(self.d(held={'prompt': 'fix it', 'ts': 10_000 - 899}), 'allow')
         self.assertEqual(self.d(held={'prompt': 'fix it', 'ts': 10_000 - 901}), 'block')
@@ -50,10 +59,10 @@ class GuardTest(unittest.TestCase):
         (sb.paths()['state'] / 'S1.pass').write_text('100')
         self.assertTrue(sb.pass_take('S1', 110)); self.assertFalse(sb.pass_take('S1', 110))
         sb.pending_put(4242, {'session_id': 'S1', 'ts': 100})
-        self.assertIsNone(sb.pending_take(4242, now=100 + 1801))
-        sb.pending_put(4242, {'session_id': 'S1', 'ts': 100})
-        self.assertEqual(sb.pending_take(4242, now=200)['session_id'], 'S1')
-        self.assertIsNone(sb.pending_take(4242, now=200))
+        self.assertIsNone(sb.pending_get(4242, now=100 + 1801))
+        self.assertEqual(sb.pending_get(4242, now=200)['session_id'], 'S1')
+        sb.pending_discard(4242)
+        self.assertIsNone(sb.pending_get(4242, now=200))
 
     def test_find_claude_pid_posix_name(self):
         table = {10: (9, 'python3'), 9: (8, '/bin/sh'), 8: (1, 'claude'), 1: (0, 'launchd')}

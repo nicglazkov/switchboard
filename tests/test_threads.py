@@ -2,10 +2,12 @@
 import json, sys, unittest
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import features, fleet, server  # noqa: E402
 from tests.test_server import MACH  # noqa: E402
 from tests.test_reaper import Machine  # noqa: E402
+from tests.helpers import hub_says  # noqa: E402
 
 NOW = 2_000_000_000.0
 H = 3600
@@ -58,7 +60,7 @@ class ThreadsTest(unittest.TestCase):
         app = server.App(fleet.Fleet(MACH, self.m, clock=lambda: NOW), state_dir=self.state, web_dir=self.state,
                          clock=lambda: NOW, cfg_dir=Path(mkdtemp()))
         app._refresh_soon = lambda *a, **k: None
-        app.feat.reaper.opened = lambda: set()
+        hub_says(app.feat.reaper)
         self.app = app
         return app
 
@@ -337,6 +339,131 @@ class AgentHandoffTest(unittest.TestCase):
         later = [self.user('Why did the handoff fail?'), {'type': 'assistant', 'message': {'content': 'x'}}] + \
                 [self.user(f'Look at ~/.claude/switchboard/handoffs/{old}.md')]
         self.assertIsNone(sb._head_meta(self.write(me, later))['handoff_of'], 'a later mention linked the chat')
+
+
+
+class QuietSaves(unittest.TestCase):
+    """chats.json and browse_index.json are written when something changed, and not otherwise (#311)."""
+    make = ThreadsTest.make
+
+    def setUp(self):
+        self.saves = []
+        real = features.durable.put
+
+        def count(p, obj, *a, **kw):
+            if Path(p).name in ('chats.json', 'browse_index.json'):
+                self.saves.append(Path(p).name)
+            return real(p, obj, *a, **kw)
+        patch = mock.patch.object(features.durable, 'put', count)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def look(self, chats):
+        self.app.feat.threads.observe([{'name': 'desk', 'sessions': chats}])
+
+    def test_an_old_chat_that_was_dropped_is_not_added_again(self):
+        t = self.make().feat.threads
+        self.look([chat(1, 'Lights', 50, 40)])
+        self.saves.clear()
+        v = t._version
+        for _ in range(10):
+            self.look([chat(1, 'Lights', 50, 40), chat(9, 'Attic', 130 * 24, 121 * 24)])
+        self.assertEqual((self.saves, t._version, list(t.chats)), ([], v, [f'desk/{sid(1)}']))
+
+    def test_the_oldest_chats_are_not_added_again_when_the_list_is_full(self):
+        t = self.make().feat.threads
+        every = [chat(n, f'Topic {n}', n + 1, n) for n in range(1, 6)]
+        with mock.patch.object(features, 'CHATS_KEEP', 3):
+            self.look(every)
+            self.assertEqual(set(t.chats), {f'desk/{sid(n)}' for n in (1, 2, 3)})
+            self.saves.clear()
+            v = t._version
+            for _ in range(10):
+                self.look(every)
+            self.assertEqual((self.saves, t._version), ([], v))
+            self.look(every + [chat(7, 'New', 1, 0)])   # a newer one still gets in, and the oldest leaves
+            self.assertEqual(set(t.chats), {f'desk/{sid(n)}' for n in (7, 1, 2)})
+            self.assertEqual(self.saves, ['chats.json'])
+
+    def test_a_new_chat_is_saved_right_away(self):
+        self.make()
+        self.look([chat(1, 'Lights', 50, 40)])
+        self.look([chat(1, 'Lights', 50, 40), chat(2, 'Attic', 2, 1)])
+        self.assertEqual(self.saves, ['chats.json', 'chats.json'])
+        self.assertEqual(len(json.loads((self.state / 'chats.json').read_text())), 2)
+
+    def browse(self):
+        """The app with a machine that answers browse as sb.py does; what it holds is self.held."""
+        app = self.make()
+        now = [NOW]
+        app.clock = lambda: now[0]
+        self.now, self.held, self.partial = now, [dict(chat(1, 'Lights', 50, 40), last=NOW - 40 * H),
+                                                  dict(chat(9, 'Attic', 130 * 24, 121 * 24), last=NOW - 121 * 24 * H)], False
+
+        def call(name, req, timeout=None):
+            rows = [r for r in self.held if r['mtime'] > req['since']]
+            return {'ok': True, 'rows': rows, 'all': {r['sid']: r['mtime'] for r in self.held}, 'partial': self.partial}
+        app._call = call
+        return app.feat.browse
+
+    def test_an_hour_with_no_news_saves_nothing(self):
+        b = self.browse()
+        self.assertTrue(b.refresh('desk'))
+        self.assertIn('browse_index.json', self.saves)
+        self.saves.clear()
+        asked = 0
+        for _ in range(180):  # a poll every 20 seconds
+            self.now[0] += 20
+            asked += b.refresh('desk')
+        self.assertGreaterEqual(asked, 11, 'the machine is still asked every five minutes')
+        self.assertEqual(self.saves, [])
+
+    def test_the_index_is_saved_when_a_chat_comes_changes_or_goes(self):
+        b = self.browse()
+        b.refresh('desk')
+
+        def saved():
+            self.saves.clear()
+            b.refresh('desk', force=True)
+            on_disk = json.loads((self.state / 'browse_index.json').read_text())['desk']['rows']
+            return self.saves.count('browse_index.json'), {r['title'] for r in on_disk.values()}
+        self.held.append(chat(2, 'Garden', 2, 1))
+        self.assertEqual(saved(), (1, {'Lights', 'Attic', 'Garden'}))
+        self.held[-1] = dict(chat(2, 'Garden paths', 2, 0.5))
+        self.assertEqual(saved(), (1, {'Lights', 'Attic', 'Garden paths'}))
+        self.held.pop()
+        self.assertEqual(saved(), (1, {'Lights', 'Attic'}))
+        self.assertEqual(saved()[0], 0)
+
+    def test_an_index_sent_in_parts_is_saved_per_part_that_brings_something(self):
+        b = self.browse()
+        self.partial = True
+        b.refresh('desk')
+        self.saves.clear()
+        b.refresh('desk')   # still partial, and the same rows again
+        self.assertEqual(self.saves, [])
+        self.partial = False
+        b.refresh('desk')
+        self.assertEqual(self.saves, ['browse_index.json'], 'the index is whole now: that is news')
+
+    def test_a_save_that_failed_is_made_again(self):
+        b = self.browse()
+        with mock.patch.object(features.durable, 'put', side_effect=OSError('disk full')):
+            b.refresh('desk')
+        self.assertEqual(self.saves, [])
+        self.assertTrue(b.refresh('desk', force=True))
+        self.assertIn('browse_index.json', self.saves)
+
+    def test_a_removed_computer_leaves_the_file_too(self):
+        b = self.browse()
+        b.refresh('desk')
+        b.idx['gone'] = {'rows': {}, 'since': 0}
+        self.saves.clear()
+        self.app.fleet.state['desk'].update(online=False)
+        b.refresh_all()
+        b.refresh_all()
+        self.assertEqual(self.saves, ['browse_index.json'])
+        self.assertNotIn('gone', json.loads((self.state / 'browse_index.json').read_text()))
 
 
 if __name__ == '__main__':

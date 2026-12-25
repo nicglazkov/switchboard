@@ -4,7 +4,7 @@ description: Let Codex chats start with your Claude Code instructions, memory an
 
 # Shared context between Claude and Codex
 
-<p class="sb-meta">Last validated: Dec 18, 2026</p>
+<p class="sb-meta">Last validated: Dec 24, 2026</p>
 
 With **Share context between Claude and Codex** on, a Codex chat starts knowing what a Claude Code chat in the
 same folder would know, and the other way around. You can start a chat with either agent in a folder and give it
@@ -22,6 +22,7 @@ computer.
   it before changing such files.
 - Claude Code's memory for the folder (its `MEMORY.md`), with the folder the notes are in. When you ask Codex to
   remember something there, it saves it the way Claude Code does, so the next Claude chat has it too.
+  A git worktree uses its main project's memory, when that project lists the worktree as its own.
 - A list of your Claude Code skills: the ones in `~/.claude/skills`, the folder's `.claude/skills`, the skills
   of the plugins you turned on, and the tools in your Switchboard library. Each comes with its description and
   where its `SKILL.md` is, so Codex can read and follow it. `/name` in a request means that skill, as it does in
@@ -39,6 +40,14 @@ computer.
 
 ## What's left out
 
+- Files from outside the project. The project's `CLAUDE.md` files, its rules and the files they pull in with `@path`
+  have to be inside the repository, or inside the chat's folder when there is no repository. Links are followed
+  first, so a link to a file somewhere else is left out too. Your own `~/.claude/CLAUDE.md` can pull in files from
+  your home folder.
+- Files that can hold keys, by their name, such as `.env` and `~/.aws/credentials`. Not even your own
+  `~/.claude/CLAUDE.md` brings those in.
+
+  The chat gets the names of the files left out for these two reasons, and is asked to tell you.
 - Anything the agent reads by itself. A `CLAUDE.md` that is a link to `AGENTS.md`, says the same thing, or only
   pulls it in with `@AGENTS.md` isn't sent twice.
 - MCP servers. Their settings often hold keys, and those stay with the agent you set them up for.

@@ -8,6 +8,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// What a run the user stopped ends with.
+pub const STOPPED: &str = "You stopped it before anything was changed.";
+
 /// The file operations a swap needs. `Disk` is the real one; tests use a stand-in that fails on purpose.
 pub trait Fs {
     fn exists(&self, p: &Path) -> bool;
@@ -17,6 +20,10 @@ pub trait Fs {
     /// Checks a copied bundle before it goes in (on a Mac: its signature). Ok by default.
     fn verify(&self, _app: &Path) -> io::Result<()> {
         Ok(())
+    }
+    /// Whether the user wants out. Only asked before the swap: once that starts, it finishes or is undone.
+    fn stopped(&self) -> bool {
+        false
     }
 }
 
@@ -57,6 +64,8 @@ pub enum Step {
 pub enum Error {
     /// Nothing changed: the old app (if any) is where it was.
     Untouched(Step, io::Error),
+    /// The user stopped it before the swap. The copy is gone and the old app (if any) is where it was.
+    Stopped,
     /// The swap failed and the old app was put back.
     RolledBack(io::Error),
     /// The swap failed and so did putting the old app back: it is at `backup`.
@@ -66,6 +75,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Error::Stopped => write!(f, "{STOPPED}"),
             Error::Untouched(Step::Copy, e) => write!(f, "Couldn't copy the app ({e}). Nothing was changed."),
             Error::Untouched(Step::Verify, e) => {
                 write!(f, "The copied app didn't pass its check ({e}). Nothing was changed.")
@@ -95,10 +105,23 @@ pub fn run(p: &Plan, fs: &dyn Fs, progress: &mut dyn FnMut(Step)) -> Result<Opti
         let _ = fs.remove_tree(&p.staged);
         return Err(Error::Untouched(Step::Copy, e));
     }
+    let stopped = || {
+        let stop = fs.stopped();
+        if stop {
+            let _ = fs.remove_tree(&p.staged);
+        }
+        stop
+    };
+    if stopped() {
+        return Err(Error::Stopped);
+    }
     progress(Step::Verify);
     if let Err(e) = fs.verify(&p.staged) {
         let _ = fs.remove_tree(&p.staged);
         return Err(Error::Untouched(Step::Verify, e));
+    }
+    if stopped() {
+        return Err(Error::Stopped);
     }
     progress(Step::Swap);
     if let Some(backup) = &p.backup
@@ -155,6 +178,49 @@ pub fn remove_tree(p: &Path) -> io::Result<()> {
     }
 }
 
+/// What is left of the app's folder after `remove_app_folder`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+pub enum Left {
+    Nothing,
+    /// The folder itself, empty, and why it can't go.
+    Folder(io::Error),
+    /// The uninstaller, alone in the folder: it couldn't be put aside.
+    Uninstaller,
+}
+
+/// Removes the app's folder, the uninstaller in it last. When something else in it won't go, this stops with the
+/// uninstaller still in its place, so the entry in Settings can start it again. `aside` takes the uninstaller out of
+/// the folder: Windows can move a running program but not delete it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn remove_app_folder(
+    app: &Path,
+    uninstaller: &str,
+    aside: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Left> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(app) {
+        Err(e) if gone(&e) => return Ok(Left::Nothing),
+        r => r?,
+    };
+    let mut own = None;
+    for e in entries {
+        let e = e?;
+        if e.file_name().to_string_lossy().eq_ignore_ascii_case(uninstaller) {
+            own = Some(e.path());
+        } else {
+            remove_tree(&e.path())?;
+        }
+    }
+    if own.is_some_and(|p| aside(&p).is_err()) {
+        return Ok(Left::Uninstaller);
+    }
+    match std::fs::remove_dir(app) {
+        Err(e) if !gone(&e) => Ok(Left::Folder(e)),
+        _ => Ok(Left::Nothing),
+    }
+}
+
 /// Copies a folder tree, keeping symlinks as symlinks and file permissions.
 pub fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     let meta = from.symlink_metadata()?;
@@ -181,6 +247,69 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+
+    const OWN: &str = "Uninstall Switchboard.exe";
+
+    fn app_folder(tag: &str) -> (PathBuf, PathBuf) {
+        let root = crate::testdir::path(&format!("sb-swap-{tag}"));
+        let app = root.join("Switchboard");
+        std::fs::create_dir_all(app.join("licenses")).unwrap();
+        for f in ["Switchboard.exe", OWN, "licenses/a.txt"] {
+            std::fs::write(app.join(f), "x").unwrap();
+        }
+        (root, app)
+    }
+
+    #[test]
+    fn the_uninstaller_leaves_its_folder_last() {
+        let (root, app) = app_folder("last");
+        let away = root.join("away.exe");
+        let left = remove_app_folder(&app, OWN, |p| {
+            assert_eq!(std::fs::read_dir(&app).unwrap().count(), 1, "everything else is gone by now");
+            std::fs::rename(p, &away)
+        });
+        assert!(matches!(left, Ok(Left::Nothing)), "{left:?}");
+        assert!(!app.exists() && away.exists());
+        assert!(matches!(remove_app_folder(&app, OWN, |_| Ok(())), Ok(Left::Nothing)), "gone already is fine");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_uninstaller_that_cannot_be_moved_stays_alone() {
+        let (root, app) = app_folder("alone");
+        let left = remove_app_folder(&app, OWN, |_| Err(io::Error::other("on another drive")));
+        assert!(matches!(left, Ok(Left::Uninstaller)), "{left:?}");
+        assert_eq!(std::fs::read_dir(&app).unwrap().count(), 1);
+        assert!(app.join(OWN).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_stays_keeps_the_uninstaller_and_an_empty_folder_is_no_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, app) = app_folder("stuck");
+        let lock = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        lock(&app.join("licenses"), 0o555);
+        if std::fs::write(app.join("licenses/b"), "x").is_ok() {
+            return; // running as root: nothing is locked
+        }
+        let no = remove_app_folder(&app, OWN, |_| panic!("moved too early"));
+        lock(&app.join("licenses"), 0o755);
+        assert!(no.is_err(), "{no:?}");
+        assert!(app.join(OWN).exists(), "Settings can still start it");
+
+        // the folder can't be removed, as when a terminal is open in it
+        let left = remove_app_folder(&app, OWN, |p| {
+            std::fs::remove_file(p)?;
+            lock(&root, 0o555);
+            Ok(())
+        });
+        lock(&root, 0o755);
+        assert!(matches!(left, Ok(Left::Folder(_))), "{left:?}");
+        assert_eq!(std::fs::read_dir(&app).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// A file system of named bundles in memory: each path holds a label ("old", "new"). Fails where told.
     #[derive(Default)]
@@ -362,8 +491,7 @@ mod tests {
 
     #[test]
     fn real_disk_swap_and_rollback() {
-        let root = std::env::temp_dir().join(format!("sb-install-swap-{}", std::process::id()));
-        let _ = remove_tree(&root);
+        let root = crate::testdir::path("sb-install-swap");
         let (src, dest) = (root.join("dmg/Switchboard.app"), root.join("apps/Switchboard.app"));
         for (app, label) in [(&src, "new"), (&dest, "old")] {
             std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();

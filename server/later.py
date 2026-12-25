@@ -1,0 +1,425 @@
+"""Work that starts later: the one queue behind "when that computer is on", "at a time" and "when the plan resets".
+
+An item is a launch that was checked and written down but not sent. Its rule (`when`) says what it waits for:
+{'kind': 'on'} the computer, {'kind': 'at', 'at': time}, or {'kind': 'reset', 'window': 'five'|'week', 'at': the
+reset}. One whose time has come and whose computer is off waits for the computer too.
+
+Exactly once. An item is written down as `starting`, with the id of its job, before anything is sent, and is sent
+only when that write succeeded. From then on it goes back to waiting only when its computer surely never got the
+launch: it could not be reached, or it says itself that it doesn't have it. Until then Auto stays with that computer
+too. Each try has the same `want`, the id its computer knows the start by (agent/sb.py came_before). When nobody can tell (no answer came back, or the server stopped in between) it is
+`unclear`: shown, and started again only when a person says so.
+
+One launch at a time per computer, in the order of the list.
+
+States: waiting, starting, then started, failed, unclear or cancelled.
+"""
+import json
+import os
+import threading
+import time
+import traceback
+import uuid
+
+import durable
+
+FILE = 'later.json'
+MAX_WAITING = 100
+KEEP, KEEP_MAX = 7 * 86400, 50   # items that are over: how long they are listed, and how many
+AHEAD = 366 * 86400              # the furthest a start time can be
+RESET_SLACK = 60                 # the plan's numbers can trail its reset by a moment
+AGAIN = 60                       # a computer that was on and could not be reached is tried again after this
+LIVE = ('waiting', 'starting')
+STATES = LIVE + ('started', 'failed', 'unclear', 'cancelled')
+WINDOWS = {'five': '5-hour', 'week': 'weekly'}
+TEXT_MAX = 300                   # characters of the first message in a list; the whole of it is in one item's answer
+MAYBE = 'Check the list before you start it again.'
+
+
+def log(msg):
+    print(time.strftime('%Y-%m-%d %H:%M:%S'), msg, flush=True)
+
+
+def num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1e12
+
+
+def good(it):
+    """Whether a row of the file is an item: one edited by hand never stops the server from starting."""
+    return (isinstance(it, dict) and isinstance(it.get('id'), str) and it.get('state') in STATES and isinstance(it.get('machine'), str)
+            and isinstance(it.get('plan'), dict) and isinstance(it['plan'].get('req'), dict) and isinstance(it.get('when'), dict)
+            and it['when'].get('kind') in ('on', 'at', 'reset') and (it['when']['kind'] == 'on' or num(it['when'].get('at'))))
+
+
+class Later:
+    def __init__(self, app, http_error):
+        self.app, self.HttpError = app, http_error
+        self.dispatch = None  # Features hands it over: a task a chat sent follows its item
+        self.path = app.state_dir / FILE
+        self.lock = threading.RLock()  # never held while a computer is called or a job is submitted
+        self.items, self.owed = [], set()  # owed: what was starting when the server ended, not looked at yet (recover)
+        # No copy is kept beside it: a copy is a step behind, and would start again what has started since.
+        self.mem = durable.Memory(self.path, self._take, bak=False)
+        self.mem.open()
+
+    def _take(self, d, status):
+        if not self.mem.loaded:
+            if not self.mem.late:
+                log('later.json could not be opened: nothing is queued or started from it until it opens')
+            self.items = []
+            return
+        if status == durable.BROKEN:
+            log('later.json could not be read: it is kept beside it, and the queue starts over')
+        rows = d.get('items') if d and isinstance(d.get('items'), list) else []
+        self.items = [it for it in rows if good(it)]
+        self.owed = {it['id'] for it in self.items if it['state'] == 'starting'}
+        if len(self.items) < len(rows):
+            log(f'later.json: {len(rows) - len(self.items)} rows could not be read and are left out')
+
+    def ready(self):
+        """Whether the queue is what its file holds (durable.Memory). Called with no lock held: the first time it is, what
+        a restart interrupted is settled."""
+        with self.lock:
+            if not self.mem.open():
+                return False
+            owed = self.owed
+        if owed and self.app.jobs_open():
+            self.recover()
+        return True
+
+    def need(self):
+        if not self.ready():
+            raise self.HttpError(503, "What waits to start (later.json) can't be read right now, so nothing was changed. Try again in a moment.")
+
+    # ---- keeping it
+    def _save(self):  # caller holds lock; an OSError is the caller's: nothing starts on a write that failed
+        now = self.app.clock()
+        over = [it for it in self.items if it['state'] not in LIVE]
+        over.sort(key=lambda it: -(it.get('over') or 0))
+        gone = {it['id'] for i, it in enumerate(over) if i >= KEEP_MAX or now - (it.get('over') or 0) > KEEP}
+        self.items = [it for it in self.items if it['id'] not in gone]
+        self.mem.save({'items': self.items})
+
+    def _change(self, fn):
+        """Run fn under the lock and save, all or nothing."""
+        self.need()
+        with self.lock:
+            before = json.dumps(self.items)
+            try:
+                got = fn()
+                self._save()
+            except OSError:
+                self.items = json.loads(before)
+                log('could not save later.json: ' + traceback.format_exc(limit=1))
+                raise self.HttpError(500, "Switchboard couldn't save that, so nothing was changed.")
+            except Exception:
+                self.items = json.loads(before)
+                raise
+        self.app.bump()
+        return got
+
+    def _get(self, lid):  # caller holds lock
+        it = next((x for x in self.items if x['id'] == lid), None) if isinstance(lid, str) else None
+        if it is None:
+            raise self.HttpError(404, "That isn't in the queue anymore.")
+        return it
+
+    # ---- the rule
+    def parse(self, spec, machine, account=None):
+        """The `when` of a request as a rule, or None to start now. HttpError 400 when it makes no sense."""
+        bad = lambda msg: self.HttpError(400, msg)
+        if isinstance(spec, str):
+            spec = {'kind': spec}
+        if spec is None or spec == {'kind': 'now'}:
+            return None
+        kind = spec.get('kind') if isinstance(spec, dict) else None
+        now = self.app.clock()
+        if kind == 'on':
+            if machine == 'auto':
+                raise bad('Pick the computer to wait for.')
+            return {'kind': 'on'}
+        if kind == 'at':
+            at = spec.get('at')
+            if not num(at):
+                raise bad('Pick a time to start.')
+            if at <= now:
+                raise bad('That time has passed. Pick a later one.')
+            if at > now + AHEAD:
+                raise bad('Pick a time within a year.')
+            return {'kind': 'at', 'at': at}
+        if kind == 'reset':
+            window = spec.get('window') or 'five'
+            if not isinstance(window, str) or window not in WINDOWS:
+                raise bad('window is five or week')
+            u = self.app.fleet.usage(account=account) if account else self.app.fleet.usage()
+            at = (u.get(window) or {}).get('reset')
+            if not num(at) or at <= now:
+                raise bad(f"Switchboard doesn't know when the {WINDOWS[window]} limit resets. Pick a time instead.")
+            return {'kind': 'reset', 'window': window, 'at': at + RESET_SLACK}
+        raise bad('when is now, on, at or reset')
+
+    def _online(self, name):
+        if name == 'auto':
+            return bool(self.app.feat.auto.candidates()[0])
+        return bool((self.app.fleet.state.get(name) or {}).get('online'))
+
+    def _waits(self, it, now):
+        """What an item waits for, in plain words; None when it can start."""
+        w = it['when']
+        if w['kind'] != 'on' and now < w['at']:
+            return f'Waiting for the {WINDOWS.get(w.get("window"), "plan")} limit to reset.' if w['kind'] == 'reset' \
+                else 'Waiting for its start time.'
+        if not self._online(it['machine']) or now < (it.get('after') or 0):
+            return 'Waiting for a computer Auto can use.' if it['machine'] == 'auto' \
+                else f'Waiting for {self.app._label(it["machine"])} to come online.'
+        return None
+
+    # ---- putting work in
+    @staticmethod
+    def new_id():
+        return 'q-' + uuid.uuid4().hex[:12]
+
+    def add(self, kind, machine, plan, title, when, lid=None, dispatch=None):
+        """Keep a launch for later. Answers only once it is on disk."""
+        if not str((plan.get('req') or {}).get('prompt') or '').strip():
+            raise self.HttpError(400, 'Say what the chat should do. It starts without you.')
+        it = {'id': lid or self.new_id(), 'kind': kind, 'machine': machine, 'plan': json.loads(json.dumps(plan)), 'title': title,
+              'when': when, 'state': 'waiting', 'created': self.app.clock()}
+        if dispatch:
+            it['dispatch'] = dispatch
+
+        def put():
+            if sum(1 for x in self.items if x['state'] == 'waiting') >= MAX_WAITING:
+                raise self.HttpError(409, f'{MAX_WAITING} chats are waiting already. Cancel one first.')
+            self.items.append(it)
+        self._change(put)
+        self.tick()
+        with self.lock:
+            return {'ok': True, 'queued': True, 'later': it['id'], 'item': self.view(self._get(it['id']))}
+
+    # ---- starting it
+    def tick(self):
+        """Start what is due. Runs after every poll, and right after a change."""
+        if not self.ready() or not self.app.jobs_open():
+            return  # it waits: what started already isn't known now
+        now, go, lost = self.app.clock(), [], []
+        with self.lock:
+            if not any(it['state'] == 'waiting' for it in self.items):
+                return
+            before = json.dumps(self.items)
+            taken = {it['machine'] for it in self.items if it['state'] == 'starting'}
+            for it in self.items:
+                if it['state'] != 'waiting':
+                    continue
+                if it['machine'] != 'auto' and it['machine'] not in self.app.fleet.machines:
+                    it.update(state='failed', over=now, error='Its computer was removed from Switchboard.')
+                    lost.append(dict(it))
+                elif it['machine'] not in taken and self._waits(it, now) is None:
+                    taken.add(it['machine'])
+                    it.update(state='starting', job='s-' + uuid.uuid4().hex[:12], begun=now)
+                    it.setdefault('want', os.urandom(6).hex())
+                    for k in ('error', 'need', 'after', 'over'):
+                        it.pop(k, None)
+                    go.append(json.loads(json.dumps(it)))
+            if not go and not lost:
+                return
+            try:
+                self._save()
+            except OSError:  # not on disk, so nothing is sent: a restart would send it a second time
+                self.items = json.loads(before)
+                log('could not save later.json, so nothing was started: ' + traceback.format_exc(limit=1))
+                return
+        for it in lost:
+            self._tell(it)
+        for it in go:
+            try:
+                self._tell(it)
+                self.app._submit(it['kind'], it['machine'], it['plan'], it['title'], jid=it['job'], start_id=it['want'])
+            except Exception as e:
+                log('a queued chat could not be started: ' + traceback.format_exc(limit=2))
+                self.finished(it['job'], {'state': 'error', 'error': str(e)})
+        self.app.bump()
+
+    def finished(self, jid, job):
+        """Its launch job ended (App._finish). True when the item went back to waiting, so nothing has failed."""
+        now = self.app.clock()
+        with self.lock:
+            it = next((x for x in self.items if x.get('job') == jid and x['state'] == 'starting'), None)
+            if it is None:
+                return False
+            if job.get('state') == 'done':
+                it.update(state='started', over=now, machine=job.get('machine') or it['machine'],
+                          **{k: job[k] for k in ('sid', 'url', 'name', 'bg_id') if job.get(k)})
+            elif job.get('unsent'):
+                it.update(state='waiting', after=now + AGAIN)
+                it.pop('job', None)
+                if not job.get('start_id'):
+                    it.pop('want', None)  # its computer called that id off (App._landed)
+            else:
+                it.update(state='unclear' if job.get('unclear') else 'failed', over=now, error=job.get('error') or 'Something went wrong.')
+                if job.get('need'):
+                    it['need'] = job['need']
+            try:
+                self._save()
+            except OSError:  # on disk it is still starting: a restart asks its job, and never sends it again
+                log('could not save later.json: ' + traceback.format_exc(limit=1))
+            it = dict(it)
+        self._tell(it)
+        self.app.bump()
+        return it['state'] == 'waiting'
+
+    def recover(self):
+        """After a restart: what was starting is settled by its job, and is unclear when no job is left to ask."""
+        with self.lock:
+            self.mem.open()
+            owed, self.owed = self.owed, set()  # (never one that started since)
+            mine = [(it['id'], it.get('job')) for it in self.items if it['state'] == 'starting' and it['id'] in owed]
+        for lid, jid in mine:
+            with self.app.jobs_lock:
+                j = dict(self.app.jobs.get(jid) or {})
+            if j and j.get('state') not in ('done', 'error'):
+                continue  # its launch is still followed (App._rewatch)
+            self.finished(jid, j or {'state': 'error', 'unclear': True,
+                                     'error': f'Switchboard restarted while this was starting, so it may have started. {MAYBE}'})
+
+    def _tell(self, it):
+        if it.get('dispatch') and self.dispatch:
+            try:
+                with self.lock:  # as the item is now: a poll may have moved it on since
+                    self.dispatch.queued(next((x for x in self.items if x['id'] == it['id']), it))
+            except Exception:
+                log('a queued task was not updated: ' + traceback.format_exc(limit=2))
+
+    def settle(self, lid):
+        """For a task no job stands for: it hears how its item ended, or that it waits again when the server ended before
+        it was told. False when there is no such item."""
+        with self.lock:
+            it = next((x for x in self.items if x['id'] == lid), None)
+            missed = it and it['state'] == 'waiting' and self.dispatch.d.get(it.get('dispatch'), {}).get('state') == 'starting'
+            if it and (it['state'] not in LIVE or missed):
+                self._tell(it)
+            return it is not None
+
+    # ---- what the apps see
+    def view(self, it, whole=False):
+        req, now = it['plan']['req'], self.app.clock()
+        prompt = str(it.get('task') or req.get('prompt') or '')
+        out = {'id': it['id'], 'state': it['state'], 'machine': it['machine'],
+               'label': 'Auto' if it['machine'] == 'auto' else self.app._label(it['machine']), 'when': dict(it['when']),
+               'name': it.get('name') or req.get('name'), 'prompt': prompt if whole else prompt[:TEXT_MAX],
+               'folder': req.get('folder') or (it['plan'].get('auto') or {}).get('folder') or '',
+               'agent': req.get('agent') or 'claude', 'account': req.get('account'), 'created': it['created'],
+               'by': 'claude' if it['plan'].get('sent') else it['plan'].get('by') or 'you'}
+        if len(prompt) > TEXT_MAX and not whole:
+            out['prompt_cut'] = True
+        for k in ('error', 'need', 'sid', 'url', 'begun', 'over'):
+            if it.get(k):
+                out[k] = it[k]
+        if it['state'] == 'waiting':
+            out['waiting'] = self._waits(it, now) or f'Next to start on {out["label"]}.'
+        elif it['state'] == 'starting':
+            out['waiting'] = f'Starting on {out["label"]}.'
+        sent = bool(it.get('dispatch'))
+        out['can'] = {'waiting': ['cancel', 'move', 'change'], 'starting': [], 'started': ['clear']}.get(it['state'], ['retry', 'clear'])
+        out['fixed'] = ['prompt', 'name'] if sent else []  # a task another chat wrote: only when it starts can be changed
+        return out
+
+    def all(self):
+        """Waiting and starting in the order they start, then what is over, newest first."""
+        with self.lock:
+            live = [it for it in self.items if it['state'] in LIVE]
+            over = sorted((it for it in self.items if it['state'] not in LIVE), key=lambda it: -(it.get('over') or 0))
+            return [self.view(it) for it in live + over]
+
+    def decorate(self, snap):
+        snap['later'] = self.all()
+
+    def waiting(self, lid):
+        with self.lock:
+            it = next((x for x in self.items if x['id'] == lid), None)
+            return self.view(it).get('waiting') if it else None
+
+    def get(self, lid):
+        self.need()
+        with self.lock:
+            return {'ok': True, 'item': self.view(self._get(lid), whole=True)}
+
+    # ---- what people do with it
+    def post(self, body):
+        op, lid = body.get('op'), body.get('id')
+        fn = {'cancel': self._cancel, 'change': self._edit, 'move': self._move, 'retry': self._retry, 'clear': self._clear}.get(op) \
+            if isinstance(op, str) else None
+        if fn is None:
+            raise self.HttpError(400, 'op is cancel, change, move, retry or clear')
+        it = self._change(lambda: dict(fn(self._get(lid), body)))
+        if op in ('cancel', 'retry'):
+            self._tell(it)
+        self.tick()
+        return {'ok': True, 'items': self.all()}
+
+    def _must_wait(self, it):
+        if it['state'] == 'starting':
+            raise self.HttpError(409, "It's already starting.")
+        if it['state'] != 'waiting':
+            raise self.HttpError(409, "It isn't waiting anymore.")
+
+    def _cancel(self, it, body):
+        if it['state'] != 'cancelled':
+            self._must_wait(it)
+            it.update(state='cancelled', over=self.app.clock())
+        return it
+
+    def _rule(self, it, spec):
+        when = self.parse(spec, it['machine'], it['plan']['req'].get('account'))
+        return when or ({'kind': 'on'} if it['machine'] != 'auto' else {'kind': 'at', 'at': self.app.clock()})
+
+    def _edit(self, it, body):
+        self._must_wait(it)
+        req = it['plan']['req']
+        for k in ('prompt', 'name'):
+            if k not in body:
+                continue
+            if it.get('dispatch'):
+                raise self.HttpError(400, 'Another chat wrote this task. You can change when it starts, or cancel it.')
+            if not isinstance(body[k], str) or (k == 'prompt' and not body[k].strip()):
+                raise self.HttpError(400, 'Say what the chat should do. It starts without you.' if k == 'prompt' else 'name must be text')
+            req[k] = body[k]
+            if not body[k]:
+                del req[k]
+        if 'when' in body:
+            it['when'] = self._rule(it, body['when'])
+            it.pop('after', None)
+        return it
+
+    def _move(self, it, body):
+        self._must_wait(it)
+        before = body.get('before')
+        if before == it['id']:
+            return it
+        if before is not None:
+            self._must_wait(self._get(before))
+        self.items.remove(it)
+        at = self.items.index(self._get(before)) if before is not None else len(self.items)
+        self.items.insert(at, it)
+        return it
+
+    def _retry(self, it, body):
+        if it['state'] not in ('failed', 'unclear', 'cancelled'):
+            raise self.HttpError(409, "It's already in the queue." if it['state'] in LIVE else 'It has started.')
+        if it['machine'] != 'auto' and it['machine'] not in self.app.fleet.machines:
+            raise self.HttpError(409, 'Its computer was removed from Switchboard.')
+        it['when'] = self._rule(it, body.get('when'))
+        if body.get('trust') is True:  # the person said yes to the folder it was refused for
+            it['plan']['req']['trust'] = True
+        it['state'] = 'waiting'
+        for k in ('job', 'error', 'need', 'over', 'after', 'begun', 'want'):
+            it.pop(k, None)
+        self.items.remove(it)
+        self.items.append(it)  # to the end: it lost its place when it ended
+        return it
+
+    def _clear(self, it, body):
+        if it['state'] in LIVE:
+            raise self.HttpError(409, 'Cancel it first.')
+        self.items.remove(it)
+        return it

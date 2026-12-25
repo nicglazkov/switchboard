@@ -18,6 +18,9 @@ exclude_docs: |
   /plans/
   /specs/
   /TODO.md
+  /FEATURES.md
+  /HANDOFF.md
+  /STATUS.md
   /measurements.md
   /rebuild.md
   /requirements.txt

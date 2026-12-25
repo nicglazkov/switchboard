@@ -214,18 +214,32 @@ impl log::Log for Logger {
 }
 
 /// The UI library logs "RefCell already borrowed" with no word on where: something of its own ran while the app
-/// was in the middle of a change, and was dropped. In a debug build, or with SB_LOG_TRACE set, the first one of a
-/// run is followed by where it came from, so it can be told apart: ours to fix, or the library's.
+/// was in the middle of a change, and was dropped. The first one of a run is followed by where it came from, so it
+/// can be told apart: ours to fix, or the library's. A released app has no names in it, only addresses, which the
+/// build's symbols turn into functions and lines (docs/building.md), as for a crash.
 fn borrow_trace(record: &log::Record<'_>) -> Option<String> {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if record.level() != log::Level::Error || !(cfg!(debug_assertions) || std::env::var_os("SB_LOG_TRACE").is_some()) {
+    if record.level() != log::Level::Error || !double_borrow(&record.args().to_string()) {
         return None;
     }
-    if !record.args().to_string().contains("already borrowed") || SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
+    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    Some(format!("where it came from (said once a run):\n{}\n", std::backtrace::Backtrace::force_capture()))
+    let build = sb_core::update::this_build().unwrap_or("development");
+    let base = crate::panics::image_base().map_or_else(|| "unknown".into(), |b| format!("{b:#x}"));
+    let frames = frames_only(&format!("{:#}", std::backtrace::Backtrace::force_capture()));
+    Some(format!("where it came from (said once a run; build {build}, load address {base}):\n{frames}"))
+}
+
+/// Both ways Rust says it: borrowed for reading, or for a change.
+fn double_borrow(message: &str) -> bool {
+    message.contains("already borrowed") || message.contains("already mutably borrowed")
+}
+
+/// A backtrace's addresses and functions, without the "at <file>" lines, which hold folders of the computer the app
+/// was built on. There is nothing else in one: no values, so no chat text.
+fn frames_only(trace: &str) -> String {
+    scrub(trace).lines().filter(|l| !l.trim_start().starts_with("at ")).map(|l| format!("{l}\n")).collect()
 }
 
 /// Installs the logger once, at the start of main. No log folder (no HOME) leaves logging off, as before.
@@ -290,9 +304,7 @@ mod tests {
     use log::Log;
 
     fn temp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sb-logs-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+        crate::testdir::path(&format!("sb-logs-{tag}"))
     }
 
     #[test]
@@ -356,6 +368,31 @@ mod tests {
         assert!(line.as_bytes()[4] == b'-' && line.as_bytes()[10] == b' ', "{line}");
         assert!(!text.contains("hidden"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_double_borrow_says_where_it_came_from_once_and_without_folders() {
+        let cell = std::cell::RefCell::new(0);
+        let error = |message: &str| {
+            borrow_trace(
+                &log::Record::builder().level(log::Level::Error).target("gpui").args(format_args!("{message}")).build(),
+            )
+        };
+        let held = cell.borrow();
+        let reading = cell.try_borrow_mut().unwrap_err().to_string();
+        drop(held);
+        let _held = cell.borrow_mut();
+        let changing = cell.try_borrow().unwrap_err().to_string();
+        assert!(double_borrow(&reading) && double_borrow(&changing), "{reading}, {changing}");
+        assert_eq!(error("no such window"), None);
+        let said = error(&reading).expect("the first one says where");
+        assert!(said.contains("load address 0x") && said.contains(" 0: "), "{said}");
+        assert!(!said.lines().any(|l| l.trim_start().starts_with("at ")), "{said}");
+        assert_eq!(error(&changing), None, "once a run");
+        assert_eq!(
+            frames_only("   0: 0x1f - app::f\n             at /build/x.rs:1:2\n   1: 0x2f - g\n"),
+            "   0: 0x1f - app::f\n   1: 0x2f - g\n"
+        );
     }
 
     #[test]

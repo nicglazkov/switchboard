@@ -8,6 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/hosts.sh
+. scripts/remote-dir.sh
 sb_hosts SB_LINUX_HOST
 H=$SB_LINUX_HOST
 REMOTE=${SB_REMOTE:-switchboard-native-shots}
@@ -15,8 +16,8 @@ OUT=${1:?out dir}; shift
 URL=${SWITCHBOARD_URL:-}
 [ -n "$URL" ] || { sb_hosts SB_SHOTS_URL; URL=$SB_SHOTS_URL; }
 mkdir -p "$OUT"
-ssh -q $H "mkdir -p $REMOTE"
-rsync -a --delete --exclude target --exclude dist --exclude frames ./ ../branding.toml $H:$REMOTE/
+sb_take_dir "$H" "$REMOTE" SB_REMOTE
+rsync -a --delete --exclude "/$SB_DIR_MARK" --exclude target --exclude dist --exclude frames ./ ../branding.toml $H:$REMOTE/
 DRIVE=""
 if [ -n "${SB_DRIVE_FILE:-}" ]; then
   scp -q "$SB_DRIVE_FILE" $H:$REMOTE/drive.txt

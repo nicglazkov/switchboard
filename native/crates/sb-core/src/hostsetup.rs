@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::api::{ApiSetupOption, ApiSetupOptions};
 use crate::firstrun::Found;
 
 /// The server (8130), the downloads for Add a machine (8131) and the hub (8132).
@@ -296,9 +297,8 @@ pub fn find_python(os: Os) -> Python {
         if os == Os::Mac && p == Path::new("/usr/bin/python3") && !mac_tools_installed() {
             continue;
         }
-        let Ok(out) = std::process::Command::new(&p)
-            .args(["-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"])
-            .output()
+        let Ok(out) =
+            crate::quiet::command(&p).args(["-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"]).output()
         else {
             continue;
         };
@@ -717,6 +717,94 @@ pub struct Install {
     tail: Vec<String>,
     /// Some once it ended: whether it worked.
     pub ended: Option<bool>,
+    /// The installer said it runs with nothing that starts it at login ("Running it (plain)").
+    pub by_hand: bool,
+}
+
+/// The optional settings on the setup sheet. Switches only change what is picked here; `body` is what saving sends, so
+/// closing the sheet halfway leaves the server as it was.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Choices {
+    /// The server's settings, then this computer's own notifications. `on` is what is picked.
+    pub rows: Vec<ApiSetupOption>,
+    /// What is on now, on the server and here.
+    saved: Vec<String>,
+    /// The app would ask about these settings (an earlier install, #276): saving here is the answer.
+    asked: bool,
+}
+
+/// The row that belongs to the app on this computer, not to the server.
+pub const HERE: &str = "here";
+
+impl Choices {
+    /// `here`: whether this computer's own notifications are on now.
+    pub fn new(got: ApiSetupOptions, here: bool) -> Choices {
+        let asked = got.ask.is_some();
+        let mut rows = got.options;
+        rows.push(ApiSetupOption {
+            key: HERE.into(),
+            label: "Notifications on this computer".into(),
+            does: "Shows a notification here when a chat needs you.".into(),
+            sends: "It has the chat's name and the computer's name. It isn't sent anywhere.".into(),
+            usage: String::new(),
+            on: here,
+            place: "Settings, Notifications".into(),
+        });
+        let mut c = Choices { rows, saved: vec![], asked: false };
+        c.keep();
+        c.asked = asked;
+        c
+    }
+
+    pub fn toggle(&mut self, key: &str) {
+        if let Some(o) = self.rows.iter_mut().find(|o| o.key == key) {
+            o.on = !o.on;
+        }
+    }
+
+    pub fn all_off(&mut self) {
+        self.rows.iter_mut().for_each(|o| o.on = false);
+    }
+
+    pub fn any(&self) -> bool {
+        self.rows.iter().any(|o| o.on)
+    }
+
+    /// Whether something is picked that isn't saved.
+    pub fn unsaved(&self) -> bool {
+        self.rows.iter().any(|o| o.on != self.saved.contains(&o.key))
+    }
+
+    /// What is picked has been saved, which also answers the question about these settings.
+    pub fn keep(&mut self) {
+        self.asked = false;
+        self.saved = self.rows.iter().filter(|o| o.on).map(|o| o.key.clone()).collect();
+    }
+
+    /// Whether this computer's own notifications are picked.
+    pub fn here(&self) -> bool {
+        self.rows.iter().any(|o| o.key == HERE && o.on)
+    }
+
+    /// The server's settings that differ from what it has: {"<key>": true|false}, and "answered" while it has a question
+    /// about them.
+    pub fn body(&self) -> serde_json::Value {
+        let changed = self.rows.iter().filter(|o| o.key != HERE && o.on != self.saved.contains(&o.key));
+        let answered = self.asked.then(|| ("answered".to_string(), true.into()));
+        serde_json::Value::Object(changed.map(|o| (o.key.clone(), o.on.into())).chain(answered).collect())
+    }
+
+    /// The last page's lines: what is on, and where to change it later.
+    pub fn summary(&self) -> String {
+        if !self.any() {
+            return "They're all off. To turn one on later, open Settings, then AI and your Claude setup or \
+                    Notifications."
+                .into();
+        }
+        let on: Vec<String> =
+            self.rows.iter().filter(|o| o.on).map(|o| format!("{}, on. Change it in {}.", o.label, o.place)).collect();
+        on.join("\n")
+    }
 }
 
 /// How many of the installer's last lines are kept, for an error.
@@ -785,6 +873,7 @@ impl Install {
                 .collect(),
             tail: Vec::new(),
             ended: None,
+            by_hand: false,
         }
     }
 
@@ -794,6 +883,7 @@ impl Install {
         let l = l.trim_end();
         if let Some(name) = l.strip_prefix("== ") {
             let name = name.trim();
+            self.by_hand |= name == "Running it (plain)";
             for s in self.steps.iter_mut().filter(|s| s.state == StepState::Now) {
                 s.state = StepState::Done;
             }
@@ -847,6 +937,19 @@ impl Install {
 // ---------------------------------------------------------------------------------------------------------------
 // The words for the last step
 // ---------------------------------------------------------------------------------------------------------------
+
+/// What starts at login, why, and how to turn it off. `by_hand`: the installer found nothing that could start it.
+pub fn login_tip(os: Os, by_hand: bool) -> String {
+    if by_hand {
+        return "This computer has nothing that can start the server at login. After a restart, run: switchboard start"
+            .into();
+    }
+    let flag = if os == Os::Windows { "-NoTasks" } else { "--no-service" };
+    format!(
+        "Your other computers and phones need this one, so its server starts each time you log in. To turn that off, \
+         run the terminal installer with {flag}."
+    )
+}
 
 /// How to keep the server awake: what to do, and the button that opens the right settings (label, link).
 pub fn awake_tip(os: Os, laptop: bool) -> (String, Option<(&'static str, &'static str)>) {
@@ -935,8 +1038,7 @@ mod tests {
 
     #[test]
     fn a_kit_with_its_own_python_needs_none_on_the_computer() {
-        let d = std::env::temp_dir().join(format!("sb-kit-python-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::testdir::path("sb-kit-python");
         std::fs::create_dir_all(d.join("python/mac-arm64/bin")).unwrap();
         let kit = Kit { root: d.clone() };
         assert_eq!(kit.python(Os::Mac, "aarch64"), None, "a folder with no program in it is not a Python");
@@ -1068,8 +1170,7 @@ mod tests {
 
     #[test]
     fn a_kit_needs_its_files_and_finds_its_hub() {
-        let d = std::env::temp_dir().join(format!("sb-kit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::testdir::path("sb-kit");
         assert_eq!(Kit::at(&d), None);
         std::fs::create_dir_all(d.join("server")).unwrap();
         std::fs::write(d.join("server/server.py"), "").unwrap();
@@ -1138,6 +1239,64 @@ mod tests {
         assert_eq!(i.steps[0].state, StepState::Failed, "a failure before any step marks the first");
     }
 
+    /// Two of the server's settings as GET /api/setup/options has them.
+    fn offered(on: &[&str]) -> ApiSetupOptions {
+        let raw = r#"{"ok": true, "new": [], "options": [
+            {"key": "ai_chat_names", "kind": "ai", "label": "Name new chats", "does": "Names a new chat.",
+             "sends": "That message goes to Claude.", "usage": "Uses your Claude plan.", "off": "When off, no.",
+             "explain": "x", "on": false, "where": "Settings, AI and your Claude setup"},
+            {"key": "notifications", "kind": "notify", "label": "Phone notifications", "does": "Tells your phone.",
+             "sends": "Through Apple.", "usage": "", "on": false, "where": "Settings, Notifications"}]}"#;
+        let mut d: ApiSetupOptions = serde_json::from_str(raw).unwrap();
+        d.options.iter_mut().for_each(|o| o.on = on.contains(&o.key.as_str()));
+        d
+    }
+
+    #[test]
+    fn choices_start_off_and_send_only_what_changed() {
+        let mut c = Choices::new(offered(&[]), false);
+        assert_eq!(c.rows.len(), 3);
+        assert!(!c.any() && c.summary().starts_with("They're all off."));
+        assert_eq!(c.body(), serde_json::json!({}), "Enter on a new server changes nothing");
+        c.toggle("ai_chat_names");
+        c.toggle(HERE);
+        assert_eq!(c.body(), serde_json::json!({"ai_chat_names": true}), "this computer's own row is not the server's");
+        assert!(c.here());
+        assert!(c.unsaved());
+        let mut kept = c.clone();
+        kept.keep();
+        assert!(!kept.unsaved() && kept.body() == serde_json::json!({}));
+        assert_eq!(kept.rows, c.rows);
+        assert_eq!(
+            c.summary(),
+            "Name new chats, on. Change it in Settings, AI and your Claude setup.\n\
+             Notifications on this computer, on. Change it in Settings, Notifications."
+        );
+        c.toggle("ai_chat_names");
+        assert_eq!(c.body(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn setting_up_again_shows_what_is_on_and_can_turn_it_off() {
+        // going back from the last page reads the server again, so what was saved is what shows
+        let mut c = Choices::new(offered(&["notifications"]), false);
+        assert!(c.any());
+        assert_eq!(c.body(), serde_json::json!({}));
+        c.all_off();
+        assert_eq!(c.body(), serde_json::json!({"notifications": false}));
+    }
+
+    #[test]
+    fn saving_in_setup_answers_the_question_about_them() {
+        let mut got = offered(&["ai_chat_names", "notifications"]);
+        got.ask = Some(Default::default());
+        let mut c = Choices::new(got, false);
+        assert_eq!(c.body(), serde_json::json!({"answered": true}), "kept as they are");
+        assert!(!c.unsaved(), "closing setup now loses nothing: the question stays");
+        c.toggle("notifications");
+        assert_eq!(c.body(), serde_json::json!({"notifications": false, "answered": true}));
+    }
+
     #[test]
     fn the_tail_keeps_the_last_lines() {
         let mut i = Install::new(&plan(Os::Mac, false));
@@ -1146,6 +1305,19 @@ mod tests {
         }
         assert_eq!(i.tail().len(), TAIL);
         assert_eq!(i.tail()[0], "line 26");
+    }
+
+    #[test]
+    fn starting_at_login_is_said_as_it_is() {
+        assert!(login_tip(Os::Mac, false).contains("each time you log in"));
+        assert!(login_tip(Os::Linux, false).ends_with("--no-service."));
+        assert!(login_tip(Os::Windows, false).ends_with("-NoTasks."));
+        for (line, by_hand) in [("== Running it (plain)", true), ("== Running it (systemd)", false)] {
+            let mut i = Install::new(&plan(Os::Linux, false));
+            i.line(line);
+            assert_eq!(i.by_hand, by_hand);
+        }
+        assert!(login_tip(Os::Linux, true).contains("After a restart"));
     }
 
     #[test]

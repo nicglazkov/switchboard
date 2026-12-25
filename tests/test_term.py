@@ -153,8 +153,9 @@ class TicketTest(unittest.TestCase):
         a = term.load_or_create_key(p)
         self.assertEqual(len(a), 32)
         self.assertEqual(term.load_or_create_key(p), a)
-        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(os.stat(p.parent).st_mode), 0o700)
+        if os.name != 'nt':
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(p.parent).st_mode), 0o700)
         self.assertEqual([x.name for x in p.parent.iterdir()], ['term.key'])  # no temp file left behind
         p.write_bytes(b'short')  # a key cut short is put aside and a new one made (tests/test_safe_stores.py)
         b = term.load_or_create_key(p)

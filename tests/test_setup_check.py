@@ -1,5 +1,6 @@
 import json, os, stat, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 from tests.helpers import fresh_sb
 
 
@@ -35,9 +36,17 @@ class SetupCheckTest(unittest.TestCase):
     def tearDown(self):
         os.environ.pop('SB_CLAUDE_JSON', None)
 
+    @unittest.skipIf(os.name == 'nt', "not looked at on Windows: what background chats run with isn't known there")
     def test_names_off_the_service_path_and_missing_full_paths(self):
         self.assertEqual(sorted(self.sb._mcp_unreachable(str(self.svc))), ['gone', 'seq'])
 
+    def test_windows_has_no_such_fix(self):
+        was = self.cj.read_bytes()
+        with mock.patch.object(self.sb, 'IS_WIN', True):
+            self.assertEqual(self.sb.setup_fix('mcp-path', time.time())['error'], 'Nothing to fix for that here.')
+        self.assertEqual(self.cj.read_bytes(), was)
+
+    @unittest.skipIf(os.name == 'nt', "not looked at on Windows: what background chats run with isn't known there")
     def test_issue_offers_the_fix_and_fix_points_at_full_paths(self):
         issues = self.sb.setup_issues([], time.time(), force=True)
         self.assertEqual([i['fix'] for i in issues], ['mcp-path'])

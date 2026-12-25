@@ -7,14 +7,16 @@
 //! ```text
 //! envelope: {"v":1,"body":"<base64url, no padding>","sig":"<base64url, 64 bytes>"}
 //! sig      = Ed25519(home key, "switchboard roster 1\n" || body bytes)
-//! body     = {"home","home_name","epoch","seq","at","relay","devices":[{"id","name","kind","machine"?,"ver"?,"own"?,"addrs"}]}
+//! body     = {"home","home_name","restore"?:{"at","id"},"epoch","turn"?,"seq","at","relay","devices":[{"id","name","kind","machine"?,"ver"?,"own"?,"addrs"}]}
 //! ```
 //!
 //! The rules, each with a test below:
 //!
 //! - **Only home signs.** A roster is taken when its signature verifies under the home id this device pinned
 //!   when it paired, and its body names that same home. The bytes are checked as they were sent.
-//! - **Newer wins, for good.** Higher `(epoch, seq)` wins, then higher `at`. A device keeps only the best it
+//! - **Newer wins, for good.** The home computer with the higher `Claim` wins; of one home computer's lists the
+//!   one with the higher `seq`, then the higher `at`. (Versions before `restore` and `turn` were there go by
+//!   `epoch`, `seq` and `at`.) A device keeps only the best it
 //!   has seen (`RosterCache`), in a store whose copy always matches the last save, so falling back to the copy
 //!   never brings an older roster (and with it a removed device) back.
 //! - **Not from the future.** An `at` more than ten minutes ahead of this device's clock is refused.
@@ -50,18 +52,69 @@ pub const AHEAD_MAX: u64 = 600;
 pub const RESIGN_EVERY: u64 = 6 * 3600;
 
 const SIGNED_AS: &[u8] = b"switchboard roster 1\n";
+const CLAIM_SIGNED_AS: &[u8] = b"switchboard home claim 1\n";
 const NAME_MAX: usize = 64;
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Which roster this is. Ordered as the rule says: epoch, then seq, then at.
+/// A restore: when a person brought the home computer back from a backup, by that computer's clock, and a number
+/// picked at random, so no two are the same. It goes on with the home computer when that moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Restore {
+    pub at: u64,
+    pub id: u64,
+}
+
+/// What a computer that answers as home bases that on. Of two, the higher one is home and the other steps back,
+/// whoever of them asks, and whenever: the later restore first (any restore outranks none, so it outranks every
+/// move, also one its backup knows nothing of), then the higher epoch, which every move raises, then `turn`, a number
+/// picked at random at every move and restore. Clocks only matter between two restores that knew nothing of each
+/// other. The order of the fields is the rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Claim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Restore>,
+    pub epoch: u64,
+    #[serde(default)]
+    pub turn: u64,
+}
+
+impl Claim {
+    /// The same home computer on the same computer: only its epoch may have risen since.
+    pub fn same_home(&self, other: &Claim) -> bool {
+        (self.restore, self.turn) == (other.restore, other.turn)
+    }
+}
+
+/// A number picked at random (one that every JSON reader keeps whole).
+pub fn random_id() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("the system has random numbers");
+    (u64::from_le_bytes(b) >> 11).max(1)
+}
+
+/// Which roster this is. Ordered as the rule says: whose it is (`Claim`), then seq, then at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Stamp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Restore>,
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turn: u64,
     pub seq: u64,
     pub at: u64,
+}
+
+impl Stamp {
+    pub fn claim(&self) -> Claim {
+        Claim { restore: self.restore, epoch: self.epoch, turn: self.turn }
+    }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// One paired device, as home lists it.
@@ -92,7 +145,11 @@ pub struct Body {
     pub home: DeviceId,
     #[serde(default)]
     pub home_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Restore>,
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turn: u64,
     pub seq: u64,
     /// When home signed it, in seconds since 1970.
     pub at: u64,
@@ -124,6 +181,11 @@ pub enum RosterError {
     WrongHome,
     /// `at` is too far ahead of this device's clock.
     Ahead,
+    /// What it says could not be saved here just now: whoever showed it has to show it again.
+    NotSaved,
+    /// A home computer that was brought back from a backup can't tell what this list has to do with it: it took
+    /// nothing from it, and whoever holds it keeps it.
+    NotUsed,
 }
 
 impl RosterError {
@@ -134,7 +196,16 @@ impl RosterError {
             RosterError::Encoding | RosterError::TooLarge | RosterError::TooManyDevices => "bad_request",
             RosterError::Signature | RosterError::WrongHome => "not_from_home",
             RosterError::Ahead => "ahead",
+            RosterError::NotSaved => "not_saved",
+            RosterError::NotUsed => "not_used",
         }
+    }
+}
+
+impl RosterError {
+    /// Whether the list may still be needed: what it says was not taken, and may be another time.
+    pub fn keeps(&self) -> bool {
+        matches!(self, RosterError::NotSaved | RosterError::NotUsed | RosterError::Ahead)
     }
 }
 
@@ -149,6 +220,10 @@ impl fmt::Display for RosterError {
                 f.write_str("The list of devices was not signed by this device's home computer.")
             }
             RosterError::Ahead => f.write_str("The list of devices is dated in the future. Check this device's clock."),
+            RosterError::NotSaved => f.write_str("The list of devices could not be saved here just now."),
+            RosterError::NotUsed => {
+                f.write_str("The list of devices comes from another restore, so nothing is taken from it.")
+            }
         }
     }
 }
@@ -164,7 +239,8 @@ pub struct Roster {
 
 impl Roster {
     pub fn stamp(&self) -> Stamp {
-        Stamp { epoch: self.body.epoch, seq: self.body.seq, at: self.body.at }
+        let b = &self.body;
+        Stamp { restore: b.restore, epoch: b.epoch, turn: b.turn, seq: b.seq, at: b.at }
     }
 
     /// When it stops being honoured.
@@ -221,9 +297,22 @@ pub fn sign(key: &DeviceKey, body: Body) -> Result<Roster, RosterError> {
     Ok(Roster { body, envelope })
 }
 
-/// Checks an envelope against the home this device pinned. `now` is this device's clock; None skips the check
-/// that `at` is not in the future (for a roster read back from this device's own store).
-pub fn verify(envelope: &Envelope, home: &DeviceId, now: Option<u64>) -> Result<Roster, RosterError> {
+/// The home computer's claim, signed with its key: what a computer that answers as home tells another one that
+/// does. It names no device, so anybody may see it. (Signed as something else than a roster, so neither can be
+/// taken for the other.)
+pub fn sign_claim(key: &DeviceKey, claim: Claim) -> Result<Envelope, RosterError> {
+    let bytes = serde_json::to_vec(&claim).map_err(|_| RosterError::Encoding)?;
+    let signing = ed25519_dalek::SigningKey::from_bytes(key.secret_bytes());
+    let sig = signing.sign(&[CLAIM_SIGNED_AS, &bytes].concat());
+    Ok(Envelope { v: VERSION, body: B64.encode(&bytes), sig: B64.encode(sig.to_bytes()) })
+}
+
+pub fn verify_claim(envelope: &Envelope, home: &DeviceId) -> Result<Claim, RosterError> {
+    serde_json::from_slice(&opened(envelope, home, CLAIM_SIGNED_AS)?).map_err(|_| RosterError::Encoding)
+}
+
+/// The bytes of an envelope, once its signature is right.
+fn opened(envelope: &Envelope, home: &DeviceId, signed_as: &[u8]) -> Result<Vec<u8>, RosterError> {
     if envelope.v != VERSION {
         return Err(RosterError::Version(envelope.v));
     }
@@ -233,8 +322,15 @@ pub fn verify(envelope: &Envelope, home: &DeviceId, now: Option<u64>) -> Result<
     let bytes = B64.decode(&envelope.body).map_err(|_| RosterError::Encoding)?;
     let sig: [u8; 64] = B64.decode(&envelope.sig).ok().and_then(|s| s.try_into().ok()).ok_or(RosterError::Encoding)?;
     let key = ed25519_dalek::VerifyingKey::from_bytes(&home.0).map_err(|_| RosterError::Signature)?;
-    key.verify(&[SIGNED_AS, &bytes].concat(), &ed25519_dalek::Signature::from_bytes(&sig))
+    key.verify(&[signed_as, &bytes].concat(), &ed25519_dalek::Signature::from_bytes(&sig))
         .map_err(|_| RosterError::Signature)?;
+    Ok(bytes)
+}
+
+/// Checks an envelope against the home this device pinned. `now` is this device's clock; None skips the check
+/// that `at` is not in the future (for a roster read back from this device's own store).
+pub fn verify(envelope: &Envelope, home: &DeviceId, now: Option<u64>) -> Result<Roster, RosterError> {
+    let bytes = opened(envelope, home, SIGNED_AS)?;
     // (only now is the body looked at: nothing unsigned is parsed)
     let body: Body = serde_json::from_slice(&bytes).map_err(|_| RosterError::Encoding)?;
     if body.home != *home {
@@ -253,11 +349,27 @@ pub fn verify(envelope: &Envelope, home: &DeviceId, now: Option<u64>) -> Result<
 struct CacheFile {
     v: u32,
     roster: Envelope,
+    /// See `RosterCache::unshown`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    before: Vec<Before>,
 }
+
+/// The last list of a home computer that another one took the place of.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Before {
+    list: Envelope,
+    /// The home computer that looked at it and had no use for it. It isn't asked again, and the next one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told: Option<Claim>,
+}
+
+/// So many of them are kept.
+const BEFORE_MAX: usize = 8;
 
 #[derive(Default)]
 struct Held {
     roster: Option<Arc<Roster>>,
+    before: Vec<(Arc<Roster>, Option<Claim>)>,
     note: Option<String>,
 }
 
@@ -267,6 +379,11 @@ pub struct RosterCache {
     store: Store,
     home: DeviceId,
     held: Mutex<Held>,
+}
+
+fn file(roster: &Roster, before: &[(Arc<Roster>, Option<Claim>)]) -> CacheFile {
+    let before = before.iter().map(|(b, told)| Before { list: b.envelope.clone(), told: *told }).collect();
+    CacheFile { v: VERSION, roster: roster.envelope.clone(), before }
 }
 
 impl RosterCache {
@@ -280,6 +397,11 @@ impl RosterCache {
             (Some(f), status) => match verify(&f.roster, &home, None) {
                 Ok(r) => {
                     held.roster = Some(Arc::new(r));
+                    held.before = f
+                        .before
+                        .iter()
+                        .filter_map(|b| Some((Arc::new(verify(&b.list, &home, None).ok()?), b.told)))
+                        .collect();
                     if status == Status::Recovered {
                         held.note = Some(format!("{shown} could not be read: its last good copy is in use."));
                     }
@@ -323,7 +445,48 @@ impl RosterCache {
     /// Takes `envelope` if it is a roster this device's home signed and it is newer than the one held.
     /// Ok(true): it was taken, and is on disk. Ok(false): the one held is as new or newer, and stays.
     /// Err: it is not a roster from home; the one held stays.
+    ///
+    /// A list with another claim (the home computer moved, or was brought back from a backup) takes the place of
+    /// the last one of the home before it. That one is kept too, to show it to the next one (`unshown`).
     pub fn offer(&self, envelope: &Envelope, now: u64) -> Result<bool, RosterError> {
+        self.put(envelope, now, true)
+    }
+
+    /// `offer`, on the home computer, for a list it signed itself: there is nobody to show the last one to.
+    pub fn offer_own(&self, envelope: &Envelope, now: u64) -> Result<bool, RosterError> {
+        self.put(envelope, now, false)
+    }
+
+    /// The last lists of the home computers before this one (it moved, or was brought back from a backup), without
+    /// those that the home computer of the list held now has looked at. A home that was brought back learns from
+    /// them which devices were removed after the backup was made, and these may be the only copies there are.
+    pub fn unshown(&self) -> Vec<Arc<Roster>> {
+        let held = self.held();
+        let Some(now) = held.roster.as_ref().map(|r| r.stamp().claim()) else { return vec![] };
+        let new = |told: &Option<Claim>| told.is_none_or(|t| !t.same_home(&now));
+        held.before.iter().filter(|(_, told)| new(told)).map(|(b, _)| b.clone()).collect()
+    }
+
+    /// Everything this device holds: the list in use, and the last ones of the home computers before it.
+    pub fn all(&self) -> Vec<Arc<Roster>> {
+        let held = self.held();
+        held.roster.iter().chain(held.before.iter().map(|(b, _)| b)).cloned().collect()
+    }
+
+    /// The home computer with this claim has looked at one of `unshown`. The list is kept for the next one, also when
+    /// this one used it: the same backup may be restored once more, and that home doesn't count what this one signs.
+    pub fn shown(&self, list: Stamp, home: Claim) {
+        let mut held = self.held();
+        if let Some(b) = held.before.iter_mut().find(|(b, _)| b.stamp() == list) {
+            b.1 = Some(home);
+        }
+        // (when this can't be saved, it is shown once more after a restart)
+        if let Some(r) = &held.roster {
+            let _ = self.store.put_json(&file(r, &held.before), true);
+        }
+    }
+
+    fn put(&self, envelope: &Envelope, now: u64, keep: bool) -> Result<bool, RosterError> {
         let next = verify(envelope, &self.home, Some(now))?;
         let mut held = self.held();
         if held.roster.as_ref().is_some_and(|have| next.stamp() <= have.stamp()) {
@@ -331,7 +494,20 @@ impl RosterCache {
         }
         // Kept in memory even when the disk refuses it: a newer list must not be ignored because a file would
         // not save. `trouble` says so, and the next one taken tries again.
-        if let Err(e) = self.store.put_json(&CacheFile { v: VERSION, roster: next.envelope.clone() }, true) {
+        let replaced = held.roster.clone().filter(|have| keep && have.stamp().claim() != next.stamp().claim());
+        if !keep {
+            held.before.clear();
+        }
+        if let Some(r) = replaced {
+            held.before.retain(|(b, _)| b.stamp().claim() != r.stamp().claim());
+            if held.before.len() >= BEFORE_MAX {
+                // (one that a home computer has looked at goes first)
+                let at = held.before.iter().position(|(_, told)| told.is_some()).unwrap_or(0);
+                held.before.remove(at);
+            }
+            held.before.push((r, None));
+        }
+        if let Err(e) = self.store.put_json(&file(&next, &held.before), true) {
             held.note = Some(format!(
                 "{} could not be saved ({e}). The newer list of devices is in use until this program stops.",
                 self.store.path().display()
@@ -550,12 +726,18 @@ mod tests {
         Body {
             home: home.id(),
             home_name: "Home".into(),
+            restore: None,
             epoch,
+            turn: 0,
             seq,
             at,
             relay: Some("https://relay.example.com".into()),
             devices: devices.to_vec(),
         }
+    }
+
+    fn stamp(epoch: u64, seq: u64, at: u64) -> Stamp {
+        Stamp { restore: None, epoch, turn: 0, seq, at }
     }
 
     fn signed(home: &DeviceKey, epoch: u64, seq: u64, at: u64, devices: &[RosterDevice]) -> Envelope {
@@ -587,7 +769,7 @@ mod tests {
         );
         let back = verify(&r.envelope, &home.id(), Some(T0)).unwrap();
         assert_eq!(back, r);
-        assert_eq!(back.stamp(), Stamp { epoch: 3, seq: 57, at: T0 });
+        assert_eq!(back.stamp(), stamp(3, 57, T0));
         assert!(back.lists(&phone.id) && !back.lists(&DeviceKey::generate().id()));
         assert_eq!(back.expires(), T0 + 7 * 86_400);
         // the envelope survives a trip through JSON, as it travels
@@ -717,11 +899,91 @@ mod tests {
 
     #[test]
     fn stamps_order_by_epoch_then_seq_then_at() {
-        let s = |epoch, seq, at| Stamp { epoch, seq, at };
+        let s = stamp;
         assert!(s(2, 1, 1) > s(1, 99, 99));
         assert!(s(1, 3, 1) > s(1, 2, 99));
         assert!(s(1, 2, 5) > s(1, 2, 4));
         assert!(s(1, 2, 4) == s(1, 2, 4));
+    }
+
+    #[test]
+    fn a_restore_outranks_every_move_then_the_epoch_counts_then_the_number_of_the_move() {
+        let r = |at, id| Some(Restore { at, id });
+        let c = |restore, epoch, turn| Claim { restore, epoch, turn };
+        let rising = [
+            c(None, 1, 0),
+            c(None, 2, 5),
+            c(None, 2, 9),
+            c(None, 40, 1),
+            c(r(T0, 1), 2, 3),
+            c(r(T0, 1), 3, 1),
+            c(r(T0, 2), 2, 1),
+            c(r(T0 + 1, 1), 1, 1),
+        ];
+        for (i, a) in rising.iter().enumerate() {
+            for (j, b) in rising.iter().enumerate() {
+                assert_eq!(a.cmp(b), i.cmp(&j), "{a:?} {b:?}");
+                // the lists follow the claims, whatever their own numbers say
+                let list = |c: &Claim, seq| Stamp { restore: c.restore, turn: c.turn, ..stamp(c.epoch, seq, seq) };
+                assert_eq!(list(a, 1) > list(b, 99), i > j);
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_list_of_each_home_before_is_kept_and_shown_once_to_each_home() {
+        let home = DeviceKey::generate();
+        let path = scratch("roster-before").join("roster.json");
+        let cache = RosterCache::load(&path, home.id());
+        let unshown = |c: &RosterCache| c.unshown().iter().map(|r| r.stamp()).collect::<Vec<_>>();
+        for seq in 1..=4 {
+            assert_eq!(cache.offer(&signed(&home, 1, seq, T0, &[]), T0), Ok(true));
+            assert!(unshown(&cache).is_empty(), "the same home goes on");
+        }
+        // brought back from a backup, and later once more
+        let list = |id: u64, seq: u64| {
+            sign(&home, Body { restore: Some(Restore { at: T0 + id, id }), ..body(&home, 2, seq, T0, &[]) }).unwrap()
+        };
+        cache.offer(&list(1, 3).envelope, T0).unwrap();
+        cache.offer(&list(1, 4).envelope, T0).unwrap();
+        cache.offer(&list(2, 3).envelope, T0).unwrap();
+        let both = vec![stamp(1, 4, T0), list(1, 4).stamp()];
+        assert_eq!(unshown(&cache), both);
+        let cache = RosterCache::load(&path, home.id());
+        assert_eq!((unshown(&cache), cache.stamp()), (both.clone(), Some(list(2, 3).stamp())));
+        assert_eq!(cache.all().len(), 3);
+
+        // this home has looked at both, and the next one is asked again
+        cache.shown(both[0], list(2, 3).stamp().claim());
+        cache.shown(both[1], list(2, 3).stamp().claim());
+        assert!(unshown(&cache).is_empty());
+        let cache = RosterCache::load(&path, home.id());
+        assert!(unshown(&cache).is_empty());
+        cache.offer(&list(3, 1).envelope, T0).unwrap();
+        assert_eq!(unshown(&cache), [both[0], both[1], list(2, 3).stamp()]);
+
+        // no more than eight, and those that were looked at go first: the two oldest, and then 3
+        cache.offer(&list(4, 1).envelope, T0).unwrap();
+        cache.shown(list(3, 1).stamp(), list(4, 1).stamp().claim());
+        for id in 5..=11 {
+            cache.offer(&list(id, 1).envelope, T0).unwrap();
+        }
+        let kept: Vec<_> = cache.unshown().iter().map(|r| r.body.restore.unwrap().id).collect();
+        assert_eq!(kept, [2, 4, 5, 6, 7, 8, 9, 10]);
+        // the home computer keeps none of its own
+        cache.offer_own(&list(12, 1).envelope, T0).unwrap();
+        assert_eq!(cache.all().len(), 1);
+    }
+
+    #[test]
+    fn a_claim_is_believed_from_the_home_key_only_and_is_never_taken_for_a_list() {
+        let home = DeviceKey::generate();
+        let claim = Claim { restore: Some(Restore { at: T0, id: random_id() }), epoch: 2, turn: random_id() };
+        let e = sign_claim(&home, claim).unwrap();
+        assert_eq!(verify_claim(&e, &home.id()), Ok(claim));
+        assert_eq!(verify_claim(&e, &DeviceKey::generate().id()), Err(RosterError::Signature));
+        assert_eq!(verify(&e, &home.id(), None), Err(RosterError::Signature));
+        assert_eq!(verify_claim(&signed(&home, 9, 9, T0, &[]), &home.id()), Err(RosterError::Signature));
     }
 
     #[test]
@@ -747,18 +1009,18 @@ mod tests {
             signed(&home, 1, 5, T0 + 500, &[a.clone(), b.clone()]),
         ] {
             assert_eq!(cache.offer(&old, T0 + 600), Ok(false));
-            assert_eq!(cache.stamp(), Some(Stamp { epoch: 1, seq: 6, at: T0 + 10 }));
+            assert_eq!(cache.stamp(), Some(stamp(1, 6, T0 + 10)));
             assert!(!cache.get().unwrap().lists(&b.id), "the removed device is back");
         }
         // signed again with nothing changed: only `at` moves, and it is taken
         assert_eq!(cache.offer(&signed(&home, 1, 6, T0 + 20, std::slice::from_ref(&a)), T0 + 20), Ok(true));
         // a higher epoch wins whatever its seq
         assert_eq!(cache.offer(&signed(&home, 2, 1, T0 + 5, std::slice::from_ref(&a)), T0 + 20), Ok(true));
-        assert_eq!(cache.stamp(), Some(Stamp { epoch: 2, seq: 1, at: T0 + 5 }));
+        assert_eq!(cache.stamp(), Some(stamp(2, 1, T0 + 5)));
         // something that is not from home changes nothing
         let other = DeviceKey::generate();
         assert_eq!(cache.offer(&signed(&other, 9, 9, T0, std::slice::from_ref(&b)), T0), Err(RosterError::Signature));
-        assert_eq!(cache.stamp(), Some(Stamp { epoch: 2, seq: 1, at: T0 + 5 }));
+        assert_eq!(cache.stamp(), Some(stamp(2, 1, T0 + 5)));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -785,7 +1047,7 @@ mod tests {
         // a power cut leaves zeros where the roster was
         fs::write(&path, [0u8; 400]).unwrap();
         let cache = RosterCache::load(&path, home.id());
-        assert_eq!(cache.stamp(), Some(Stamp { epoch: 1, seq: 6, at: T0 + 10 }));
+        assert_eq!(cache.stamp(), Some(stamp(1, 6, T0 + 10)));
         assert!(!cache.get().unwrap().lists(&b.id), "the removed device came back from the copy");
         assert!(cache.trouble().unwrap().contains("last good copy"));
         assert!(cache.trouble().is_none(), "said once");
@@ -795,7 +1057,7 @@ mod tests {
         // it also holds across a plain restart
         let again = RosterCache::load(&path, home.id());
         assert_eq!(again.offer(&old, T0 + 20), Ok(false));
-        assert_eq!(again.stamp(), Some(Stamp { epoch: 1, seq: 6, at: T0 + 10 }));
+        assert_eq!(again.stamp(), Some(stamp(1, 6, T0 + 10)));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -807,7 +1069,7 @@ mod tests {
         let path = d.join("roster.json");
         // someone writes a roster of another key's into the file
         let other = DeviceKey::generate();
-        let planted = CacheFile { v: 1, roster: signed(&other, 5, 5, T0, std::slice::from_ref(&a)) };
+        let planted = CacheFile { v: 1, roster: signed(&other, 5, 5, T0, std::slice::from_ref(&a)), before: vec![] };
         fs::write(&path, serde_json::to_vec(&planted).unwrap()).unwrap();
         let cache = Arc::new(RosterCache::load(&path, home.id()));
         assert!(cache.get().is_none());

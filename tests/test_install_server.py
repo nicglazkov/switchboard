@@ -3,14 +3,17 @@
 loading, the service files it writes for odd folder names, and the checksum checks of install-agent.sh and
 get-server.sh. Nothing outside the temporary folder is touched: launchctl, systemctl, uname and curl are stand-ins
 first on PATH, and the stand-in server listens on a free port of its own."""
-import hashlib, http.server, json, os, plistlib, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import hashlib, html, http.server, json, os, plistlib, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import unittest, urllib.request
 from pathlib import Path
+from tests import no_tasks
+from tests.helpers import free_port
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / 'scripts' / 'install'
 
-GOOD_SERVER = '''import http.server, os
+GOOD_SERVER = '''import http.server, os, socket
+socket.getfqdn = lambda *a: ""  # (http.server looks up a name before it listens, which can take long)
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = VERSION.encode()
@@ -27,7 +30,7 @@ BAD_SERVER = 'import sys\nsys.exit(3)\n'
 # python3 as the scripts find it. The downloads part (server/downloads.py, or python3 -m http.server 8131 before
 # it) only waits here, so no test opens that port.
 PYTHON = '''#!/bin/bash
-case " $* " in *" -m http.server "*|*"/server/downloads.py "*) while :; do sleep 1; done ;; esac
+case " $* " in *" -c "*) ;; *" -m http.server "*|*"/server/downloads.py "*) while :; do sleep 1; done ;; esac
 exec "%s" "$@"
 '''
 HUB = '''#!/bin/sh
@@ -52,16 +55,35 @@ LOGGED = '''#!/bin/sh
 echo "$*" >> "$FAKE_LOG"
 exit 0
 '''
+# What stands in for every program that changes this computer (tests/no_tasks.py) until a test puts its own there. No
+# systemd for this user, as in a container: what a test sees must not hang on the computer it runs on.
+SERVICE = '''#!/bin/sh
+echo "$(basename "$0") $*" >> "%s"
+case "$(basename "$0") $*" in "systemctl --user show-environment") exit 1 ;; esac
+exit 0
+'''
+# systemctl that keeps track of what starts with the computer, as links, and mv. $STOP_AT and $FAIL_AT are patterns for what
+# they are asked: the script that asked is stopped right after it, or told that it failed.
+SYSTEMCTL = '''#!/bin/sh
+echo "$*" >> "$FAKE_LOG"
+u="$HOME/.config/systemd/user"
+for n; do case "$n" in switchboard*)
+  case "$*" in
+    *" enable "*) [ -f "$u/$n.service" ] && mkdir -p "$u/default.target.wants" && ln -sf "$u/$n.service" "$u/default.target.wants/$n.service" || exit 1 ;;
+    *" disable "*) rm -f "$u/default.target.wants/$n.service" ;;
+  esac ;; esac; done
+case "$*" in ${STOP_AT:-none}) kill -TERM $PPID ;; esac
+exit 0
+'''
+MV = '''#!/bin/sh
+case "$*" in ${FAIL_AT:-none}) exit 1 ;; esac
+/bin/mv "$@" || exit 1
+case "$*" in ${STOP_AT:-none}) kill -TERM $PPID ;; esac
+'''
 # curl as install-agent.sh calls it (curl -fsSL URL -o FILE): the "server" is a folder.
 CURL = '''#!/bin/sh
 cp "$FAKE_DL/$(basename "$2")" "$4" 2>/dev/null
 '''
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
 
 
 @unittest.skipIf(os.name == 'nt' or not shutil.which('bash'), 'needs bash')
@@ -76,12 +98,17 @@ class Scripts(unittest.TestCase):
         self.home.mkdir(parents=True)
         self.fake.mkdir()
         self.shim('python3', PYTHON % sys.executable)
+        self.services = self.tmp / 'services.log'
+        for t in no_tasks.TOOLS:
+            self.shim(t, SERVICE % self.services)
+        for real, rc in (('security', 44), ('secret-tool', 1), ('loginctl', 1)):  # (nothing is kept there)
+            self.shim(real, SERVICE.replace('\nexit 0', f'\nexit {rc}') % self.services)
         self.port = free_port()
         self.url = f'http://127.0.0.1:{self.port}/'
         self.share = self.home / '.local' / 'share' / 'switchboard'
         self.bin = self.home / '.local' / 'bin'
         self.env = dict(HOME=str(self.home), PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin', TZ='UTC', NO_COLOR='1',
-                        LANG='C', SWITCHBOARD_APPLICATIONS=str(self.tmp / 'Applications'), SB_TEST_PORT=str(self.port), SWITCHBOARD_INSTALL_CHECK_URL=self.url,
+                        LANG='C', DBUS_SESSION_BUS_ADDRESS='unix:path=/nowhere', SWITCHBOARD_CGROUP='/dev/null', SWITCHBOARD_APPLICATIONS=str(self.tmp / 'Applications'), SB_TEST_PORT=str(self.port), SWITCHBOARD_INSTALL_CHECK_URL=self.url,
                         SWITCHBOARD_RETRY_SLEEP='0.01', FAKE_LOG=str(self.tmp / 'calls.log'),
                         # no test reaches a hub that really runs on this computer: nothing listens on this port
                         SWITCHBOARD_HUB_URL=f'http://127.0.0.1:{free_port()}', SWITCHBOARD_HUB_WAIT='1')
@@ -159,6 +186,130 @@ class Installs(Scripts):
                       if p.name.endswith(('.old', '.new', '.bad')))
 
 
+# A hub that ends the installer that asks for its version, as a computer that loses power does.
+KILLS = """#!/bin/sh
+kill -9 $PPID
+"""
+# mv that stops everything the installer runs, once, when the old server is about to go back: Ctrl-C at that moment. (TERM,
+# because a program started in the background may ignore Ctrl-C. The installer treats both the same.)
+STOPS = """#!/bin/sh
+case "$*" in */app.old\\ */app) [ -e "$FAKE_LOG.once" ] || { : > "$FAKE_LOG.once"; kill -TERM 0; sleep 5; } ;; esac
+exec /bin/mv "$@"
+"""
+
+
+class OneAtATime(Installs):
+    """Two installs at once, and one that is stopped by hand or killed (#538)."""
+    BUSY = 'An update is already running on this computer. If it never ends, restart the home computer.'
+
+    def hold(self):
+        import fcntl
+        self.share.mkdir(parents=True, exist_ok=True)
+        f = open(self.share / 'install.lock', 'a')
+        self.addCleanup(f.close)
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+
+    def test_a_second_install_changes_nothing_while_one_runs(self):
+        self.assertEqual(self.install('1.0.0', '--no-hub')[0], 0)
+        lock = self.hold()  # (the server that install started doesn't hold it)
+        (self.share / 'app.old').mkdir()  # the running install's
+        code, out = self.install('2.0.0', '--no-hub')
+        self.assertEqual(code, 1, out)
+        self.assertIn(self.BUSY, out)
+        self.assertEqual(self.installed_version(), '1.0.0')
+        self.assertTrue((self.share / 'app.old').is_dir())
+        (self.share / 'app.old').rmdir()
+        lock.close()
+        code, out = self.install('3.0.0', '--no-hub')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.answer(), '3.0.0')
+
+    def only_perl(self, first=''):
+        """A PATH without the flock command, as on a Mac. `first` is Perl that runs before the installer's."""
+        d = self.tmp / 'no-flock'
+        d.mkdir()
+        for p in [p for at in ('/usr/bin', '/bin') for p in Path(at).iterdir() if p.name not in ('flock', 'perl')]:
+            if not (d / p.name).is_symlink():
+                (d / p.name).symlink_to(p)
+        (d / 'perl').write_text(f"#!/bin/sh\nexec {shutil.which('perl')} -e '{first};' \"$@\"\n")
+        (d / 'perl').chmod(0o755)
+        self.env['PATH'] = f'{self.fake}:{d}'
+
+    @unittest.skipUnless(shutil.which('perl'), 'needs Perl')
+    def test_perl_says_somebody_has_it_only_when_somebody_has(self):
+        lock = self.hold()
+        self.only_perl()
+        code, out = self.install('1.0.0', '--no-hub')
+        self.assertEqual((code, self.BUSY in out), (1, True), out)
+        lock.close()
+        code, out = self.install('2.0.0', '--no-hub')
+        self.assertEqual((code, 'could not lock' in out), (0, False), out)
+
+    @unittest.skipUnless(shutil.which('perl'), 'needs Perl')
+    def test_a_disk_that_cannot_lock_files_does_not_stop_the_install(self):
+        why = 'This computer could not lock a file (No locks available).'
+        self.shim('flock', '#!/bin/sh\necho "No locks available" >&2\nexit 71\n')
+        code, out = self.install('1.0.0', '--no-hub')
+        self.assertEqual((code, why in out, self.BUSY in out), (0, True, False), out)
+        (self.fake / 'flock').unlink()
+        self.only_perl('BEGIN { require Errno; *CORE::GLOBAL::flock = sub { $! = Errno::ENOLCK(); 0 } }')
+        code, out = self.install('2.0.0', '--no-hub')
+        self.assertEqual((code, why in out, self.BUSY in out), (0, True, False), out)
+
+    def test_a_lock_file_that_cannot_be_made_is_said_in_plain_words(self):
+        (self.share / 'install.lock').mkdir(parents=True)
+        code, out = self.install('1.0.0', '--no-hub')
+        self.assertEqual((code, out.strip()), (1, 'install-server.sh: could not write in ~/.local/share/switchboard, so nothing was changed. '
+                                                  "Check that the disk isn't full and that the folder is yours."))
+
+    def test_the_installer_goes_on_with_the_updaters_lock(self):
+        lock = self.hold()
+        os.set_inheritable(lock.fileno(), True)
+        # it still holds it when the updater is gone: the hub looks, while the installer asks for its version
+        look = self.shim('looks', f"""#!{sys.executable}
+import fcntl, sys
+with open({str(self.share / 'install.lock')!r}, 'a') as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        said = 'free'
+    except OSError:
+        said = 'held'
+open({str(self.tmp / 'looked')!r}, 'w').write(said)
+print('switchboard-hub A')
+""")
+        p = subprocess.Popen(['bash', str(self.kit('1.0.0')), '--yes', '--no-setup', '--plain', '--no-service', '--no-start',
+                              '--hub-binary', str(look)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             env=dict(self.env, SWITCHBOARD_LOCK_FD=str(lock.fileno())), pass_fds=(lock.fileno(),))
+        lock.close()
+        self.assertEqual(p.wait(60), 0)
+        self.assertEqual((self.tmp / 'looked').read_text(), 'held')
+        self.hold()  # and it's free afterwards
+
+    def test_after_a_killed_install_the_next_one_goes_back_to_the_server_that_worked(self):
+        self.assertEqual(self.install('1.0.0', '--hub-binary', self.hub('A'))[0], 0)
+        code, out = self.install('2.0.0', '--hub-binary', str(self.shim('kills', KILLS)))
+        self.assertEqual(code, -9, out)
+        self.assertEqual(self.installed_version(), '2.0.0')
+        self.assertTrue((self.share / 'app.old').is_dir())
+        code, out = self.install('3.0.0', '--hub-binary', self.hub('C'), server=BAD_SERVER, wait=3)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.answer(), '1.0.0', out)
+        self.assertEqual((self.installed_version(), self.hub_here()), ('1.0.0', 'switchboard-hub A'))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_stopped_while_the_old_server_goes_back_it_still_goes_back(self):
+        self.assertEqual(self.install('1.0.0', '--no-hub')[0], 0)
+        self.shim('mv', STOPS)
+        p = subprocess.Popen(['bash', str(self.kit('2.0.0', BAD_SERVER)), '--yes', '--no-setup', '--plain', '--no-service', '--no-hub'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             env=dict(self.env, SWITCHBOARD_INSTALL_WAIT='2'), start_new_session=True)
+        self.assertEqual(p.wait(120), 1)
+        self.assertTrue(Path(self.env['FAKE_LOG'] + '.once').exists(), 'it was never stopped')
+        self.assertEqual(self.answer(), '1.0.0')
+        self.assertEqual((self.installed_version(), self.leftovers()), ('1.0.0', []))
+
+
 class ServerUpdate(Installs):
     def test_an_update_that_does_not_start_puts_the_old_server_back(self):
         code, out = self.install('1.0.0', '--hub-binary', self.hub('A'))
@@ -189,11 +340,13 @@ class ServerUpdate(Installs):
         self.assertEqual(self.answer(), '1.0.0')
         self.assertEqual(self.leftovers(), [])
 
-        # and an update that starts replaces both, keeping nothing of the old one
+        # and an update that starts replaces both, keeping nothing of the old one but the release key when it brings none
+        (self.share / 'app' / 'server' / 'update.pub').write_text('the key\n')
         code, out = self.install('4.0.0', '--hub-binary', self.hub('B'))
         self.assertEqual(code, 0, out)
         self.assertEqual(self.answer(), '4.0.0')
         self.assertEqual(self.installed_version(), '4.0.0')
+        self.assertEqual((self.share / 'app' / 'server' / 'update.pub').read_text(), 'the key\n')
         self.assertEqual(self.hub_here(), 'switchboard-hub B')
         self.assertEqual(self.leftovers(), [])
 
@@ -201,12 +354,202 @@ class ServerUpdate(Installs):
         self.assertEqual(code, 0, out)
         self.assertIsNone(self.answer(within=0.5))
 
+    def has_hub(self):
+        """What the installed server would say (serverctl.hub_installed)."""
+        code = 'import serverctl; serverctl.mode = lambda: "plain"; print(serverctl.hub_installed())'
+        env = {k: v for k, v in self.env.items() if k != 'SWITCHBOARD_HUB_URL'}
+        r = subprocess.run([sys.executable, '-c', code], env=dict(env, PYTHONPATH=str(ROOT / 'server')), capture_output=True, text=True)
+        return r.stdout.strip() or r.stderr
+
+    def hub_pid(self):
+        return int((self.share / 'run' / 'hub.pid').read_text())
+
+    def test_no_hub_removes_the_hub_that_was_there_and_a_later_install_can_bring_one_back(self):
+        code, out = self.install('1.0.0', '--hub-binary', self.hub('A'))
+        self.assertEqual((code, self.has_hub()), (0, 'True'), out)
+        pid = self.hub_pid()
+
+        # an update without one that does not start leaves the old server, with its hub
+        code, out = self.install('2.0.0', '--no-hub', server=BAD_SERVER, wait=3)
+        self.assertEqual((code, self.hub_here(), self.answer(), self.leftovers()), (1, 'switchboard-hub A', '1.0.0', []), out)
+        self.assertNotEqual(self.hub_pid(), pid, 'the hub was started again')
+        pid = self.hub_pid()
+        os.kill(pid, 0)
+
+        code, out = self.install('3.0.0', '--no-hub')
+        self.assertEqual((code, self.answer(), self.leftovers()), (0, '3.0.0', []), out)
+        self.assertIn('The hub that was here is stopped and removed (--no-hub).', out)
+        self.assertFalse((self.bin / 'switchboard-hub').exists())
+        self.assertRaises(ProcessLookupError, os.kill, pid, 0)
+        self.assertEqual(self.has_hub(), 'False')
+
+        code, out = self.install('4.0.0', '--no-hub')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('The hub that was here', out)
+
+        code, out = self.install('5.0.0', '--hub-binary', self.hub('B'))
+        self.assertEqual((code, self.hub_here(), self.has_hub()), (0, 'switchboard-hub B', 'True'), out)
+        os.kill(self.hub_pid(), 0)
+
+    def test_a_copy_without_a_hub_leaves_the_one_that_is_installed(self):
+        code, out = self.install('1.0.0', '--hub-binary', self.hub('A'))
+        self.assertEqual(code, 0, out)
+        code, out = self.install('2.0.0')
+        self.assertEqual((code, self.hub_here()), (0, 'switchboard-hub A'), out)
+        self.assertIn('the one that is installed stays as it is', out)
+        os.kill(self.hub_pid(), 0)
+
+    def test_no_hub_takes_its_service_too_and_a_failed_update_puts_it_back(self):
+        for system, unit, off in (('Linux', '.config/systemd/user/switchboard-hub.service', '--user disable --now switchboard-hub'),
+                                  ('Darwin', 'Library/LaunchAgents/com.switchboard.hub.plist', 'com.switchboard.hub')):
+            with self.subTest(system):
+                self.shim('uname', UNAME % system)
+                self.shim('systemctl', LOGGED)
+                self.shim('launchctl', LOGGED)
+                log, unit = Path(self.env['FAKE_LOG']), self.home / unit
+                def install(version, *args, server=GOOD_SERVER):
+                    log.write_text('')
+                    return self.run_script(self.kit(f'{version}-{system}', server), '--yes', '--no-setup', '--plain', '--no-link', *args,
+                                           SWITCHBOARD_INSTALL_WAIT='1')
+                code, out = install('1', '--no-start', '--hub-binary', self.hub('A'))
+                self.assertEqual(code, 0, out)
+                was = unit.read_text()
+                shutil.rmtree(self.share / 'app.old', ignore_errors=True)
+                code, out = install('2', '--no-hub')  # (nothing answers: the services are stand-ins)
+                self.assertEqual((code, self.hub_here()), (1, 'switchboard-hub A'), out)
+                self.assertEqual((unit.read_text(), list(unit.parent.glob('*.old'))), (was, []))
+                code, out = install('3', '--no-start', '--no-hub')
+                self.assertEqual((code, unit.exists(), (self.bin / 'switchboard-hub').exists()), (0, False, False), out)
+                self.assertEqual([p for p in [*self.bin.iterdir(), *unit.parent.iterdir()] if p.name.endswith('.old')], [])
+                self.assertIn(off, log.read_text())
+
     def test_a_first_install_that_does_not_start_says_so_and_has_nothing_to_put_back(self):
         code, out = self.install('1.0.0', '--no-hub', server=BAD_SERVER, wait=2)
         self.assertEqual(code, 1, out)
         self.assertEqual([l for l in out.splitlines() if l.strip()][-1],
                          'install-server.sh: the server did not start. See: switchboard logs')
         self.assertEqual(self.installed_version(), '1.0.0')
+
+    APP = b'\x7fELF\x02\x00 SwitchboardDesktop/0.9.22'
+
+    def page_line(self):
+        """The download page's Linux line, run with a stand-in download of the app."""
+        page = (INSTALL.parents[1] / 'native/scripts/download/index.html').read_text()
+        line = html.unescape(re.search(r'id="cmd-linux">(.*?)</code>', page)[1])
+        self.assertEqual(line.count('{{'), 2)
+        self.shim('curl', '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nprintf "\\177ELF SwitchboardDesktop/2" > "$2"\n')
+        self.shim('setsid', '#!/bin/sh\necho "$@" > "$HOME/opened"\n')
+        script = self.tmp / 'line.sh'
+        script.write_text(line)
+        code, out = self.run_script(script)
+        self.assertEqual(code, 0, out)
+        (self.fake / 'curl').unlink()
+
+    def is_command(self):
+        return (self.bin / 'switchboard').read_bytes() == (INSTALL / 'switchboard').read_bytes()
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the Linux app')
+    def test_the_app_after_the_server_leaves_the_command_alone(self):
+        self.assertEqual(self.install('1.0.0', '--no-hub')[0], 0)
+        self.page_line()
+        self.assertTrue(self.is_command())
+        self.assertIn(b'SwitchboardDesktop/2', (self.bin / 'switchboard-app').read_bytes())
+        self.assertEqual((self.home / 'opened').read_text().strip(), f'-f {self.bin}/switchboard-app')
+        # an update of the server, and its uninstall, leave the app alone
+        self.assertEqual(self.install('2.0.0', '--no-hub')[0], 0)
+        code, out = self.run_script(self.bin / 'switchboard', 'uninstall', '--yes')
+        self.assertEqual(code, 0, out)
+        self.assertEqual([p.name for p in self.bin.iterdir()], ['switchboard-app'], out)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the Linux app')
+    def test_the_server_after_an_app_with_the_old_name_moves_the_app(self):
+        self.bin.mkdir(parents=True)
+        (self.bin / 'switchboard').write_bytes(self.APP)
+        (self.bin / 'switchboard').chmod(0o755)
+        menu = self.home / '.local/share/applications/switchboard.desktop'
+        menu.parent.mkdir(parents=True)
+        menu.write_text(f'[Desktop Entry]\nExec={self.bin}/switchboard\nIcon=switchboard\n')
+        # its uninstaller does not take the app for the command
+        self.run_script(self.kit('0.9.0'), '--uninstall', '--plain')
+        self.assertEqual((self.bin / 'switchboard').read_bytes(), self.APP)
+        code, out = self.install('1.0.0', '--no-hub')
+        self.assertEqual(code, 0, out)
+        self.assertIn('The desktop app is now ~/.local/bin/switchboard-app', out)
+        self.assertTrue(self.is_command())
+        self.assertEqual((self.bin / 'switchboard-app').read_bytes(), self.APP)
+        self.assertTrue(os.access(self.bin / 'switchboard-app', os.X_OK))
+        self.assertEqual(menu.read_text(), f'[Desktop Entry]\nExec={self.bin}/switchboard-app\nIcon=switchboard\n')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the Linux app')
+    def test_the_server_after_an_app_that_moved_itself_takes_only_its_link(self):
+        self.bin.mkdir(parents=True)
+        (self.bin / 'switchboard-app').write_bytes(self.APP)
+        (self.bin / 'switchboard').symlink_to('switchboard-app')
+        code, out = self.install('1.0.0', '--no-hub')
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.is_command() and not (self.bin / 'switchboard').is_symlink())
+        self.assertEqual((self.bin / 'switchboard-app').read_bytes(), self.APP)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the Linux app')
+    def test_the_menu_entry_still_opens_an_app_that_is_kept_somewhere_else(self):
+        self.bin.mkdir(parents=True)
+        app = self.home / 'Apps' / 'Switchboard'
+        app.parent.mkdir()
+        app.write_bytes(self.APP)
+        (self.bin / 'switchboard').symlink_to(os.path.relpath(app, self.bin))
+        menu = self.home / '.local/share/applications/switchboard.desktop'
+        menu.parent.mkdir(parents=True)
+        menu.write_text('[Desktop Entry]\nExec=switchboard --x\n')
+        code, out = self.install('1.0.0', '--no-hub')
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.is_command() and not (self.bin / 'switchboard').is_symlink())
+        self.assertEqual(menu.read_text(), f'[Desktop Entry]\nExec={self.bin}/switchboard-app --x\n')
+        self.assertEqual((self.bin / 'switchboard-app').resolve(), app.resolve())
+        self.assertEqual(app.read_bytes(), self.APP)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the Linux app')
+    def test_the_menu_entry_of_an_app_whose_name_is_the_commands_in_capitals(self):
+        # On some disks Switchboard and switchboard are one file. A link plays that here.
+        for exec_ in (f'{self.bin}/Switchboard', 'Switchboard'):
+            with self.subTest(exec_):
+                shutil.rmtree(self.bin, ignore_errors=True)
+                self.bin.mkdir(parents=True)
+                (self.bin / 'switchboard').write_bytes(self.APP)
+                (self.bin / 'Switchboard').symlink_to('switchboard')
+                menu = self.home / '.local/share/applications/switchboard.desktop'
+                menu.parent.mkdir(parents=True, exist_ok=True)
+                menu.write_text(f'[Desktop Entry]\nExec={exec_} --x\n')
+                shutil.rmtree(self.tmp / 'kit-1.0.0', ignore_errors=True)
+                code, out = self.install('1.0.0', '--no-hub')
+                self.assertEqual(code, 0, out)
+                self.assertTrue(self.is_command())
+                self.assertEqual(menu.read_text(), f'[Desktop Entry]\nExec={self.bin}/switchboard-app --x\n')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the Linux app')
+    def test_another_program_with_the_commands_name_is_moved_aside(self):
+        """An app from before October 12 has nothing in it that says what it is."""
+        old = b'\x7fELF\x02\x00 an older app'
+        self.bin.mkdir(parents=True)
+        (self.bin / 'switchboard').write_bytes(old)
+        (self.bin / 'switchboard').chmod(0o755)
+        self.run_script(self.kit('0.9.0'), '--uninstall', '--plain')
+        self.assertEqual((self.bin / 'switchboard').read_bytes(), old)
+        code, out = self.install('1.0.0', '--no-hub')
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.is_command())
+        self.assertEqual((self.bin / 'switchboard-before').read_bytes(), old)
+        self.assertIn('A program that was at ~/.local/bin/switchboard is now ~/.local/bin/switchboard-before', out)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the Linux app')
+    def test_an_app_is_never_moved_over_another_file(self):
+        self.bin.mkdir(parents=True)
+        (self.bin / 'switchboard').write_bytes(self.APP)
+        (self.bin / 'switchboard-app').write_text('mine')
+        code, out = self.install('1.0.0', '--no-hub')
+        self.assertNotEqual(code, 0)
+        self.assertIn('~/.local/bin/switchboard-app is taken', out)
+        self.assertEqual((self.bin / 'switchboard').read_bytes(), self.APP)
+        self.assertEqual((self.bin / 'switchboard-app').read_text(), 'mine')
 
     def test_a_standby_has_the_parts_of_a_home_computer_and_nothing_running(self):
         code, out = self.run_script(self.kit('1.0.0'), '--yes', '--plain', '--standby', '--hub-binary', self.hub('A'))
@@ -232,6 +575,54 @@ class ServerUpdate(Installs):
         self.assertEqual(code, 1, out)
         self.assertEqual(self.installed_version(), '0.9.0')
         self.assertFalse(old.exists())
+
+
+# setup.py as the installer uses it. The real one talks to port 8130, which on this computer may be a server in use.
+STAND_IN_SETUP = '''import os, sys
+with open(os.environ['FAKE_LOG'], 'a') as f:
+    f.write('setup ' + ' '.join(sys.argv[1:]) + '\\n')
+print(os.environ.get('FAKE_SETUP_SAYS', 'On now:'))
+sys.exit(int(os.environ.get('FAKE_SETUP_CODE', '0')))
+'''
+
+
+class OptionalSettings(Installs):
+    def kit(self, version, server=GOOD_SERVER):
+        script = super().kit(version, server)
+        (script.parent / 'setup.py').write_text(STAND_IN_SETUP)
+        return script
+
+    def go(self, version, *args, **env):
+        return self.run_script(self.kit(version), '--yes', '--no-setup', '--plain', '--no-service', '--no-hub', *args,
+                               SWITCHBOARD_INSTALL_WAIT='20', **env)
+
+    def calls(self):
+        log = Path(self.env['FAKE_LOG'])
+        return [l for l in log.read_text().splitlines() if l.startswith('setup ')] if log.exists() else []
+
+    def test_an_install_with_nobody_there_changes_only_what_it_was_told(self):
+        code, out = self.go('1.0.0')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('== Optional settings', out)
+        self.assertEqual(self.calls(), [], 'without --set nothing is asked and nothing is set')
+        code, out = self.go('2.0.0', '--set', 'ai_chat_names=on', '--set', 'notifications=off')
+        self.assertEqual(code, 0, out)
+        self.assertIn('== Optional settings', out)
+        self.assertEqual(self.calls(), ['setup --set ai_chat_names=on,notifications=off'])
+
+    def test_a_setting_that_is_not_one_is_said_and_the_install_goes_on(self):
+        code, out = self.go('1.0.0', '--set', 'nope=on', FAKE_SETUP_CODE='1', FAKE_SETUP_SAYS='nope is not a setting')
+        self.assertEqual(code, 0, out)
+        self.assertIn('nope is not a setting', out)
+        self.assertIn('None of the optional settings changed.', out)
+        self.assertEqual(self.answer(), '1.0.0')
+
+    def test_what_cannot_work_is_refused_before_anything_is_installed(self):
+        script = self.kit('1.0.0')
+        for args in (['--set', 'ai_chat_names'], ['--set', 'ai_chat_names=on', '--no-start'], ['--set']):
+            code, out = self.run_script(script, '--yes', '--plain', '--no-hub', *args)
+            self.assertEqual(code, 2, out)
+            self.assertFalse(self.share.exists(), out)
 
 
 # switchboard-node as the installer uses it: pair writes node.json, install puts the program in ~/.local/bin.
@@ -407,6 +798,78 @@ class SelfLink(Installs):
         self.assertEqual(self.fakehub.codes, 0)
 
 
+# A server that answers setup, and switchboard-node for a home computer with keys on.
+JSON_SERVER = GOOD_SERVER.replace('VERSION.encode()', "b'{\"machines\": [], \"options\": [], \"new\": []}'")
+KEYS_NODE = '''#!/bin/sh
+[ "$1" = code ] && { echo "CODE-1"; exit 0; }
+exit 2
+'''
+
+
+class KeysStay(Installs):
+    """Keys chosen once stay through setup and through the installer run again (#321)."""
+
+    def setUp(self):
+        super().setUp()
+
+        class Control(http.server.BaseHTTPRequestHandler):  # the node's own page: it is up
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+            def log_message(self, *a):
+                pass
+        control = http.server.HTTPServer(('127.0.0.1', 0), Control)
+        threading.Thread(target=control.serve_forever, daemon=True).start()
+        self.addCleanup(control.server_close)
+        self.addCleanup(control.shutdown)
+        self.env.update(SWITCHBOARD_NODE_CONTROL=f'http://127.0.0.1:{control.server_address[1]}', SWITCHBOARD_PORT=str(self.port),
+                        SWITCHBOARD_KEYS_WAIT='1')
+        self.bin.mkdir(parents=True)
+        (self.bin / 'switchboard-node').write_text(KEYS_NODE)
+        (self.bin / 'switchboard-node').chmod(0o755)
+        self.server_json = self.home / '.config' / 'switchboard' / 'server.json'
+        self.server_json.parent.mkdir(parents=True)
+
+    def kit(self, version, server=GOOD_SERVER):
+        script = super().kit(version, server)
+        for f in (ROOT / 'server').glob('*.py'):
+            if f.name != 'server.py':
+                shutil.copy(f, script.parents[2] / 'server' / f.name)
+        return script
+
+    def go(self, version):
+        code, out = self.install(version, '--keys', '--no-link', '--hub-binary', self.hub('A'), server=JSON_SERVER)
+        self.assertEqual(code, 0, out)
+        return out
+
+    def test_a_new_install_with_keys_still_has_them_after_setup(self):
+        self.server_json.write_text('{"bind": ["0.0.0.0"], "hosts": ["tower"], "origins": [], "peers": ["203.0.113.0/24"]}')
+        out = self.go('1.0.0')
+        self.assertIn('Keys are on: other computers can join', out)
+        code, out = self.run_script(self.bin / 'switchboard', 'setup', '--yes', '--address', '192.0.2.9')
+        self.assertEqual(code, 0, out)
+        d = json.loads(self.server_json.read_text())
+        self.assertEqual((d['keys'], d['peers'], d['hosts'][0]), ('both', ['203.0.113.0/24'], '192.0.2.9'))
+
+    def test_keys_only_is_not_opened_by_running_the_installer_with_keys_again(self):
+        text = '{"bind": ["0.0.0.0"], "hosts": ["tower"], "origins": [], "keys": "only"}'
+        self.server_json.write_text(text)
+        out = self.go('1.0.0')
+        self.assertEqual(self.server_json.read_text(), text)
+        self.assertIn('Keys only is on here and stays on.', out)
+        self.assertNotIn('Keys are on:', out)
+        self.assertIn('CODE-1', out)
+
+    def test_settings_added_to_env_stay(self):
+        self.share.mkdir(parents=True)
+        (self.share / 'env').write_text('export SWITCHBOARD_TZ=Old/Zone\nexport SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132\n')
+        self.go('1.0.0')
+        self.assertEqual((self.share / 'env').read_text(), 'export SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132\nexport SWITCHBOARD_TZ=UTC\n')
+
+
 NODE = '''#!/bin/sh
 echo "$*" >> "$FAKE_LOG"
 [ "$1" = uninstall ] || exit 2
@@ -548,12 +1011,132 @@ class Command(Scripts):
 class ServiceFiles(Scripts):
     """A home folder whose name has a space, an ampersand, angle brackets and a percent sign in it."""
     FOLDER = 'R&D 100% <lab>'
+    systemctl = LOGGED
 
-    def install(self, system):
+    def install(self, system, *args, **env):
         self.shim('uname', UNAME % system)
         self.shim('launchctl', LOGGED)
-        self.shim('systemctl', LOGGED)
-        return self.run_script(self.kit('1.0.0'), '--yes', '--no-setup', '--plain', '--no-start', '--no-hub')
+        self.shim('systemctl', self.systemctl)
+        self.shim('mv', MV)
+        shutil.rmtree(self.tmp / 'kit-1.0.0', ignore_errors=True)
+        return self.run_script(self.kit('1.0.0'), '--yes', '--no-setup', '--plain', '--no-start', *(args or ('--no-hub',)), **env)
+
+    def test_a_hub_kept_to_one_address_stays_there(self):
+        for system, where in (('Linux', '.config/systemd/user/switchboard-hub.service'), ('Darwin', 'Library/LaunchAgents/com.switchboard.hub.plist')):
+            with self.subTest(system=system):
+                hub = ('--hub-binary', str(self.shim('hub-A', HUB % 'A')))
+                f = self.home / where
+                for _ in range(2):
+                    shutil.rmtree(self.tmp / 'kit-1.0.0', ignore_errors=True)
+                    code, out = self.install(system, *hub)
+                    self.assertEqual(code, 0, out)
+                    f.write_text(f.read_text().replace('0.0.0.0:8132', '127.0.0.1:8132'))
+                shutil.rmtree(self.tmp / 'kit-1.0.0')
+                self.install(system, *hub)
+                self.assertIn('127.0.0.1:8132', f.read_text())
+                self.assertNotIn('0.0.0.0:8132', f.read_text())
+        plistlib.loads(f.read_bytes())
+
+    def starts(self):
+        return sorted(p.name for d in ('Library/LaunchAgents', '.config/systemd/user') for p in (self.home / d).rglob('*switchboard*'))
+
+    def test_a_standby_keeps_nothing_that_starts_with_the_computer(self):
+        hub = ('--hub-binary', str(self.shim('hub-A', HUB % 'A')))
+        for system, listen in (('Linux', '.config/systemd/user/switchboard-hub.service'), ('Darwin', 'Library/LaunchAgents/com.switchboard.hub.plist')):
+            for flag in ('--standby', '--no-service'):
+                with self.subTest(system=system, flag=flag):
+                    def go(*args):
+                        shutil.rmtree(self.tmp / 'kit-1.0.0', ignore_errors=True)
+                        code, out = self.install(system, *hub, *args)
+                        self.assertEqual(code, 0, out)
+                        return out
+                    go()
+                    f = self.home / listen
+                    f.write_text(f.read_text().replace('0.0.0.0:8132', '127.0.0.1:8132'))
+                    if system == 'Linux':  # what `systemctl enable` makes
+                        wants = f.parent / 'default.target.wants'
+                        wants.mkdir(exist_ok=True)
+                        (wants / 'switchboard.service').symlink_to(f.parent / 'switchboard.service')
+                    self.assertGreaterEqual(len(self.starts()), 3)
+                    Path(self.env['FAKE_LOG']).unlink()
+                    self.assertIn('Switchboard no longer starts with this computer.', go(flag))
+                    self.assertEqual(self.starts(), [])
+                    calls = Path(self.env['FAKE_LOG']).read_text()
+                    for p in ('switchboard', 'switchboard-hub', 'switchboard-downloads') if system == 'Linux' else ('server', 'hub', 'downloads'):
+                        self.assertRegex(calls, rf'disable --now {p}\n' if system == 'Linux' else rf'bootout gui/\d+/com\.switchboard\.{p}\n')
+                    self.assertIn('export SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132\n', (self.share / 'env').read_text())
+                    self.assertNotIn('no longer starts', go(flag), 'said once')
+                    go(*(['--service'] if flag == '--no-service' else []))  # (--no-service is remembered)
+                    self.assertEqual(len(self.starts()), 3)
+                    self.assertIn('127.0.0.1:8132', f.read_text(), 'the hub is still kept to one address')
+                    shutil.rmtree(self.home / Path(listen).parent)
+                    (self.share / 'env').unlink()
+
+    def test_a_standby_that_fails_leaves_the_services(self):
+        self.install('Linux')
+        before = self.starts()
+        shutil.rmtree(self.tmp / 'kit-1.0.0')
+        # a folder with something in it is in the way of the last one
+        (self.share / 'run' / 'services-off' / 'switchboard-downloads.service' / 'switchboard-downloads.service').mkdir(parents=True)
+        code, out = self.install('Linux', '--no-hub', '--standby')
+        self.assertEqual(code, 1, out)
+        self.assertIn('could not turn off', out)
+        self.assertEqual(self.starts(), before)
+        self.assertNotIn('--user restart', Path(self.env['FAKE_LOG']).read_text(), 'it was not running, so it is not started')
+
+    def test_a_hub_that_was_going_starts_with_the_computer_again_wherever_it_stopped(self):
+        hub = ('--hub-binary', str(self.shim('hub-A', HUB % 'A')))
+        off = '*disable --now switchboard-hub'
+        cases = [(('--no-hub',), dict(STOP_AT=off)),
+                 (('--no-hub',), dict(STOP_AT='*switchboard-hub.service *switchboard-hub.service.old')),
+                 (('--no-hub',), dict(FAIL_AT='*switchboard-hub.service *switchboard-hub.service.old'))]
+        for flag in ('--standby', '--no-service'):
+            cases += [((flag, '--no-hub'), dict(STOP_AT=off)),
+                      ((flag, '--no-hub'), dict(STOP_AT='*switchboard-hub.service *services-off/switchboard-hub.service')),
+                      ((flag, '--no-hub'), dict(STOP_AT='*disable --now switchboard-downloads')),
+                      ((flag, '--no-hub'), dict(FAIL_AT='*switchboard-hub.service *services-off/switchboard-hub.service')),
+                      ((flag, '--no-hub'), dict(FAIL_AT='*switchboard-downloads.service *services-off/switchboard-downloads.service'))]
+        units, self.systemctl = self.home / '.config/systemd/user', SYSTEMCTL
+        old = self.share / 'run' / 'services-off' / 'switchboard-hub.service'
+        for args, env in cases:
+            with self.subTest(args=args, **env):
+                self.assertEqual(self.install('Linux', *hub)[0], 0)
+                old.parent.mkdir(parents=True, exist_ok=True)
+                old.write_text('from an older run')  # (it must not take the place of the real one)
+                was = {p.relative_to(units): p.read_text() for p in units.rglob('*.service')}
+                self.assertEqual(len(was), 6)  # three, each with its link
+                code, out = self.install('Linux', *args, **env)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn('put back', out)
+                self.assertEqual({p.relative_to(units): p.read_text() for p in units.rglob('*.service') if p.exists()}, was)
+                self.assertTrue((self.bin / 'switchboard-hub').is_file())
+                self.assertEqual([p.name for p in units.iterdir() if p.name.endswith('.old')], [])
+
+    def test_no_service_that_fails_is_not_remembered(self):
+        self.install('Linux')
+        before = self.starts()
+        shutil.rmtree(self.tmp / 'kit-1.0.0')
+        (self.share / 'run' / 'services-off' / 'switchboard-downloads.service' / 'switchboard-downloads.service').mkdir(parents=True)
+        code, out = self.install('Linux', '--no-hub', '--no-service')
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.starts(), before)
+        self.assertFalse((self.share / 'no-service').exists(), 'the next update would turn the services off')
+
+    def test_a_standby_that_fails_starts_the_server_that_was_running(self):
+        self.install('Linux', '--hub-binary', str(self.shim('hub-A', HUB % 'A')))
+        shutil.rmtree(self.tmp / 'kit-1.0.0')
+        (self.share / 'run' / 'services-off' / 'switchboard-downloads.service' / 'switchboard-downloads.service').mkdir(parents=True)
+        up = type('Up', (http.server.BaseHTTPRequestHandler,), {'do_GET': lambda r: (r.send_response(200), r.end_headers()), 'log_message': lambda *a: None})
+        s = http.server.HTTPServer(('127.0.0.1', self.port), up)  # the server that is here
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (s.shutdown(), s.server_close()))
+        Path(self.env['FAKE_LOG']).unlink()
+        code, out = self.install('Linux', '--no-hub', '--standby')
+        self.assertEqual(code, 1, out)
+        calls = Path(self.env['FAKE_LOG']).read_text()
+        self.assertIn('--user restart switchboard\n', calls.split('--user stop switchboard\n')[-1], calls)
+        self.assertTrue((self.bin / 'switchboard-hub').is_file(), 'with the hub it had')
+        self.assertIn('switchboard-hub.service', self.starts())
 
     def test_launch_agents_read_back_as_written(self):
         code, out = self.install('Darwin')
@@ -568,6 +1151,46 @@ class ServiceFiles(Scripts):
         with open(self.home / 'Library/LaunchAgents/com.switchboard.downloads.plist', 'rb') as f:
             self.assertEqual(plistlib.load(f)['ProgramArguments'][-1], str(self.share / 'downloads'))
 
+    def test_starting_at_login_is_said_and_no_service_turns_it_off_for_good(self):
+        def go(version, *args):
+            for name, text in (('uname', UNAME % 'Darwin'), ('launchctl', LOGGED), ('systemctl', LOGGED)):
+                self.shim(name, text)
+            code, out = self.run_script(self.kit(version), '--yes', '--no-setup', '--plain', '--no-hub', *args,
+                                        SWITCHBOARD_INSTALL_WAIT='1')
+            return out
+        agents = self.home / 'Library/LaunchAgents'
+        out = go('1.0.0')  # (launchctl is a stand-in, so nothing answers and the script stops there)
+        self.assertLess(out.index('The server starts when you log in'), out.index('== Running it (launchd)'))
+        self.assertIn('install again with --no-service', out)
+        self.assertEqual(len(list(agents.glob('*.plist'))), 2)
+        for version, args in (('2.0.0', ['--no-service']), ('3.0.0', [])):  # and an update, which passes no flag
+            out = go(version, *args)
+            self.assertEqual(list(agents.glob('*.plist')), [])
+            self.assertIn('== Running it (plain)', out)
+            self.assertNotIn('The server starts when you log in', out)
+            self.assertEqual(out.count("The server doesn't start by itself."), 2, 'before it and in the last lines')
+        go('4.0.0', '--service')
+        self.assertEqual(len(list(agents.glob('*.plist'))), 2)
+
+    def test_a_hub_kept_to_one_address_stays_there_when_what_starts_it_changes(self):
+        for system, where, line in (('Darwin', 'Library/LaunchAgents/com.switchboard.hub.plist', '<string>127.0.0.1:8132</string>'),
+                                    ('Linux', '.config/systemd/user/switchboard-hub.service', 'SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132')):
+            def go(version, *args):
+                for name, text in (('uname', UNAME % system), ('launchctl', LOGGED), ('systemctl', LOGGED)):
+                    self.shim(name, text)
+                return self.run_script(self.kit(f'{version}-{system}'), '--yes', '--no-setup', '--plain', '--hub-binary',
+                                       str(self.shim('hub-A', HUB % 'A')), *args, SWITCHBOARD_INSTALL_WAIT='1')[1]
+            unit, env = self.home / where, self.share / 'env'
+            go('1.0.0', '--service')
+            self.assertIn('0.0.0.0:8132', unit.read_text())
+            unit.write_text(unit.read_text().replace('0.0.0.0:8132', '127.0.0.1:8132'))
+            go('2.0.0', '--no-service')
+            self.assertFalse(unit.exists())
+            self.assertIn('export SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132\n', env.read_text())
+            go('3.0.0', '--service')
+            self.assertIn(line, unit.read_text(), system)
+            env.unlink()
+
     def test_systemd_units_quote_each_word(self):
         code, out = self.install('Linux')
         self.assertEqual(code, 0, out)
@@ -576,6 +1199,8 @@ class ServiceFiles(Scripts):
         py = str(self.fake / 'python3').replace('%', '%%')
         self.assertIn(f'\nExecStart="{py}" "-u" "{app}/server/server.py"\n', unit)
         self.assertIn(f'\nWorkingDirectory={app}\n', unit)
+        cfg = str(self.home / '.config' / 'switchboard').replace('%', '%%')
+        self.assertIn(f'\nEnvironmentFile=-{cfg}/server.env\n', unit)
         self.assertIn('100%% <lab>', unit)
         self.assertNotIn('100% ', unit)
 

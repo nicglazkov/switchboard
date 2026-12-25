@@ -5,7 +5,7 @@
 //!
 //! A running copy is asked to quit by closing its windows (WM_CLOSE, the same as clicking the close button), and is
 //! stopped with TerminateProcess only when the user says so. The uninstaller lives in the app's folder, so when it
-//! removes that folder it first moves its own exe to the temp folder and deletes it from there once it has exited.
+//! removes that folder it moves its own exe to the temp folder last, and deletes it from there once it has exited.
 //!
 //! Tests point every place at a throwaway folder and registry key with SB_INSTALL_TEST_ROOT and
 //! SB_INSTALL_TEST_REG (both or neither), so a test run never touches the real Start menu, desktop, Run key or
@@ -251,6 +251,7 @@ mod real {
     use super::{Places, Value, exe_name, folder_kb, inside, run_value, sys, uninstall_values, uninstaller_name};
     use crate::brand::NAME;
     use crate::record::Choice;
+    use crate::swap::Left;
     use crate::uninstall::{Item, Layout, What};
 
     pub struct Windows {
@@ -440,35 +441,41 @@ mod real {
             Ok(Applied::Done)
         }
 
-        fn remove_app(&self, app: &Path) -> io::Result<()> {
+        fn remove_app(&self, app: &Path) -> io::Result<Applied> {
+            // Opened from Explorer, or from a terminal in the app's folder, this program works in that folder, and
+            // Windows won't remove a folder a program works in.
+            let _ = std::env::set_current_dir(std::env::temp_dir());
             let me = std::env::current_exe()?;
-            if inside(&me, app) {
-                // A running exe can be renamed but not deleted: move it out first, and delete it once it has quit.
+            let aside = |own: &Path| {
+                if !inside(&me, app) {
+                    return crate::swap::remove_tree(own);
+                }
+                // A running exe can be renamed but not deleted: move it out, and delete it once it has quit.
                 let away = std::env::temp_dir().join(format!("sb-uninstall-{}", std::process::id()));
                 std::fs::create_dir_all(&away)?;
-                let moved = away.join(uninstaller_name());
-                match std::fs::rename(&me, &moved) {
-                    Ok(()) => {
-                        if let Ok(mut s) = self.self_delete.lock() {
-                            *s = Some(away);
-                        }
-                    }
-                    Err(_) => {
-                        // The temp folder is on another drive. Leave the exe and remove the whole folder afterwards.
-                        let _ = std::fs::remove_dir(&away);
-                        for e in std::fs::read_dir(app)?.flatten() {
-                            if !inside(&me, &e.path()) {
-                                crate::swap::remove_tree(&e.path())?;
-                            }
-                        }
-                        if let Ok(mut s) = self.self_delete.lock() {
-                            *s = Some(app.to_path_buf());
-                        }
-                        return Ok(());
-                    }
+                if let Err(e) = std::fs::rename(own, away.join(uninstaller_name())) {
+                    let _ = std::fs::remove_dir(&away);
+                    return Err(e);
                 }
-            }
-            crate::swap::remove_tree(app)
+                if let Ok(mut s) = self.self_delete.lock() {
+                    *s = Some(away);
+                }
+                Ok(())
+            };
+            Ok(match crate::swap::remove_app_folder(app, &uninstaller_name(), aside)? {
+                Left::Nothing => Applied::Done,
+                Left::Uninstaller => {
+                    // The temp folder is on another drive: the folder goes with the exe in it once this has quit.
+                    if let Ok(mut s) = self.self_delete.lock() {
+                        *s = Some(app.to_path_buf());
+                    }
+                    Applied::Done
+                }
+                Left::Folder(e) => Applied::Skipped(format!(
+                    "The app is gone, but its empty folder is still there: {} ({e}). Close what's open in it, then delete it.",
+                    app.display()
+                )),
+            })
         }
 
         fn cleanup(&self) {
@@ -833,7 +840,7 @@ mod tests {
 
     #[test]
     fn folder_sizes_round_up() {
-        let d = std::env::temp_dir().join(format!("sb-install-kb-{}", std::process::id()));
+        let d = crate::testdir::path("sb-install-kb");
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("a"), vec![0u8; 1500]).unwrap();
         std::fs::write(d.join("sub/b"), vec![0u8; 600]).unwrap();

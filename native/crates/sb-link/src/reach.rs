@@ -19,9 +19,9 @@ use crate::http1;
 use crate::identity::DeviceId;
 use crate::roster::{Envelope, RosterCache, RosterDevice, RosterError, Stamp};
 use crate::tunnel::{self, Target};
-use serde_json::Value;
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -55,6 +55,8 @@ pub struct Others {
     /// A list the home key signed that is newer than the one held and came from a home computer that refuses
     /// this device (`show`). It is not taken: it is handed to the home computer that does answer.
     carried: Mutex<Option<Envelope>>,
+    /// How often `show_before` has tried since there was nothing to show.
+    tries: AtomicU32,
 }
 
 /// A new stream on `tunnel` that starts with the line saying where it goes.
@@ -67,7 +69,7 @@ pub async fn open_to(tunnel: &Tunnel, target: Target) -> io::Result<LinkStream> 
 
 impl Others {
     pub fn new(ep: Arc<LinkEndpoint>, cache: Arc<RosterCache>, take: Take, note: Note) -> Others {
-        Others { ep, cache, take, note, kept: Mutex::default(), carried: Mutex::default() }
+        Others { ep, cache, take, note, kept: Mutex::default(), carried: Mutex::default(), tries: AtomicU32::new(0) }
     }
 
     /// The connection to `device`, and whether it is time the two compared their lists of devices.
@@ -112,23 +114,19 @@ impl Others {
             let a = tokio::time::timeout(COMPARE_WAIT, asked).await;
             a.map_err(|_| "it did not answer".to_string())?.map_err(|e| e.to_string())
         }
-        let mine = self.cache.get();
-        if let Some(r) = &mine {
-            let body = serde_json::to_vec(&r.envelope).map_err(|e| e.to_string())?;
-            let a = ask(tunnel, "POST", Some(&body)).await?;
-            let have: Option<Stamp> = serde_json::from_slice::<Value>(&a.body)
-                .ok()
-                .and_then(|v| serde_json::from_value(v["have"].clone()).ok());
-            if a.status == 200 && have == Some(r.stamp()) {
-                return Ok(false); // the two hold the same one now
-            }
-        }
+        // Theirs first: once that computer has taken this one's list its own is gone, and a home computer that was
+        // brought back from a backup would never hear what changed after the backup.
         let a = ask(tunnel, "GET", None).await?;
-        if a.status != 200 {
-            return Ok(false);
+        let theirs: Option<Envelope> = serde_json::from_slice(&a.body).ok().filter(|_| a.status == 200);
+        let took = theirs.as_ref().map_or(Ok(false), |e| (self.take)(e).map_err(|e| e.to_string()));
+        if took == Ok(true) {
+            return took;
         }
-        let envelope: Envelope = serde_json::from_slice(&a.body).map_err(|e| e.to_string())?;
-        (self.take)(&envelope).map_err(|e| e.to_string())
+        if let Some(r) = self.cache.get().filter(|r| theirs.as_ref() != Some(&r.envelope)) {
+            let body = serde_json::to_vec(&r.envelope).map_err(|e| e.to_string())?;
+            ask(tunnel, "POST", Some(&body)).await?;
+        }
+        took
     }
 
     /// A stream to `device`'s own surface. PermissionDenied: it refuses this device, or the newer list the two
@@ -191,6 +189,40 @@ impl Others {
         Ok(true)
     }
 
+    /// Whether the home computer still has to be shown a list that it may not know (`RosterCache::unshown`): then
+    /// `pull` is worth calling again soon. After a minute of that, the usual pace will do.
+    pub fn unshown(&self) -> bool {
+        let owed = !self.cache.unshown().is_empty();
+        if !owed {
+            self.tries.store(0, Ordering::Relaxed);
+        }
+        owed && self.tries.load(Ordering::Relaxed) < 12
+    }
+
+    /// Shows the home computer the last lists of the homes before it, until it says that it looked at them. What this
+    /// device holds now came from the home computer itself, or from another device that was faster, and does not
+    /// say what was removed after the backup it was brought back from.
+    async fn show_before(&self, home: &Tunnel) {
+        let Some(held) = self.cache.get().map(|r| r.stamp().claim()) else { return };
+        for before in self.cache.unshown() {
+            self.tries.fetch_add(1, Ordering::Relaxed);
+            let Ok(body) = serde_json::to_vec(&before.envelope) else { continue };
+            let told = async {
+                let mut s = home.open().await?;
+                tunnel::write_header(&mut s, Target::Own).await?;
+                http1::ask(&mut s, "POST", "/own/v1/roster", Some(&body), LIST_MAX).await
+            };
+            let Ok(Ok(a)) = tokio::time::timeout(PULL_WAIT, told).await else { return };
+            let v: serde_json::Value = serde_json::from_slice(&a.body).unwrap_or_default();
+            let have = serde_json::from_value::<Stamp>(v["have"].clone()).ok();
+            // (an older home computer that still answers has not signed the list held here, and is not the one to
+            // tell)
+            if a.status == 200 && have.is_some_and(|h| h.claim() >= held) {
+                self.cache.shown(before.stamp(), held);
+            }
+        }
+    }
+
     /// Asks the home computer for its list of devices, over the tunnel to it. Ok(true): a newer one was taken.
     pub async fn pull(&self, home: &Tunnel) -> Result<bool, String> {
         // What a home computer that refuses this device answered goes to the one that does not (`show`).
@@ -207,7 +239,8 @@ impl Others {
         }
         // First this device says which list it holds. A home computer that was replaced (moved, or brought back
         // from a backup somewhere else) learns it from this, and stands down; one that was brought back from a
-        // backup learns what changed after the backup was made.
+        // backup learns what changed after the backup was made. (This may get lost, and the next question may reach
+        // another home computer than this one did: `show_before` is what makes sure.)
         if let Some(r) = self.cache.get()
             && let Ok(body) = serde_json::to_vec(&r.envelope)
         {
@@ -231,7 +264,9 @@ impl Others {
             return Err(format!("the home computer answered {}", a.status));
         }
         let envelope: Envelope = serde_json::from_slice(&a.body).map_err(|e| e.to_string())?;
-        (self.take)(&envelope).map_err(|e| e.to_string())
+        let took = (self.take)(&envelope).map_err(|e| e.to_string());
+        self.show_before(home).await;
+        took
     }
 }
 

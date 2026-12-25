@@ -1,11 +1,12 @@
 """Three small things at the server's edges: many Refresh taps share a poll, the jobs kept over a restart are put
 right before anything watches them, and a POST that does not say how long it is gets a plain answer."""
-import json, socket, sys, threading, time, unittest
+import email.message, json, socket, sys, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, server  # noqa: E402
 from tests import test_server_jobs  # noqa: E402
+from tests.helpers import until  # noqa: E402
 from tests.test_server import MACH  # noqa: E402
 
 SID = test_server_jobs.SID
@@ -41,13 +42,10 @@ class RefreshTest(unittest.TestCase):
         out = []
         ts = [threading.Thread(target=lambda: out.append(app.post('/api/refresh', {}))) for _ in range(8)]
         ts[0].start()
-        for _ in range(500):
-            if app.fleet.polls:
-                break
-            time.sleep(0.01)
+        until(lambda: app.fleet.polls, 'the first poll')
         for t in ts[1:]:
             t.start()
-        time.sleep(0.2)  # the seven are waiting on the first one's poll
+        until(lambda: len(app._refresh_cv._waiters) == 7, "the seven wait on the first one's poll")
         app.fleet.gate.set()
         for t in ts:
             t.join(10)
@@ -87,7 +85,7 @@ class RecoverOrderTest(unittest.TestCase):
                 self._target(*self._args) if self._target.__name__ == '_rewatch' else super().start()
         real, server.threading.Thread = server.threading.Thread, Now
         try:
-            App(fleet.Fleet(MACH, test_server_jobs.Machine()), state_dir=st, web_dir=st)
+            App(fleet.Fleet(MACH, test_server_jobs.Machine()), state_dir=st, web_dir=st).carry_on()
         finally:
             server.threading.Thread = real
         self.assertEqual(seen, [('s-aaaaaaaaaaaa', True, 'error'), ('s-cccccccccccc', True, 'error')])
@@ -121,6 +119,88 @@ class NoLengthTest(unittest.TestCase):
         self.assertIn('Connection: close', head)
         self.assertEqual(got.count(b'HTTP/1.'), 1, 'what it sent is not read as a second request')
         self.assertNotEqual(app.prefs()['summary_model'], 'sonnet')
+
+
+class BrokenConnectionTest(unittest.TestCase):
+    """#279: phones and GitHub drop off in the middle of an answer."""
+    def setUp(self):
+        st = Path(mkdtemp())
+        self.app = server.App(fleet.Fleet(MACH, test_server_jobs.Machine()), state_dir=st, web_dir=st)
+        self.httpd = server.Server(('127.0.0.1', 0), server.make_handler(self.app))
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        self.logged, real = [], server.log
+        server.log = self.logged.append
+        self.addCleanup(setattr, server, 'log', real)
+
+    def ask(self, path, timeout=5):
+        s = socket.create_connection(('127.0.0.1', self.httpd.server_address[1]), timeout=timeout)
+        self.addCleanup(s.close)
+        s.sendall(f'GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n'.encode())
+        return s
+
+    def read(self, s):
+        got = b''
+        while more := s.recv(65536):
+            got += more
+        return got
+
+    def test_a_client_that_leaves_is_not_an_error_and_gets_no_second_answer(self):
+        for gone in (BrokenPipeError(), ConnectionResetError(), TimeoutError(), OSError(113, 'No route to host')):
+            with self.subTest(repr(gone)):
+                codes = []
+                headers = email.message.Message()
+                headers['Host'] = 'localhost'
+
+                class Left(server.make_handler(self.app)):
+                    def __init__(self):  # no socket: only what _guarded does
+                        self.client_address, self.headers, self.close_connection = ('127.0.0.1', 1), headers, False
+
+                    def _send(self, code, data, *a, **k):
+                        codes.append(code)
+                        raise gone
+                h = Left()
+                h._guarded(lambda: {'ok': True})
+                self.assertEqual((codes, h.close_connection, self.logged), ([200], True, []))
+
+    def test_an_error_in_the_work_is_still_logged_and_answered(self):
+        for boom in (KeyError('x'), TimeoutError('a slow disk'), BrokenPipeError('a helper went away'), 'not json'):
+            with self.subTest(repr(boom)):
+                self.logged.clear()
+
+                def get(*a, **k):
+                    if isinstance(boom, Exception):
+                        raise boom
+                    return {'ok': object()}
+                self.app.get = get
+                s = self.ask('/api/x')
+                got = s.recv(65536)
+                self.assertTrue(got.startswith(b'HTTP/1.1 500'), got[:80])
+                self.assertEqual([m.startswith('error: Traceback') for m in self.logged], [True])
+
+    def test_a_download_that_comes_up_short_ends_the_connection(self):
+        class Resp:
+            parts = [b'x' * 10]
+
+            def read(self, n):
+                return self.parts.pop(0) if self.parts else b''
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+        self.app.app_file = lambda name: ('acme/board', '0.9.0')
+        real = server.releases_mod.open_file
+        self.addCleanup(setattr, server.releases_mod, 'open_file', real)
+        server.releases_mod.open_file = lambda *a, **k: (200, {'Content-Length': '100'}, Resp())
+        got = self.read(self.ask('/api/app/files/Switchboard-mac.zip', timeout=3))  # it ends, and not by the timeout
+        self.assertTrue(got.endswith(b'\r\n\r\n' + b'x' * 10))
+        Resp.parts = [b'x' * 60, b'x' * 40]
+        s = self.ask('/api/app/files/Switchboard-mac.zip', timeout=1)
+        with self.assertRaises(TimeoutError):  # a whole one leaves it open for the next request
+            self.read(s)
 
 
 if __name__ == '__main__':

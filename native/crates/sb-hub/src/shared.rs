@@ -486,14 +486,12 @@ mod tests {
     use crate::link::Link;
     use crate::link_proto::ToNode;
     use axum::extract::ws::Message;
-    use tokio::sync::mpsc;
 
     /// A shared terminal on a fake node link, so resizes show up as messages to read.
-    fn lab() -> (Arc<Shared>, mpsc::Receiver<Message>, crate::pty::TermIo) {
-        let (tx, rx) = mpsc::channel(64);
-        let link = Arc::new(Link::new("lab", 1, 0, tx));
+    fn lab() -> (Arc<Shared>, Arc<Link>, crate::pty::TermIo) {
+        let link = Arc::new(Link::new("lab", 1, 0));
         let (t, io) = link.open_term("c03ef0d9", 80, 24);
-        (Shared::new("lab", "c03ef0d9", "Lab".into(), "node", Backend::Node(t), 80, 24), rx, io)
+        (Shared::new("lab", "c03ef0d9", "Lab".into(), "node", Backend::Node(t), 80, 24), link, io)
     }
 
     fn hello(cols: u16, rows: u16) -> Hello {
@@ -508,9 +506,9 @@ mod tests {
         v
     }
 
-    fn resizes(rx: &mut mpsc::Receiver<Message>) -> Vec<(u16, u16)> {
+    fn resizes(rx: &mut Arc<Link>) -> Vec<(u16, u16)> {
         let mut v = vec![];
-        while let Ok(m) = rx.try_recv() {
+        while let Some(m) = rx.try_next_out() {
             if let Message::Text(t) = m
                 && let Ok(ToNode::TermResize { cols, rows, .. }) = serde_json::from_str::<ToNode>(t.as_str())
             {
@@ -547,7 +545,7 @@ mod tests {
 
     #[test]
     fn the_last_viewer_leaving_hangs_up() {
-        let (sh, mut rx, _io) = lab();
+        let (sh, rx, _io) = lab();
         let a = sh.join(hello(80, 24));
         let b = sh.join(hello(80, 24));
         assert!(!sh.leave(a.id), "one is still looking");
@@ -555,8 +553,8 @@ mod tests {
         assert!(sh.leave(b.id), "the last one");
         sh.close();
         assert!(!sh.alive());
-        let closed = std::iter::from_fn(|| rx.try_recv().ok())
-            .any(|m| matches!(m, Message::Text(t) if t.contains("term.close")));
+        let closed =
+            std::iter::from_fn(|| rx.try_next_out()).any(|m| matches!(m, Message::Text(t) if t.contains("term.close")));
         assert!(closed, "the node was told to hang up");
     }
 

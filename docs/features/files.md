@@ -68,6 +68,7 @@ text file and says **Showing the start of the file** when there is more. A file 
 - **Chats in this folder** lists up to six chats that work in the folder, each with **Open terminal**. A line
   under them says how many more there are.
 - **Paste the path** puts the selected file's path into one of those chats, in quotes when the path has a space.
+  If the chat's terminal doesn't open within a couple of minutes, nothing is pasted and a notice shows the path.
 
 ## What Files never shows or opens
 

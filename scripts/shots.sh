@@ -3,17 +3,22 @@
 # Hosts come from build-hosts.env (SB_SERVER_HOST, SB_SERVER_URL; see native/scripts/hosts.sh).
 set -euo pipefail
 . "$(dirname "$0")/../native/scripts/hosts.sh"
+. "$(dirname "$0")/../native/scripts/remote-dir.sh"
 sb_hosts SB_SERVER_HOST SB_SERVER_URL
 H=$SB_SERVER_HOST
 URL=${SB_SERVER_URL%/}
 OUT=${OUT:-/tmp/sb-shots}
-rsync -a --delete --exclude .git "$(dirname "$0")/../" $H:~/switchboard-dev/
-ssh $H "rm -rf /tmp/shots; mkdir -p /tmp/shots; cd /tmp/shots
-shot() { google-chrome --headless=new --no-sandbox --hide-scrollbars --force-device-scale-factor=\$4 --window-size=\$2 --virtual-time-budget=\${5:-7000} --screenshot=/tmp/shots/\$1.png \"\$3\" 2>/dev/null; }
+sb_take_dir "$H" switchboard-dev
+rsync -a --delete --exclude "/$SB_DIR_MARK" --exclude .git --exclude target --exclude dist --exclude .claude "$(dirname "$0")/../" $H:~/switchboard-dev/
+S=$(ssh $H 'mktemp -d /tmp/sb-shots.XXXXXX')
+case "$S" in /tmp/sb-shots.*) ;; *) echo "shots: no temp folder on $H" >&2; exit 1 ;; esac
+trap 'ssh $H "rm -rf $S"' EXIT
+ssh $H "cd $S
+shot() { google-chrome --headless=new --no-sandbox --hide-scrollbars --force-device-scale-factor=\$4 --window-size=\$2 --virtual-time-budget=\${5:-7000} --screenshot=$S/\$1.png \"\$3\" 2>/dev/null; }
 for t in light dark; do
   shot phone-\$t 390,844 '$URL/?theme='\$t 2
   shot desk-\$t 1280,800 '$URL/?theme='\$t 1
 done
 i=0; for p in $*; do i=\$((i+1)); shot extra\$i-dark 390,844 \"$URL\$p?theme=dark\" 2 12000; done"
-mkdir -p "$OUT" && rm -f "$OUT"/*.png && scp -q "$H:/tmp/shots/*.png" "$OUT/"
+mkdir -p "$OUT" && rm -f "$OUT"/phone-*.png "$OUT"/desk-*.png "$OUT"/extra*-dark.png && scp -q "$H:$S/*.png" "$OUT/"
 ls "$OUT"

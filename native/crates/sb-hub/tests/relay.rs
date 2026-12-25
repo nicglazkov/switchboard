@@ -13,6 +13,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
+#[path = "../../../testdir.rs"]
+mod testdir;
+
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct Lab {
@@ -32,13 +35,7 @@ fn now() -> u64 {
 }
 
 async fn lab(tweak: impl FnOnce(&mut Config)) -> Lab {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sbhub-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testdir::path("sbhub");
     std::fs::create_dir_all(&dir).unwrap();
     let machines = dir.join("machines.json");
     std::fs::write(
@@ -360,7 +357,10 @@ async fn internal_open_is_local_only_and_healthz_is_public() {
     assert_eq!(h["ok"], true);
     assert_eq!(h["max"], 16);
     // from 127.0.0.1 it answers; the remote case is covered by the is_loopback check (no second interface here)
-    assert_eq!(lab.get("/internal/open").await["ok"], true);
+    let open = lab.get("/internal/open").await;
+    assert_eq!(open["ok"], true);
+    // how long it has run, in seconds: the server tells a hub that just started from one with nothing open
+    assert!(open["up"].as_u64().is_some_and(|s| s < 60), "{open}");
     let _ = CloseCode::Normal;
 }
 
@@ -576,7 +576,7 @@ struct LocalLab {
 
 /// A local hub named "laptop" whose program for a chat is the fake ssh script, served at `/own/v1/term`.
 async fn local_lab() -> LocalLab {
-    let dir = std::env::temp_dir().join(format!("sbhub-local-{}", std::process::id()));
+    let dir = crate::testdir::path("sbhub-local");
     let mut cfg = Config::defaults_in(&dir);
     cfg.max_terms = 2;
     let key = vec![7u8; ticket::KEY_LEN];
@@ -672,8 +672,7 @@ async fn a_local_ticket_works_once_and_only_for_this_computer() {
 }
 
 async fn super_lab_hub() -> std::sync::Arc<Hub> {
-    let dir = std::env::temp_dir().join(format!("sbhub-notlocal-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testdir::path("sbhub-notlocal");
     let mut cfg = Config::defaults_in(&dir);
     cfg.key_path = dir.join("term.key");
     Hub::new(cfg).unwrap()

@@ -4,9 +4,10 @@
 On the computer that publishes (publish.sh runs these locally, where the builds and the key are):
   publish_render.py manifest --dist DIR --version X.Y.Z --out latest.json
       latest.json: each build's file, size, SHA-256 and build id, for the apps' updates.
-  publish_render.py sign --key FILE --in latest.json --out latest.json.sig [--expect PUBKEY]
+  publish_render.py sign --key FILE --in latest.json --out latest.json.sig [--expect PUBKEY] [--kit KIT]
       latest.json.sig: the base64 Ed25519 signature of latest.json's exact bytes, made with OpenSSL 3
       (SB_OPENSSL names another openssl). --expect refuses a key whose public half is not PUBKEY.
+      --kit refuses a listed server kit that doesn't carry that public half: its servers could take no later update.
 
 On the publish host (piped over ssh, after publish.sh uploads the page, the apps and latest.json
 into <dest>.incoming):
@@ -83,6 +84,18 @@ def kit_version(kit):
             return f.read().decode().split()[0] if f else ''
     except (OSError, tarfile.TarError, IndexError, UnicodeDecodeError):
         return ''
+
+
+def kit_keys(kit):
+    """The public keys a server kit's servers check updates with (its server/update.pub)."""
+    import tarfile
+    try:
+        with tarfile.open(kit, 'r:gz') as t:
+            m = next((m for m in t.getmembers() if m.name.count('/') == 2 and m.name.endswith('/server/update.pub')), None)
+            f = m and t.extractfile(m)
+            return f.read().decode().split() if f else []
+    except (OSError, tarfile.TarError, UnicodeDecodeError):
+        return []
 
 
 def make_manifest(dist, version, kit=None):
@@ -178,11 +191,15 @@ def sign_main(argv):
     ap.add_argument('--in', dest='src', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--expect', help='the public key the apps were built with (SB_UPDATE_PUBKEY)')
+    ap.add_argument('--kit', help='the server kit, which must carry the public key when the list names it')
     a = ap.parse_args(argv)
     if a.expect and public_key(a.key) != a.expect.strip():
         die('SB_UPDATE_KEY_FILE is not the key SB_UPDATE_PUBKEY belongs to, so the apps would refuse this list')
     with open(a.src, 'rb') as f:
         data = f.read()
+    if a.kit and 'server' in json.loads(data)['files'] and public_key(a.key) not in kit_keys(a.kit):
+        die('the server kit does not carry the public half of this key (server/update.pub), so servers installed from '
+            'it would refuse every later update. Set SB_UPDATE_PUBKEY and pack it again (pack-server-kit.sh)')
     with open(a.out, 'w', encoding='ascii') as f:
         f.write(sign(a.key, data) + '\n')
 

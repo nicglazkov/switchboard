@@ -38,10 +38,12 @@ STAGING, BEFORE = '.home-staging', '.home-before'
 SCRATCH = (STAGING, BEFORE)
 MARKER = 'home-stepdown.json'
 LOCKS = ('server.lock',)
+FILES_LOCK = 'home-files.lock'  # held by the one command that changes or packs the home's files
 STEPPED_DOWN = "This computer was the home computer until it moved. It isn't answering as home."
 # This computer's own, in either folder: never packed, and never taken from an archive.
 OWN_NAMES = {
-    'node.json', 'blocked.json', 'home-move.json', 'home-arrive.json', 'home-witness.json', MARKER,
+    'node.json', 'blocked.json', 'home-move.json', 'home-arrive.json', 'home-taking.json', 'home-witness.json',
+    'home-stopping.json', 'home-other.json', MARKER,
     # built again when needed
     'browse_index.json', 'machines.json',
     # the installed programs, their logs and downloads, and where a move or a backup keeps its own files
@@ -358,6 +360,8 @@ def stage(config, state, archive, expect=None):
         if want != got:
             raise damaged('a file in it is not what its list says')
         _addresses(c_dir / 'server.json', config / 'server.json')
+        for d in (c_dir, s_dir):  # one folder can be both
+            _waits(d / 'jobs.json')
         done = {'sha256': digest, 'bytes': size, 'files': len(got), 'at': int(time.time()),
                 'tops': {k: sorted(v) for k, v in tops.items()}}
         note.write_text(json.dumps(done), encoding='utf-8')
@@ -368,6 +372,21 @@ def stage(config, state, archive, expect=None):
             pass
         raise
     return {'ok': True, 'sha256': digest, 'bytes': size, 'files': len(got)}
+
+
+def _own(here):
+    """This computer's own server.json, or None. A damaged one must not keep a person from getting their home back: its
+    last good copy says it (durable.py's .bak), or nothing does. OSError: one of them is there and will not open."""
+    for p in (here, here.with_name(here.name + '.bak')):
+        try:
+            d = json.loads(p.read_text(encoding='utf-8'))
+            if isinstance(d, dict):
+                return d
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            pass
+    return None
 
 
 def _addresses(staged, here):
@@ -381,13 +400,32 @@ def _addresses(staged, here):
         return
     for k in ADDRESSES:
         d.pop(k, None)
-    try:
-        mine = json.loads(here.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        mine = None
-    if isinstance(mine, dict):
+    for wait in (0.05, 0.2, None):
+        try:
+            mine = _own(here)
+            break
+        except OSError:  # without its addresses the home would listen on more than was chosen here
+            if wait is None:
+                raise Refused('unread', "This computer's own server.json is there but can't be read, so nothing was "
+                                        'changed. Try again in a moment.')
+            time.sleep(wait)
+    if mine:
         d.update({k: mine[k] for k in ADDRESSES if k in mine})
     staged.write_text(json.dumps(d, indent=1), encoding='utf-8')
+
+
+def _waits(staged):
+    """An action that waited for a chat when this copy was made may have run since, so here nothing goes on waiting:
+    without `wait_from` the server ends it and says so (server.App._take_jobs)."""
+    try:
+        d = json.loads(staged.read_text(encoding='utf-8'))
+        waits = [j for j in d.values() if isinstance(j, dict) and 'wait_from' in j]
+    except (OSError, ValueError, AttributeError):
+        return
+    for j in waits:
+        del j['wait_from']
+    if waits:
+        staged.write_text(json.dumps(d, indent=1), encoding='utf-8')
 
 
 def _aside(p, before):
@@ -398,6 +436,19 @@ def _aside(p, before):
         n += 1
         to = before / f'{p.name}.{n}'
     os.replace(p, to)
+
+
+def _on_disk(folder):
+    """The names in `folder` are on the disk when this returns, where the system can promise that."""
+    if os.name == 'nt':
+        return
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def swap(config, state):
@@ -414,29 +465,45 @@ def swap(config, state):
             _remove(folder / BEFORE, folder)
         n['swapping'] = True
         note.write_text(json.dumps(n), encoding='utf-8')
-    same = config.resolve() == state.resolve()
     tops = n.get('tops') or {}
-    arriving = set(tops.get('c') or []) | set(tops.get('s') or []) if same else None
+    if not n.get('cleared'):
+        # All home state that was here goes aside first: no old list is read as the new home's, and what is in place
+        # afterwards is what arrived.
+        for folder in (config, state):
+            for name in sorted(os.listdir(folder)):
+                if not own((name,)):
+                    _aside(folder / name, folder / BEFORE)
+        n['cleared'] = True
+        note.write_text(json.dumps(n), encoding='utf-8')
     moved = 0
     for folder, staged, key in ((config, c_dir, 'c'), (state, s_dir, 's')):
-        mine = arriving if same else set(tops.get(key) or [])
-        # home state that was here and is not in what arrives: put aside, so no old list is read as the new home's
-        for name in sorted(os.listdir(folder)):
-            if name not in mine and not own((name,)):
-                _aside(folder / name, folder / BEFORE)
         for name in sorted(os.listdir(staged)) if staged.is_dir() else []:
             if own((name,)):
                 continue  # (stage refuses these; nothing of this computer's own is ever replaced)
-            dest = folder / name
-            if dest.exists() or dest.is_symlink():
-                _aside(dest, folder / BEFORE)
-            os.replace(staged / name, dest)
+            os.replace(staged / name, folder / name)
             moved += 1
+        # Whoever asked says next that this computer is home: only with every file there, and on the disk.
+        lost = [name for name in sorted(tops.get(key) or []) if not (folder / name).exists()]
+        if lost:
+            raise Refused('damaged', f'A file of the home computer is missing here ({lost[0]}).')
+        _on_disk(folder)
     discard(config, state)
     return {'ok': True, 'moved': moved, 'sha256': n['sha256']}
 
 
 # ---------------------------------------------------------------- command line
+
+def _alone(state, wait=120):
+    """The lock that keeps two of these commands apart, also when the helper that started the first one is gone."""
+    end = time.monotonic() + wait
+    while True:
+        lock = hold(state, FILES_LOCK)
+        if lock:
+            return lock
+        if time.monotonic() > end:
+            raise Refused('failed', "The home computer's files are being changed by another program here. Try again.")
+        time.sleep(0.05)
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='homestate.py')
@@ -447,7 +514,10 @@ def main(argv=None):
     ap.add_argument('--in', dest='src')
     ap.add_argument('--sha256')
     a = ap.parse_args(argv)
+    alone = None
     try:
+        if a.verb != 'status':
+            alone = _alone(a.state)
         if a.verb == 'pack':
             if not a.out:
                 ap.error('pack needs --out FILE')
@@ -468,6 +538,9 @@ def main(argv=None):
     except OSError as e:
         print(json.dumps({'ok': False, 'error': f'It could not be done ({e}).', 'kind': 'failed'}))
         return 1
+    finally:
+        if alone:
+            alone.close()
     print(json.dumps(r))
     return 0
 

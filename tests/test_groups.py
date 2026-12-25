@@ -8,6 +8,7 @@ import fleet, server  # noqa: E402
 from tests.test_server import MACH  # noqa: E402
 from tests.test_reaper import Machine  # noqa: E402
 from tests.test_threads import chat, sid, NOW  # noqa: E402
+from tests.helpers import hub_says  # noqa: E402
 
 
 class GroupsTest(unittest.TestCase):
@@ -17,7 +18,7 @@ class GroupsTest(unittest.TestCase):
         app = server.App(fleet.Fleet(MACH, self.m, clock=lambda: NOW), state_dir=Path(mkdtemp()), web_dir=Path(mkdtemp()),
                          clock=lambda: NOW, cfg_dir=self.cfg)
         app._refresh_soon = lambda *a, **k: None
-        app.feat.reaper.opened = lambda: set()
+        hub_says(app.feat.reaper)
         self.app = app
 
     def op(self, **body):

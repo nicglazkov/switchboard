@@ -128,9 +128,10 @@ pub trait Platform: Send + Sync {
     fn unregister(&self, _app: &Path) -> io::Result<Applied> {
         Ok(Applied::Done)
     }
-    /// Removes the installed app. Windows overrides it, because the uninstaller may be running from inside it.
-    fn remove_app(&self, app: &Path) -> io::Result<()> {
-        crate::swap::remove_tree(app)
+    /// Removes the installed app. Windows overrides it, because the uninstaller may be running from inside it. Skipped
+    /// says what harmless thing is still there, as a whole sentence.
+    fn remove_app(&self, app: &Path) -> io::Result<Applied> {
+        crate::swap::remove_tree(app).map(|_| Applied::Done)
     }
     /// The last thing before the process exits: temp files, and on Windows the uninstaller's own exe.
     fn cleanup(&self) {}
@@ -240,7 +241,7 @@ mod tests {
 
     #[test]
     fn reads_the_version_from_info_plist() {
-        let app = std::env::temp_dir().join(format!("sb-install-plist-{}/X.app", std::process::id()));
+        let app = crate::testdir::path("sb-install-plist").join("X.app");
         std::fs::create_dir_all(app.join("Contents")).unwrap();
         assert_eq!(info_plist_version(&app), None);
         std::fs::write(
@@ -255,7 +256,7 @@ mod tests {
 
     #[test]
     fn probes_writability() {
-        let d = std::env::temp_dir().join(format!("sb-install-w-{}", std::process::id()));
+        let d = crate::testdir::path("sb-install-w");
         std::fs::create_dir_all(&d).unwrap();
         assert!(writable(&d));
         assert!(!writable(&d.join("missing")));

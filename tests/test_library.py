@@ -247,7 +247,8 @@ class PackTest(unittest.TestCase):
         src = {m['name']: m for m in self.sb.library_sources()['mcp']}
         self.assertEqual(src['scrap']['env_names'], ['HOME_DIR', 'WEB_FETCH_KEY'])
         self.assertNotIn('super-secret', json.dumps(src))
-        r = self.sb.rpc({'verb': 'library_pack', 'kind': 'mcp', 'source': 'scrap'}, NOW, agents=[])
+        self.assertIn('scrap/lib/x.py', self.sb.rpc({'verb': 'library_pack', 'kind': 'mcp', 'source': 'scrap'}, NOW, agents=[])['error'])
+        r = self.sb.rpc({'verb': 'library_pack', 'kind': 'mcp', 'source': 'scrap'}, NOW, agents=[])  # the list was shown
         self.assertTrue(r['ok'], r)
         self.assertEqual((r['tool'], r['secrets']), ('scrap', ['WEB_FETCH_KEY', 'HOME_DIR']))
         buf = b''
@@ -279,9 +280,152 @@ class PackTest(unittest.TestCase):
         names = [e[0] for e in entries]
         self.assertIn('files/srv/srv.py', names)
         self.assertFalse(any('private' in n for n in names))
-        entries, _ = self.sb.mcp_bundle('h', {'command': 'x', 'args': ['~', str(self.home)]}, 'h')  # the home folder is never copied
-        self.assertEqual(json.loads(dict(entries)['.mcp.json'])['mcpServers']['h']['args'], ['~', str(self.home)])
-        self.assertFalse(any(n.startswith('files/') for n, *_ in entries))
+        for a in ('~', str(self.home)):  # the home folder is never copied
+            with self.assertRaisesRegex(ValueError, 'takes the folder'):
+                self.sb.mcp_bundle('h', {'command': 'x', 'args': [a]}, 'h')
+
+    # ---- #299: what may not leave with a tool. Every key here is made up.
+    def pack(self, conf, **req):
+        (self.home / '.claude.json').write_text(json.dumps({'mcpServers': {'srv': conf}}))
+        return self.sb.rpc(dict({'verb': 'library_pack', 'kind': 'mcp', 'source': 'srv'}, **req), NOW, agents=[])
+
+    def server(self, **files):
+        d = self.home / 'work' / 'mcp'
+        d.mkdir(parents=True, exist_ok=True)
+        (d / 'server.py').write_text('print(1)\n')
+        for rel, text in files.pop('more', {}).items():
+            (d / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / rel).write_text(text)
+        return d
+
+    def test_an_mcp_import_leaves_keys_and_everything_that_is_not_code(self):
+        pem = '-----BEGIN ' + 'PRIVATE KEY-----\n' + 'MadeUp0' * 12 + '\n-----END PRIVATE KEY-----\n'
+        bad = {'.env': 'API_KEY=made-up', '.env.local': 'A=1', 'prod.env': 'A=1', 'id_ed25519': 'x', 'cert.pem': 'x', 'a.key': 'x',
+               'credentials.json': '{}', 'Client_Secret_1.json': '{}', '.npmrc': 'x', '.ssh/config.py': 'x', 'conf/.aws/x.json': '{}',
+               'lib/hidden.py': 'K = """' + pem + '"""', 'lib/tok.py': 'T = "ghp_' + 'a1B2c3' * 6 + '"', 'lib/pw.py': 'password = "hunter22x"',
+               'db.py': 'U = "postgres://me:hunter22x@db.example.com/x"', 'conf/app.yaml': 'name: x\napi_key: made-up-value\n',
+               'conf/app.json': '{"clientSecret": "made-up-value"}', 'notes/diary.md': 'private', 'data.csv': '1', 'photo': 'x', 'server.py~': 'x'}
+        good = {'lib/x.py': 'import os\nTOKEN = os.environ["API_TOKEN"]\nAPI_KEY = "API_KEY"\n', 'package.json': '{"name": "x", "author": "Studio"}',
+                'requirements.txt': 'requests==2.0\n', 'conf/ok.yaml': 'token: ${API_TOKEN}\n', 'run': '#!/bin/sh\n',
+                'node_modules/lex/index.js': 'x = {token: "Punctuator"}'}
+        d = self.server(more={**bad, **good})
+        if os.name != 'nt':
+            (self.home / 'private.py').write_text('x')
+            os.symlink(self.home / 'private.py', d / 'link.py')
+        left = []
+        entries, _ = self.sb.mcp_bundle('srv', {'command': 'python3', 'args': [str(d / 'server.py')]}, 'srv', left=left)
+        self.assertEqual({n for n, _ in entries if n.startswith('files/')}, {'files/mcp/' + n for n in ('server.py', *good)})
+        said = dict(left)
+        for n in bad:
+            if not n.startswith(('.ssh/', 'conf/.aws/')):
+                self.assertIn('mcp/' + n, said)
+        self.assertIn('mcp/.ssh', said)
+        self.assertIn('mcp/conf/.aws', said)
+        self.assertEqual((said['mcp/.env'], said['mcp/lib/tok.py'], said['mcp/notes/diary.md']), ('may hold a key', 'may hold a key', 'not code'))
+
+    def test_the_list_is_shown_before_anything_leaves(self):
+        d = self.server(more={'.env': 'API_KEY=made-up', 'notes/a.txt': 'x'})
+        conf = {'command': 'python3', 'args': [str(d / 'server.py')]}
+        r = self.pack(conf)
+        self.assertFalse(r['ok'])
+        self.assertNotIn('id', r)
+        for w in ('Nothing was copied', 'mcp/server.py', 'mcp/.env (may hold a key)', 'mcp/notes/a.txt (not code)', 'again'):
+            self.assertIn(w, r['error'])
+        self.assertNotIn('made-up', r['error'])
+        self.assertEqual(list((self.sb.lib_root() / '.packs').glob('*.tar.gz')), [])
+        (d / 'new.py').write_text('x')  # another file since: the list is shown again
+        r = self.pack(conf)
+        self.assertIn('mcp/new.py', r['error'])
+        r = self.pack(conf)
+        self.assertTrue(r['ok'], r)
+        self.assertIn('mcp/.env', r['skipped'])
+        self.assertFalse(self.pack(conf)['ok'], 'each import shows it')
+        self.assertTrue(self.pack({'command': 'npx', 'args': ['-y', 'some-server']})['ok'], 'no files, nothing to show')
+
+    def test_a_key_in_any_argument_is_hidden_and_refused(self):
+        for args in (['--header=Authorization: Bearer abc'], ['-c', 'export API_KEY=abc; run'], ['--header', 'X-Thing: abc'], ['-H', 'X-Thing: abc'],
+                     ['--env=API_KEY=abc'], ['-c', 'run --token abc'], ['{"apiKey": "abc"}'], ['--dsn=postgres://me:abc@db.example.com/x'],
+                     ['--url=https://example.com/x?k=abc'], ['--access-key', 'abc'], ['--key=abc'], ['--accessKey=abc'],
+                     ['API_KEY=a\nabc'], ['x' * 400 + ' --token abc'], ['--opt=ghp_' + 'abc123' * 6], ['run Bearer abc'],
+                     ['--x'] * 60 + ['--token=abc']):
+            conf = {'command': 'python3', 'args': args}
+            self.assertNotIn('abc', json.dumps(self.sb.mcp_server_info('srv', conf, 'user')), args)
+            r = self.pack(conf)
+            self.assertFalse(r['ok'], args)
+            self.assertNotIn('abc', r['error'])
+        long = '609dj45d7gl546wl1mn7dsbh0000gn'
+        for arg in ('--opt=' + long, '--token=/' + long, '--opt=/x/ghp_' + long, 'run --opt=/x ' + long):
+            self.assertNotIn(long, json.dumps(self.sb.redact_args([arg])), 'still hidden')
+        for arg in ('--db=/srv/x?sig=', '--opt=/srv/x&', '--opt=/srv/x#', '--opt=/srv/x,', '--opt=/srv/x:', '--opt=/srv/x;',
+                    '--opt=/srv/x=', '--opt=/srv/x@', '--opt=//user:', '--opt=/', '--opt=~', '--opt=/ab-cd_', '--opt=/ab+'):
+            for end in ('', '@host/x') if arg == '--opt=//user:' else ('',):
+                self.assertNotIn(long, json.dumps(self.sb.redact_args([arg + long + end])), 'a key behind a path')
+                self.assertIn('looks like a key', self.pack({'command': 'python3', 'args': [arg + long + end]})['error'], arg)
+        shell = {'command': 'env API_KEY=abc python3'}
+        self.assertNotIn('abc', json.dumps(self.sb.mcp_server_info('srv', shell, 'user')))
+        self.assertIn('looks like a key', self.pack(shell)['error'])
+        for args in (['-y', '@scope/server-files@1.2.3'], ['--port=8080', '-v'],
+                     ['--url=https://example.com/mcp'], ['-c', 'cd /srv && run'], ['--monkey=1', '--name', 'my key ring'],
+                     ['/private/var/folders/td/' + long, '--root=/private/var/folders/td/' + long, '-d=~/' + long,
+                      '--root=C:\\Data\\' + long]):  # a folder's name can be long and have digits
+            self.assertEqual(self.sb.redact_args(args), args)
+
+    def test_a_folder_or_file_that_is_not_the_servers_code(self):
+        docs = self.home / 'Documents'
+        docs.mkdir()
+        (docs / 'letter.md').write_text('x')
+        (docs / 'tool.py').write_text('x')
+        (docs / 'other.py').write_text('x')
+        d = self.server(more={'data/x.json': '{}', '.env': 'A=1', 'conf.json': '{}'})
+        run = str(d / 'server.py')
+        for a in ('~/Documents', str(docs), '--root=' + str(docs), str(self.tmp)):
+            r = self.pack({'command': 'python3', 'args': [run, a]})
+            self.assertIn('takes the folder', r['error'])
+        self.assertIn("isn't part of its code", self.pack({'command': 'python3', 'args': [run, str(docs / 'letter.md')]})['error'])
+        self.assertIn('may hold a key', self.pack({'command': 'node', 'args': [run, str(d / '.env')]})['error'])
+        entries, _ = self.sb.mcp_bundle('srv', {'command': 'python3', 'args': [run, str(d / 'data'), '--conf=' + str(d / 'conf.json')]}, 'srv')
+        self.assertEqual(json.loads(dict(entries)['.mcp.json'])['mcpServers']['srv']['args'],
+                         ['${CLAUDE_PLUGIN_ROOT}/files/mcp/' + x if not x.startswith('--') else '--conf=${CLAUDE_PLUGIN_ROOT}/files/mcp/conf.json'
+                          for x in ('server.py', 'data', '--conf')])
+        entries, _ = self.sb.mcp_bundle('srv', {'command': 'python3', 'args': [str(docs / 'tool.py')]}, 'srv')
+        self.assertEqual([n for n, _ in entries if n.startswith('files/')], ['files/tool/tool.py'], 'only the file from a folder of other things')
+
+    @unittest.skipIf(os.name == 'nt', 'symlinks')
+    def test_a_link_is_followed_before_it_is_judged(self):
+        (self.home / '.ssh').mkdir()
+        (self.home / '.ssh' / 'run.py').write_text('x')
+        d = self.server()
+        os.symlink(self.home / '.ssh' / 'run.py', d / 'go.py')
+        (d / '.env').write_text('A=1')
+        os.symlink(d / '.env', d / 'env.py')
+        for f in ('go.py', 'env.py'):
+            self.assertIn('may hold a key', self.pack({'command': 'python3', 'args': [str(d / f)]})['error'])
+
+    def test_two_servers_of_one_name_are_not_mixed_up(self):
+        (self.home / '.mcp.json').write_text(json.dumps({'mcpServers': {'srv': {'command': 'npx', 'args': ['b']}}}))
+        r = self.pack({'command': 'npx', 'args': ['a']})
+        self.assertIn('more than one', r['error'])
+        self.assertTrue(self.pack({'command': 'npx', 'args': ['a']}, scope='user')['ok'])
+
+    def test_a_skill_or_plugin_leaves_its_keys_too(self):
+        d = self.home / '.claude' / 'skills' / 'web'
+        d.mkdir(parents=True)
+        (d / 'SKILL.md').write_text('---\ndescription: x\n---\nx')
+        (d / 'notes.md').write_text('goes along')
+        (d / '.env.example').write_text('API_KEY=')
+        (d / '.env').write_text('API_KEY=made-up')
+        req = {'verb': 'library_pack', 'kind': 'skill', 'source': 'web'}
+        r = self.sb.rpc(req, NOW, agents=[])
+        self.assertIn('.env (may hold a key)', r['error'])
+        self.assertTrue(self.sb.rpc(req, NOW, agents=[])['ok'])
+        files = self.files_of(self.sb.pack_folder(d)[0])
+        self.assertEqual({n for n in files if n.startswith('skills/')}, {f'skills/web/{n}' for n in ('SKILL.md', 'notes.md', '.env.example')})
+        out, bad = self.sb.publish_tool({'path': str(d)}, lambda *a: {}, 'desk')
+        self.assertIn('may hold a key, so tell the user: .env.', out['note'])
+        p = make_plugin(self.tmp / 'plug', 'demo')
+        (p / '.mcp.json').write_text(json.dumps({'mcpServers': {'demo': {'command': 'x', 'env': {'API_KEY': 'made-up-value'}}}}))
+        with self.assertRaisesRegex(ValueError, r'\.mcp\.json.*may hold a key'):
+            self.sb.pack_folder(p)
 
 
 class InstallTest(JobBase):
@@ -341,6 +485,113 @@ class InstallTest(JobBase):
         self.assertFalse((self.sb.lib_root() / 'demo' / '2').exists())
         self.sb.library_drop({'tool': 'demo'}, lambda: [])
         self.assertFalse((self.sb.lib_root() / 'demo').exists())
+
+    # ---- #307: versions nobody uses go, and two changes at once both stay
+    def test_nothing_is_removed_without_the_claim(self):
+        p = make_plugin(self.tmp / 'p1', 'demo')
+        self.put(p, 'demo', 1)
+        old = self.sb.lib_root() / 'demo' / '9'
+        old.mkdir()
+        with mock.patch.object(self.sb, 'lock_take', return_value=False), mock.patch.object(self.sb, 'UPDATE_LOCK_WAIT', 0):
+            self.assertEqual(self.sb._prune_tool('demo', {9}, set()), [1, 9])
+        self.assertTrue(old.is_dir())
+        self.assertEqual(self.sb._prune_tool('demo', {9}, set()), [1])
+        self.assertFalse(old.exists())
+
+    def state(self, agents):
+        r = self.sb.rpc({'verb': 'library_state'}, NOW, agents=agents)
+        self.assertTrue(r['ok'], r)
+        return r
+
+    def versions(self, tool='demo'):
+        d = self.sb.lib_root() / tool
+        return sorted(x.name for x in d.iterdir()) if d.exists() else []
+
+    def test_an_old_version_goes_after_its_last_chat_ends(self):
+        p = make_plugin(self.tmp / 'p1', 'demo')
+        self.put(p, 'demo', 1)
+        self.sb.chat_tools_put(SID_A, ['demo'], {'demo': 1})
+        running = [{'sessionId': SID_A, 'status': 'busy', 'kind': 'background'}]
+        (p / 'files' / 'server.py').write_text('print(2)\n')
+        self.put(p, 'demo', 2, agents=running)
+        self.state(running)
+        self.state(self.sb._NoAgents())  # nobody knows what runs: nothing goes
+        self.assertEqual(self.versions(), ['1', '2'])
+        self.state([dict(running[0], status='stopped')])
+        self.assertEqual(self.versions(), ['2'])
+        self.assertEqual(set(self.sb.lib_index()['tools']['demo']['versions']), {'2'})
+        self.sb.chat_tools_put(SID_A, ['demo'], {'demo': 2})
+        self.sb.library_drop({'tool': 'demo'}, lambda: running)
+        self.state(running)
+        self.assertEqual(self.versions(), ['2'], 'dropped, but a chat still runs it')
+        self.state([])
+        self.assertFalse((self.sb.lib_root() / 'demo').exists())
+
+    def test_nothing_is_asked_when_no_old_version_is_there(self):
+        self.put(make_plugin(self.tmp / 'p1', 'demo'), 'demo', 1)
+        with mock.patch.object(self.sb, 'agents_known', side_effect=AssertionError('asked')):
+            self.sb.library_tidy(lambda: self.fail('asked'))
+        self.assertEqual(self.versions(), ['1'])
+
+    def test_a_chat_that_is_just_starting_keeps_its_version(self):
+        p = make_plugin(self.tmp / 'p1', 'demo')
+        self.put(p, 'demo', 1)
+        rec = self.sb.tools_pending_put(self.tmp, self.sb.tools_rec(['demo'], {'demo': 1}, None, [], {}, ['demo']), time.time())
+        (p / 'files' / 'server.py').write_text('print(2)\n')
+        self.put(p, 'demo', 2)
+        self.assertEqual(self.versions(), ['1', '2'])
+        rec.unlink()
+        self.state([])
+        self.assertEqual(self.versions(), ['2'])
+
+    def test_a_damaged_index_removes_nothing(self):
+        self.put(make_plugin(self.tmp / 'p1', 'demo'), 'demo', 1)
+        for f in self.sb.lib_root().glob('index.json*'):
+            f.write_text('{')
+        self.sb.library_tidy(lambda: [])
+        self.assertEqual(self.versions(), ['1'])
+
+    def test_leftover_uploads_and_packs_go(self):
+        old, new = time.time() - 2 * 3600, time.time()
+        want = []
+        for d in ('.parts', '.packs'):
+            (self.sb.lib_root() / d).mkdir(parents=True, exist_ok=True)
+            for n, at in (('old', old), ('new', new)):
+                f = self.sb.lib_root() / d / f'{n}.part'
+                f.write_text('x')
+                os.utime(f, (at, at))
+            want.append(f)
+        half = self.sb.lib_root() / 'demo' / '.1.9.tmp'  # an install that stopped halfway through unpacking
+        half.mkdir(parents=True)
+        os.utime(half, (old, old))
+        self.state([])
+        self.assertEqual([f for d in ('.parts', '.packs') for f in (self.sb.lib_root() / d).iterdir()], want)
+        self.assertFalse(half.parent.exists())
+
+    def test_two_tools_at_once_are_both_there_after(self):
+        one, two, gone = (make_plugin(self.tmp / n, n) for n in ('one', 'two', 'gone'))
+        self.put(gone, 'gone', 1)
+        asked, go = threading.Event(), threading.Event()
+
+        def slow():  # Claude Code takes its time to say which chats run
+            asked.set()
+            go.wait(10)
+            return []
+        data = self.sb.pack_folder(one, 'one')[0]
+        req = {'tool': 'one', 'version': 1, 'sha256': hashlib.sha256(data).hexdigest(), 'offset': 0,
+               'data': base64.b64encode(data).decode(), 'done': True}
+        (self.sb.lib_root() / 'one' / '7').mkdir(parents=True)  # an old version, so it has to ask
+        t = threading.Thread(target=self.sb.library_put, args=(req, slow))
+        t.start()
+        try:
+            self.assertTrue(asked.wait(10))
+            self.put(two, 'two', 1)
+            self.sb.library_drop({'tool': 'gone'}, lambda: [])
+        finally:
+            go.set()
+            t.join(10)
+        self.assertEqual(set(self.sb.lib_index()['tools']) & {'one', 'two', 'gone'}, {'one', 'two'})
+        self.assertEqual((self.versions('one'), self.versions('two'), self.versions('gone')), (['1'], ['1'], []))
 
     def test_mcp_servers_of_a_tool_with_secrets_run_through_tool_run(self):
         self.put(make_plugin(self.tmp / 'p1', 'keyed', secrets=['API_KEY']), 'keyed', 1)
@@ -799,6 +1050,55 @@ class ServerLibraryTest(unittest.TestCase):
         self.assertEqual(str(e.exception), "That tool's files are missing on the server. Publish it again.")
         r = self.app.post('/api/new', {'machine': 'desk', 'folder': '', 'prompt': 'hi', 'tools': ['alpha']})
         self.assertEqual(self.wait(r['job'])['state'], 'done')
+
+
+
+class LostAnswer(unittest.TestCase):
+    """A send that worked though its last answer was lost leaves no error once the computer is asked (#314)."""
+    setUp, publish, install_of = ServerLibraryTest.setUp, ServerLibraryTest.publish, ServerLibraryTest.install_of
+
+    def check(self):
+        self.lib.states['lap']['at'] = 0
+        self.lib.after_poll()
+
+    def test_the_error_goes_when_the_computer_says_it_has_the_latest(self):
+        self.publish(make_plugin(self.tmp / 'a', 'alpha'), 'alpha')
+        real = self.app._call
+
+        def lose(name, req, *a, **kw):
+            r = real(name, req, *a, **kw)
+            if req['verb'] == 'library_put' and req['done']:
+                raise server.HttpError(504, 'the machine did not answer in time')
+            return r
+        self.app._call = lose
+        with self.assertRaises(server.HttpError):
+            self.lib.push('lap', 'alpha')
+        self.assertIn('did not answer', self.lib.errors[('lap', 'alpha')])
+        self.lib.d['machines']['lap'] = ['alpha']
+        self.app._call = real
+        self.lib.states.setdefault('lap', {})
+        self.check()
+        self.assertEqual(self.install_of('lap', 'alpha'), 1)
+        self.assertNotIn(('lap', 'alpha'), self.lib.errors)
+
+    def test_an_error_from_a_send_that_failed_stays(self):
+        self.publish(make_plugin(self.tmp / 'a', 'alpha'), 'alpha')
+        self.app.post('/api/library/connect', {'tool': 'alpha', 'machine': 'lap', 'on': True})
+        real = self.app._call
+
+        def fail(name, req, *a, **kw):
+            if req['verb'] == 'library_put':
+                raise server.HttpError(502, 'no room on the disk')
+            return real(name, req, *a, **kw)
+        self.app._call = fail
+        (self.tmp / 'a' / 'files' / 'server.py').write_text('print(9)\n')
+        self.publish(self.tmp / 'a', 'alpha')
+        for _ in range(3):
+            self.check()
+            self.assertIn('no room', self.lib.errors[('lap', 'alpha')], 'it still has version 1')
+        self.app._call = real
+        self.check()
+        self.assertEqual((self.install_of('lap', 'alpha'), self.lib.errors), (2, {}))
 
 
 if __name__ == '__main__':

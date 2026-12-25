@@ -28,10 +28,12 @@ Python, standard library only, one process. It runs on the computer that stays o
 
 Module map: `server.py` (HTTP routes, the poller), `fleet.py` (calls to the computers), `nodes.py` (computers linked
 through the hub), `term.py` (terminal tickets), `features.py` (cleanup, threads, picking a computer, dispatch),
-`budget.py` (the usage budget), `library.py` (tools shared between computers), `flags.py`, `notes.py`,
+`later.py` (work that waits for a computer, a time or the plan's reset), `budget.py` (the usage budget), `library.py`
+(tools shared between computers), `projects.py` (which folders are the same project), `flags.py`, `notes.py`,
 `bonjour.py` (finding the server on the local network), `addresses.py` (the addresses it tells the apps to keep),
-`keys.py` (the keys mode, and whether keys only is safe), `pushcrypto.py` (signing and sealing pushes for the
-gateway) and `downloads.py` (port 8131).
+`keys.py` (the keys mode, and whether keys only is safe), `apns.py` (notifications to iPhones, with curl), `winhttp.py`
+(the same on Windows, whose curl can't do HTTP/2), `pushcrypto.py` (signing and sealing pushes for the gateway) and
+`downloads.py` (port 8131).
 
 ## The helper: `agent/sb.py`
 
@@ -41,6 +43,10 @@ one, stop one). The server reaches it in one of two ways:
 
 - **ssh**, with a key that can only run `sb.py` (a forced command, no shell);
 - **a link through the hub**, for computers that have no ssh server or sit behind another router.
+
+Over the link, a computer works on a limited number of requests at once: two for each processor, from 8 to 32. A few
+more wait in line for up to 5 seconds. The rest get a "busy" answer, and the server sends them again while at least
+half of the request's time would be left to do the work. Stopping a chat has its own line, and terminals never wait.
 
 ### Places: where chats and the file browser may go
 
@@ -71,13 +77,34 @@ Routes:
 
 - `GET /api/places/<m>`: the sidebar.
 - `GET /api/files/<m>?folder=`: one folder, or one file with `&name=`.
+- `GET /api/search`: what was typed and answered in every chat. Each computer searches its own index
+  (`state/search/said.db`, SQLite) and the server puts the answers together. It keeps none of the text.
 - `GET /api/transcript/<m>/<sid>`: a chat as its messages, for the phone apps' chat page: what was typed, what
   Claude wrote, and each tool call with its output or its changes, a slice at a time (`?before=` pages back,
   `?after=` asks for what is new). The computer the chat is on reads it from Claude Code's own transcript when
-  asked. Nothing is kept by the server, and long output is cut to its start and its end.
+  asked. Nothing is kept by the server, and long output is cut to its start and its end. `?subagent=<id>` reads one of
+  the chat's subagents instead.
+- `GET /api/subagents/<m>/<sid>`: the chat's subagents, with who started each one, what it was asked, its state, time,
+  tokens and result. The computer reads the start and the end of each subagent's transcript when asked.
 - `GET /api/folder_check/<m>?folder=`: answers `yes`, `ask` or `no`.
 - `POST /api/machines {op: "roam"}`: turns "Anywhere in home" on or off.
 - `POST /api/privacy_settings {machine}`: opens the Files and Folders pane on that Mac's screen.
+
+### Optional settings
+
+`server/options.py` has one description of each optional setting: what it does, what it sends or changes, what it uses
+of a plan, and what happens when it's off. Settings, the desktop setup sheet and `scripts/install/setup.py` all show
+those words.
+
+- `GET /api/setup/options`: `{options: [{key, kind, label, does, sends, usage, off, on, where}], new: [key]}`.
+  `new` is what an update brought that nobody has been told about.
+- `POST /api/setup/options {key: true|false}`: saves all of them, or none when a key or a value is wrong. It also marks
+  every setting as seen (`options_seen` in `prefs.json`), so `{}` only does that.
+- `POST /api/setup/options/answer {answer: "keep"|"off"}`: answers the one-time question to an install that had them turned on
+  by mistake (#276). The first answer counts, and a later one gets `took: false`. While the question is open, or an update brought a
+  setting, `GET /api/sessions` has `optional`. See `docs/specs/2026-12-24-optional-settings-question.md`.
+
+A setting added later is off on every server until someone turns it on. Don't add it to `SEEN_FIRST`.
 
 ### Notifications
 
@@ -172,7 +199,7 @@ running node.
 | `POST /pair/new` | At home: a code and a link for one new device |
 | `POST /pair/join` | On any other computer: pair with a home computer |
 | `GET /devices` | At home: the paired devices |
-| `POST /devices/remove` | At home: forget a device and cut it off |
+| `POST /devices/remove` | At home: forget a device and cut it off. `waiting` is true while the hub still has to forget it |
 | `POST /relay` | Set the relay, or none |
 
 It answers its own computer only. The connection must come from this computer, the `Host` must name it, there
@@ -261,7 +288,12 @@ own Bonjour step (`Resolver::set_discovery`) is off in the desktop app, so it ne
 its own; the board's search decides. "Search again" is also on the screen for a saved address that does not answer.
 The Mac app lists `_switchboard._tcp` in `NSBonjourServices`, which macOS needs before it lets the app browse.
 
-**Running the server here.** "Run the server on this computer" opens a guided sheet (`sb-desktop/src/serversetup.rs`;
+**The picture.** All these screens and setup's own are a strip under one picture (`sb-desktop/src/setupscene.rs`, which
+draws with `sb-scene`, below). `BoardView::scene_now` works out what the picture shows from the same state the text
+comes from, so it can't be ahead of it: the lamp's windows light up with the installer's real steps, and stay where they
+are when it stalls. The card for a saved address that doesn't answer has no picture.
+
+**Running the server here.** "Run the server on this computer" opens setup (`sb-desktop/src/serversetup.rs`;
 the checks and words are plain code in `sb-core/src/hostsetup.rs`). It checks that this is not a laptop (a built-in
 battery from `pmset -g batt` or a laptop model name on a Mac, `/sys/class/power_supply` and the chassis type on Linux,
 `GetSystemPowerStatus` on Windows; a laptop needs an explicit "use it anyway"), that Python 3.9 or newer is there,
@@ -269,7 +301,13 @@ that ports 8130 to 8132 are free, and whether the search found another server (a
 the installer from the app's server kit as the user, never with sudo:
 `install-server.sh --yes --no-setup`, plus `--hub-binary` when the kit has a hub or `--no-hub` when it does not, with
 stdout piped. Each `== <step>` line the installer prints moves the progress list on; a failure shows its last lines
-and "Try again". When it is done the app saves `http://localhost:8130`, and the last page says how to keep the
+and "Try again". When it is done the app saves `http://localhost:8130` and shows the optional
+settings from `GET /api/setup/options`, with a row for this computer's own notifications. Switches only change what is
+picked (`hostsetup::Choices`) and raise or lower that setting's flag; the button sends the ones that differ in one POST,
+so closing setup changes nothing. After that come the accounts, the phone, the other computers and the first chat, each
+with a way past it. They open the windows those things already have. Settings > Server has "Run setup again", which
+starts at the optional settings and never runs the installer.
+The last page says what is on and where to change it, how to keep the
 computer awake (it opens the Energy or Battery settings and never changes them itself) and how phones and other
 computers find it.
 
@@ -294,7 +332,8 @@ up a request. After every good refresh the app merges it into the saved list (`s
 - a learned address the user removes in Settings is not learned again unless they type it.
 
 The address in use is noted as the last one that worked, and probes that got no answer are noted as failing.
-Times are written at most once an hour, so a poll does not rewrite the settings file.
+Times are written at most once an hour, and an address a full list has no room for is no change, so a poll does not
+rewrite the settings file.
 
 **Upgrading.** Builds that had the server's address built in saved no list. On the first start without one, the
 app seeds it from the snapshot cache: the server that answered last, and the addresses that reply listed if the
@@ -320,6 +359,9 @@ never on the board, only in the tab row, and it is not saved with the tabs for t
   where a chat's tab shows its computer. A clean exit closes the tab; an error keeps the last output with Restart.
   Closing the tab ends the shell, and asks first when another program is in front (the PTY's foreground process
   group is not the shell's; Windows cannot tell, so it never asks). A dropped file types its path at the cursor.
+- **A program that isn't reading.** Typing waits on a thread of its own, so the tab stays usable and closing it still
+  ends the shell. On macOS and Linux, Ctrl+C then drops the rest of a paste that is still waiting and interrupts the
+  program.
 - **Opening one.** Cmd+T (Ctrl+Shift+T on Windows and Linux) opens the default shell. The command palette (Cmd+K)
   lists a "New terminal" row per shell first, so Cmd+K then Enter does the same, and the chevron beside "+" lists
   them too. Cmd+O (Ctrl+Shift+O) finds a chat to open in a terminal.
@@ -342,6 +384,15 @@ for the app's side).
   newest list names. Since the app checks the signature and each file's SHA-256, neither the server nor GitHub can
   change what it installs. A check that fails says why in Settings > Updates instead of "This is the newest
   version".
+- **The server's own update.** The app names a version and the kit's SHA-256 (`POST /api/server/update`).
+  `server/selfupdate.py` fetches that release's `latest.json` and `latest.json.sig` itself and checks them with
+  `server/ed25519.py` and the public keys in `server/update.pub`, which the pack scripts put in the kit from
+  `SB_UPDATE_PUBKEY`. The list has to name that version and that SHA-256, or nothing is downloaded. An update that
+  fails before its installer runs touches no service. If the installer fails or is killed, the updater ends what it left
+  running, puts the old server, hub and Python back together, and restarts the parts. When the installer already did
+  that, only the parts that don't run are started (`switchboard start --missing`). The result is written last. The
+  updater refuses when its state folder isn't the installed server's, or when systemd or launchd runs the services from
+  another home folder.
 - **When.** One check about a minute and a half after launch, then once a day, never two at once. Settings has
   Check now.
 - **What.** Only a build that is newer in both senses: the version may not go back (semantic version order) and
@@ -353,6 +404,11 @@ for the app's side).
   with `renamex_np(RENAME_SWAP)`; on Windows the running exe is renamed to `Switchboard.old.exe` and the new one
   takes its name; on Linux the new binary is renamed over the old one, which is kept as `Switchboard.old`. The old
   build stays until the new one reports healthy (20 seconds of running, or a clean quit).
+- **One list.** `GET /api/updates` (`server/updates.py`) has every update that waits: the home server, the helper on
+  each computer and, when the app says its own version (`?app=0.9.23&build=<id>&os=mac&device=<its own id>`), that app.
+  Each entry says what restarts, how many chats run there, where the notes are, and whether it's ready, running, failed
+  or on a computer that's off. `POST /api/updates/later` (`{id, target}`) puts one off until a newer version. The list is
+  worked out each time, so an entry goes away once that part is up to date. No app shows it yet (#273).
 - **Rollback.** `update.json` in the settings folder notes the install. If the new build starts a second time
   without having reported healthy, it crashed or would not start, so it puts the old build back, opens it and
   exits. The swap touches only the app, the kept copy and `update.json`: never settings or first-run choices.
@@ -371,10 +427,37 @@ it out. The log folder is `~/Library/Logs/Switchboard` on macOS, `%LOCALAPPDATA%
 - A panic (`src/panics.rs`) goes to the log and to `crash-<time>.txt` in the same folder, the 10 newest kept, and
   then ends the process. To read its backtrace, see
   [Building and releasing](building.md).
+- The first "already borrowed" error of a run (something ran while the app was in the middle of a change) is followed
+  by the build, its load address and the addresses it came from, with no folders or chat text. They are read the way
+  a crash's are.
 - About has Show log (opens the folder), Copy diagnostics (version, build, OS and the last 200 log lines, without the
   server address) and Open source licenses.
 - `switchboard-hub` and `switchboard-node` print to stderr and keep no log files of their own; whatever runs them
   (launchd, systemd) decides where that goes.
+
+## The picture in setup: `native/crates/sb-scene`
+
+The lighthouse picture is drawn with wgpu (Vulkan, Metal or DirectX 12) into memory, on its own thread, and handed to
+the app as images. It has no window and doesn't know about GPUI. `Setup` is all it's told: the step, how each computer
+is doing (off, working with a real number, stalled, failed, on), the settings, the accounts, the phone and the first
+chat. `islands.rs` turns that into targets for springs, so a change in the middle of a move goes on from there.
+`camera.rs` does the same for the camera.
+
+`Stage` has the thread. While something moves it draws 60 pictures a second, each while the one before comes back from the chip. Then it adds up 64 slightly shifted
+pictures into one clean one, and sleeps until the app says something: no timer runs. It also sleeps while the window
+can't be seen. Dropping the `Stage` ends the thread and gives the graphics memory back. What stays is wgpu's instance, because NVIDIA's Linux driver can only be loaded a
+dozen or so times in one program. Each `Frame` says where the
+computers, accounts, phone and chat are in the picture, so the app writes the names as its own text.
+
+A picture must never harm the program it's in. wgpu panics when the chip is lost, so nothing of the renderer's runs outside
+a `catch_unwind`, and a renderer whose chip is gone or hangs is left alone instead of dropped. The app hears `News::Still`
+first and never waits for the thread. News that changes nothing in the picture (most reports of progress) doesn't draw.
+
+Without a real graphics chip, when wgpu fails, or when it can't keep up even at its lowest sharpness, the app gets
+`News::Still` and shows `still(..)` instead. Those JPEGs come from the design
+preview, 1.8 MB in the app and 0.1 MB in the installer. `cargo run -p sb-scene --example steps -- <folder> 1120 688 1 258` draws
+the same steps with the crate, to compare. Built without its `gpu` feature the crate has only the state and the still
+pictures, and wgpu isn't in the program.
 
 ## The installer: `native/crates/sb-install`
 

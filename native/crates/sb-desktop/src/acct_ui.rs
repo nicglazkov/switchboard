@@ -18,13 +18,11 @@ use crate::theme::{NUM, Theme};
 pub const FILL: Duration = Duration::from_millis(700);
 pub const STAGGER_MS: u64 = 50;
 
-/// The user asked the system for less motion (macOS: Accessibility > Display > Reduce motion). SB_REDUCE_MOTION=1
-/// forces it, for checking.
+/// The user asked the system for less motion (macOS: Accessibility > Display > Reduce motion; Windows: Accessibility >
+/// Visual effects > Animation effects; GNOME: Accessibility > Reduce animation). SB_REDUCE_MOTION=1 forces it, for
+/// checking.
 /// Read again at most every 2 seconds: it is asked on every frame that draws a meter.
 pub fn reduce_motion() -> bool {
-    thread_local! {
-        static SEEN: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
-    }
     SEEN.with(|c| match c.get() {
         Some((at, on)) if at.elapsed().as_secs() < 2 => on,
         _ => {
@@ -33,6 +31,69 @@ pub fn reduce_motion() -> bool {
             on
         }
     })
+}
+
+thread_local! {
+    static SEEN: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// What GNOME said about less motion, once it was asked (`ask_desktop`).
+#[cfg(target_os = "linux")]
+static LESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// On Linux a program has to be started to know this, so it's asked once, away from the screen's thread, when setup's
+/// picture first shows. Until it answers, or if it doesn't within 2 seconds, things move.
+pub fn ask_desktop<T: 'static>(cx: &mut gpui::Context<T>) {
+    #[cfg(target_os = "linux")]
+    {
+        static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut ask = sb_core::quiet::command("gsettings");
+            ask.args(["get", "org.gnome.desktop.interface", "enable-animations"]);
+            let said = cx.background_executor().spawn(async move { said_within(ask, Duration::from_secs(2)) }).await;
+            let _ = LESS.set(said.is_some_and(|s| s.trim() == "false"));
+            SEEN.with(|c| c.set(None));
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cx;
+}
+
+/// What a program prints. None if it can't be started or isn't done in time: then it's ended.
+#[cfg(target_os = "linux")]
+fn said_within(mut cmd: std::process::Command, limit: Duration) -> Option<String> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let start = std::time::Instant::now();
+    while matches!(child.try_wait(), Ok(None)) {
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::io::read_to_string(child.stdout.take()?).ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_program_that_hangs_is_ended() {
+    let cmd = |p: &str, a: &str| {
+        let mut c = sb_core::quiet::command(p);
+        c.arg(a);
+        c
+    };
+    assert_eq!(said_within(cmd("echo", "false"), Duration::from_secs(10)).as_deref(), Some("false\n"));
+    let start = std::time::Instant::now();
+    assert_eq!(said_within(cmd("sleep", "30"), Duration::from_millis(100)), None);
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(said_within(cmd("no-such-program", ""), Duration::from_secs(1)), None);
 }
 
 #[allow(unexpected_cfgs)] // objc 0.2's msg_send! checks a cfg newer rustc does not know
@@ -53,7 +114,23 @@ fn read_reduce_motion() -> bool {
             on != objc::runtime::NO
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, out: *mut core::ffi::c_void, change: u32) -> i32;
+        }
+        const GET_CLIENT_AREA_ANIMATION: u32 = 0x1042;
+        let mut on: i32 = 1;
+        // SAFETY: this action writes one BOOL to `out`, which outlives the call, and changes nothing.
+        let ok = unsafe { SystemParametersInfoW(GET_CLIENT_AREA_ANIMATION, 0, (&raw mut on).cast(), 0) };
+        ok != 0 && on == 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        LESS.get().copied().unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     false
 }
 

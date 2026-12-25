@@ -4,7 +4,7 @@ import json, os, sys, tempfile, threading, time, unittest
 import unittest.mock
 from pathlib import Path
 from tempfile import mkdtemp
-from tests.helpers import fresh_sb, sb_options, user, assistant, entry, write_transcript
+from tests.helpers import fresh_sb, sb_options, until, user, assistant, entry, write_transcript
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, server  # noqa: E402
@@ -17,6 +17,7 @@ class BusyReportTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.sb = fresh_sb(self.tmp)
+        self.claude = 'claude.exe' if self.sb.IS_WIN else 'claude'  # the name of its process
         os.environ['SB_CLAUDE_DIR'] = str(Path(self.tmp) / 'claude')
         self.now = time.time()
         self.t = self.chat([user('2026-10-10T01:00:00Z', 'Run the agents.'),
@@ -66,6 +67,23 @@ class BusyReportTest(unittest.TestCase):
         self.assertAlmostEqual(self.sb.children_active_ts(SID, 'c0ffee00'), self.now - 30, delta=2)
         self.assertEqual(self.sb.children_active_ts(SID, '../x'), 0)
 
+    def job_task(self, ident, age):
+        d = Path(tempfile.gettempdir()) / 'claude-test-busy' / '-w' / 'c0ffee01-1111-4111-8111-111111111111' / 'tasks'
+        d.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: [p.unlink() for p in d.iterdir()])
+        (d / f'{ident}.output').write_text('building\n')
+        self.age(d / f'{ident}.output', age)
+
+    def test_the_report_counts_what_a_background_chat_has_under_its_job(self):
+        job = [{'sessionId': SID, 'id': 'c0ffee01', 'kind': 'background', 'status': 'idle'}]
+        self.job_task('b1', 5)
+        self.assertEqual(self.report(job)['commands'], ['background command'])  # writing, and no process list
+        self.job_task('b1', 1800)  # finished half an hour after the chat last wrote anything
+        with open(self.t, 'a') as f:
+            f.write(json.dumps(entry('system', '2026-10-10T01:00:06Z', content='Command running with ID: b1')) + '\n')
+        self.age(self.t, 3600)
+        self.assertEqual(self.report(job)['pending'], ['background command'])
+
     def test_the_folders_are_listed_once_for_many_chats(self):
         # 2026-11-25: a temp folder with 109,000 entries was read twice per chat, 11 to 15 s for a list of 16
         self.sub('a1', 30)
@@ -113,6 +131,53 @@ class BusyReportTest(unittest.TestCase):
         r = self.report()
         self.assertEqual((len(r['subagents']), r['commands']), (1, []))
         self.assertEqual(r['summary'], '1 subagent is still running.')
+
+    def nested(self, ident, age, rows=None, run='wf_1a2b', **meta):
+        d = Path(self.tmp) / 'claude' / 'projects' / '-w' / SID / 'subagents'
+        d = d / 'workflows' / run if run else d
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f'agent-{ident}.jsonl'
+        f.write_text(''.join(json.dumps(r) + '\n' for r in rows or [user('2026-10-10T01:00:01Z', 'Check one file')]))
+        m = d / f'agent-{ident}.meta.json'
+        m.write_text(json.dumps(dict({'description': 'Check ' + ident}, **meta)))
+        self.age(m, age)
+        self.age(f, age)
+        return f
+
+    def test_a_workflows_agents_count_as_running(self):  # issue 162: only the first folder was read
+        self.nested('b1', 20)
+        self.nested('b2', 20, run='wf_1a2b/inner/deep')
+        journal = Path(self.tmp) / 'claude' / 'projects' / '-w' / SID / 'subagents' / 'workflows' / 'wf_1a2b' / 'journal.jsonl'
+        journal.write_text('{}\n')
+        self.age(journal, 10)
+        r = self.report()
+        self.assertEqual(sorted(r['subagents']), ['Check b1', 'Check b2'], 'the journal is not an agent')
+        self.assertEqual(r['summary'], '2 subagents are still running.')
+        self.assertAlmostEqual(self.sb.children_active_ts(SID), self.now - 10, delta=2)
+
+    def test_a_subagent_in_a_long_call_is_still_running(self):
+        # nothing is written while a long command runs, and the chat looked idle after 90 seconds
+        call = [user('2026-10-10T01:00:01Z', 'Build it'),
+                dict(assistant('2026-10-10T01:00:02Z'), message={'role': 'assistant', 'stop_reason': 'tool_use', 'content': [
+                    {'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'command': 'make'}}]})]
+        agents = [{'sessionId': SID, 'kind': 'background', 'status': 'idle', 'pid': 500}]
+        up = lambda age: {500: {'ppid': 1, 'name': self.claude, 'age': age}}
+        f = self.nested('c1', 3 * 3600, call, run=None)
+        self.assertEqual(self.report(agents, up(9 * 3600))['subagents'], ['Check c1'])
+        self.assertEqual(self.report(agents, up(3600))['subagents'], [], 'an earlier process wrote it')
+        self.assertEqual(self.report()['subagents'], [], 'the chat has no process')
+        self.nested('c1', 3 * 3600, call, run=None, finished=True)
+        self.assertEqual(self.report(agents, up(9 * 3600))['subagents'], [])
+        self.nested('c1', 3 * 3600, call + [user('2026-10-10T01:00:03Z', '[Request interrupted by user]')], run=None)
+        self.assertEqual(self.report(agents, up(9 * 3600))['subagents'], [])
+        self.nested('c1', 7 * 3600, call, run=None)
+        self.assertEqual(self.report(agents, up(9 * 3600))['subagents'], [], 'nothing for hours: not waited for')
+        self.assertTrue(f.exists())
+
+    def test_the_result_of_an_agents_own_agent_is_not_waited_for(self):
+        self.nested('d1', 600, run=None, parentAgentId='a0', finished=True)
+        self.nested('d2', 600, finished=True)
+        self.assertEqual(self.report()['pending'], [], 'it goes to the agent that asked, never to the chat')
 
     def test_shells_under_the_chats_process_are_background_commands(self):
         agents = [{'sessionId': SID, 'kind': 'background', 'status': 'idle', 'pid': 500}]
@@ -223,6 +288,14 @@ class BusyReportTest(unittest.TestCase):
         self.assertTrue(r['ok'])
         self.assertEqual(r['subagents'], ['Look through the logs for errors'])
 
+    def test_it_says_the_chats_own_status(self):
+        # a chat stopped at a prompt has nothing live in it, and is not finished either
+        ask = lambda agents: self.sb.rpc({'verb': 'busy', 'sid': SID}, self.now, agents=agents)
+        r = ask([{'sessionId': SID, 'kind': 'background', 'pid': 7, 'status': 'waiting', 'state': 'blocked'}])
+        self.assertEqual((r['live'], r['status'], r['state']), (False, 'waiting', 'blocked'))
+        self.assertEqual(ask([])['status'], 'stopped')
+        self.assertNotIn('status', ask(self.sb._NoAgents()), 'Claude Code did not answer: nobody knows')
+
 
 class StopIfIdleTest(unittest.TestCase):
     """The stop nobody asked for ("Stop idle chats"): the chat's own machine goes through with it only when nothing
@@ -238,7 +311,7 @@ class StopIfIdleTest(unittest.TestCase):
         self.rows = [user('2026-10-10T01:00:00Z', 'Run the agents.'),
                      dict(assistant('2026-10-10T01:00:05Z', 'Done.'), message={'role': 'assistant', 'content': [], 'stop_reason': 'end_turn'})]
         self.write(self.rows)
-        self.stopped, self.procs = [], {500: {'ppid': 1, 'name': 'claude', 'age': 9 * 3600}}
+        self.stopped, self.procs = [], {500: {'ppid': 1, 'name': self.claude, 'age': 9 * 3600}}
         self.args = {500: ['claude', '--bg-worker']}  # what each process was started as
         self.sb.stop_bg = lambda bg: self.stopped.append(bg)
         self.sb.claude_procs = lambda: self.procs
@@ -275,6 +348,17 @@ class StopIfIdleTest(unittest.TestCase):
             r = self.stop(status)
             self.assertFalse(r['ok'], word)
             self.assertIn(word, r['error'])
+        self.assertEqual(self.stopped, [])
+
+    def test_a_workflow_keeps_it(self):
+        d = Path(self.tmp) / 'claude' / 'projects' / '-w' / SID / 'subagents' / 'workflows' / 'wf_1'
+        d.mkdir(parents=True)
+        f = d / 'agent-w1.jsonl'
+        f.write_text(json.dumps(user('2026-10-10T01:00:01Z', 'Check one file')) + '\n')
+        for age in (10, 3 * 3600):  # writing, and three hours into one long call
+            self.age(f, age)
+            r = self.stop()
+            self.assertEqual((r['ok'], r['error']), (False, '1 subagent is still running.'), age)
         self.assertEqual(self.stopped, [])
 
     def test_a_scheduled_task_keeps_it_until_it_is_taken_back(self):
@@ -403,7 +487,7 @@ class StopIfIdleTest(unittest.TestCase):
             self.procs = procs
             r = self.stop()
             self.assertEqual((r['ok'], r['error']), (False, 'This computer could not tell what is running in it.'), procs)
-        self.procs = {500: {'ppid': 1, 'name': 'claude', 'age': 9 * 3600}}
+        self.procs = {500: {'ppid': 1, 'name': self.claude, 'age': 9 * 3600}}
         self.assertFalse(self.stop(pid=None)['ok'])
         self.assertEqual(self.stopped, [])
 
@@ -417,7 +501,7 @@ class StopIfIdleTest(unittest.TestCase):
         self.assertTrue(self.stop()['ok'])
 
     def test_someone_attached_to_it_keeps_it(self):
-        self.procs[600] = {'ppid': 1, 'name': 'claude', 'age': 60}
+        self.procs[600] = {'ppid': 1, 'name': self.claude, 'age': 60}
         for args in (['/usr/local/bin/claude', 'attach', 'aaaaaaaa'], ['claude.exe', 'attach', 'aaaaaaaa'],
                      ['node', '/opt/claude-code/cli.js', 'attach', 'aaaaaaaa'], ['claude', 'attach', SID],
                      ['claude', '--debug', 'attach', 'aaaaaaaa']):
@@ -439,7 +523,7 @@ class StopIfIdleTest(unittest.TestCase):
             self.sb._cmdlines = how
             r = self.stop()
             self.assertEqual((r['ok'], r['error']), (False, 'This computer could not tell what is running in it.'))
-        self.procs[600] = {'ppid': 1, 'name': 'claude', 'age': 60}  # a claude process that will not say what it is
+        self.procs[600] = {'ppid': 1, 'name': self.claude, 'age': 60}  # a claude process that will not say what it is
         self.sb._cmdlines = lambda pids, loose=None: {500: ['claude', '--bg-worker']}
         self.assertFalse(self.stop()['ok'])
         self.assertEqual(self.stopped, [])
@@ -527,6 +611,18 @@ class StopRulesTest(unittest.TestCase):
         self.assertEqual(self.hook('SessionStart', source='resume'), '{}', 'once')
         self.assertEqual(self.hook('UserPromptSubmit', prompt='the first one'), '{}', 'it was told at the resume')
         self.assertIsNone(self.sb.stop_note_get(SID))
+
+    def test_the_note_takes_a_saved_card_only_for_the_last_message(self):
+        """An older question's card has other buttons: a resume would show them under this one."""
+        self.needs('Red or blue?')
+        key = self.sb._ask_key(self.sb._tail_lines(self.t, self.sb.TAIL_READ)[1])
+        self.assertTrue(key)
+        card = {'kind': 'options', 'summary': 'Pick a card', 'source': 'haiku', 'for': 1, 'options': [{'label': 'One', 'reply': '1'}]}
+        for made_for, want in (('an-older-message', ('claude_code', 'Red or blue?')), (key, ('haiku', 'Pick a card'))):
+            with self.subTest(made_for=made_for):
+                self.sb._jput(self.sb._ask_cache(SID), {'for': made_for, 'ask': card})
+                a = self.stop('waiting', {'asked_ok': True})['note']['ask']
+                self.assertEqual((a['source'], a['summary']), want)
 
     def test_a_chat_blocked_on_a_question_keeps_it_too(self):
         self.needs('Shall I push it?')
@@ -622,7 +718,7 @@ class StopRulesTest(unittest.TestCase):
         self.assertTrue(self.stop('busy', {'cmd_s': 86400, 'idle_s': 86400})['ok'])
 
     def test_what_is_cheap_to_see_is_looked_at_before_the_model_is_asked(self):
-        cases = [('a terminal attached', lambda: (self.procs.update({600: {'ppid': 1, 'name': 'claude', 'age': 60}}),
+        cases = [('a terminal attached', lambda: (self.procs.update({600: {'ppid': 1, 'name': self.claude, 'age': 60}}),
                                                   self.args.update({600: ['claude', 'attach', 'aaaaaaaa']})), 'open in a terminal'),
                  ('a scheduled task', lambda: (self.write([self.rows[0], self.tool('CronCreate'), self.rows[1]]), self.age(self.t, 30 * 3600)),
                   'scheduled task'),
@@ -678,7 +774,7 @@ class StopRulesTest(unittest.TestCase):
 
     def test_the_evidence_says_when_processes_were_left_out(self):
         sb = self.sb = fresh_sb(self.tmp)
-        procs = {500: {'ppid': 1, 'name': 'claude', 'age': 9 * 3600}, 501: {'ppid': 500, 'name': '/bin/zsh', 'age': 30 * 3600}}
+        procs = {500: {'ppid': 1, 'name': self.claude, 'age': 9 * 3600}, 501: {'ppid': 500, 'name': '/bin/zsh', 'age': 30 * 3600}}
         procs.update({600 + n: {'ppid': 501, 'name': 'node', 'age': 30 * 3600} for n in range(30)})
         sb._cmdlines = lambda pids, loose=None: {p: ['zsh', '-c', 'npm run dev'] if p == 501 else ['node', f'w{p}.js'] for p in pids}
         sb.cpu_sample = lambda pids: {p: 0.0 for p in pids}
@@ -930,12 +1026,7 @@ class BusyServerTest(unittest.TestCase):
             return [c for c in self.calls if c['verb'] == v]
 
     def wait(self, jid, states=('done', 'error')):
-        for _ in range(400):
-            j = self.app.job('server', jid)
-            if j['state'] in states:
-                return j
-            time.sleep(0.005)
-        self.fail(f'job stuck: {j}')
+        return until(lambda: next((j for j in [self.app.job('server', jid)] if j['state'] in states), None), 'the job ends')
 
     def relaunch(self, **kw):
         return self.app.post('/api/relaunch', dict({'machine': 'studio', 'sid': SID, 'model': 'sonnet', 'effort': 'high',
@@ -953,11 +1044,7 @@ class BusyServerTest(unittest.TestCase):
         self.working()
         r = self.relaunch(when='idle')
         j = self.wait(r['job'], ('queued',))
-        for _ in range(200):
-            j = self.app.job('server', r['job'])
-            if j.get('step') == 'waiting':
-                break
-            time.sleep(0.005)
+        j = self.waiting(r['job'])
         self.assertEqual((j['step'], j['note']), ('waiting', '2 subagents and 1 background command are still running. It waits up to 4 hours.'))
         self.assertEqual(self.verbs('resume'), [])
         self.busy = {'live': False}
@@ -967,10 +1054,7 @@ class BusyServerTest(unittest.TestCase):
     def test_a_queued_relaunch_can_be_cancelled(self):
         self.working()
         r = self.relaunch(when='idle')
-        for _ in range(200):
-            if self.app.job('server', r['job']).get('step') == 'waiting':
-                break
-            time.sleep(0.005)
+        self.waiting(r['job'])
         self.assertTrue(self.app.post('/api/job/cancel', {'job': r['job']})['ok'])
         j = self.wait(r['job'])
         self.assertEqual(j['state'], 'error')
@@ -991,10 +1075,7 @@ class BusyServerTest(unittest.TestCase):
             return go(target, req, timeout)
         self.fleet.transport = held
         r = self.relaunch(when='idle')
-        for _ in range(200):
-            if self.app.job('server', r['job']).get('step') == 'waiting':
-                break
-            time.sleep(0.005)
+        self.waiting(r['job'])
         self.busy = {'live': False}
         self.assertTrue(reached.wait(5))
         self.assertEqual(self.app.job('server', r['job']).get('step'), 'waiting')
@@ -1025,12 +1106,8 @@ class BusyServerTest(unittest.TestCase):
                           'lasting': ['background command'], 'summary': '1 background command has been running for 3 hours.'}, **kw)
 
     def waiting(self, jid):
-        for _ in range(400):
-            j = self.app.job('server', jid)
-            if j.get('step') == 'waiting' or j['state'] in ('done', 'error'):
-                return j
-            time.sleep(0.005)
-        self.fail(f'never waited: {j}')
+        return until(lambda: next((j for j in [self.app.job('server', jid)]
+                                   if j.get('step') == 'waiting' or j['state'] in ('done', 'error')), None), 'it waits')
 
     def fresh(self, **kw):
         return self.app.post('/api/action', dict({'machine': 'studio', 'sid': SID, 'verb': 'fresh'}, **kw))

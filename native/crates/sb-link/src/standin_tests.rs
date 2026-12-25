@@ -159,7 +159,17 @@ fn lab_settling(settle: Duration) -> (Arc<Lab>, Arc<StandIn>) {
         device("Phone", Kind::Phone, None, None, None),
     ];
     devices[0].id = home.id();
-    let body = Body { home: home.id(), home_name: "Home".into(), epoch: 1, seq: 3, at: unix(), relay: None, devices };
+    let body = Body {
+        home: home.id(),
+        home_name: "Home".into(),
+        restore: None,
+        epoch: 1,
+        turn: 0,
+        seq: 3,
+        at: unix(),
+        relay: None,
+        devices,
+    };
     let signed = roster::sign(&home, body).unwrap();
     let laptop = json!({"name": "it-says-home", "label": "Mine", "online": true, "os": "macos", "replaced": [], "sessions": [
         chat("lap-1", "working", json!({})),

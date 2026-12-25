@@ -1,14 +1,15 @@
 """The signed update list (native/scripts/publish_render.py, update-key.sh): latest.json is made and signed where the
 key is, and the publish host keeps it byte for byte and refuses one that does not match the files. Everything runs
 in throwaway folders with a throwaway key."""
-import base64, json, os, shutil, subprocess, sys, unittest
+import base64, io, json, os, shutil, subprocess, sys, tarfile, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'native' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
-import publish_render  # noqa: E402
+sys.path.insert(0, str(ROOT / 'server'))
+import ed25519, publish_render  # noqa: E402
 
 OPENSSL = os.environ.get('SB_OPENSSL') or shutil.which('openssl') or 'openssl'
 
@@ -44,6 +45,7 @@ class ManifestTest(unittest.TestCase):
                                              'sha256': publish_render.sha256(str(d / 'Switchboard-mac.zip'))})
 
 
+@unittest.skipIf(os.name == 'nt', 'needs bash')
 @unittest.skipUnless(has_ed25519(), 'needs OpenSSL 3 with Ed25519 (set SB_OPENSSL)')
 class SignTest(unittest.TestCase):
     def setUp(self):
@@ -73,6 +75,8 @@ class SignTest(unittest.TestCase):
         data = b'{"version": "0.9.0"}\n'
         sig = base64.b64decode(publish_render.sign(str(self.key), data))
         self.assertEqual(len(sig), 64)
+        self.assertTrue(ed25519.verify(base64.b64decode(self.pub), data, sig), "the server's own check")
+        self.assertFalse(ed25519.verify(base64.b64decode(self.pub), data.replace(b'0.9.0', b'9.9.9'), sig))
         try:
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
             from cryptography.exceptions import InvalidSignature
@@ -94,6 +98,27 @@ class SignTest(unittest.TestCase):
         self.assertTrue((self.tmp / 's').read_text().strip())
 
 
+    def test_sign_refuses_a_kit_whose_servers_could_take_no_later_update(self):
+        src, kit, out = self.tmp / 'latest.json', self.tmp / 'kit.tar.gz', self.tmp / 's'
+
+        def signing(files, pub):
+            src.write_text(json.dumps({'version': '0.9.0', 'files': files}))
+            with tarfile.open(kit, 'w:gz') as t:
+                for name, body in [('k/VERSION', b'0.9.0\n')] + ([('k/server/update.pub', pub.encode())] if pub else []):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(body)
+                    t.addfile(info, io.BytesIO(body))
+            publish_render.sign_main(['--key', str(self.key), '--in', str(src), '--out', str(out), '--kit', str(kit)])
+        for pub in ('', base64.b64encode(b'x' * 32).decode() + '\n'):
+            with self.assertRaises(SystemExit):
+                signing({'server': {}}, pub)
+            self.assertFalse(out.exists())
+        signing({'server': {}}, self.pub + '\n')
+        out.unlink()
+        signing({}, '')  # a release that lists no server doesn't need one
+        self.assertTrue(out.exists())
+
+
 class RenderTest(unittest.TestCase):
     """The publish host's half, with HOME pointed at a throwaway folder."""
 
@@ -112,7 +137,7 @@ class RenderTest(unittest.TestCase):
     def render(self):
         return subprocess.run([sys.executable, str(SCRIPTS / 'publish_render.py'), '--dest', 'app', '--base',
                                'http://192.0.2.10:8131/app', '--version', '0.9.0', '--allow-missing'],
-                              capture_output=True, text=True, env=dict(os.environ, HOME=str(self.home)))
+                              capture_output=True, text=True, env=dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)))
 
     def test_the_signed_list_is_published_byte_for_byte(self):
         r = self.render()

@@ -498,11 +498,16 @@ pub const SOON: f64 = 90.;
 /// Then once a day.
 pub const EVERY: f64 = 24. * 3600.;
 
-/// Whether to look for a newer build now. `last` is when the last check began (None: not yet since launch).
-pub fn check_due(now: f64, started: f64, last: Option<f64>, busy: bool) -> bool {
+/// After a check that failed: again this soon, then twice as long after each one that fails too, up to `EVERY`.
+pub const RETRY: f64 = 5. * 60.;
+
+/// Whether to look for a newer build now. `last` is when the last check began (None: not yet since launch), and
+/// `failed` how many have failed in a row, the last one included.
+pub fn check_due(now: f64, started: f64, last: Option<f64>, failed: u32, busy: bool) -> bool {
     !busy
         && match last {
             None => now - started >= SOON,
+            Some(t) if failed > 0 => now - t >= (RETRY * 2f64.powi(failed.min(20) as i32 - 1)).min(EVERY),
             Some(t) => now - t >= EVERY,
         }
 }
@@ -1125,11 +1130,29 @@ mod tests {
 
     #[test]
     fn checks_run_soon_after_launch_then_daily_and_one_at_a_time() {
-        assert!(!check_due(100., 100., None, false), "not at launch");
-        assert!(check_due(100. + SOON, 100., None, false), "a little after");
-        assert!(!check_due(100. + SOON, 100., None, true), "never two at once");
-        assert!(!check_due(5000., 0., Some(4000.), false), "not again the same day");
-        assert!(check_due(4000. + EVERY, 0., Some(4000.), false), "a day later");
+        assert!(!check_due(100., 100., None, 0, false), "not at launch");
+        assert!(check_due(100. + SOON, 100., None, 0, false), "a little after");
+        assert!(!check_due(100. + SOON, 100., None, 0, true), "never two at once");
+        assert!(!check_due(5000., 0., Some(4000.), 0, false), "not again the same day");
+        assert!(check_due(4000. + EVERY, 0., Some(4000.), 0, false), "a day later");
+    }
+
+    #[test]
+    fn a_failed_check_is_tried_again_the_same_day_then_less_and_less_often() {
+        // It fails at 1000, works five minutes later, and the next one is a day after that.
+        assert!(!check_due(1000. + RETRY - 1., 0., Some(1000.), 1, false), "not at once");
+        assert!(check_due(1000. + RETRY, 0., Some(1000.), 1, false));
+        assert!(!check_due(1000. + RETRY, 0., Some(1000.), 1, true));
+        let worked = 1000. + RETRY;
+        assert!(!check_due(worked + 3600., 0., Some(worked), 0, false));
+        assert!(check_due(worked + EVERY, 0., Some(worked), 0, false));
+        // Failing all day: each wait is twice the one before, and never over a day.
+        let waits: Vec<f64> = (1..=40)
+            .map(|n| (1..=1440).map(|m| f64::from(m) * 60.).find(|w| check_due(*w, 0., Some(0.), n, false)).unwrap())
+            .collect();
+        assert_eq!(waits[..4], [RETRY, 2. * RETRY, 4. * RETRY, 8. * RETRY]);
+        assert!(waits.is_sorted() && waits.iter().all(|w| *w <= EVERY));
+        assert_eq!(waits[39], EVERY);
     }
 
     #[test]
@@ -1168,7 +1191,7 @@ mod tests {
 
     #[test]
     fn state_file_round_trips_and_an_empty_one_is_removed() {
-        let dir = std::env::temp_dir().join(format!("sb-upd-state-{}", std::process::id()));
+        let dir = crate::testdir::path("sb-upd-state");
         let path = dir.join("update.json");
         let s = UpdState { bad_build: Some("20261013120000".into()), ..Default::default() };
         save_state(&path, &s).unwrap();
@@ -1181,7 +1204,7 @@ mod tests {
 
     #[test]
     fn a_state_file_that_does_not_read_is_kept_as_bad_before_it_counts_as_empty() {
-        let dir = std::env::temp_dir().join(format!("sb-upd-bad-{}", std::process::id()));
+        let dir = crate::testdir::path("sb-upd-bad");
         let path = dir.join("update.json");
         let bad = dir.join("update.json.bad");
         assert_eq!(load_state(&path), UpdState::default());
@@ -1272,9 +1295,7 @@ mod tests {
     }
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sb-upd-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+        crate::testdir::path(&format!("sb-upd-{name}"))
     }
 
     fn body() -> Vec<u8> {
@@ -1468,6 +1489,37 @@ mod tests {
         assert!(pid_alive(std::process::id()));
         assert!(!pid_alive(0));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_at_the_old_linux_name_updates_there_then_moves_and_updates_at_its_own() {
+        use crate::linuxname::{NEW, OLD, settle};
+        let home = tmp("swap-linuxname");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let (old, new, state) = (bin.join(OLD), bin.join(NEW), home.join("update.json"));
+        let o = offer_for(b"x", String::new());
+        let update = |target: &Path, says: &str| {
+            let got = target.with_extension("new");
+            app_at(Kind::Bin, &got, says);
+            swap_in(Kind::Bin, &got, target, &state, &o, "20261012090000").unwrap();
+            assert_eq!(at_launch(Kind::Bin, &state, Some(&o.build)), None);
+            report_healthy(&state, Some(&o.build));
+            assert!(load_state(&state).pending.is_none());
+        };
+        app_at(Kind::Bin, &old, "one");
+        update(&old, "two"); // by the app that is out there now, which knows only the old name
+        assert_eq!(settle(&home, &old, &std::fs::metadata(&old).unwrap()), Some(new.clone()));
+        assert_eq!((says(Kind::Bin, &new), says(Kind::Bin, &old)), ("two".into(), "two".into()));
+        // the server's command takes the old name, and the next update leaves it alone
+        std::fs::remove_file(&old).unwrap();
+        std::fs::write(&old, "#!/bin/sh").unwrap();
+        update(&new, "three");
+        assert_eq!(says(Kind::Bin, &new), "three");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "#!/bin/sh");
+        assert_eq!(bin.read_dir().unwrap().count(), 2, "no copies are left");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

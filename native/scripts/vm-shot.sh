@@ -18,6 +18,7 @@ sleep 0.5
 for spec in "$@"; do
   IFS=: read -r name state theme size <<<"$spec"
   size=${size:-1440x900}
+  case "$name" in ""|*/*) echo "vm-shot: '$name' is no name for a frame" >&2; exit 2 ;; esac
   O="$OUT/.run-$name"; rm -rf "$O"; mkdir -p "$O"
   DRIVE=""
   if [ -n "${SB_DRIVE_FILE:-}" ]; then DRIVE="$(sed "s#\\\$O#$OUT#g" "$SB_DRIVE_FILE")"; fi

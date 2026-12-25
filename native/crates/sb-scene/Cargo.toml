@@ -1,0 +1,47 @@
+[package]
+name = "sb-scene"
+description = "The picture beside setup: islands, lighthouses, bridges and flags, drawn offscreen."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Without "gpu" there is no renderer and no wgpu in the program: only the state and the still pictures (sb-install).
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+log.workspace = true
+# The versions GPUI already brings on Linux, so there is one copy of each.
+bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
+pollster = { version = "0.4.0", optional = true }
+
+# One backend for each system: Vulkan on Linux, Metal on a Mac, DirectX 12 on Windows.
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "=29.0.4", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "=29.0.4", default-features = false, features = ["std", "parking_lot", "wgsl", "metal"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "=29.0.4", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"], optional = true }
+
+[dev-dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+
+# How much memory the program uses, for the test that it's given back.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2.190"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[[example]]
+name = "steps"
+required-features = ["gpu"]
+
+[[example]]
+name = "bench"
+required-features = ["gpu"]

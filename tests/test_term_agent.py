@@ -54,6 +54,7 @@ class TermModeTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen['a'], ['/x/claude', 'attach', 'c03ef0d9'])
 
+    @unittest.skipIf(os.name == 'nt', 'Windows runs attach on the console, with nothing watching it')
     def test_leaving_the_chat_closes_the_agent_list_and_says_so(self):
         """`exit` in the chat: Claude Code opens `claude agents` under attach. It is closed, and the tab goes."""
         class Proc:
@@ -81,6 +82,7 @@ class TermModeTest(unittest.TestCase):
         self.assertEqual(polls, [4242, 4242])
         self.assertEqual(killed, [777])
 
+    @unittest.skipIf(os.name == 'nt', 'Windows runs attach on the console, with nothing watching it')
     def test_any_other_end_passes_its_code_back(self):
         proc = mock.Mock(pid=1)
         proc.wait.return_value = 0

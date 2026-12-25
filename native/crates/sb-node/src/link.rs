@@ -3,6 +3,7 @@
 //! hub's ssh gets). Closing a terminal only detaches; the session keeps running.
 
 use crate::keys::Shared;
+use crate::lanes::Lanes;
 use crate::{NodeConfig, Own, VERSION};
 use futures_util::{SinkExt, StreamExt};
 use sb_hub::link_proto::{self, CLOSE_REPLACED, CLOSE_UNPAIRED, FromNode, ToNode};
@@ -73,17 +74,14 @@ pub enum End {
 /// looks at it before it tries again, so two nodes here never take the link from each other in turns.
 struct Holding {
     path: PathBuf,
-    file: Option<std::fs::File>,
+    file: Option<Held>,
 }
 
 impl Holding {
     /// Takes the lock if it is free (asked again now and then: the node this one replaced lets go a moment later).
     fn take(&mut self) {
-        if self.file.is_none()
-            && let Ok(f) = lock_file(&self.path)
-            && f.try_lock().is_ok()
-        {
-            self.file = Some(f);
+        if self.file.is_none() {
+            self.file = Held::take(&self.path);
         }
     }
 }
@@ -92,10 +90,36 @@ fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)
 }
 
+/// A lock file, held. It is unlocked before it is closed: a program that is being started has a copy of every open
+/// file for a moment, so closing alone can leave the lock held a little longer. (Windows, too, only promises to
+/// free it at once when asked.)
+pub struct Held(pub std::fs::File);
+
+impl Held {
+    /// None when another holds it, and when that can't be told.
+    pub fn take(path: &Path) -> Option<Held> {
+        let f = lock_file(path).ok()?;
+        f.try_lock().ok()?;
+        Some(Held(f))
+    }
+
+    /// The same, but a system without file locks counts as free.
+    pub fn take_if_free(path: &Path) -> Option<Held> {
+        let f = lock_file(path).ok()?;
+        (!matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))).then_some(Held(f))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// True when another node on this computer has the link right now. False when nobody does, and when that cannot
 /// be told (the file cannot be made, or this system has no file locks).
 pub fn held_elsewhere(lock: &Path) -> bool {
-    lock_file(lock).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    lock_file(lock).is_ok() && Held::take_if_free(lock).is_none()
 }
 
 /// Keep the link up until the token stops working or a signal arrives. `own` is this node's program file as it
@@ -177,7 +201,7 @@ pub async fn shutdown() {
 /// at once could catch it between two steps of one verb (a tool's folder taken away and its new one not yet in
 /// place, a message taken to be sent with a relaunch that is then never queued); none of those takes this long.
 /// One that is still running after it is stuck, or slow with nobody left to hear the answer, and is stopped.
-const RPC_GRACE: Duration = Duration::from_secs(10);
+pub const RPC_GRACE: Duration = Duration::from_secs(10);
 
 /// One link, from connect to close. Ok(why) means try again; Err(Ok) means stop; Err(Err) is a failed connect.
 async fn link_once(cfg: &NodeConfig, lock: &Path, keys: Option<&Arc<Shared>>) -> Result<String, Result<Stop, String>> {
@@ -331,6 +355,7 @@ async fn link_for(
     // The requests that are running. None outlives the link by more than `grace` (see RPC_GRACE): its answer has
     // nowhere to go, and the hub has already told the server that the link dropped.
     let mut rpcs = tokio::task::JoinSet::new();
+    let lanes = Arc::new(Lanes::here());
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     let mut heard = Instant::now();
@@ -341,12 +366,22 @@ async fn link_for(
                 match m {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<ToNode>(t.as_str()) {
                         Ok(ToNode::Rpc { id, req, timeout }) => {
-                            let (tx, cfg) = (tx.clone(), cfg.clone());
+                            let (tx, cfg, lanes) = (tx.clone(), cfg.clone(), lanes.clone());
                             let own = answered_here(keys, &req);
                             rpcs.spawn(async move {
                                 let res = match own {
                                     Some(res) => res,
-                                    None => rpc(&cfg, &req, timeout).await,
+                                    None => {
+                                        let came = Instant::now();
+                                        match lanes.enter(&req, timeout).await {
+                                            // (the wait counts: the hub gives up at `timeout` from when it asked)
+                                            Ok(_turn) => {
+                                                let left = timeout.saturating_sub(came.elapsed().as_secs()).max(1);
+                                                rpc(&cfg, &req, left).await
+                                            }
+                                            Err(busy) => busy,
+                                        }
+                                    }
                                 };
                                 let _ = tx.send(Message::Text(result_message(id, res).into())).await;
                             });
@@ -409,6 +444,7 @@ async fn link_for(
             }
         }
     };
+    lanes.close();
     if !rpcs.is_empty() {
         // on a task of its own: the next link does not wait for them
         tokio::spawn(async move {
@@ -544,7 +580,36 @@ pub(crate) async fn rpc(cfg: &NodeConfig, req: &Value, timeout: u64) -> Value {
     rpc_capped(cfg, req, timeout, OUTPUT_MAX).await
 }
 
+/// How many `sb.py rpc` this process has running.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+struct Running;
+
+impl Running {
+    fn one() -> Running {
+        RUNNING.fetch_add(1, Ordering::SeqCst);
+        Running
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits until no request runs any more, `most` at the longest. The link ends its own when it is dropped, but a
+/// moment later, on another thread: a process that exits first would leave them running, as nothing else on the
+/// computer ends them (unit.rs).
+pub async fn requests_ended(most: Duration) {
+    let began = Instant::now();
+    while RUNNING.load(Ordering::SeqCst) > 0 && began.elapsed() < most {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn rpc_capped(cfg: &NodeConfig, req: &Value, timeout: u64, output_max: usize) -> Value {
+    let _running = Running::one(); // (first, so it is dropped after the child, which is stopped when it is dropped)
     let mut cmd = tokio::process::Command::new(cfg.python());
     cmd.arg(cfg.sb()).arg("rpc").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     cmd.env_remove("SSH_ORIGINAL_COMMAND").current_dir(crate::home());
@@ -694,8 +759,7 @@ mod tests {
 
     #[cfg(unix)]
     fn script(tag: &str, text: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("sbnode-link-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::testdir::path(&format!("sbnode-link-{tag}"));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("sb.sh");
         std::fs::write(&p, text).unwrap();
@@ -825,6 +889,70 @@ mod tests {
         assert!(dir.join("began").exists() && !dir.join("finished").exists(), "the request was running");
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(dir.join("finished").exists(), "it was stopped half way");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn five_hundred_requests_at_once_leave_the_computer_usable() {
+        let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = hub.local_addr().unwrap().to_string();
+        // every request but a stop is slow: it goes on until the file `go` is there
+        let sb = script(
+            "crowd",
+            "cd \"$(dirname \"$0\")\"; case \"$(cat)\" in *stop*) ;; *) touch \"ran.$$\"; \
+             while [ ! -f go ]; do sleep 0.2; done ;; esac; echo '{\"ok\": true}'\n",
+        );
+        let dir = sb.parent().unwrap().to_path_buf();
+        let started = {
+            let dir = dir.clone();
+            move || {
+                let names = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name());
+                names.filter(|n| n.to_string_lossy().starts_with("ran.")).count()
+            }
+        };
+        let cfg = lab_cfg(&addr, Some(&sb));
+        let lock = dir.join("node.lock");
+        let link = tokio::spawn(async move { link_for(&cfg, &lock, RPC_GRACE, None).await.is_ok() });
+        let (s, _) = hub.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        let ask = |id, verb: &str| {
+            Message::Text(link_proto::encode(&ToNode::Rpc { id, req: json!({"verb": verb}), timeout: 60 }).into())
+        };
+        for id in 0..500 {
+            ws.send(ask(id, "list")).await.unwrap();
+        }
+        ws.send(ask(500, "stop")).await.unwrap();
+        let term = ToNode::TermOpen { ch: 9, bg: "not-a-bg".into(), cols: 80, rows: 24 };
+        ws.send(Message::Text(link_proto::encode(&term).into())).await.unwrap();
+
+        let (mut ok, mut busy, mut stopped, mut term) = (0, 0, false, false);
+        let all = async {
+            while ok + busy < 500 || !stopped || !term {
+                let Some(Ok(m)) = ws.next().await else { panic!("the link ended") };
+                let Message::Text(t) = m else { continue };
+                match serde_json::from_str::<FromNode>(t.as_str()) {
+                    Ok(FromNode::RpcResult { id: 500, res }) => stopped = res["ok"] == true,
+                    Ok(FromNode::RpcResult { res, .. }) if res["node_busy"] == true => busy += 1,
+                    Ok(FromNode::RpcResult { res, .. }) => {
+                        assert_eq!(res["ok"], true, "{res}");
+                        ok += 1;
+                    }
+                    Ok(FromNode::TermExit { ch: 9, .. }) => term = true,
+                    _ => {}
+                }
+                if stopped && term && !dir.join("go").exists() {
+                    assert_eq!(ok, 0, "the stop and the terminal did not wait for the slow ones");
+                    assert!(started() <= crate::lanes::at_once(), "{} at once", started());
+                    std::fs::write(dir.join("go"), "").unwrap();
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), all).await.expect("some were never answered");
+        assert!(ok >= crate::lanes::at_once() && busy > 0, "{ok} done, {busy} told to come back");
+        assert_eq!(started(), ok, "what was told to come back was never started");
+        drop(ws);
+        assert!(link.await.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

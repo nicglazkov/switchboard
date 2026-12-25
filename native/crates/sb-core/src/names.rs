@@ -2,6 +2,7 @@
 //! ("Oct 11 3:40p Topic (part 2)"); the stamp is never shown. See docs/decisions.md.
 
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TagKind {
@@ -199,79 +200,71 @@ pub fn created(topic: &str, mode: &str) -> String {
     }
 }
 
-/// The longest name a chat can be given (the machines refuse longer ones).
+/// The longest name a chat can be given, in characters as people count them (the machines refuse longer ones).
 pub const NAME_MAX: usize = 64;
 
-/// An accented Latin letter as the plain letters the machines accept ("é" is "e", "ß" is "ss"). None for anything
-/// else. The server and the machines keep names to English letters (they go on a command line and into the
-/// transcript), so "Café notes" is kept as "Cafe notes" and not "Caf notes".
-fn plain_letters(c: char) -> Option<&'static str> {
-    Some(match c {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
-        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => "A",
-        'ç' | 'ć' | 'č' => "c",
-        'Ç' | 'Ć' | 'Č' => "C",
-        'ď' | 'đ' => "d",
-        'Ď' | 'Đ' => "D",
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => "e",
-        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ė' | 'Ę' | 'Ě' => "E",
-        'ğ' => "g",
-        'Ğ' => "G",
-        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' | 'ı' => "i",
-        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ī' | 'Į' | 'İ' => "I",
-        'ł' | 'ľ' => "l",
-        'Ł' | 'Ľ' => "L",
-        'ñ' | 'ń' | 'ň' => "n",
-        'Ñ' | 'Ń' | 'Ň' => "N",
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => "o",
-        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ő' => "O",
-        'ř' => "r",
-        'Ř' => "R",
-        'ś' | 'š' | 'ş' | 'ș' => "s",
-        'Ś' | 'Š' | 'Ş' | 'Ș' => "S",
-        'ť' | 'ț' => "t",
-        'Ť' | 'Ț' => "T",
-        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ų' => "u",
-        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ū' | 'Ů' | 'Ű' | 'Ų' => "U",
-        'ý' | 'ÿ' => "y",
-        'Ý' | 'Ÿ' => "Y",
-        'ź' | 'ż' | 'ž' => "z",
-        'Ź' | 'Ż' | 'Ž' => "Z",
-        'ß' => "ss",
-        'æ' => "ae",
-        'Æ' => "AE",
-        'œ' => "oe",
-        'Œ' => "OE",
-        '\u{2019}' | '\u{2018}' => "'",
-        '\u{2013}' | '\u{2014}' => "-",
-        _ => return None,
-    })
+/// The characters of a text as people count them: an accent, a skin tone or a joined emoji is part of one.
+fn letters(s: &str) -> Vec<&str> {
+    s.graphemes(true).collect()
 }
 
-/// Whether a typed name has letters a name can't keep (another alphabet), so the caller can say so.
-pub fn drops_letters(typed: &str) -> bool {
-    typed.chars().any(|c| c.is_alphabetic() && !c.is_ascii() && plain_letters(c).is_none())
+/// Characters a name can't have: controls, ones that show nothing, and marks that turn the direction of text around.
+/// The same set as server/chatnames.py. The two joiners stay (Persian and many emoji need them).
+fn hidden(c: char) -> bool {
+    matches!(c,
+        '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{fffe}' | '\u{ffff}'
+        | '\u{e0000}'..='\u{e007f}')
 }
 
-/// What a typed name becomes: letters, digits, spaces and . , : ' + # ( ) - _ only (accented letters lose their
-/// accents; anything else turns into a space, as the machines do), spaces squeezed, cut at a word to fit `room`.
-pub fn clean_name(typed: &str, room: usize) -> String {
-    let mut ok = String::with_capacity(typed.len());
-    for c in typed.chars() {
-        if c.is_ascii_alphanumeric() || " .,:'+#()-_".contains(c) {
-            ok.push(c);
-        } else {
-            ok.push_str(plain_letters(c).unwrap_or(" "));
+/// Each character with whether it is refused. The hidden letters that spell a flag (England, Wales) are kept.
+fn marked(s: &str) -> Vec<(char, bool)> {
+    let cs: Vec<char> = s.chars().collect();
+    let mut out = Vec::with_capacity(cs.len());
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] == '\u{1f3f4}' {
+            let n = cs[i + 1..].iter().take_while(|c| ('\u{e0020}'..='\u{e007e}').contains(*c)).count();
+            if n > 0 && cs.get(i + 1 + n) == Some(&'\u{e007f}') {
+                out.extend(cs[i..i + n + 2].iter().map(|c| (*c, false)));
+                i += n + 2;
+                continue;
+            }
         }
+        out.push((cs[i], hidden(cs[i])));
+        i += 1;
     }
+    out
+}
+
+/// Why a chat can't have this name, in words, or None. The server checks it again with the same rule.
+pub fn name_wrong(name: &str) -> Option<&'static str> {
+    let shows = |c: char| !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
+    if !name.chars().any(shows) {
+        return Some("Type a name with at least one letter, number or symbol.");
+    }
+    let l = letters(name);
+    if marked(name).iter().any(|(_, bad)| *bad) || l.iter().any(|x| x.chars().count() > 16) {
+        return Some("A chat name can't have line breaks or hidden characters.");
+    }
+    if name.trim() != name {
+        return Some("A chat name can't start or end with a space.");
+    }
+    (l.len() > NAME_MAX).then_some("A chat name can have up to 64 characters.")
+}
+
+/// What a typed name becomes: any language is kept, line breaks and hidden characters turn into a space, spaces are
+/// squeezed, and it is cut at a word (or between two characters, in a language without spaces) to fit `room`.
+pub fn clean_name(typed: &str, room: usize) -> String {
+    let ok: String = marked(typed).into_iter().map(|(c, bad)| if bad { ' ' } else { c }).collect();
     let t = ok.split_whitespace().collect::<Vec<_>>().join(" ");
-    if t.len() <= room {
+    let l = letters(&t);
+    if l.len() <= room {
         return t;
     }
-    // ASCII only from here, so byte offsets are characters
-    let cut = &t[..room + 1];
-    let at = cut.rfind(' ').filter(|i| *i > room / 2).unwrap_or(room);
-    cut[..at].trim_end_matches([' ', '.', ',', ':', '-']).to_string()
+    let at = l[..=room].iter().rposition(|c| *c == " ").filter(|i| *i > room / 2).unwrap_or(room);
+    l[..at].concat().trim_end_matches([' ', '.', ',', ':', '-']).to_string()
 }
 
 /// Tags that say where a chat came from, kept when it is renamed ("part 2", "from Studio", "UltraCode", "copy").
@@ -286,7 +279,7 @@ fn lineage_tag(tag: &str) -> bool {
 pub fn given(typed: &str, old_raw: &str) -> String {
     let tag = split(old_raw).1.filter(|t| lineage_tag(t));
     let tail = tag.map(|t| format!(" ({t})")).unwrap_or_default();
-    let topic = clean_name(typed, NAME_MAX.saturating_sub(tail.len()));
+    let topic = clean_name(typed, NAME_MAX.saturating_sub(letters(&tail).len()));
     if topic.is_empty() {
         return String::new();
     }
@@ -303,19 +296,42 @@ mod tests {
         assert_eq!(given("Widget fix", "Old topic (from Studio)"), "Widget fix (from Studio)");
         assert_eq!(given("Widget fix", "Old topic (copy)"), "Widget fix (copy)");
         assert_eq!(given("Widget fix", "Fix (the) thing (v2)"), "Widget fix");
-        assert_eq!(given("Widget/fix & more", "x"), "Widget fix more");
-        assert_eq!(given("Caf\u{e9} notes", "x"), "Cafe notes");
-        assert_eq!(given("Stra\u{df}e \u{2013} \u{141}\u{f3}d\u{17a}", "x"), "Strasse - Lodz");
-        assert_eq!(given("Sam\u{2019}s plan", "x"), "Sam's plan");
-        assert!(!drops_letters("Caf\u{e9} notes 2"));
-        // Another alphabet can't be kept (the server and the machines take English letters only).
-        assert!(drops_letters("\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} plan"));
-        assert_eq!(given("\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} plan", "x"), "plan");
-        assert_eq!(given("\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}", "x"), "");
+        assert_eq!(given("Widget/fix & more", "x"), "Widget/fix & more");
+        assert_eq!(
+            given("Caf\u{e9} \u{2013} \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}", "Old (part 2)"),
+            "Caf\u{e9} \u{2013} \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} (part 2)"
+        );
+        assert_eq!(given("\u{4fee}\u{590d}", "x"), "\u{4fee}\u{590d}");
         assert_eq!(given("   ", "Old (part 2)"), "");
         let long = given(&"word ".repeat(30), "Old (part 12)");
         assert!(long.len() <= NAME_MAX && long.ends_with("word (part 12)"), "{long}");
         assert_eq!(clean_name(&"x".repeat(80), NAME_MAX).len(), NAME_MAX);
+    }
+
+    /// The same names the server and the helper are checked against (tests/test_names.py).
+    #[test]
+    fn names_in_any_language() {
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/chat_names.json")).unwrap();
+        let text = |x: &serde_json::Value, k: &str| x[k].as_str().unwrap().to_string();
+        for x in all["good"].as_array().unwrap() {
+            let n = text(x, "name");
+            assert_eq!((name_wrong(&n), letters(&n).len() as u64), (None, x["seen"].as_u64().unwrap()), "{n:?}");
+        }
+        for x in all["bad"].as_array().unwrap() {
+            let (n, why) = (text(x, "name"), text(x, "why"));
+            let part = match why.as_str() {
+                "empty" => "at least one",
+                "hidden" => "hidden characters",
+                "space" => "start or end",
+                _ => "up to 64",
+            };
+            assert!(name_wrong(&n).is_some_and(|m| m.contains(part)), "{n:?} {why}");
+        }
+        for x in all["clean"].as_array().unwrap() {
+            let n = clean_name(&text(x, "typed"), x["room"].as_u64().unwrap() as usize);
+            assert_eq!(n, text(x, "name"));
+        }
     }
 
     #[test]

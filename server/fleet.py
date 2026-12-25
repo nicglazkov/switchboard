@@ -1,5 +1,5 @@
 """Talks to the machines: one forced-command SSH call per request, JSON in and out."""
-import json, os, re, subprocess, threading, time
+import json, os, re, subprocess, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -17,6 +17,8 @@ SAMPLE_EVERY = 15 * 60    # the weekly percent is written down at most this ofte
 RESET_SLACK = 3600        # a weekly reset that moves more than this is a new week
 FIVE_HOURS = 5 * 3600
 LIMITS_STEP = 300         # how far an old agent's "numbers seen at" moves before the apps are told again
+SAID_ROUND = 1            # the account's report and a status line may round the same use a point apart
+SAID_WRONG = 2 * 3600     # a drop this soon after the climb (or undone this soon) was one wrong reading, not a reset
 PCT_MOST = 200            # a percent past this is not a reading at all; one a little over 100 reads as 100
 ACCOUNT_EVERY = 15 * 60   # Claude Code's own usage report is asked for this often while chats reply,
 ACCOUNT_IDLE = 3600       # this often while nothing here moves,
@@ -72,15 +74,20 @@ class MaybeDelivered(OSError):
     second chat."""
 
 
-# ssh's own words for a session that was up and then went away: the request may already be running there
-SSH_MIDWAY = ('closed by remote host', 'Broken pipe', 'not responding', 'Connection reset')
-# ...unless it says so about the hello, before anyone logged in: nothing was sent, so trying again is safe
-SSH_BEFORE = ('kex_exchange_identification', 'ssh_exchange_identification', 'banner exchange')
+class Busy(OSError):
+    """The machine is there and has too much to do: it did not start the request, so asking again is safe."""
+
+
+# The last words of an ssh that never got to run anything there, so trying again is safe. All others may come after the
+# request went out: it is never sent again on words nobody knows.
+SSH_BEFORE = ('connect to host', 'Could not resolve hostname', 'kex_exchange_identification', 'ssh_exchange_identification',
+              'banner exchange', 'Host key verification failed', 'Permission denied (', 'Too many authentication failures',
+              'Unable to negotiate', 'Bad configuration option', 'Bad owner or permissions')
 
 
 def ssh_midway(msg):
-    """Did ssh's last words say the session went away after it was up (the request may have been delivered)?"""
-    return any(w in msg for w in SSH_MIDWAY) and not any(w in msg for w in SSH_BEFORE)
+    """May the request have been delivered before ssh ended with these words?"""
+    return not any(w in msg for w in SSH_BEFORE)
 
 
 def valid_target(t):
@@ -356,7 +363,9 @@ def ssh_transport(target, req, timeout):
     if not out:
         err = (r.stderr or '').strip().splitlines()
         msg = err[-1] if err else f'ssh exited {r.returncode}'
-        raise (MaybeDelivered if ssh_midway(msg) else OSError)(msg)
+        # ssh's own exit is 255 and 126 and 127 say that nothing could run there: any other is from what ran
+        never = r.returncode in (126, 127) or (r.returncode == 255 and not ssh_midway(msg))
+        raise (OSError if never else MaybeDelivered)(msg)
     try:
         return json.loads(out.splitlines()[-1])
     except ValueError:  # it ran, and said something that is not an answer
@@ -386,13 +395,15 @@ class Fleet:
         self.port = 8130   # the server's own port, for that address
         self.budget_view = None  # set by the server: the usage budget's status, sent with every poll (budget.py)
         self.options = None  # set by the server: the opt-in settings, sent with every poll (options.py)
+        self.asked = None  # set by the server: marks the chats that stopped with a question still open (features.Reaper)
         self.hider = None  # set by the server: makes hide(key, row), true for a chat the lists leave out (features.Started)
         self.compact_at = None  # ... and the compact window that goes with setup_compact_window
         self._digest = {}
         self._late = {}  # machine: polls in a row that reached it and got no answer in time (_slow)
         # What each chat used this week ("Most used this week"): the week's start as the last poll knew it, each
         # machine's last answer (kept for the week, so a machine that is offline still counts), and what was asked.
-        self._since, self.spend, self._spend_asked, self.spend_file = None, {}, {}, None
+        self._since, self.spend, self._spend_asked, self.spend_mem = None, {}, {}, None
+        self.known, self.known_mem, self._known_saving = {}, None, threading.Lock()  # keep_known
         self._spend_saving = threading.Lock()  # one writer of the file at a time, each writing what is true then
         self._save_lock = threading.Lock()  # saves go out one at a time, each with the list as it is then
         self._stopped = {}  # (machine, sid): when Stop succeeded; shown stopped at once, not at the next poll
@@ -429,6 +440,14 @@ class Fleet:
         """The machine list as saved: in order, without what the machines report."""
         with self.lock:
             return [dict(self.machines[n]) for n in self.order]
+
+    def replace(self, rows):
+        """The list as its file holds it, in place of the one in use. What is known of a computer on both stays."""
+        with self.lock:
+            self.machines = {m['name']: dict(m) for m in rows}
+            self.order = [m['name'] for m in rows]
+            self.state = {n: self.state.get(n) or self._blank() for n in self.order}
+            self._digest = {n: d for n, d in self._digest.items() if n in self.machines}
 
     def _saved(self, by_user=True):
         if self.on_save:
@@ -588,6 +607,9 @@ class Fleet:
                 b = None
             if b:
                 req['budgets'] = b
+        said = self._said_req(m['name'])
+        if said:
+            req['said'] = said  # each account's own usage report, for the machines that did not ask for it themselves
         since = self._spend_ask(m['name'])
         if since:
             req['spend'] = {'since': since}  # what each chat used since the week began, on the machine's own clock
@@ -595,16 +617,15 @@ class Fleet:
 
     def keep_spend(self, path):
         """Keep the machines' answers in this file, so a restart does not forget a machine that is offline."""
-        self.spend_file = Path(path)
-        d, status = durable.load(self.spend_file, None, dict, keep=True)
-        if status in (durable.RECOVERED, durable.BROKEN):
+        with self.lock:
+            self.spend_mem = durable.Memory(path, self._take_spend, keep=True, indent=None)
+            self.spend_mem.open()
+
+    def _take_spend(self, d, status):  # under the lock
+        if status in (durable.RECOVERED, durable.BROKEN) and not self.spend:
             log('spend.json could not be read: ' + ('its last good copy is in use' if d is not None else 'the machines are asked again'))
-        if isinstance(d, dict):
-            with self.lock:
-                for n, r in d.items():
-                    r = clean_spend(r)
-                    if r and 'total' in r and n in self.machines:
-                        self.spend.setdefault(n, r)
+        got = {n: clean_spend(r) for n, r in (d or {}).items() if n in self.machines}
+        self.spend = {n: r for n, r in got.items() if r and 'total' in r}
 
     def _spend_ask(self, name):
         """The week's start on this machine's clock when it is its turn to say what its chats used, else None: every
@@ -628,6 +649,9 @@ class Fleet:
             asked = self._spend_asked.get(name)
             if r is None or not asked or name not in self.machines:
                 return
+            if self.spend_mem and not self.spend_mem.open():
+                self._spend_asked.pop(name, None)
+                return  # dropped: it is asked again at the next poll
             if 'total' not in r:
                 asked['more'] = bool(r.get('more'))
                 return
@@ -635,16 +659,15 @@ class Fleet:
             old = self.spend.get(name)
             self.spend[name] = new
             same = old and {k: v for k, v in old.items() if k != 'at'} == {k: v for k, v in new.items() if k != 'at'}
-            keep = not same and self.spend_file is not None
+            keep = not same and self.spend_mem is not None
         if keep:
             # Machines answer side by side. Each writer takes its copy only once it is its turn, or an older copy
             # written last would drop the machine that answered in between.
             with self._spend_saving:
                 with self.lock:
-                    text = json.dumps(self.spend)
+                    now = dict(self.spend)
                 try:
-                    durable.put(self.spend_file, text, keep_bak=True, force=True,  # gathered again from the machines
-                                tmp=self.spend_file.with_name(f'{self.spend_file.name}.{os.getpid()}.{threading.get_ident()}.tmp'))
+                    self.spend_mem.save(now)
                 except OSError:
                     pass
 
@@ -654,8 +677,9 @@ class Fleet:
         counts machines whose agent can answer, `pending` those online that have not finished their first count."""
         with self.lock:
             week = self._since
-            for n in [n for n in self.spend if n not in self.machines]:
-                del self.spend[n]  # unpaired
+            if self.spend_mem is None or self.spend_mem.open():
+                for n in [n for n in self.spend if n not in self.machines]:
+                    del self.spend[n]  # unpaired
             reports = {n: r for n, r in self.spend.items() if week and abs(r['since'] - week) <= RESET_SLACK}
             if account is not None:  # one account's chats and total only (a report from before accounts: all default)
                 reports = {n: spend_of(r, account) for n, r in reports.items()}
@@ -711,19 +735,25 @@ class Fleet:
             if 'spend' in req:
                 self._spend_got(name, r.get('spend'), upd['as_of'])
         self.store(name, upd)
+        if r is not None:
+            self._keep_known(name, upd)
 
     def _slow(self, name, e):
         """True when a failed poll says the machine is slow, not gone: the request reached it and no answer came
         back in time (MaybeDelivered), it was online at its last answer, and this has not happened SLOW_POLLS times
         in a row. A busy machine can take longer than the wait to list its chats; calling it offline for that
         closed its chats in the apps and opened them again a few seconds later. A machine that is not linked, or
-        cannot be reached at all, is offline at once as before."""
+        cannot be reached at all, is offline at once as before. One that says it is busy has answered, so it is
+        never called offline for that and the count starts over."""
         if not isinstance(e, (MaybeDelivered, subprocess.TimeoutExpired)):
             self._late.pop(name, None)
-            return False
+            if not isinstance(e, Busy):
+                return False
         with self.lock:
             if not (self.state.get(name) or {}).get('online'):
                 return False
+            if isinstance(e, Busy):
+                return True
             n = self._late[name] = self._late.get(name, 0) + 1
         return n < SLOW_POLLS
 
@@ -764,7 +794,49 @@ class Fleet:
             except Exception:
                 pass
 
+    KNOWN = ('features', 'versions', 'models', 'accounts')
+
+    def keep_known(self, path):
+        """What each computer said it can do, and its accounts, outlive a restart of the server: work can be queued for one
+        that is off (later.py), and is checked by the same facts as before the restart. Never its limits or use."""
+        with self._known_saving:
+            self.known_mem = durable.Memory(path, self._take_known, indent=None)
+            self.known_mem.open()
+
+    def _take_known(self, d, status):  # under _known_saving
+        with self.lock:
+            self.known = {}
+            for n, st in self.state.items():
+                r = (d or {}).get(n)
+                if not isinstance(r, dict):
+                    continue
+                r = {'features': [f for f in r.get('features') or [] if isinstance(f, str)] if isinstance(r.get('features'), list) else [],
+                     'versions': r.get('versions') if isinstance(r.get('versions'), dict) else None,
+                     'models': r.get('models') if isinstance(r.get('models'), dict) else None,
+                     'accounts': clean_accounts(r.get('accounts'))}
+                self.known[n] = r
+                if not st.get('updated'):  # (else it has said it since, and that is newer)
+                    st.update(json.loads(json.dumps(r)))
+
+    def _keep_known(self, name, upd):
+        if self.known_mem is None:
+            return
+        r = {k: upd[k] for k in self.KNOWN}
+        r['accounts'] = [{k: v for k, v in a.items() if k not in ('limits', 'usage')} for a in r['accounts']]
+        with self._known_saving:
+            if not self.known_mem.open() or self.known.get(name) == r:  # (not open: dropped, it is said again at the next poll)
+                return
+            known = {n: x for n, x in dict(self.known, **{name: r}).items() if n in self.state}
+            try:
+                self.known_mem.save(known)
+                self.known = known  # only what is on disk, so a write that failed is tried again
+            except (OSError, ValueError, TypeError):
+                log('could not save known.json: ' + traceback.format_exc(limit=1))
+
     def poll(self, timeout=15):
+        with self._known_saving:
+            if self.known_mem:
+                self.known_mem.open()  # what a computer that is off can do, also when nothing else asks
         order = self.order
         if order:
             with ThreadPoolExecutor(len(order)) as ex:
@@ -772,19 +844,30 @@ class Fleet:
         self.record_week()
 
     def record_week(self):
-        """Write down the weekly percent (at most every 15 minutes) for the widgets' week strip and trace."""
+        """Write down the weekly percent (at most every 15 minutes) for the widgets' week strip and trace. Whatever
+        goes wrong in it is logged and ends here: the poll goes on to the limits and the sent tasks (after_poll)."""
+        try:
+            self._record_week()
+        except Exception:
+            log('usage history failed: ' + traceback.format_exc())
+
+    def _record_week(self):
         if self.history is None and not any(SPEND_FEATURE in (st.get('features') or []) for st in self.state.values()):
             return
         now = self.clock()
-        lim = self.limits(now)
+        snap = self.snapshot()['machines']
+        lim = self.limits(now, snap)
         self._since = week_start(lim.get('seven_day_reset'), now)  # the next poll asks the machines from here
         if self.history is not None:
-            self.history.record(lim.get('seven_day'), lim.get('seven_day_reset'), now)
-            for aid in self.account_ids()[1:]:  # each other account keeps its own week
-                other = self.limits(now, account=aid)
-                h = self.history_for(aid)
-                if h is not None and other:
-                    h.record(other.get('seven_day'), other.get('seven_day_reset'), now)
+            for aid in self.account_ids():  # each account keeps its own week, and an error in one stays there
+                try:
+                    if aid != ACCOUNT_DEFAULT:
+                        lim = self.limits(now, snap, account=aid)
+                    h = self.history_for(aid)
+                    if h is not None and (lim or aid == ACCOUNT_DEFAULT):
+                        h.record(lim.get('seven_day'), lim.get('seven_day_reset'), now, self.said(snap, aid))
+                except Exception:
+                    log(f'usage history failed ({aid}): ' + traceback.format_exc())
 
     def poll_one(self, name, timeout=15):
         if name in self.machines:
@@ -810,14 +893,38 @@ class Fleet:
     @staticmethod
     def _newest_limits(snap, now=None):
         """The plan numbers from what every machine last reported, merged (merge_limits). `updated` comes out on the
-        server's clock: each machine's own time plus how far its clock is off."""
+        server's clock: each machine's own time plus how far its clock is off. The account's newest report,
+        whichever machine has it, settles the others (settle_limits), so a machine that still says a number from
+        before an early reset (it was off, or its helper is an old one) does not bring it back."""
         rows = []
         for m in snap:
-            lim = m.get('limits')
-            if isinstance(lim, dict):
-                at, skew = _num(lim.get('updated')), m.get('skew')
-                rows.append(dict(lim, updated=float(round(at + skew))) if at and isinstance(skew, (int, float)) else lim)
-        return merge_limits(rows, time.time() if now is None else now) or {}
+            skew = m.get('skew')
+            for lim in (m.get('limits'), said_row(m.get('account'))):
+                if isinstance(lim, dict):
+                    if isinstance(skew, (int, float)):
+                        lim = dict(lim, **{k: float(round(lim[k] + skew)) for k in ('updated', 'five_hour_at') if _num(lim.get(k))})
+                    rows.append(lim)
+        now = time.time() if now is None else now
+        # The report only settles the machines' numbers: the machine that got it already counts it in its own.
+        return merge_limits([r for r in settle_limits([sane_limits(r, now) for r in rows]) if not r.get('said')], now) or {}
+
+    def said(self, snap=None, account=ACCOUNT_DEFAULT):
+        """The account's newest report as a row of plan numbers on the server's clock (said_row), or None."""
+        rep, _ = self.account(snap, account=account)
+        return said_row(rep)
+
+    def _said_req(self, name):
+        """{account: its newest report's numbers, `updated` on this machine's clock} for one machine's poll. One
+        machine asks for the report; the others' chats need it to know that the plan was reset early."""
+        try:
+            with self.lock:
+                snap = [dict(self.machines[n], **self.state[n]) for n in self.order]
+                skew = self.state[name].get('skew') or 0.0
+            rows = {aid: self.said(snap, aid) for aid in self.accounts_of(name)}
+        except Exception:
+            return None
+        return {aid: dict({k: v for k, v in r.items() if k != 'said'}, updated=round(r['updated'] - skew, 1))
+                for aid, r in rows.items() if r} or None
 
     def limits(self, now=None, snap=None, account=ACCOUNT_DEFAULT):
         """The plan numbers every part of the server shows and budgets by. An agent from before merged limits reports
@@ -831,7 +938,7 @@ class Fleet:
             rows = self.account_rows(snap, account)
             if any(a.get('metered') for _, a in rows):  # an API account (Silk Compute) has no plan windows at all
                 return {}
-            return self._newest_limits([dict(m, limits=a.get('limits')) for m, a in rows], now)
+            return self._newest_limits([dict(m, limits=a.get('limits'), account=a.get('usage')) for m, a in rows], now)
         with self.lock:
             for m in snap:
                 m['limits'] = self._hold(m['name'], m.get('limits'), now)
@@ -839,7 +946,8 @@ class Fleet:
 
     def _hold(self, name, lim, now):
         """One machine's plan numbers as limits() counts them: its own when its agent merges them, else the highest
-        it has shown in each window. Called with the lock held."""
+        it has shown in each window, with when it first showed it (`seven_day_at`, `five_hour_at`): `updated` is only
+        when a chat last drew it, so a report newer than that first time settles it. Called with the lock held."""
         if not isinstance(lim, dict) or lim.get('merged'):
             self._held.pop(name, None)
             return lim
@@ -854,15 +962,15 @@ class Fleet:
             if h and h[1] + keep <= now:  # its window is over (the 5 hours stay a week, to say "has reset")
                 h = None
             if h is None and seen and keep == 0 and last and abs(last[0] - reset) <= RESET_SLACK:
-                h = (last[1], last[0])  # a server that just started: where the week stood when it stopped
+                h = (last[1], last[0], self.history.last_at())  # a server that just started: where the week stood when it stopped
             if seen and (h is None or reset - h[1] > RESET_SLACK or (abs(reset - h[1]) <= RESET_SLACK and pct > h[0])):
-                h = (pct, reset)  # a new window, or more of this one used
+                h = (pct, reset, now)  # a new window, or more of this one used
             if h is None:
                 held.pop(pct_k, None)
                 continue
             held[pct_k] = h
             if h[1] > now or not seen:
-                lim[pct_k], lim[reset_k] = h
+                lim[pct_k], lim[reset_k], lim[pct_k + '_at'] = h
         if at:
             held['updated'] = lim['updated'] = at
         return lim
@@ -941,7 +1049,7 @@ class Fleet:
                     if a['id'] == account:
                         a['usage'] = clean_account(r.get('account'))
                         if isinstance(r.get('limits'), dict):
-                            a['limits'] = r['limits']
+                            a['limits'] = settle_row(r['limits'], a['usage'])
                 self.store(name, {'accounts': rows})
                 self.record_week()
                 return True
@@ -1023,6 +1131,8 @@ class Fleet:
 
     def summary(self):
         snap = self.snapshot()['machines']
+        if self.asked:
+            self.asked(snap)
         now = self.clock()
         newest = self.limits(now, snap)
         try:  # chats Claude started count nowhere unless "Show all chats" is on
@@ -1034,11 +1144,13 @@ class Fleet:
         sessions = [s for m in snap for s in live[m['name']]]
         week, reset = newest.get('seven_day'), newest.get('seven_day_reset')
         daily, trace = self.history.view(week, reset, now) if self.history is not None else ([], [])
+        since = self.history.since(reset) if hasattr(self.history, 'since') else None
         return {'five_hour': newest.get('five_hour'), 'seven_day': week,
                 'five_hour_reset': newest.get('five_hour_reset'), 'seven_day_reset': reset,
                 'limits_updated': newest.get('updated'),  # when a session last saw these numbers (unix seconds)
                 'sessions': len(sessions), 'running': _running(sessions), 'cold': _cold(sessions),
-                'week_projected': _projected(week, reset, now),
+                'week_projected': _projected(week, reset, now, since=since),
+                'week_since': since,  # when the plan was reset inside this week, if it was
                 'online': sum(1 for m in snap if m['online']), 'machines': len(snap),
                 'week_daily': daily, 'week_trace': trace, 'tz': DAY_TZ,
                 'machine_list': [{'name': m['name'], 'label': m['label'], 'online': bool(m['online']), 'os': m.get('os') or '',
@@ -1054,10 +1166,11 @@ class Fleet:
         week, reset = newest.get('seven_day'), newest.get('seven_day_reset')
         h = self.history_for(account)
         days, weeks = h.usage(week, reset, now) if h is not None else ([], [])
+        since = h.since(reset) if hasattr(h, 'since') else None
         report, support = self.account(snap, account=account)
         out = {'ok': True, 'now': now, 'tz': DAY_TZ,
                 'five': {'pct': newest.get('five_hour'), 'reset': newest.get('five_hour_reset')},
-                'week': {'pct': week, 'reset': reset, 'pace': _projected(week, reset, now)},
+                'week': {'pct': week, 'reset': reset, 'pace': _projected(week, reset, now, since=since)},
                 'updated': newest.get('updated'),  # when these two numbers were last seen (server clock)
                 'account': report, 'account_support': support,
                 'days': days, 'weeks': weeks}
@@ -1074,9 +1187,11 @@ class Fleet:
         try:
             return self.transport(m['target'], req, timeout)
         except Exception as e:
-            err = FleetError(f'{m["label"]} is not reachable right now ({_short(e)})')
-            err.maybe_delivered = isinstance(e, (MaybeDelivered, subprocess.TimeoutExpired))
-            if not err.maybe_delivered:  # it could not be reached at all: announced now, not at the next poll
+            busy = isinstance(e, Busy)
+            err = FleetError(f'{m["label"]} is {"busy" if busy else "not reachable"} right now ({_short(e)})')
+            # an OSError says that it never left; anything a transport didn't expect may have come after it did
+            err.maybe_delivered = isinstance(e, MaybeDelivered) or not isinstance(e, OSError)
+            if not err.maybe_delivered and not busy:  # it could not be reached at all: announced now, not at the next poll
                 self.store(name, {'online': False, 'error': _short(e)})
             # A call that went out and got no answer says nothing of the machine: one slow verb is not offline.
             raise err
@@ -1185,9 +1300,9 @@ def _running(sessions):
 
 
 def _cold(sessions):
-    """Big chats that have gone cold with nothing running in them. One that went cold while it waited on the person
-    counts here too: once cold it no longer "needs you" (notes.py), so it is a cold chat like any other."""
-    return sum(1 for s in sessions if s.get('cache') == 'cold' and s.get('heavy') and s.get('activity') in ('quiet', 'needs', 'parked'))
+    """Big chats that have gone cold with nothing running in them. One that waits on the person needs them, cold or
+    not, so it is not counted here; after a day of waiting (parked) it is a cold chat like any other."""
+    return sum(1 for s in sessions if s.get('cache') == 'cold' and s.get('heavy') and s.get('activity') in ('quiet', 'parked'))
 
 
 def _isnum(v):
@@ -1243,11 +1358,13 @@ def clean_accounts(rows):
             row['home'] = a['home']
         if isinstance(a.get('limits'), dict):
             row['limits'] = {k: a['limits'][k] for k in ('five_hour', 'seven_day', 'five_hour_reset', 'seven_day_reset', 'updated', 'merged',
-                                                         'no_five_hour')
+                                                         'no_five_hour', 'five_hour_at')
                              if k in a['limits']}
         u = clean_account(a.get('usage'))
         if u:
             row['usage'] = u
+            if 'limits' in row:  # the apps read this row themselves, and an old helper's may be from before a reset
+                row['limits'] = settle_row(row['limits'], u)
         out.append(row)
     return out
 
@@ -1347,13 +1464,62 @@ def sane_limits(lim, now):
     return out
 
 
+def said_row(rep):
+    """An account usage report's 5 hours and week as a row of plan numbers marked `said` (settle_limits), or None
+    when it has neither. One at 0% may have no reset time: no window is open."""
+    if not isinstance(rep, dict) or not _num(rep.get('at')) or not isinstance(rep.get('limits'), list):
+        return None
+    out = {'five_hour': None, 'seven_day': None, 'five_hour_reset': None, 'seven_day_reset': None}
+    for r in rep['limits']:
+        pct, reset = {'session': ('five_hour', 'five_hour_reset'), 'weekly_all': ('seven_day', 'seven_day_reset')}.get(r.get('kind'), (None, None))
+        if pct and out[pct] is None and _isnum(r.get('pct')) and (_num(r.get('reset')) or r['pct'] == 0):
+            out[pct], out[reset] = r['pct'], r.get('reset')
+    if out['five_hour'] is None and out['seven_day'] is None:
+        return None
+    return dict(out, updated=rep['at'], said=True)
+
+
+def settle_row(lim, rep):
+    """One machine's numbers for an account, settled by that machine's own report (both on its clock)."""
+    said = said_row(rep)
+    return settle_limits([dict(lim), said])[0] if said else lim
+
+
+def settle_limits(rows):
+    """The account's own report (a row marked `said`) is a direct answer at a known time, so what was seen before it
+    can no longer be higher: the plan was reset inside the window, or that reading was wrong. Each window of an older
+    row that is higher (by more than SAID_ROUND, for rounding), or ends later than the report says, becomes what
+    the report said. A report of 0% with no reset time says no window is open: an older one is over. Only the newest
+    report counts. Changes the rows. The agent's rule (agent/sb.py settle_limits)."""
+    num = _isnum
+    for pct, reset in (('five_hour', 'five_hour_reset'), ('seven_day', 'seven_day_reset')):
+        said = max((r for r in rows if r.get('said') and num(r.get('updated')) and num(r.get(pct)) and (num(r.get(reset)) or r[pct] == 0)),
+                   key=lambda r: r['updated'], default=None)
+        if said is None:
+            continue
+        t, p, end = said['updated'], said[pct], said.get(reset)
+        for r in rows:
+            seen = r.get(pct + '_at') if num(r.get(pct + '_at')) else r.get('updated') if num(r.get('updated')) else 0
+            if r is said or not num(r.get(pct)) or not num(r.get(reset)) or seen >= t:
+                continue
+            if not num(end):
+                r[reset] = min(r[reset], t)
+            elif r[reset] - end > RESET_SLACK or (end - r[reset] <= RESET_SLACK and r[pct] > p + SAID_ROUND):
+                r[pct], r[reset], r[pct + '_at'] = p, end, t
+                if pct == 'seven_day':
+                    r['updated'] = t
+        if not num(end):
+            said[pct] = None  # it says nothing is open, and is no sighting of a window itself
+    return rows
+
+
 def merge_limits(rows, now):
     """One answer from many sightings of the plan numbers (dicts with five_hour, seven_day, their reset times and
     `updated`, when a reply saw them). Each window is read by itself: of the sightings whose window is still open,
     the one that resets last is the current window, and the highest percent in it is the truth, because use only
-    grows inside a window and a chat that has not replied for a while still shows an older, lower number. `updated`
-    is when that highest number was last seen. With no open window, the newest sighting stands (its reset time says
-    it is over). Readings that cannot be true are left out first (sane_limits). None when nobody saw a number. The
+    grows inside a window and a chat that has not replied for a while still shows an older, lower number. A plan
+    that was reset early is settled before this (settle_limits, Fleet._newest_limits). `updated` is when that highest
+    number was last seen. With no open window, the newest sighting stands (its reset time says it is over). Readings that cannot be true are left out first (sane_limits). None when nobody saw a number. The
     agent merges its chats the same way (agent/sb.py merge_limits); one account is assumed."""
     num = _isnum  # a percent may be 0
     at = lambda r: r.get('updated') if num(r.get('updated')) else 0
@@ -1382,15 +1548,15 @@ def merge_limits(rows, now):
             'seven_day_reset': week.get('seven_day_reset'), 'updated': (week or five).get('updated')}
 
 
-def _projected(used, reset, now, week=WEEK):
-    """Weekly use at reset if the rest of the week goes like the part so far. None once the reset has passed: the
-    number is last week's."""
+def _projected(used, reset, now, week=WEEK, since=None):
+    """Weekly use at reset if the rest of the week goes like the part so far, which began at `since` when the plan
+    was reset inside the week. None once the reset has passed: the number is last week's."""
     if used is None or not reset or reset <= now:
         return None
-    elapsed = (week - (reset - now)) / week
-    if elapsed < 0.05:  # too early in the week to say
+    start = max(reset - week, since or 0)
+    if now - start < 0.05 * week:  # too early in the week to say
         return None
-    return round(used / min(elapsed, 1.0))
+    return round(used * (reset - start) / (now - start))
 
 
 def _short(e):
@@ -1459,17 +1625,32 @@ def _pct_at(points, t):
     return before[1] + (after[1] - before[1]) * (t - before[0]) / (after[0] - before[0])
 
 
-def week_daily(samples, pct, reset, now, tz=DAY_TZ):
+def _used(points, a, b, cut=None):
+    """Percent used from `a` to `b`, off known (ts, pct) points, or None when they cannot tell. cut: the plan was
+    reset then, back to 0. A span that holds the reset counts from it, as the budget does; one before it reads the
+    points from before."""
+    if cut is not None and b > cut:
+        points = [(cut, 0.0)] + [p for p in points if p[0] >= cut]
+        lo = 0.0 if a <= cut else _pct_at(points, a)
+    else:
+        if cut is not None:
+            points = [p for p in points if p[0] < cut]
+            points = points + [(cut, points[-1][1])] if points else []
+        lo = _pct_at(points, a)
+    hi = _pct_at(points, b)
+    return None if lo is None or hi is None else round(max(0.0, hi - lo), 1)
+
+
+def week_daily(samples, pct, reset, now, tz=DAY_TZ, cut=None):
     """Percent of the weekly limit used on each day of the week so far, ending with today. None for a day the
-    samples cannot account for: the server was not keeping them yet, or was down while usage grew."""
+    samples cannot account for: the server was not keeping them yet, or was down while usage grew. cut: see _used."""
     start = reset - WEEK
     points = [(start, 0.0)] + [(t, p) for t, p in samples if start < t < now] + [(now, float(pct))]
     out = []
     for a, b in week_days(reset, tz):
         if a >= now:
             break
-        lo, hi = _pct_at(points, a), _pct_at(points, min(b, now))
-        out.append(None if lo is None or hi is None else round(max(0.0, hi - lo), 1))
+        out.append(_used(points, a, min(b, now), cut))
     return out
 
 
@@ -1492,14 +1673,15 @@ def end_of_day(ts, tz=DAY_TZ):
     return _midnight_after(ts, _zone(tz))
 
 
-def today_used(samples, pct, reset, now, tz=DAY_TZ):
+def today_used(samples, pct, reset, now, tz=DAY_TZ, cut=None):
     """Percent of the weekly limit used today (local midnight in `tz`, or the weekly reset if that came later, up to
     now): the weekly percent now minus the weekly percent at the day's start, never negative. The start is read off
     the samples like week_daily does; when they cannot tell it (the server was down across midnight while usage grew),
-    the day's first sample stands in. None when nothing can be said."""
+    the day's first sample stands in. cut: the plan was reset inside the week then, so the day counts from there.
+    None when nothing can be said."""
     if pct is None or not reset or reset <= now:
         return None
-    start = reset - WEEK
+    start = max(reset - WEEK, cut or 0)
     lo = max(local_midnight(now, tz), start)
     points = [(start, 0.0)] + sorted((t, p) for t, p in samples if start < t < now and p is not None) + [(now, float(pct))]
     base = _pct_at(points, lo)
@@ -1511,12 +1693,13 @@ def today_used(samples, pct, reset, now, tz=DAY_TZ):
     return round(max(0.0, float(pct) - base), 1)
 
 
-def days_used(samples, pct, reset, now, tz=DAY_TZ):
+def days_used(samples, pct, reset, now, tz=DAY_TZ, cut=None):
     """[{day, used}] for each local calendar day in `tz` of the week that ends at `reset`, from its first day to the
     day `now` falls on: the weekly percent at the day's end (or now) minus the percent at its start, never negative.
     The percent at each midnight is read off the samples like week_daily does, so the days add up to the week so
     far; a day the samples cannot account for (the server was not keeping them yet, or was down while usage grew) is
-    None. The last day is today_used, the number the budget counts."""
+    None. The last day is today_used, the number the budget counts. cut: the plan was reset inside the week then;
+    that day counts from the reset, and the days before it keep what they used."""
     if pct is None or not reset:
         return []
     tz = _zone(tz)
@@ -1526,10 +1709,9 @@ def days_used(samples, pct, reset, now, tz=DAY_TZ):
     while d <= last:
         a = max(start, datetime.combine(d, dtime(0), tzinfo=tz).timestamp())
         b = min(end, datetime.combine(d + timedelta(days=1), dtime(0), tzinfo=tz).timestamp())
-        lo, hi = _pct_at(points, a), _pct_at(points, b)
-        used = None if lo is None or hi is None else round(max(0.0, hi - lo), 1)
+        used = _used(points, a, b, cut)
         if d == last and now < reset:
-            used = today_used(samples, pct, reset, now, tz)
+            used = today_used(samples, pct, reset, now, tz, cut)
         out.append({'day': d.isoformat(), 'used': used})
         d += timedelta(days=1)
     return out
@@ -1549,21 +1731,44 @@ class WeekHistory:
         self.archive = Path(archive) if archive else self.path.with_name('week_archive.json')
         self.lock = threading.Lock()
         self.reset, self.samples, self.weeks = None, [], []
+        self.cut = None  # [when, percent before it]: the plan was reset inside this week (None before it: the week moved)
+        self._load()
+
+    def _load(self):
         # A file that cannot be read goes back to its last good copy (durable.load); with none, the history starts
         # over and the damaged file is kept beside it. keep: the archive is written once a week.
         # each file says whose it is; one from before accounts says nothing and is the default account's
         mine = lambda d: (d.get('account') or ACCOUNT_DEFAULT) == self.account
-        d, was = durable.load(self.archive, None, dict, check=lambda d: isinstance(d.get('weeks'), list) and mine(d), keep=True)
-        if d is not None:
-            self.weeks = [w for w in d['weeks'] if isinstance(w, dict) and isinstance(w.get('reset'), (int, float))][:self.WEEKS]
-        d, now = durable.load(self.path, None, dict, check=lambda d: mine(d) and self._week(d), keep=True)
-        for name, status in ((self.archive.name, was), (self.path.name, now)):
-            if status in (durable.RECOVERED, durable.BROKEN):
-                log(f'{name} could not be read: ' + ('its last good copy is in use' if status == durable.RECOVERED else 'it starts over'))
+        self.old = durable.Memory(self.archive, self._take_weeks, lambda d: isinstance(d.get('weeks'), list) and mine(d), keep=True, indent=None)
+        self.mem = durable.Memory(self.path, self._take, lambda d: mine(d) and self._week(d), keep=True, indent=None)
+        self.old.said = self.mem.said = False
+        self._open()
+
+    def _open(self):  # caller holds lock
+        """Whether both files are what the memory holds (durable.Memory)."""
+        return all([self.old.open(), self.mem.open()])
+
+    def _said(self, mem, status):
+        if status in (durable.RECOVERED, durable.BROKEN) and not mem.said:
+            mem.said = True
+            what = 'its last good copy is in use' if status == durable.RECOVERED else 'it starts over' if mem.loaded else 'it is read again at the next poll'
+            log(f'{mem.path.name} could not be read: {what}')
+
+    def _take_weeks(self, d, status):
+        self._said(self.old, status)
+        weeks = [w for w in (d or {}).get('weeks') or [] if isinstance(w, dict) and isinstance(w.get('reset'), (int, float))]
+        self.weeks = sorted(weeks, key=lambda w: -w['reset'])[:self.WEEKS]
+
+    def _take(self, d, status):
+        self._said(self.mem, status)
+        self.reset, self.samples, self.cut = None, [], None
         if d is None:
             return
-        reset, samples = self._week(d)
-        self.reset, self.samples = reset, samples[-self.KEEP:]
+        self.reset, self.samples = self._week(d)
+        self.samples = self.samples[-self.KEEP:]
+        cut = d.get('cut')
+        if isinstance(cut, list) and len(cut) == 2 and _isnum(cut[0]) and (cut[1] is None or _isnum(cut[1])):
+            self.cut = cut
 
     @staticmethod
     def _week(d):
@@ -1573,39 +1778,94 @@ class WeekHistory:
         except (ValueError, TypeError, KeyError):
             return None
 
-    def record(self, pct, reset, now):
-        """Keeps the weekly percent now if the last sample is 15 minutes old. True when it was written down."""
+    def record(self, pct, reset, now, said=None):
+        """Keeps the weekly percent now if the last sample is 15 minutes old. True when it was written down. said: the
+        account's own report (Fleet.said). Only it can say the plan was reset inside the week: a lower number, or
+        an earlier end, without it is a machine that is gone or another account's."""
         if pct is None or not reset or reset <= now:  # unknown, or numbers from a week that is over
             return False
         if not _isnum(pct) or not 0 <= pct <= PCT_MOST or reset > now + WEEK + RESET_SLACK:
             return False  # not a reading: no week ends more than seven days from now
         pct = min(pct, 100)
         with self.lock:
+            if not self._open():
+                return False  # dropped: the next poll brings it again
             if self.reset is not None and self.reset > now + WEEK + RESET_SLACK:
-                self.reset, self.samples = None, []  # one such reading was kept by an older server: it goes
-            if self.reset is not None and self.reset - reset > RESET_SLACK:
+                self.reset, self.samples, self.cut = None, [], None  # one such reading was kept by an older server: it goes
+            told = said['updated'] if said and _isnum(said.get('seven_day')) and _num(said.get('seven_day_reset')) \
+                and abs(said['seven_day_reset'] - reset) <= RESET_SLACK and (not self.samples or self.samples[-1][0] <= said['updated']) else None
+            cut = False
+            if self.reset is not None and told and self.reset - reset > RESET_SLACK:
+                self.cut, cut = [float(now), None], True  # the reset moved the week's end earlier
+            elif self.reset is not None and self.reset - reset > RESET_SLACK:
                 # A week that ends before the one being kept, which is still running: numbers from somewhere else
                 # (a second account). One week is kept; this one is not written into it.
                 return False
             if self.reset is None or reset - self.reset > RESET_SLACK:
                 if self.reset is not None and self.reset <= now:
                     self._archive()  # only a week that ran to its end is a past week; one cut short is not
-                self.samples = []  # a new week (or an early reset): what was kept belongs to the last one
+                # a new week (or an early reset): what was kept belongs to the last one
+                self.cut = [float(now), None] if self.reset is not None and self.reset > now else None
+                self.samples = []
+            elif not cut:
+                cut = self._dropped(pct, now, told)
             self.reset = reset
             self.samples = [s for s in self.samples if reset - WEEK <= s[0] <= now]
-            if self.samples and now - self.samples[-1][0] < self.every:
+            if self.samples and not cut and now - self.samples[-1][0] < self.every:
                 return False
             self.samples = (self.samples + [[float(now), float(pct)]])[-self.KEEP:]
             try:
-                durable.put(self.path, json.dumps({'account': self.account, 'reset': self.reset, 'samples': self.samples}),
-                            keep_bak=True, force=True)
+                self.mem.save({'account': self.account, 'reset': self.reset, 'samples': self.samples, 'cut': self.cut})
             except OSError:
                 pass  # kept in memory; the next sample writes the file again
             return True
 
+    def _dropped(self, pct, now, told):
+        """The same week, and the percent may have dropped. True when the kept week changed for it. Under the lock."""
+        if self.cut and self.cut[1] is not None and now - self.cut[0] <= SAID_WRONG and pct >= self.cut[1] - SAID_ROUND:
+            # Back where it was: that report was the wrong reading, and the week goes on as if it never came.
+            self.samples, self.cut = [s for s in self.samples if s[0] < self.cut[0]], None
+            return True
+        changed = False
+        while told is not None:
+            live = [s for s in self.samples if not self.cut or s[0] >= self.cut[0]]
+            high = [i for i, s in enumerate(live) if s[1] > pct + SAID_ROUND]
+            if not high:
+                break
+            # The last stretch of higher samples, and the first low one after it. There may be one already: an older
+            # server wrote the drop down, or the last high sample is a little newer than the report that came with it.
+            last = first = high[-1]
+            while first and live[first - 1][1] > pct + SAID_ROUND:
+                first -= 1
+            end = live[last + 1][0] if last + 1 < len(live) else float(now)
+            changed = True
+            if first and end - live[first][0] <= SAID_WRONG:
+                # It was this low until a moment before: the high number was the wrong reading, not use that a reset
+                # took. Without it, look again.
+                self.samples = [s for s in self.samples if not live[first][0] <= s[0] <= live[last][0]]
+                continue
+            self.cut = [end, float(max(p for _, p in live[first:last + 1]))]
+            break
+        return changed
+
+    def since(self, reset):
+        """When the plan was reset inside the week that ends at `reset`, or None."""
+        with self.lock:
+            return self._cut(reset)
+
+    def _cut(self, reset):
+        same = self.cut and self.reset is not None and reset and abs(reset - self.reset) <= RESET_SLACK
+        return self.cut[0] if same and self.cut[0] > reset - WEEK else None
+
+    def last_at(self):
+        """When last()'s sample was written down, or 0."""
+        with self.lock:
+            return self.samples[-1][0] if self.samples else 0
+
     def last(self):
         """(reset, percent) of the newest sample, or None: where the week stood when it was last written down."""
         with self.lock:
+            self._open()
             return (self.reset, self.samples[-1][1]) if self.reset is not None and self.samples else None
 
     def _archive(self):
@@ -1614,23 +1874,25 @@ class WeekHistory:
             return
         old = self.reset
         pct = self.samples[-1][1]  # where the week ended, as far as anyone saw
-        week = {'reset': old, 'pct': round(pct, 1), 'days': days_used(self.samples, pct, old, old, self.tz)}
+        week = {'reset': old, 'pct': round(pct, 1), 'days': days_used(self.samples, pct, old, old, self.tz, self._cut(old))}
         self.weeks = ([week] + [w for w in self.weeks if abs(w['reset'] - old) > RESET_SLACK])[:self.WEEKS]
         self.weeks.sort(key=lambda w: -w['reset'])
         try:
-            durable.put(self.archive, json.dumps({'account': self.account, 'weeks': self.weeks}), keep_bak=True, force=True)
+            self.old.save({'account': self.account, 'weeks': self.weeks})
         except OSError:
             pass  # kept in memory until the next archive
 
     def usage(self, pct, reset, now):
         """(days of this week so far, past weeks newest first) for GET /api/usage."""
         with self.lock:
+            self._open()
             weeks = [dict(w) for w in self.weeks]
             same = self.reset is not None and reset and abs(reset - self.reset) <= RESET_SLACK
             samples = [tuple(s) for s in self.samples if reset - WEEK <= s[0] <= now] if same else []
+            cut = self._cut(reset)
         if not reset or reset <= now:
             return [], weeks
-        return days_used(samples, pct, reset, now, self.tz), weeks
+        return days_used(samples, pct, reset, now, self.tz, cut), weeks
 
     def today(self, pct, reset, now):
         """Percent of the week used today so far (today_used), for the usage budget."""
@@ -1639,7 +1901,8 @@ class WeekHistory:
         with self.lock:
             same = self.reset is not None and abs(reset - self.reset) <= RESET_SLACK
             samples = [tuple(s) for s in self.samples if reset - WEEK <= s[0] <= now] if same else []
-        return today_used(samples, pct, reset, now, self.tz)
+            cut = self._cut(reset)
+        return today_used(samples, pct, reset, now, self.tz, cut)
 
     def view(self, pct, reset, now):
         """(week_daily, week_trace) for the week ending at `reset`; empty lists when there is nothing to say yet."""
@@ -1648,4 +1911,5 @@ class WeekHistory:
         with self.lock:
             same = self.reset is not None and abs(reset - self.reset) <= RESET_SLACK
             samples = [tuple(s) for s in self.samples if reset - WEEK <= s[0] <= now] if same else []
-        return week_daily(samples, pct, reset, now, self.tz), week_trace(samples, reset)
+            cut = self._cut(reset)
+        return week_daily(samples, pct, reset, now, self.tz, cut), week_trace(samples, reset)

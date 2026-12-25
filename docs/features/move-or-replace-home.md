@@ -24,8 +24,9 @@ home computer's key, and the other computer takes over. The old home computer st
 one starts, so a move that is cut short leaves you with no home computer, never two, and one command finishes
 it. In a test between a Mac and a Windows PC, nobody answered as the home computer for about 3 seconds.
 
-The old home computer stays paired as one of your computers, under its new key. With `--retire` it keeps no key
-and leaves the list.
+The old home computer keeps a copy of the home computer's key until the new one has answered as home, and wipes it
+then. It stays paired as one of your computers, under its new key. With `--retire` it waits for that answer, then
+keeps no key and leaves the list.
 
 A backup is one file, sealed with a key made from a recovery code. A restore opens the file with that code on
 another computer, which then answers as the home computer.
@@ -36,6 +37,8 @@ another computer, which then answers as the home computer.
 
 - Keys turned on. See [Pair a computer](pair-a-computer.md#turn-keys-on).
 - The other computer paired, connected and on the same release.
+- A [backup](#back-up-the-home-computer) made just before the move. If the other computer breaks right after it, the
+  backup is the way back.
 
 ### Prepare the other computer
 
@@ -51,6 +54,9 @@ On Windows:
 ```text
 install-server.ps1 -Standby
 ```
+
+If that computer was a home computer before, a standby install also stops its server and keeps it from starting
+with the computer.
 
 A standby install starts nothing. It ends with "Installed as a standby: nothing runs. This computer can take
 over as the home computer."
@@ -87,12 +93,24 @@ switchboard-node home move example-desktop --retire
 ```
 
 A standby install doesn't start Switchboard when the computer starts. After a move to one, run the installer
-once more on the new home computer without `--standby`.
+once more on the new home computer without `--standby`. The move says so when it ends, and so does a restore.
+
+The move runs in Switchboard's helper, and the command only shows it. You can close the terminal or lose the
+connection, and the move goes on. `switchboard-node home status` says how far it is. The same command again shows
+the move that is running.
+
+If something fails before the other computer has been given the home computer's key, the move is called off and the
+server here starts again.
 
 ### Finish or call off a move that stopped
 
-If the move is interrupted, `switchboard-node home status` says "A move to example-desktop was started and is
-not finished." To finish it:
+If the helper itself stops during a move, for example in a power cut, it goes on when it starts again. It calls the
+move off if nothing had been handed over, and finishes it otherwise. If the other computer can't be reached then,
+this computer becomes the home computer again, unless the key was already on its way. In that case it keeps asking
+the other computer.
+
+`switchboard-node home status` says "A move to example-desktop was started and isn't finished" while a move waits.
+To finish it now:
 
 ```text
 switchboard-node home move --resume
@@ -104,8 +122,24 @@ To call it off:
 switchboard-node home move --undo
 ```
 
-You can call a move off until the other computer has taken over. If Switchboard can't tell whether it has, it
+You can call a move off until the other computer has taken over. The two computers write down what became of the
+move, so a call-off counts on both, or not at all. If Switchboard can't tell whether it has, it
 refuses, and you need to use `--resume` instead.
+
+The move is done once the other computer has answered as the home computer, with the files on its disk. Until then
+this computer keeps asking, and neither of the two pairs a new device. If the other one can't be told that the old home
+computer stepped back because that one is gone, remove it from your devices there.
+
+### The other computer broke during or right after a move
+
+If it is broken for good, bring the home computer back from a backup, on this computer or another one with the parts:
+
+```text
+switchboard-node home restore home.sbk
+```
+
+That ends the move. If the other computer works again after all, it steps back when it reaches this one or one of your
+other computers, and pairs nobody before it has looked for them.
 
 ## Back up the home computer
 
@@ -150,15 +184,22 @@ code as you type it.
 When it ends, the computer is the home computer as it was when the backup was made:
 
 - Chats, settings and devices paired since the backup are lost. Pair those devices again.
-- A device you removed after the backup is removed again as soon as another of your computers connects.
+- A device you removed after the backup is removed again as soon as another of your computers connects that knows of
+  the removal.
 
-**Never start the old home computer after a restore**, and never restore one backup on two computers. If the old
-one does start, it stands down on its own when it hears of the new one, and says "This computer was the home
-computer until it moved. It isn't answering as home."
+Check the list of devices after a restore with `switchboard-node devices`, and remove what doesn't belong there. The
+home computer can only learn of a removal from a computer or phone that knows of it, and it doesn't take over one
+made on another restored home computer, for example in a trial.
+
+**Never start the old home computer after a restore**, and never restore one backup on two computers. If two
+computers do answer as the home computer, the one you restored last stays, also when the other one took over in a
+move the backup knows nothing of. The other one steps back when it hears of it, and says "This computer was the home
+computer until it moved. It isn't answering as home." Work done on the one that steps back isn't merged. It's kept on
+that computer, in `~/.local/share/switchboard`.
 
 ## After a move
 
-The old home computer's key is overwritten, but copies of its disk made before the move still hold it. That
+The old home computer's key is overwritten once the new one has answered as home, but copies of its disk made before the move still hold it. That
 includes Time Machine, File History, disk images, cloud sync of the home folder and a cloned disk. Delete the
 folder `~/.config/switchboard` from those copies (on Windows, `%USERPROFILE%\.config\switchboard`), or keep them
 as safe as the home computer itself.
@@ -172,18 +213,27 @@ a new home computer and pair every device again.
 ## Limitations
 
 - The apps have no screens for this, and there are no scheduled backups.
-- A backup made before a move must not be restored while the newer home computer still runs. The two don't
-  find each other, and both keep answering as home. Stop the newer one for good first.
+- A backup made before a move must not be restored while the newer home computer still runs. Stop the newer one for
+  good first. It steps back only once the two can reach each other or the same computer. Until then both answer.
+- If you restore on two computers that know nothing of each other, the one whose clock says the later time stays. If
+  a clock is wrong, that can be the wrong one. Restore again on the computer that stepped back, and it stays.
+- A home computer on version 0.9.22 or older doesn't always step back at once. It does when it hears of a list with a
+  higher number, which the restored one makes as soon as it has seen the other's list.
 - An old home computer that starts from an old copy answers as home until it reaches one of your computers or a
   device reaches it. Until then, a device that reaches only that computer sees old chats.
 - After a move, the old home computer's chat history, library and settings stay on its disk. Only the keys are
   wiped.
 - A computer that took no part in the move keeps showing the home computer under its old name.
-- A move that stops before the old home computer has stepped down leaves Switchboard stopped there until you run
-  `--resume` or `--undo`.
+- There is no way back to the old home computer without a backup once the other one was given the key.
 - A Windows computer can take over or be restored to. A Windows home computer is installed by hand.
 
 ## Troubleshooting
+
+### A move started by an older version doesn't finish
+
+`--resume` finishes it if the other computer answers as the home computer. A move with `--retire` can't be checked that
+way. If the other computer works as the home computer, stop Switchboard here, delete `home-move.json` from
+`~/.config/switchboard`, and start it again. To use this computer again, pair it like a new one.
 
 ### It does not have the parts a home computer needs
 

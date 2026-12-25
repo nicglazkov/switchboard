@@ -18,6 +18,10 @@
 # and three logon tasks with no window: SwitchboardServer (:8130), SwitchboardHub (:8132) and SwitchboardDownloads
 # (:8131).
 #
+# An update puts everything new beside what is here first, while the server still runs. Then it stops the server,
+# moves each part it replaces into %LOCALAPPDATA%\Switchboard\old and the new one into its place. When anything
+# fails after that, all of it goes back and the server is started again. old is deleted once the new server answers.
+#
 # The first computer links itself: after the server has started, when the hub is here, this PC has no link yet and
 # the server has no computers, it takes a code from its own hub and installs switchboard-node, so its own chats show
 # on the board (switchboard.ps1 link --first; -NoLink skips it).
@@ -26,26 +30,35 @@
 #   -NodeDir DIR      take the switchboard-node builds for the downloads from here first, then from native\dist
 #   -NoHub            skip the hub (no terminals, no linked computers; computers are reached over ssh)
 #   -NoLink           don't link this PC to its own server
-#   -Keys             turn keys on at the end (switchboard.ps1 keys on) and print a code for the next computer
+#   -Keys             turn keys on at the end (switchboard.ps1 keys on) and print a code for the next computer.
+#                     "Keys only" stays as it is: this never opens the ports again
 #   -NoStart          install only
 #   -Standby          install the parts a home computer needs and start nothing, now or at sign-in, so that this
 #                     PC can take over as the home computer (switchboard-node home move, home restore). The same
 #                     as -NoStart -NoTasks -NoLink -NoSetup.
+#   -Set LIST         turn optional settings on or off, with commas between them: -Set 'ai_chat_names=on'. They're
+#                     all off on a new install, and an update leaves them as they are. The names:
+#                     switchboard.ps1 setup --options
 #   -NoSetup          don't run first-run setup at the end
 #   -NoTasks          no logon tasks: nothing starts when you sign in, and switchboard.ps1 start runs every part
-#                     itself, switchboard-node too. With SWITCHBOARD_BASE set to another folder and the
+#                     itself, switchboard-node too. The server's tasks from an earlier install go (-Standby too). With SWITCHBOARD_BASE set to another folder and the
 #                     SWITCHBOARD_ ports set, this is a second server beside the real one (they are kept in
 #                     env.txt there); the helper for Claude Code and the settings still go under USERPROFILE.
 #   -Uninstall        stop and remove everything this put in place (settings and history are kept)
 param([switch]$NoStart, [switch]$NoSetup, [switch]$Uninstall, [string]$HubBinary = '', [string]$NodeDir = '',
-      [switch]$NoHub, [switch]$NoLink, [switch]$Keys, [switch]$NoTasks, [switch]$Standby)
+      [switch]$NoHub, [switch]$NoLink, [switch]$Keys, [switch]$NoTasks, [switch]$Standby, [string[]]$Set = @())
 if ($Standby) { $NoStart = $true; $NoTasks = $true; $NoLink = $true; $NoSetup = $true }
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 function Say([string]$m) { Write-Host $m }
+# Runs a block with programs in it. Windows PowerShell 5 takes what a program prints as an error, and `2>` catches, for an
+# error of this script, and stops at it; not in here.
+function Quietly([scriptblock]$do) { $ErrorActionPreference = 'Continue'; & $do }
 function Step([string]$m) { Write-Host ''; Write-Host "== $m" }
 function Die([string]$m) { Write-Host "install-server: $m" -ForegroundColor Red; exit 1 }
+$SetText = $Set -join ','  # -Set a=on,b=on without quotes is a list here, and one text through powershell -File
+if ($SetText -and $NoStart) { Die "-Set needs the server running, so it can't go with -NoStart or -Standby." }
 
 $Here = $PSScriptRoot
 $Repo = (Resolve-Path (Join-Path $Here '..\..')).Path
@@ -56,9 +69,35 @@ $Logs = Join-Path $Base 'logs'
 $Ctl = Join-Path $Base 'switchboard.ps1'
 $HubExe = Join-Path $Base 'switchboard-hub.exe'
 $Tasks = @('SwitchboardServer', 'SwitchboardHub', 'SwitchboardDownloads')
+# A server installed with -NoTasks keeps its ports and folders in env.txt: running this again without them must not
+# move it to the usual ones. A setting that is already in the environment wins (as in switchboard.ps1).
+$EnvFile = Join-Path $Base 'env.txt'
+$ByHandHere = Test-Path (Join-Path $Base 'by-hand.txt')
+$NotedPort = if ($ByHandHere -and (Test-Path $EnvFile)) { Get-Content $EnvFile | ForEach-Object { if ($_ -match '^\s*SWITCHBOARD_PORT=(\d+)') { $Matches[1] } } | Select-Object -First 1 }
+if (($NoTasks -or ($Uninstall -and $ByHandHere)) -and (Test-Path $EnvFile)) {
+    foreach ($l in Get-Content $EnvFile) {
+        if ($l -match '^\s*(SWITCHBOARD_[A-Z0-9_]+)=(.*)$' -and -not (Test-Path "Env:$($Matches[1])")) { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2].Trim() }
+    }
+}
 $Port = if ($env:SWITCHBOARD_PORT) { $env:SWITCHBOARD_PORT } else { '8130' }
+# The ports whose dns-sd is this server's. When nothing says which port a server in its own folder has, none is: the
+# usual port is the one of the real server then.
+$OurPorts = @(@($NotedPort, $env:SWITCHBOARD_PORT) | Where-Object { $_ })
+if (-not $OurPorts -and -not $env:SWITCHBOARD_BASE -and (-not $ByHandHere -or (Test-Path $EnvFile))) { $OurPorts = @($Port) }
 $DlPort = if ($env:SWITCHBOARD_DOWNLOADS_PORT) { $env:SWITCHBOARD_DOWNLOADS_PORT } else { '8131' }
 $HubPort = if ($env:SWITCHBOARD_HUB_PORT) { $env:SWITCHBOARD_HUB_PORT } else { '8132' }
+# The version in a server's folder ('' when it does not say), and whether a server answers here within some seconds.
+function VersionOf([string]$dir) {
+    $l = Get-Content -LiteralPath (Join-Path $dir 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1
+    return ("$l".Trim() -split '\s+')[0]
+}
+function Answers([int]$seconds) {
+    foreach ($i in 1..$seconds) {
+        try { Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$Port/api/summary" -TimeoutSec 2 | Out-Null; return $true } catch { if ($i -lt $seconds) { Start-Sleep 1 } }
+    }
+    return $false
+}
+$Wait = if ($env:SWITCHBOARD_INSTALL_WAIT) { [int]$env:SWITCHBOARD_INSTALL_WAIT } else { 30 }  # (for this script's own tests)
 # Runs switchboard.ps1 and returns what it printed, a line each; $script:Rc is how it ended.
 function Ctl-Out([string[]]$a) {
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
@@ -66,10 +105,63 @@ function Ctl-Out([string[]]$a) {
     $ErrorActionPreference = $old
     return $out
 }
+# What a logon task runs: its programs and what they are given, or '' when it is missing or could not be read. From the
+# scheduler itself: schtasks prints ? for letters the console's code page has not got. Read as XML: an apostrophe or an &
+# in a path is written another way there.
+function Task-Runs([string]$name) {
+    try {
+        $s = New-Object -ComObject Schedule.Service
+        $s.Connect()
+        $x = [string]$s.GetFolder('\').GetTask($name).Xml
+    } catch {
+        try { $x = @(Quietly { schtasks /Query /TN $name /XML 2>$null }) -join "`n" } catch { $x = '' }
+    }
+    try { return [string]([xml]$x.Trim()).DocumentElement.Actions.InnerText } catch { return $x }
+}
+function HasTask([string]$name) { try { Quietly { schtasks /Query /TN $name 2>$null | Out-Null }; return ($LASTEXITCODE -eq 0) } catch { return $false } }
+# Stops the server, and the dns-sd it started to announce itself, which keeps app in use. switchboard.ps1 stops both, but
+# the one on this PC may be from before it did.
+function StopServer {
+    if (Test-Path $Ctl) { Ctl-Out @('stop') | Out-Null }
+    try {
+        foreach ($p in $OurPorts) {
+            Get-CimInstance Win32_Process -Filter "Name = 'dns-sd.exe'" | Where-Object { $_.CommandLine -like "* _switchboard._tcp local $p url=*" } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
+    } catch { }
+}
 
 if ($Uninstall) {
-    if (Test-Path $Ctl) { & powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl stop | Out-Null }
-    if (-not (Test-Path (Join-Path $Base 'by-hand.txt'))) { foreach ($t in $Tasks) { schtasks /Delete /TN $t /F 2>$null | Out-Null } }
+    StopServer
+    # A server in a folder of its own, that no logon task starts, may have the real one beside it: only its folder
+    # goes, and this copy's switchboard.ps1 knows how (the one in that folder may be older).
+    if ($env:SWITCHBOARD_BASE -and (Test-Path (Join-Path $Base 'by-hand.txt'))) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here 'switchboard.ps1') uninstall --yes
+        exit $LASTEXITCODE
+    }
+    # What this leaves, from the same list as `switchboard.ps1 uninstall` (server\leftovers.py). It only looks. Read
+    # now, while Switchboard's own Python is still here to read it with.
+    $Stays = @()
+    $Tool = @((Join-Path $Repo 'server\leftovers.py'), (Join-Path $Base 'app\server\leftovers.py')) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $ToolPy = (Get-Content (Join-Path $Base 'python.txt') -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($Tool -and $ToolPy) {
+        $look = @($Tool, 'sweep', '--server-only', '--os', 'windows')
+        if (Test-Path (Join-Path $Base 'switchboard-node.exe')) { $look += '--node' }
+        try { $Stays = @(Quietly { & $ToolPy @look 2>$null }) } catch { $Stays = @() }
+    }
+    if ($Stays.Count -and $Stays[-1] -eq 'ok') { $Stays = @($Stays | Where-Object { $_ -like "left`t*" } | ForEach-Object { $_.Substring(5) }) }
+    else { $Stays = @("$HOME\.config\switchboard  settings and keys", "$HOME\.local\share\switchboard  history and logs", 'Not every place could be checked: that needs Python 3.') }
+    # Only the logon tasks that start this folder's server: a second server in another folder has the same names.
+    foreach ($t in $Tasks) {
+        $x = Task-Runs $t
+        if ($x.IndexOf($Base.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            if ($x) { $Stays += "the logon task $t, which starts something else than this server." }
+            elseif (HasTask $t) { $Stays += "the logon task $t, which could not be read. Look in Task Scheduler." }
+            continue
+        }
+        Quietly { schtasks /Delete /TN $t /F 2>$null | Out-Null }
+        if ($LASTEXITCODE -ne 0) { $Stays += "the logon task $t, which could not be removed. Remove it in Task Scheduler." }
+    }
     # A switchboard-node on this PC lives in the folder the server is in, but this installer did not put it there:
     # it is what links a computer to a server, and that server may be another one. It goes with the server only
     # when node.json says its hub is this PC (unsure counts as no). Otherwise its files are the one thing left in
@@ -92,7 +184,7 @@ if ($Uninstall) {
         } catch { $Here = $false }
         if ($Here) {
             $out = @()
-            try { $out = @(& $NodeExe uninstall 2>&1 | ForEach-Object { "$_" }) } catch { $out += "$_" }
+            try { $out = @(Quietly { & $NodeExe uninstall 2>&1 | ForEach-Object { "$_" } }) } catch { $out += "$_" }
             $NodeNote += 'This PC was linked to its own server with switchboard-node, which took itself out too:'
             $NodeNote += $out | ForEach-Object { "  $_" }
         } else {
@@ -103,14 +195,23 @@ if ($Uninstall) {
     }
     # Switchboard's own Python stays while the helper for Claude Code is still here and runs with it.
     $KeepPy = (Test-Path (Join-Path $HOME '.claude\switchboard\sb.py')) -and (Test-Path (Join-Path $Base 'python'))
-    if ($KeepNode -or $KeepPy) {
-        Get-ChildItem -Force $Base | Where-Object { -not ($KeepNode -and $_.Name -like 'switchboard-node*') -and -not ($KeepPy -and $_.Name -eq 'python') } |
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    } else {
-        Remove-Item -Recurse -Force $Base -ErrorAction SilentlyContinue
+    # A folder named in SWITCHBOARD_BASE may have been there before: only what an install puts in one goes.
+    $Names = if ($env:SWITCHBOARD_BASE) {
+        @('app', 'app.old', 'app.new', 'downloads', 'logs', 'python', 'python.old', 'python.new', 'python.bad', 'python.txt', 'old', 'new', 'bad', 'by-hand.txt',
+          'env.txt', 'update', 'uninstall', 'Switchboard*.vbs', 'switchboard.ps1', 'switchboard-hub.exe*', 'switchboard-node.exe',
+          'switchboard-node.*.old', 'switchboard-node.vbs', 'switchboard-node-task.xml')
+    } else { @('*') }
+    Get-ChildItem -Force $Base -ErrorAction SilentlyContinue |
+        Where-Object { $n = $_.Name; ($Names | Where-Object { $n -like $_ }) -and -not ($KeepNode -and $n -like 'switchboard-node*') -and -not ($KeepPy -and $n -eq 'python') } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Get-ChildItem -Force $Base -ErrorAction SilentlyContinue)) { Remove-Item -Force $Base -ErrorAction SilentlyContinue }
+    if ($KeepPy) { $Stays += "$(Join-Path $Base 'python')  Switchboard's own Python, which the helper still uses" }
+    Say 'Switchboard is removed from this PC.'
+    if ($Stays.Count) {
+        Say 'Left on this PC:'
+        foreach ($l in $Stays) { Say "  $l" }
+        Say 'Settings and history are kept in case you install it again.'
     }
-    Say "Switchboard is removed from this PC. Your settings ($HOME\.config\switchboard) and history ($HOME\.local\share\switchboard) are still there;"
-    Say 'delete those two folders too if you don''t want them.'
     foreach ($l in $NodeNote) { Say $l }
     exit 0
 }
@@ -119,19 +220,77 @@ if (-not (Test-Path (Join-Path $Repo 'server\server.py')) -or -not (Test-Path (J
     Die 'run this from a full copy of the Switchboard repository (no server\ or agent\ next to it).'
 }
 
+# ---------------------------------------------------------------- putting back what an update replaced
+$Old = Join-Path $Base 'old'            # what this run replaced, until the new server has answered
+$HadList = Join-Path $Old 'had.txt'     # there: old holds a server to go back to. The names of what there was,
+                                        # and *running when that server ran (a standby does not)
+$Bad = Join-Path $Base 'bad'            # what did not work, moved out of the way
+$New = Join-Path $Base 'new'            # the new parts, made ready while the server runs
+$Items = @('app', 'python', 'downloads', 'switchboard-hub.exe', 'switchboard.ps1', 'python.txt', 'env.txt', 'by-hand.txt',
+           'SwitchboardServer.vbs', 'SwitchboardHub.vbs', 'SwitchboardDownloads.vbs', 'SwitchboardNode.vbs')
+$Tries = 10
+# Moves a file or folder. A program that was stopped a moment ago, or antivirus, may hold it a little longer: ask a
+# few times. Never onto something that is there. Not Move-Item: when a file in a folder is open, that copies and deletes,
+# and half of the folder ends up in each place. This moves all of it or nothing, and a file too.
+function MoveTo([string]$from, [string]$to) {
+    foreach ($i in 1..$Tries) {
+        try {
+            if (Test-Path -LiteralPath $to) { throw "$to is in the way" }
+            [IO.Directory]::Move($from, $to)
+            return
+        } catch { if ($i -eq $Tries) { throw }; Start-Sleep 1 }
+    }
+}
+function SetAside([string]$name) {
+    $cur = Join-Path $Base $name
+    if (Test-Path -LiteralPath $cur) { MoveTo $cur (Join-Path $Old $name) }
+}
+# Everything in old goes back to its place, and what there was not before goes. $true when all of it did. When it did
+# not, old and its list stay, and the next run starts here.
+function PutBack {
+    $had = @(Get-Content -LiteralPath $HadList)
+    $all = $true
+    foreach ($n in $Items) {
+        $cur = Join-Path $Base $n
+        $was = Join-Path $Old $n
+        try {
+            $back = Test-Path -LiteralPath $was
+            if ((Test-Path -LiteralPath $cur) -and ($back -or $had -notcontains $n)) {
+                New-Item -ItemType Directory -Force $Bad | Out-Null
+                MoveTo $cur (Join-Path $Bad ([guid]::NewGuid().ToString('N')))
+            }
+            if ($back) { MoveTo $was $cur }
+        } catch { $all = $false; Say "$n could not be put back ($($_.Exception.Message))" }
+    }
+    if ($all) { Remove-Item -LiteralPath $HadList -Force }
+    if ($all) { Remove-Item -LiteralPath $Old, $Bad -Recurse -Force -ErrorAction SilentlyContinue }
+    return $all
+}
+$StillOld = "The server from before could not be put back, because a file is in use. It is kept in $Old. Restart this PC and run this again: that puts it back first."
+$Again = $false  # a server that ran before a killed update was started again
+if (Test-Path -LiteralPath $HadList) {
+    Say 'The last update stopped before it finished. The server from before it is put back first.'
+    $Again = @(Get-Content -LiteralPath $HadList) -contains '*running'
+    StopServer
+    if (-not (PutBack)) { Die $StillOld }
+    if ($Again) { Ctl-Out @('start') | Out-Null }
+}
+
+# (the same, left by a version of this script that called it app.old)
+if (-not (Test-Path $App) -and (Test-Path (Join-Path $Base 'app.old'))) { MoveTo (Join-Path $Base 'app.old') $App }
+
 # ---------------------------------------------------------------- what this PC has
 Step 'Checking this PC'
-# Switchboard's own Python, in %LOCALAPPDATA%\Switchboard\python. An archive is unpacked beside it, tried, and moved
-# into place; one that is here already and is the same build (its .pin) is kept as it is. When the folder cannot be
-# replaced because a program still runs from it, the one that is here stays.
+# Switchboard's own Python, in %LOCALAPPDATA%\Switchboard\python. An archive is unpacked beside it (python.new) and
+# tried, and moved into place with the server; one that is here already and is the same build (its .pin) is kept as it
+# is. When the folder cannot be replaced because a program still runs from it, the one that is here stays.
 $OwnPy = Join-Path $Base 'python'
 function PyRuns([string]$exe) {
-    try { & $exe -c 'import sys, ssl, hashlib; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>$null | Out-Null; return ($LASTEXITCODE -eq 0) } catch { return $false }
+    try { Quietly { & $exe -c 'import sys, ssl, hashlib; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>$null | Out-Null }; return ($LASTEXITCODE -eq 0) } catch { return $false }
 }
+$NewPy = $false
 function OwnPython([string]$archive, [string]$pin) {
     $exe = Join-Path $OwnPy 'python.exe'
-    # (one an earlier run could not delete, because a program still ran from it)
-    if (Test-Path $OwnPy) { Remove-Item -Recurse -Force "$OwnPy.old" -ErrorAction SilentlyContinue }
     $has = (Test-Path $exe) -and (PyRuns $exe)
     $same = $has -and ((Get-Content (Join-Path $OwnPy '.pin') -ErrorAction SilentlyContinue | Select-Object -First 1) -eq $pin)
     if ($same) { return $exe }
@@ -139,7 +298,7 @@ function OwnPython([string]$archive, [string]$pin) {
     $new = "$OwnPy.new"
     Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $new | Out-Null
-    & tar.exe -xzf $archive -C $new --strip-components 1 2>$null | Out-Null
+    Quietly { & tar.exe -xzf $archive -C $new --strip-components 1 2>$null | Out-Null }
     if ($LASTEXITCODE -ne 0 -or -not (PyRuns (Join-Path $new 'python.exe'))) {
         Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue
         if ($has) { return $exe }
@@ -147,17 +306,8 @@ function OwnPython([string]$archive, [string]$pin) {
         return $null
     }
     Set-Content -Path (Join-Path $new '.pin') -Value $pin -Encoding ascii
-    try {
-        if (Test-Path $OwnPy) { Remove-Item -Recurse -Force "$OwnPy.old" -ErrorAction SilentlyContinue; Move-Item $OwnPy "$OwnPy.old" }
-        Move-Item $new $OwnPy
-        Remove-Item -Recurse -Force "$OwnPy.old" -ErrorAction SilentlyContinue
-    } catch {
-        Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue
-        if (-not (Test-Path $OwnPy) -and (Test-Path "$OwnPy.old")) { Move-Item "$OwnPy.old" $OwnPy }
-        if ($has) { Say "(Switchboard's own Python is in use, so the one that is here stays until the next update.)"; return $exe }
-        return $null
-    }
-    return $exe
+    $script:NewPy = $true
+    return (Join-Path $new 'python.exe')
 }
 function PinOf([string]$sums, [string]$name) {
     foreach ($l in ($sums -split "`n")) {
@@ -171,13 +321,6 @@ $KitPy = Join-Path $Repo 'python\python-windows-x86_64.tar.gz'
 if ((Test-Path $KitPy) -and [Environment]::Is64BitOperatingSystem) {
     $pin = PinOf (Get-Content -Raw (Join-Path $Repo 'python\SHA256SUMS') -ErrorAction SilentlyContinue) 'python-windows-x86_64.tar.gz'
     if ($pin) {
-        # A server that is running holds its Python's files, so it is stopped before a different build goes in; it
-        # is started again below with everything else. (The helper's launcher may hold them too: see OwnPython.)
-        $cur = Get-Content (Join-Path $OwnPy '.pin') -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ((Test-Path $OwnPy) -and $cur -ne $pin -and (Test-Path $Ctl)) {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl stop | Out-Null
-            Start-Sleep 1
-        }
         $Py = OwnPython $KitPy $pin
     }
 } elseif ((Test-Path (Join-Path $OwnPy 'python.exe')) -and (PyRuns (Join-Path $OwnPy 'python.exe'))) { $Py = Join-Path $OwnPy 'python.exe' }
@@ -187,8 +330,12 @@ foreach ($c in @('python', 'py')) {
     if (-not $cmd) { continue }
     $a = @(); if ($c -eq 'py') { $a = @('-3') }
     # (no double quotes in what Python is given: Windows PowerShell 5 drops them on the way to a program)
-    try { $v = & $cmd.Source @a -c 'import sys; print(sys.version_info[0] * 100 + sys.version_info[1])' 2>$null } catch { $v = $null }
-    if ("$v" -match '^\d+$' -and [int]"$v" -ge 309) { $Py = (& $cmd.Source @a -c 'import sys; print(sys.executable)').Trim(); break }
+    try { $v = Quietly { & $cmd.Source @a -c 'import sys; print(sys.version_info[0] * 100 + sys.version_info[1])' 2>$null } } catch { $v = $null }
+    if ("$v" -match '^\d+$' -and [int]"$v" -ge 309) {
+        # (as base64: a path with letters outside plain English comes back wrong through a pipe)
+        $Py = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((& $cmd.Source @a -c 'import base64, sys; print(base64.b64encode(sys.executable.encode()).decode())').Trim()))
+        break
+    }
 }
 if (-not $Py) {
     Say 'Python 3 is not installed. Switchboard''s server is a Python program (3.9 or newer, nothing else to add).'
@@ -196,7 +343,7 @@ if (-not $Py) {
     Say 'then open a new PowerShell and run this again.'
     exit 1
 }
-Say "Python at $Py"
+Say "Python at $(if ($NewPy) { Join-Path $OwnPy 'python.exe' } else { $Py })"
 if (Get-Command ssh -ErrorAction SilentlyContinue) { Say 'ssh is here (computers are added over ssh)' }
 else { Die 'the OpenSSH client is missing. Turn it on in Settings, System, Optional features, OpenSSH Client, then run this again.' }
 $Tz = try { [TimeZoneInfo]::Local.Id } catch { 'UTC' }
@@ -222,144 +369,233 @@ else {
 
 # ---------------------------------------------------------------- the server
 Step 'Putting the server in place'
-New-Item -ItemType Directory -Force $Base, $Logs | Out-Null
-$New = Join-Path $Base 'app.new'
-Remove-Item -Recurse -Force $New -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force (Join-Path $New 'agent'), (Join-Path $New 'install') | Out-Null
-Copy-Item -Recurse (Join-Path $Repo 'server') (Join-Path $New 'server')
-Get-ChildItem -Recurse -Directory -Filter __pycache__ (Join-Path $New 'server') | Remove-Item -Recurse -Force
-Copy-Item (Join-Path $Repo 'agent\sb.py') (Join-Path $New 'agent\sb.py')
-Copy-Item (Join-Path $Here 'setup.py') (Join-Path $New 'install\setup.py')
-# The server that is here is moved aside (app.old), not deleted, and stays until the new one has answered. Deleting
-# it first left half a server when a file was still in use, and no server when the new one did not start.
-$Old = Join-Path $Base 'app.old'
-$HadOld = $false
-function PutBack {
-    if (-not $HadOld -or -not (Test-Path $Old)) { return $false }
-    try {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl stop | Out-Null
-        Start-Sleep 1
-        Remove-Item -Recurse -Force $App -ErrorAction SilentlyContinue
-        Move-Item $Old $App
-        if (Test-Path "$HubExe.old") { Move-Item "$HubExe.old" $HubExe -Force }
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl start | Out-Null
-        return $true
-    } catch { return $false }
-}
-# (a run cut short between the two moves below left no server, only app.old: that one goes back first)
-if (-not (Test-Path $App) -and (Test-Path $Old)) { Move-Item $Old $App }
-Remove-Item -Recurse -Force $Old -ErrorAction SilentlyContinue
-if (Test-Path $Ctl) { & powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl stop | Out-Null }
-if (Test-Path $App) {
-    # The server was stopped a moment ago and may hold its files a little longer: ask a few times.
-    foreach ($i in 1..10) {
-        try { Move-Item $App $Old; $HadOld = $true; break } catch { Start-Sleep 1 }
+# First everything new, beside what is here and with the server still running: a copy that fails changes nothing.
+$NewApp = Join-Path $New 'app'
+$NewDl = Join-Path $New 'downloads'
+$NewHub = Join-Path $New 'switchboard-hub.exe'
+try {
+    New-Item -ItemType Directory -Force $Base, $Logs | Out-Null
+    if (Test-Path $New) { Remove-Item -Recurse -Force $New }
+    New-Item -ItemType Directory -Force (Join-Path $NewApp 'agent'), (Join-Path $NewApp 'install'), (Join-Path $NewDl 'node') | Out-Null
+    Copy-Item -Recurse (Join-Path $Repo 'server') (Join-Path $NewApp 'server')
+    Get-ChildItem -Recurse -Directory -Filter __pycache__ (Join-Path $NewApp 'server') | Remove-Item -Recurse -Force
+    Copy-Item (Join-Path $Repo 'agent\sb.py') (Join-Path $NewApp 'agent\sb.py')
+    Copy-Item (Join-Path $Here 'setup.py') (Join-Path $NewApp 'install\setup.py')
+    # (which version this is, for Settings > Server and for what this script says at the end)
+    if (Test-Path (Join-Path $Repo 'VERSION')) { Copy-Item (Join-Path $Repo 'VERSION') (Join-Path $NewApp 'VERSION') }
+    if ($HubSrc) { Copy-Item $HubSrc $NewHub }
+    Copy-Item (Join-Path $Repo 'agent\sb.py') (Join-Path $NewDl 'node\sb.py')
+    # switchboard-node for each kind of computer: what a computer downloads when it joins with a code, and what links
+    # this PC to its own server.
+    $NodeNames = @('switchboard-node-mac', 'switchboard-node-linux', 'switchboard-node.exe')
+    foreach ($f in $NodeNames) {
+        foreach ($d in @($NodeDir, (Join-Path $Repo 'native\dist'))) {
+            if (-not $d) { continue }
+            $src = Join-Path $d $f
+            if ((Test-Path $src) -and (Get-Item $src).Length -gt 0) { Copy-Item $src (Join-Path $NewDl "node\$f"); break }
+        }
     }
-    if (-not $HadOld) {
-        if (Test-Path $Ctl) { & powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl start | Out-Null }
-        Die 'the server that is here could not be moved aside (is a program using its files?). Nothing was changed.'
+    # Switchboard's own Python for the computers added to this server (install-agent.* downloads the one for its kind).
+    $KitPys = @(Get-ChildItem (Join-Path $Repo 'python') -Filter 'python-*.tar.gz' -File -ErrorAction SilentlyContinue)
+    if ($KitPys.Count) {
+        New-Item -ItemType Directory -Force (Join-Path $NewDl 'python') | Out-Null
+        $KitPys | ForEach-Object { Copy-Item $_.FullName (Join-Path $NewDl 'python') }
+        $psums = Get-ChildItem (Join-Path $NewDl 'python') -File | ForEach-Object { "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower())  $($_.Name)" }
+        Set-Content -Path (Join-Path $NewDl 'python\SHA256SUMS') -Value $psums -Encoding ascii
     }
-}
-try { Move-Item $New $App } catch {
-    if ($HadOld) { Move-Item $Old $App; & powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl start | Out-Null }
-    Die "could not put the new server in place ($($_.Exception.Message)). Nothing was changed."
-}
-Copy-Item (Join-Path $Here 'switchboard.ps1') $Ctl -Force
-Set-Content -Path (Join-Path $Base 'python.txt') -Value $Py -Encoding ascii
-Say "Server in $App"
-# The hub goes in while everything is stopped. The one it replaces is kept (.old) until the new server has answered.
-Remove-Item -Force "$HubExe.old" -ErrorAction SilentlyContinue
-if ($HubSrc) {
-    if ($HadOld -and (Test-Path $HubExe)) { Copy-Item $HubExe "$HubExe.old" -Force }
-    foreach ($i in 1..10) {
-        try { Copy-Item $HubSrc $HubExe -Force; break } catch { if ($i -eq 10) { Die "could not put the hub in place ($($_.Exception.Message))." }; Start-Sleep 1 }
-    }
-    Say "Hub in $HubExe"
-} elseif ($NoHub) {
-    Remove-Item -Force $HubExe, (Join-Path $Base 'SwitchboardHub.vbs') -ErrorAction SilentlyContinue
-}
-$HasHub = Test-Path $HubExe
-
-Step 'Downloads for adding machines'
-Remove-Item -Recurse -Force $Dl -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force (Join-Path $Dl 'node') | Out-Null
-Copy-Item (Join-Path $Repo 'agent\sb.py') (Join-Path $Dl 'node\sb.py')
-# switchboard-node for each kind of computer: what a computer downloads when it joins with a code, and what links
-# this PC to its own server.
-$NodeNames = @('switchboard-node-mac', 'switchboard-node-linux', 'switchboard-node.exe')
-foreach ($f in $NodeNames) {
-    foreach ($d in @($NodeDir, (Join-Path $Repo 'native\dist'))) {
-        if (-not $d) { continue }
-        $src = Join-Path $d $f
-        if ((Test-Path $src) -and (Get-Item $src).Length -gt 0) { Copy-Item $src (Join-Path $Dl "node\$f"); break }
-    }
-}
-# Switchboard's own Python for the computers added to this server (install-agent.* downloads the one for its kind).
-$KitPys = @(Get-ChildItem (Join-Path $Repo 'python') -Filter 'python-*.tar.gz' -File -ErrorAction SilentlyContinue)
-if ($KitPys.Count) {
-    New-Item -ItemType Directory -Force (Join-Path $Dl 'python') | Out-Null
-    $KitPys | ForEach-Object { Copy-Item $_.FullName (Join-Path $Dl 'python') }
-    $psums = Get-ChildItem (Join-Path $Dl 'python') -File | ForEach-Object { "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower())  $($_.Name)" }
-    Set-Content -Path (Join-Path $Dl 'python\SHA256SUMS') -Value $psums -Encoding ascii
-}
-foreach ($f in 'install-agent.sh', 'install-agent.ps1') { Copy-Item (Join-Path $Here $f) (Join-Path $Dl $f) }
-$sums = Get-ChildItem (Join-Path $Dl 'node') -File | ForEach-Object { "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower())  $($_.Name)" }
-Set-Content -Path (Join-Path $Dl 'node\SHA256SUMS') -Value $sums -Encoding ascii
-Say 'ready: sb.py and the install scripts'
-foreach ($f in $NodeNames) {
-    if (Test-Path (Join-Path $Dl "node\$f")) { Say "ready: $f" }
-    elseif ($HasHub) { Say "missing: $f (Add a computer can't link that kind of computer with a code yet; see docs/install.md)" }
+    foreach ($f in 'install-agent.sh', 'install-agent.ps1') { Copy-Item (Join-Path $Here $f) (Join-Path $NewDl $f) }
+    $sums = Get-ChildItem (Join-Path $NewDl 'node') -File | ForEach-Object { "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower())  $($_.Name)" }
+    Set-Content -Path (Join-Path $NewDl 'node\SHA256SUMS') -Value $sums -Encoding ascii
+} catch {
+    $why = $_.Exception.Message
+    Remove-Item -Recurse -Force $New, "$OwnPy.new" -ErrorAction SilentlyContinue
+    Die "could not get the new server ready ($why). Nothing was changed."
 }
 
-# ---------------------------------------------------------------- logon tasks
-Step 'Running it'
-$pyw = $Py  # python.exe, run hidden by wscript, so its output can go to a log
-# Each part gets a small script that runs it with no window, and a logon task that runs the script. With -NoTasks
-# only the script: switchboard.ps1 runs it (by-hand.txt tells it so), with the SWITCHBOARD_ settings this ran with
-# (env.txt).
+# Where the hub listens, read before its small script is written again.
+# The hub listens on every interface, for the computers linked to it; with keys only it keeps to this PC by itself.
+# (An address an earlier install was given stays: a hub kept to one address must not come back on every one.)
+$listen = $env:SWITCHBOARD_HUB_LISTEN
+if (-not $listen -and "$(Get-Content -Raw (Join-Path $Base 'SwitchboardHub.vbs') -ErrorAction SilentlyContinue)" -match 'SWITCHBOARD_HUB_LISTEN=(?!0\.0\.0\.0:)([0-9a-fA-F.:\[\]]+)') { $listen = $Matches[1] }
+if (-not $listen) { $listen = "0.0.0.0:$HubPort" }
 $ByHandNote = Join-Path $Base 'by-hand.txt'
-if ($NoTasks) {
-    Set-Content -Path $ByHandNote -Encoding ascii -Value 'install-server.ps1 -NoTasks: switchboard.ps1 starts and stops every part itself.'
-    $kept = Get-ChildItem Env: | Where-Object { $_.Name -like 'SWITCHBOARD_*' -and $_.Name -ne 'SWITCHBOARD_BASE' } | ForEach-Object { "$($_.Name)=$($_.Value)" }
-    Set-Content -Path (Join-Path $Base 'env.txt') -Encoding ascii -Value @($kept)
-} else { Remove-Item -Force $ByHandNote -ErrorAction SilentlyContinue }
-function Task([string]$name, [string]$cmdline, [string]$log, [string]$set = '') {
-    $vbs = Join-Path $Base "$name.vbs"
-    $inner = "cmd /c cd /d ""$App"" && set ""SWITCHBOARD_TZ=$Iana"" && $set$cmdline >> ""$log"" 2>&1"
-    Set-Content -Path $vbs -Encoding ascii -Value ("CreateObject(""WScript.Shell"").Run """ + ($inner -replace '"', '""') + """, 0, False")
-    if ($NoTasks) { return }
-    schtasks /Create /F /SC ONLOGON /TN $name /TR "wscript.exe `"$vbs`"" /RL LIMITED | Out-Null
-    if ($LASTEXITCODE -ne 0) { Die "could not create the logon task $name." }
+# What starts when you sign in, and how to turn it off. Said before it's set up, and again at the end.
+$LoginWords = if ($NoTasks) { @("The server doesn't start by itself. After a restart, run: powershell -File `"$Ctl`" start") } else {
+    @('The server starts when you sign in, because your other computers and phones need it.', 'To turn that off, install again with -NoTasks. Use it for updates too.') }
+# A small script that runs one part with no window. As UTF-16, which Windows Script Host reads whatever the PC's own
+# code page is: the paths in it have the user's name in them. (What Python prints goes to the log as UTF-8.)
+function Launcher([string]$name, [string]$run) {
+    $inner = "cmd /c cd /d ""$App"" && set ""SWITCHBOARD_TZ=$Iana"" && set ""PYTHONIOENCODING=utf-8"" && $run"
+    Set-Content -Path (Join-Path $Base "$name.vbs") -Encoding unicode -Value ("CreateObject(""WScript.Shell"").Run """ + ($inner -replace '"', '""') + """, 0, False")
 }
-Task 'SwitchboardServer' """$pyw"" -u ""$App\server\server.py""" (Join-Path $Logs 'server.log')
-if ($HasHub) {
-    # The hub listens on every interface, for the computers linked to it; with keys only it keeps to this PC by itself.
-    $listen = if ($env:SWITCHBOARD_HUB_LISTEN) { $env:SWITCHBOARD_HUB_LISTEN } else { "0.0.0.0:$HubPort" }
-    Task 'SwitchboardHub' """$HubExe""" (Join-Path $Logs 'hub.log') "set ""SWITCHBOARD_HUB_LISTEN=$listen"" && "
-} elseif (-not $NoTasks) { schtasks /Delete /TN 'SwitchboardHub' /F 2>$null | Out-Null }
-Task 'SwitchboardDownloads' """$pyw"" ""$App\server\downloads.py"" --port $DlPort --directory ""$Dl""" (Join-Path $Logs 'downloads.log')
+function Task([string]$name, [string]$cmdline, [string]$log, [string]$set = '') {
+    SetAside "$name.vbs"
+    # (server\logfile.py writes the log and keeps its size down)
+    Launcher $name "set ""SWITCHBOARD_LOG=$log"" && $set$cmdline 2>&1 | ""$pyw"" ""$App\server\logfile.py"" ""$log"""
+    if ($NoTasks) { return }
+    LogonTask $name
+}
+# The logon task that runs a part's script. It is made from a file, as switchboard-node makes its own: Windows PowerShell
+# and schtasks both change the quotes in a command line, which broke a folder with a space or an apostrophe in it. The file
+# also says whose sign-in starts it. Without that it is anybody's, which only an administrator may set.
+function LogonTask([string]$name) {
+    $me = try { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { "$env:USERDOMAIN\$env:USERNAME" }
+    $me = [Security.SecurityElement]::Escape($me)
+    $vbs = [Security.SecurityElement]::Escape((Join-Path $Base "$name.vbs"))
+    $file = Join-Path $Base "$name.xml"
+    Set-Content -LiteralPath $file -Encoding unicode -Value @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Switchboard: starts the server on this PC</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>$me</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>$me</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled>
+    <AllowStartOnDemand>true</AllowStartOnDemand></Settings>
+  <Actions Context="Author"><Exec><Command>wscript.exe</Command><Arguments>"$vbs"</Arguments></Exec></Actions>
+</Task>
+"@
+    schtasks /Create /F /TN $name /XML $file | Out-Null
+    $made = $LASTEXITCODE -eq 0
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    if (-not $made) { throw "could not create the logon task $name. If it was made as administrator before, run this once in PowerShell opened with `"Run as administrator`"" }
+}
+
+# With -NoTasks the tasks an earlier install made here would still start the server at sign-in. (They have the same
+# names for every folder: a second server, in its own SWITCHBOARD_BASE and run by hand, leaves the real one's alone.)
+$TasksOff = $NoTasks -and (-not $env:SWITCHBOARD_BASE -or ((Test-Path (Join-Path $Base 'SwitchboardServer.vbs')) -and -not (Test-Path $ByHandNote)))
+$Gone = @()
+
+$HadOld = Test-Path $App
+$HubLeaves = $NoHub -and (Test-Path $HubExe)
+$WasUp = $HadOld -and ($Again -or (Answers 1))  # ($Again: it may not answer yet)
+$Done = $false
+$Why = 'stopped before it finished'
+try {
+    # (left by an update that did finish, and could not be deleted then)
+    if (Test-Path -LiteralPath $Old) { Remove-Item -LiteralPath $Old -Recurse -Force }
+    New-Item -ItemType Directory -Force $Old | Out-Null
+    # From here to the end, what fails goes to the finally below. Nothing in here may end the script itself.
+    if ($HadOld) { Set-Content -LiteralPath $HadList -Encoding unicode -Value (@($Items | Where-Object { Test-Path -LiteralPath (Join-Path $Base $_) }) + @(if ($WasUp) { '*running' })) }
+    StopServer
+    SetAside 'app'
+    MoveTo $NewApp $App
+    if ($HubSrc -or $NoHub) { SetAside 'switchboard-hub.exe'; SetAside 'SwitchboardHub.vbs' }
+    if ($HubSrc) { MoveTo $NewHub $HubExe }
+    $HasHub = Test-Path $HubExe
+    SetAside 'downloads'
+    MoveTo $NewDl $Dl
+    if ($NewPy) {
+        $moved = $true
+        try { SetAside 'python' } catch {
+            if (-not (PyRuns (Join-Path $OwnPy 'python.exe'))) { throw }
+            $moved = $false
+            Remove-Item -Recurse -Force "$OwnPy.new" -ErrorAction SilentlyContinue
+            Say "(Switchboard's own Python is in use, so the one that is here stays until the next update.)"
+        }
+        if ($moved) { MoveTo "$OwnPy.new" $OwnPy }
+        $Py = Join-Path $OwnPy 'python.exe'
+    }
+    SetAside 'switchboard.ps1'
+    Copy-Item (Join-Path $Here 'switchboard.ps1') $Ctl
+    SetAside 'python.txt'
+    Set-Content -Path (Join-Path $Base 'python.txt') -Value $Py -Encoding unicode
+    Say "Server in $App"
+    if ($HubSrc) { Say "Hub in $HubExe" }
+
+    Step 'Downloads for adding machines'
+    Say 'ready: sb.py and the install scripts'
+    foreach ($f in $NodeNames) {
+        if (Test-Path (Join-Path $Dl "node\$f")) { Say "ready: $f" }
+        elseif ($HasHub) { Say "missing: $f (Add a computer can't link that kind of computer with a code yet; see docs/install.md)" }
+    }
+
+    # ------------------------------------------------------------ logon tasks
+    Step 'Running it'
+    if (-not $Standby) { $LoginWords | ForEach-Object { Say $_ } }
+    $pyw = $Py  # python.exe, run hidden by wscript, so its output can go to a log
+    # Each part gets a small script that runs it with no window, and a logon task that runs the script. With -NoTasks
+    # only the script: switchboard.ps1 runs it (by-hand.txt tells it so), with the SWITCHBOARD_ settings this ran with
+    # (env.txt).
+    SetAside 'by-hand.txt'
+    if ($NoTasks) {
+        Set-Content -Path $ByHandNote -Encoding ascii -Value 'install-server.ps1 -NoTasks: switchboard.ps1 starts and stops every part itself.'
+        $kept = Get-ChildItem Env: | Where-Object { $_.Name -like 'SWITCHBOARD_*' -and $_.Name -ne 'SWITCHBOARD_BASE' } | ForEach-Object { "$($_.Name)=$($_.Value)" }
+        SetAside 'env.txt'
+        Set-Content -Path $EnvFile -Encoding unicode -Value @($kept)
+    }
+    Task 'SwitchboardServer' """$pyw"" -u ""$App\server\server.py""" (Join-Path $Logs 'server.log')
+    if ($HasHub) {
+        Task 'SwitchboardHub' """$HubExe""" (Join-Path $Logs 'hub.log') "set ""SWITCHBOARD_HUB_LISTEN=$listen"" && "
+    }
+    Task 'SwitchboardDownloads' """$pyw"" ""$App\server\downloads.py"" --port $DlPort --directory ""$Dl""" (Join-Path $Logs 'downloads.log')
+    # (switchboard.ps1 link made this one: made again, since an older one may have the wrong letters in its paths)
+    if (Test-Path (Join-Path $Base 'SwitchboardNode.vbs')) {
+        SetAside 'SwitchboardNode.vbs'
+        Launcher 'SwitchboardNode' """$(Join-Path $Base 'switchboard-node.exe')"" run >> ""$(Join-Path $Logs 'node.log')"" 2>&1"
+    }
+    if (-not $NoStart) {
+        Ctl-Out @('restart') | Out-Null
+        $ok = Answers $Wait
+        Ctl-Out @('status') | ForEach-Object { Say $_ }
+        if (-not $ok) { throw $(if ($HadOld) { 'the new server did not start' } else { "the server did not start. See: powershell -File `"$Ctl`" logs" }) }
+    }
+    # (last, so that a run that failed earlier has not touched them)
+    if ($TasksOff) {
+        foreach ($t in $Tasks) {
+            if (-not (HasTask $t)) {
+                # (a missing task and one that could not be read end the same way: the whole list tells them apart)
+                try { Quietly { schtasks /Query /FO CSV /NH 2>$null | Out-Null }; $told = $LASTEXITCODE -eq 0 } catch { $told = $false }
+                if (-not $told) { Say "Windows did not say whether the logon task $t is still there. If it is, it starts Switchboard when you sign in: look in Task Scheduler." }
+                continue
+            }
+            try { Quietly { schtasks /Delete /TN $t /F 2>$null | Out-Null } } catch { }
+            if (HasTask $t) { throw "could not remove the logon task $t, which starts Switchboard when you sign in" }
+            $Gone += $t
+        }
+        if ($Gone.Count) { Say 'Switchboard no longer starts when you sign in.' }
+    }
+    $Done = $true
+} catch { $Why = $_.Exception.Message } finally {
+    # (in finally, so that Ctrl+C puts the old server back too)
+    if (-not $Done) {
+        Remove-Item -Recurse -Force $New, "$OwnPy.new" -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $HadList) {
+            StopServer
+            Start-Sleep 1
+            $back = PutBack
+            foreach ($t in $Gone) { try { LogonTask $t } catch { $Why += ". Also, $($_.Exception.Message)" } }
+            if ($WasUp -or -not $NoStart) { Ctl-Out @('start') | Out-Null; $up = Answers $Wait } else { $up = $false }
+            $v = VersionOf $App
+            $name = if ($v) { "Switchboard $v" } else { 'It' }
+            if (-not $back) { $Why += ". $StillOld" }
+            elseif ($up) { $Why += ". The server that was here before was put back. $name is running now." }
+            elseif ($WasUp -or -not $NoStart) { $Why += ". The server that was here before was put back, but it does not answer. See: powershell -File `"$Ctl`" logs" }
+            else { $Why += '. The server that was here before was put back.' }
+        }
+    }
+}
+if (-not $Done) { Die $Why }
+# (only now: an update that fails puts the old hub back, and that one needs its logon task)
+if (-not $HasHub -and -not $NoTasks) {
+    try { Quietly { schtasks /Delete /TN 'SwitchboardHub' /F 2>$null | Out-Null } } catch { }
+    if (HasTask 'SwitchboardHub') { Say 'The logon task SwitchboardHub could not be removed, and it has nothing to start any more. Remove it in Task Scheduler.' }
+}
+if ($HubLeaves) { Say 'The hub that was here is stopped and removed (-NoHub). Computers that were linked with a code can be added again over ssh.' }
+# The new server has answered (or was not to be started): what it replaced goes. The list first, so that a run cut
+# short in the middle of this never takes half an old server for one to go back to.
+Remove-Item -LiteralPath $HadList -Force -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $Old, $Bad, $New, (Join-Path $Base 'app.old'), "$HubExe.old", "$OwnPy.old" -ErrorAction SilentlyContinue
 
 if ($NoStart) {
-    Remove-Item -Recurse -Force $Old -ErrorAction SilentlyContinue
-    Remove-Item -Force "$HubExe.old" -ErrorAction SilentlyContinue
     if ($Standby) {
         Say 'Installed as a standby: nothing runs. This computer can take over as the home computer.'
         Say 'On the home computer, run: switchboard-node home move <this computer>'; exit 0
     }
     Say "Installed. Start it with: powershell -File `"$Ctl`" start"; exit 0
 }
-& powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl restart | Out-Null
-$ok = $false
-foreach ($i in 1..30) {
-    try { Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$Port/api/summary" -TimeoutSec 2 | Out-Null; $ok = $true; break } catch { Start-Sleep 1 }
-}
-& powershell -NoProfile -ExecutionPolicy Bypass -File $Ctl status
-if (-not $ok) {
-    if (PutBack) { Die "the new server did not start, so the one that was here before was put back and started again. See: powershell -File `"$Ctl`" logs" }
-    Die "the server did not start. See: powershell -File `"$Ctl`" logs"
-}
-Remove-Item -Recurse -Force $Old -ErrorAction SilentlyContinue
-Remove-Item -Force "$HubExe.old" -ErrorAction SilentlyContinue
+$v = VersionOf $App
+if ($v) { Say "Switchboard $v is running now." }
 
 # ---------------------------------------------------------------- this PC, linked to its own server
 if ($HasHub -and -not $NoLink) {
@@ -380,13 +616,19 @@ if ($HasHub -and -not $NoLink) {
 # way, and what did not work is said with the line to run.
 if ($Keys) {
     Step 'Keys'
-    $said = @(Ctl-Out @('keys', 'on'))
+    $script:Rc = 0
+    $only = (& $Py (Join-Path $App 'server\keys.py') mode | Select-Object -First 1) -eq 'only'
+    # ('keys on' would open the ports again, which -Keys on an update was not asked to do)
+    if (-not $only) { $said = @(Ctl-Out @('keys', 'on')) }
     if ($script:Rc -ne 0) {
         Say 'Keys could not be turned on:'
         $said | ForEach-Object { Say "  $_" }
         Say "The server is installed and running. To turn keys on, run: powershell -File `"$Ctl`" keys on"
     } else {
-        Say 'Keys are on: other computers can join this home computer with a code or a link.'
+        if ($only) {
+            Say 'Keys only is on here and stays on. -Keys would have opened the ports to the network again.'
+            Say "To open them, run: powershell -File `"$Ctl`" keys on"
+        } else { Say 'Keys are on: other computers can join this home computer with a code or a link.' }
         $code = @(Ctl-Out @('code'))
         if ($script:Rc -ne 0) {
             Say 'A code for the next computer could not be made:'
@@ -398,6 +640,12 @@ if ($Keys) {
             Say 'On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: --pair <the code or the link>'
         }
     }
+}
+# ---------------------------------------------------------------- optional settings (-Set)
+if ($SetText) {
+    Step 'Optional settings'
+    & $Py (Join-Path $App 'install\setup.py') --server "http://127.0.0.1:$Port" --set $SetText
+    if ($LASTEXITCODE -ne 0) { Say "None of the optional settings changed. To see their names, run: powershell -File `"$Ctl`" setup --options" }
 }
 Say ''
 Say 'Other devices reach the server only if Windows Firewall lets them. In PowerShell opened with "Run as administrator":'
@@ -411,5 +659,9 @@ if (-not $NoSetup -and [Environment]::UserInteractive -and -not [Console]::IsInp
     & $Py (Join-Path $App 'install\setup.py')
 } else {
     Say ''
-    Say "Next: run  powershell -File `"$Ctl`" setup  to pick the server's address and add your computers."
+    Say "Next: run  powershell -File `"$Ctl`" setup  to pick the server's address, add your computers and choose the optional settings."
+    # say once which optional settings this version brought (all off), when someone is there to read it
+    if ([Environment]::UserInteractive -and -not [Console]::IsOutputRedirected) { & $Py (Join-Path $App 'install\setup.py') --server "http://127.0.0.1:$Port" --new-options }
 }
+Say ''
+$LoginWords | ForEach-Object { Say $_ }

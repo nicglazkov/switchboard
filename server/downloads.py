@@ -13,15 +13,19 @@ server. Standard library only.
 """
 import argparse
 import functools
+import socketserver
 import sys
 import threading
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import keys as keys_mod  # noqa: E402
+import logfile  # noqa: E402
 
 PORT = 8131
+CONTROL = {c: f'\\x{c:02x}' for c in [*range(0x20), *range(0x7f, 0xa0)]}  # as http.server writes them: no made-up lines
 
 
 def default_config():
@@ -37,9 +41,23 @@ def serves(cfg_dir):
     return keys_mod.read_mode(Path(cfg_dir) / 'server.json') != keys_mod.ONLY
 
 
+_say = logfile.Repeats(lambda line: print(time.strftime('%Y-%m-%d %H:%M:%S'), line, file=sys.stderr, flush=True))
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        _say(self.address_string() + ' ' + (fmt % args).translate(CONTROL))
+
+
+class Server(ThreadingHTTPServer):
+    def server_bind(self):  # without the name lookup, as in server.py
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def make_server(directory, port=PORT, host=''):
-    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(directory))
-    return ThreadingHTTPServer((host, port), handler)
+    handler = functools.partial(Handler, directory=str(directory))
+    return Server((host, port), handler)
 
 
 def main(argv=None, wait=None):
@@ -65,4 +83,5 @@ def main(argv=None, wait=None):
 
 
 if __name__ == '__main__':
+    logfile.safe_output()
     sys.exit(main())

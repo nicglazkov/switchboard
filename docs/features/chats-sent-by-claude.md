@@ -48,33 +48,52 @@ Working chats come first, then finished ones, newest first.
 |---|---|
 | Working | The chat is doing the task. |
 | Stalled, nothing for 7h | It says it is working, but nothing has happened for 6 hours or more. |
-| Waiting for you 12m | It is paused at a prompt that only you can answer. |
+| Waiting for you 12m | It is paused at a prompt, or it ended with a question that is now yours to answer. |
 | Message on hold | A message you sent to it is held. |
 | Done 2h ago, report read | It finished, and the chat that sent it has read the report. |
 | Done 2h ago, report not read yet | It finished, and nobody has read the report. |
-| Ended without a report, 2h ago | It ended before it reported. |
+| Ended without a report, 2h ago | It failed, or it was stopped before it finished. |
+
+If the other computer is offline or its list doesn't show the chat, the task still counts as working. It fails
+only when that computer says it doesn't have the chat anymore, or when Switchboard restarted before the task
+reached the computer.
+
+If Switchboard restarts while a task is on its way, it asks the computer whether the task arrived. If it did, the task
+goes on. If nobody can say, for example because the computer is offline or runs an older Switchboard, the task fails
+with a note that it may have started, and Claude is told to ask you before it sends the task again.
+
+Sometimes a computer is too busy to say whether the new chat started. The task then waits for the chat to show up in
+that computer's list, and goes on from there. It fails when the computer has answered for 2 minutes without
+the chat. The chat may still have run, so Claude is told to ask you before it sends the task again.
 
 ### When a sent chat needs you
 
-A sent chat reports to the chat that sent it, so a question at the end of its report isn't yours to answer. If
-the sending chat needs your answer, it asks you itself. A sent chat moves to **Needs you** only while it is
-paused at a prompt that only you can answer, such as a permission question, or while a message you sent to it
-is held.
+A sent chat reports to the chat that sent it. If it ends with a question, it isn't done: it stays open, and the
+question goes to the sending chat first. The sent chat moves to **Needs you** when:
+
+- It is paused at a prompt in the middle of its work, such as a permission question.
+- It ended with a question, and the sending chat passed the question on to you.
+- It ended with a question, and the sending chat is closed, its computer is offline, or it sat idle for 5 minutes
+  without reading the question.
+- A message you sent to it is held.
 
 In **Needs you** its card carries the **Sent by Claude** mark and the line that says who sent it. The top line
 and the notification say that a task Claude sent is waiting.
 
 ### How a sent chat leaves
 
-Two minutes after the report, Switchboard closes the chat's process. A finished chat moves to History 10
-minutes after its report is read, or after a day if nobody read it. The report is kept, and the chat wakes up
+Two minutes after the report, Switchboard closes the chat's process. It never does this to a chat that ended with
+a question, or to one whose report it couldn't read yet. It keeps trying to read it, and the task isn't done until
+then. A finished chat moves to History 10 minutes after its report is read, or after a day if nobody read it. The report is kept, and the chat wakes up
 when you open it. Your next message to it re-reads the whole chat. See
 [Resume or start fresh](resume-or-start-fresh.md).
 
 Switchboard leaves a finished chat's process running when:
 
 - The chat is open in a terminal or a tab.
-- You marked it **Keep running**.
+- Switchboard can't tell right now whether it's open. It looks again until it can.
+- You marked it **Keep running** or starred it.
+- It has a scheduled task, or is about to wake up on its own.
 - You moved it to your own chats.
 - It is working again, or was used after it reported.
 - It is waiting at a prompt, or a message to it is held.
@@ -110,6 +129,17 @@ columns and counts like any of your chats, and Switchboard doesn't close it two 
 Open History and set the filter that reads **All chats** to **Sent by Claude**. Select **Your chats** to hide
 them. See [History](history.md).
 
+### Send a task to a computer that's off
+
+Ask Claude to send the task and to wait for the computer, for example "run the tests on Studio when it's back
+on". The task starts by itself once that computer is online. It's kept if the Switchboard server restarts, and it
+starts only once.
+
+If the server or the connection stops right as the task starts, Switchboard asks the computer whether the task got
+there. When it can't find out, it says so to the chat that sent the task and doesn't send it again.
+
+The apps don't list waiting tasks yet, so you can't cancel one there.
+
 ## Troubleshooting
 
 ### A sent chat disappeared from the board
@@ -119,10 +149,11 @@ it. Open History and filter by **Sent by Claude** to find it.
 
 ### A sent chat is in Needs you
 
-It is paused at a prompt that only you can answer, usually a permission question. Double-click its card to
-open its terminal and answer there. See [Answer from the board](answer-from-the-board.md).
+It is paused at a prompt, usually a permission question, or it ended with a question the sending chat couldn't
+take. Double-click its card to open its terminal and answer there. See [Answer from the board](answer-from-the-board.md).
 
 ### A sent chat closed while I was reading it
 
-Switchboard closes a finished sent chat two minutes after its report unless the chat is open in a tab or marked
-**Keep running**. Open the chat in a tab, select **Keep running** from its menu, or select **Move to my chats**.
+Switchboard closes a finished sent chat two minutes after its report unless the chat is open in a tab, starred or
+marked **Keep running**. Open the chat in a tab, select **Keep running** from its menu, or select
+**Move to my chats**.

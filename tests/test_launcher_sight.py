@@ -362,7 +362,7 @@ class NodeHelperTest(SightBase):
         jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
         self.dark.add(self.proj)
         self.drain()
-        with self.node(ssh=True):
+        with self.node(ssh=True), mock.patch.object(self.sb, 'IS_WIN', False):
             self.assertEqual(self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 60, agents=[])['state'], 'queued')
             r = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 90, agents=[])
         self.assertEqual(r['state'], 'error')

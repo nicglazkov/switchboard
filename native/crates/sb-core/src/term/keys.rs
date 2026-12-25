@@ -131,8 +131,10 @@ pub enum Edit {
 /// line start, Option+Backspace delete a word, Cmd+Up/Down the top and bottom of the history.
 /// Windows and Linux: Home/End, Ctrl+Left/Right, Ctrl+Backspace, Ctrl+Home/End the same way.
 /// `alt_screen`: a full-screen program (vim, less) gets Home and End as the keys themselves.
+/// `windows_shell`: PowerShell or Command Prompt on Windows, which know the keys themselves and take Ctrl+A for "select
+/// the whole line". They get the plain keys.
 /// None: not one of these, so the usual encoding applies.
-pub fn edit_key(key: &str, mods: Mods, mac: bool, alt_screen: bool) -> Option<Edit> {
+pub fn edit_key(key: &str, mods: Mods, mac: bool, alt_screen: bool, windows_shell: bool) -> Option<Edit> {
     let only = |platform: bool, alt: bool, ctrl: bool| {
         mods.platform == platform && mods.alt == alt && mods.ctrl == ctrl && !mods.shift
     };
@@ -160,6 +162,7 @@ pub fn edit_key(key: &str, mods: Mods, mac: bool, alt_screen: bool) -> Option<Ed
     }
     if only(false, false, true) {
         return match key {
+            "left" | "right" | "backspace" if windows_shell => None,
             "left" => send(b"\x1bb"),
             "right" => send(b"\x1bf"),
             "backspace" => send(b"\x17"),
@@ -168,7 +171,7 @@ pub fn edit_key(key: &str, mods: Mods, mac: bool, alt_screen: bool) -> Option<Ed
             _ => None,
         };
     }
-    if only(false, false, false) && !alt_screen {
+    if only(false, false, false) && !alt_screen && !windows_shell {
         return match key {
             "home" => send(b"\x01"),
             "end" => send(b"\x05"),
@@ -314,11 +317,29 @@ mod tests {
     }
 
     #[test]
+    fn powershell_and_command_prompt_get_the_plain_keys() {
+        let ctrl = Mods { ctrl: true, ..Mods::NONE };
+        for (key, mods, bytes) in [
+            ("home", Mods::NONE, &b"\x1b[H"[..]),
+            ("end", Mods::NONE, b"\x1b[F"),
+            ("left", ctrl, b"\x1b[1;5D"),
+            ("right", ctrl, b"\x1b[1;5C"),
+            ("backspace", ctrl, b"\x08"),
+        ] {
+            assert_eq!(edit_key(key, mods, false, false, true), None, "{key}");
+            assert_eq!(encode(key, mods, false).unwrap(), bytes, "{key}");
+            assert!(edit_key(key, mods, false, false, false).is_some(), "{key}: other programs as before");
+        }
+        assert_eq!(edit_key("home", ctrl, false, false, true), Some(Edit::ScrollTop));
+        assert_eq!(edit_key("end", ctrl, false, false, true), Some(Edit::ScrollBottom));
+    }
+
+    #[test]
     fn natural_text_editing_table() {
         let m = |platform, alt, ctrl, shift| Mods { platform, alt, ctrl, shift };
         let s = |b: &[u8]| Some(Edit::Send(b.to_vec()));
-        let mac = |key, mods| edit_key(key, mods, true, false);
-        let pc = |key, mods| edit_key(key, mods, false, false);
+        let mac = |key, mods| edit_key(key, mods, true, false, false);
+        let pc = |key, mods| edit_key(key, mods, false, false, false);
         // macOS
         assert_eq!(mac("left", m(true, false, false, false)), s(b"\x01"));
         assert_eq!(mac("right", m(true, false, false, false)), s(b"\x05"));
@@ -335,7 +356,7 @@ mod tests {
         // Windows and Linux
         assert_eq!(pc("home", Mods::NONE), s(b"\x01"));
         assert_eq!(pc("end", Mods::NONE), s(b"\x05"));
-        assert_eq!(edit_key("home", Mods::NONE, false, true), None, "vim and less get the Home key itself");
+        assert_eq!(edit_key("home", Mods::NONE, false, true, false), None, "vim and less get the Home key itself");
         assert_eq!(pc("left", m(false, false, true, false)), s(b"\x1bb"));
         assert_eq!(pc("right", m(false, false, true, false)), s(b"\x1bf"));
         assert_eq!(pc("backspace", m(false, false, true, false)), s(b"\x17"));

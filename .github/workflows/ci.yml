@@ -86,3 +86,5 @@ jobs:
         run: cargo clippy -p sb-core -p sb-link -p sb-hub -p sb-node -p sb-mobile --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test -p sb-core -p sb-link -p sb-hub -p sb-node -p sb-mobile --locked
+      - name: Known problems in the libraries
+        run: scripts/check-libraries.sh

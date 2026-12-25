@@ -65,12 +65,9 @@ pub struct Tally {
     pub stall: u32,
     pub cold: u32,
     pub idle: u32,
-    /// Held plus waiting, without the parked ones: what needs you now. A chat that asked and went cold is in
-    /// neither (`Session::asked_cold`): it counts as cold or idle.
+    /// Held plus waiting: what needs you now. A chat that has waited more than a day (`Session::parked`) counts as
+    /// cold or idle.
     pub need: u32,
-    /// Waiting more than a day (model::PARKED) with a cache that is not cold: counted in `wait`, not in `need`.
-    #[serde(default)]
-    pub parked: u32,
     /// Tokens that going back to the cold, heavy chats would re-read.
     pub stake: u64,
     pub fresh_count: u32,
@@ -93,12 +90,8 @@ pub fn tally<'a>(list: impl IntoIterator<Item = &'a Session>, now: f64) -> Tally
             t.stake += s.ctx;
             t.fresh_count += 1;
         }
-        // A parked chat whose cache is cold is not in `wait` any more, so it is not taken off `need` either.
-        if s.parked(now) && s.lamp(now) == Lamp::Wait {
-            t.parked += 1;
-        }
     }
-    t.need = (t.held + t.wait).saturating_sub(t.parked);
+    t.need = t.held + t.wait;
     t
 }
 
@@ -178,12 +171,8 @@ pub fn build(snap: &Snapshot, now: f64, hidden: &HashSet<String>, only: Option<&
         }
         // Warm: the one about to go cold first.
         cells[Column::Warm.index()].sort_by_key(|s| s.cache_left(now));
-        // Needs you: parked chats (waiting more than a day) after the ones that need you now. A stable sort, so
-        // each group keeps its order.
-        cells[Column::Need.index()].sort_by_key(|s| s.parked(now));
         for (i, c) in cells.iter().enumerate() {
-            // Column heads count what needs you; a parked chat is there but not counted.
-            board.column_counts[i] += c.iter().filter(|s| !(i == Column::Need.index() && s.parked(now))).count() as u32;
+            board.column_counts[i] += c.len() as u32;
         }
         board.cold_ctx += cells[Column::Cold.index()].iter().map(|s| s.ctx).sum::<u64>();
         board.lanes.push(Lane {

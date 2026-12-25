@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 sb-core = { path = "../sb-core", features = ["grid"] }
+sb-scene = { path = "../sb-scene" }
 gpui.workspace = true
 gpui_platform.workspace = true
 gpui-base.workspace = true
@@ -26,12 +27,21 @@ smol.workspace = true
 portable-pty = "=0.9.0"
 # The pairing link as a QR code (Settings > Devices). Only the matrix: the app draws it itself (src/qr.rs).
 qrcode = { version = "=0.14.1", default-features = false }
-# Only for the `shots` build (scripts/mac-shots.sh): saves the real rendered frame as a PNG.
-image = { version = "=0.25.10", default-features = false, features = ["png"], optional = true }
+# GPUI's own image type, for setup's picture. The `shots` build (scripts/mac-shots.sh) also saves the frame as a PNG.
+image = { version = "=0.25.10", default-features = false }
 
 [features]
 # Verification builds: SB_SHOT_OUT=<file.png> renders the frame through the GPU renderer, saves it and quits.
-shots = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
+shots = ["gpui/test-support", "gpui_platform/test-support", "image/png"]
+
+# Mac and Linux: a local terminal's Ctrl+C and Close while its program doesn't read (src/term/local.rs). Already in the
+# build through portable-pty.
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.190"
+
+[dev-dependencies]
+# Tests that build a view need GPUI's own test window. The same crate and version, one more feature.
+gpui = { workspace = true, features = ["test-support"] }
 
 # Windows: icon + version info embedded by build.rs (needs rc.exe from the Windows SDK).
 # Mac: nudges the window's layer when it comes back on screen (src/wake.rs). Same versions GPUI uses.

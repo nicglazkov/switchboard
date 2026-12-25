@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn writes_and_reads_back() {
-        let dir = std::env::temp_dir().join(format!("sbrec-{}", std::process::id()));
+        let dir = crate::testdir::path("sbrec");
         let mut r = Recorder::create(&dir, "lab c03ef0d9").unwrap();
         r.frame(Kind::Note, b"connect cols=80&rows=24");
         r.frame(Kind::TextIn, br#"{"type":"size","cols":80,"rows":24}"#);

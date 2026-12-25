@@ -6,14 +6,20 @@ Kinds: "lan" (an IPv4 address on a local network), "bonjour" (<host>.local), "ta
 "magicdns" (the tailnet name). Left out: loopback, link-local, container and bridge interfaces, and anything the
 server's own allow list would refuse. Standard library only. The answer is kept for a few minutes and worked out on a
 thread, so a slow `tailscale` never holds up a request."""
-import ipaddress, json, re, shutil, socket, subprocess, threading, time
+import ipaddress, json, os, re, shutil, socket, subprocess, threading, time
 
 TTL = 300           # seconds an answer is kept
 TOOL_WAIT = 4       # seconds `ip`, `ifconfig` or `tailscale` may take
 # Interfaces that are not a way in from another computer: containers, bridges, VMs and VPN tunnels (Tailscale's own
 # address comes from the tailscale command instead).
 SKIP_IF = re.compile(r'^(lo|docker|br-|veth|virbr|vnet|vmnet|vboxnet|cni|flannel|cali|weave|kube|podman|lxc|lxd|'
-                     r'bridge|tailscale|utun|tun|tap|wg|zt|awdl|llw|anpi|ap\d|gif|stf)', re.I)
+                     r'bridge|tailscale|utun|tun|tap|wg|zt|ppp|ipsec|awdl|llw|anpi|ap\d|gif|stf)', re.I)
+TUNNEL_IF = re.compile(r'^(tailscale|utun|tun|tap|wg|zt|ppp|ipsec|gif|stf)', re.I)  # the ones that are a VPN's
+# Where a tool is when it is not on the path. The service's own path on a Mac has no /sbin, and Tailscale's Mac app
+# keeps its command inside the app unless the person installed the separate one.
+PLACES = {'ip': ('/sbin/ip', '/usr/sbin/ip'), 'ifconfig': ('/sbin/ifconfig', '/usr/sbin/ifconfig'),
+          'tailscale': ('/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+                        os.path.expanduser('~/Applications/Tailscale.app/Contents/MacOS/Tailscale'))}
 CGNAT = ipaddress.ip_network('100.64.0.0/10')
 LABEL_RE = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
 
@@ -78,10 +84,11 @@ class Addresses:
     `ttl` (or there is nothing yet). `allowed(host)` is the server's own Host check; `bind` its listen addresses."""
 
     def __init__(self, port, allowed=None, bind=None, run=subprocess.run, which=shutil.which,
-                 hostname=socket.gethostname, clock=time.time, ttl=TTL):
+                 hostname=socket.gethostname, clock=time.time, ttl=TTL, exists=os.path.isfile):
         self.port, self.allowed, self.run, self.which = port, allowed, run, which
-        self.hostname, self.clock, self.ttl = hostname, clock, ttl
-        self.bind = [b for b in (bind or []) if b not in ('0.0.0.0', '::', '')]
+        self.hostname, self.clock, self.ttl, self.exists = hostname, clock, ttl, exists
+        # Empty: every IPv4 address, whatever else is named. "::" alone is IPv6 only, so no IPv4 address is listed.
+        self.bind = [] if any(b in ('0.0.0.0', '') for b in bind or []) else list(bind or [])
         self._lock = threading.Lock()
         self._value, self._at, self._busy = None, None, False
 
@@ -110,25 +117,27 @@ class Addresses:
             self._value, self._at = v, self.clock()
         return v
 
-    def _out(self, args):
+    def tool(self, name):
+        """What to run for a tool: its name when it is on the path, else where it usually is. None: not here."""
+        return name if self.which(name) else next((p for p in PLACES.get(name, ()) if self.exists(p)), None)
+
+    def _out(self, args, **kw):
         try:
-            r = self.run(args, capture_output=True, text=True, timeout=TOOL_WAIT)
+            r = self.run(args, capture_output=True, text=True, timeout=TOOL_WAIT, **kw)
             return r.stdout or ''
         except (OSError, subprocess.SubprocessError):
             return ''
 
     def interfaces(self):
-        """(interface, address) pairs, from whichever tool this system has."""
-        if self.which('ip'):
-            pairs = parse_ip_addr(self._out(['ip', '-4', '-o', 'addr', 'show']))
-            if pairs:
-                return pairs
-        if self.which('ifconfig'):
-            return parse_ifconfig(self._out(['ifconfig']))
-        return []
+        """(interface, address) pairs, from whichever tool this system has. None when it has neither."""
+        ip, ifconfig = self.tool('ip'), self.tool('ifconfig')
+        pairs = parse_ip_addr(self._out([ip, '-4', '-o', 'addr', 'show'])) if ip else []
+        if not pairs and ifconfig:
+            pairs = parse_ifconfig(self._out([ifconfig]))
+        return pairs if ip or ifconfig else None
 
     def route_ip(self):
-        """The address this machine would use to reach other networks, when no tool listed any."""
+        """The address this machine would use to reach other networks. With a VPN on, that can be the VPN's."""
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:  # no packet is sent: it only picks a route
                 u.connect(('10.255.255.255', 1))  # leakscan: allow
@@ -136,19 +145,40 @@ class Addresses:
         except OSError:
             return None
 
+    def _route(self, pairs):
+        """The route's address when it is not a VPN's. With a tool to ask, one it does not list is not trusted. A home
+        network on a bridge (a computer that also runs VMs) is found this way."""
+        ip = self.route_ip()
+        if not ip or ip.startswith('127.'):
+            return None
+        return ip if pairs is None or any(a == ip and not TUNNEL_IF.match(name) for name, a in pairs) else None
+
+    def _lan(self, pairs):
+        ips = [_lan_ip(ip) for name, ip in pairs or [] if not SKIP_IF.match(name)]
+        return list(dict.fromkeys(ip for ip in ips if ip))
+
+    def home_ip(self):
+        """This computer's one address on its network, never a VPN's, for a first start and the installer."""
+        pairs = self.interfaces()
+        return self._route(pairs) or next(iter(self._lan(pairs)), None)
+
+    def tailscale_status(self):
+        """What `tailscale status --json` prints, or ''."""
+        cmd = self.tool('tailscale')
+        if not cmd:
+            return ''
+        # The app's own file is the app and the command in one, and this says which one is wanted.
+        kw = {'env': dict(os.environ, TAILSCALE_BE_CLI='1')} if cmd != 'tailscale' else {}
+        return self._out([cmd, 'status', '--json'], **kw)
+
     def tailscale(self):
-        if not self.which('tailscale'):
-            return [], None
-        return parse_tailscale(self._out(['tailscale', 'status', '--json']))
+        return parse_tailscale(self.tailscale_status())
 
     def compute(self):
-        lan = []
-        for name, ip in self.interfaces():
-            ip = _lan_ip(ip)
-            if ip and not SKIP_IF.match(name) and ip not in lan:
-                lan.append(ip)
+        pairs = self.interfaces()
+        lan = self._lan(pairs)
         if not lan:
-            ip = _lan_ip(self.route_ip() or '')
+            ip = _lan_ip(self._route(pairs) or '')
             if ip:
                 lan.append(ip)
         ts_ips, ts_name = self.tailscale()

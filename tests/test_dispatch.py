@@ -1,11 +1,11 @@
 """Dispatch: a chat on one machine sends work to another and gets its report; the MCP server Claude uses for it."""
-import io, json, os, subprocess, sys, tempfile, threading, time, unittest
+import io, json, os, socket, subprocess, sys, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import mkdtemp
-from tests.helpers import ROOT, assistant, fresh_sb, user, write_transcript
+from tests.helpers import ROOT, assistant, fresh_sb, until, user, write_transcript
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-import fleet, server  # noqa: E402
+import features, fleet, server  # noqa: E402
 from tests.test_auto import DESK, PC, Fake  # noqa: E402
 from tests.test_server import MACH  # noqa: E402
 
@@ -19,10 +19,14 @@ class Box(Fake):
         super().__init__()
         self.row, self.extra = None, {}
         self.busy = None  # what the busy verb says; None: an agent from before it had one
+        self.no_report = None  # what the report verb raises, or the error it answers with
+        self.said = {}  # what else the report verb says (open, end)
         self.report = 'Did it.\n\nChanged: app/Widget.swift\n\nLeft: nothing.'
 
     def __call__(self, target, req, timeout):
         name = 'desk' if target == 'me@x' else 'tower'
+        if name in self.down:
+            raise OSError('No route to host')
         if req['verb'] == 'list':
             with self.lock:
                 self.calls.append((name, req))
@@ -39,7 +43,11 @@ class Box(Fake):
         if req['verb'] == 'report':
             with self.lock:
                 self.calls.append((name, req))
-            return {'ok': True, 'text': self.report} if req['sid'] == CHILD else {'ok': False, 'error': 'session not found on this machine'}
+            if isinstance(self.no_report, Exception):
+                raise self.no_report
+            if self.no_report:
+                return {'ok': False, 'error': self.no_report}
+            return {'ok': True, 'text': self.report, **self.said} if req['sid'] == CHILD else {'ok': False, 'error': 'session not found on this machine'}
         if req['verb'] == 'job':
             with self.lock:
                 self.calls.append((name, req))
@@ -69,6 +77,13 @@ class DispatchServer(unittest.TestCase):
         body.update(kw)
         return self.app.post('/api/dispatch', body)
 
+    def started(self):
+        for _ in range(300):  # the launch goes out on its own thread
+            if self.f.verbs('start'):
+                break
+            time.sleep(0.01)
+        return self.f.verbs('start')
+
     def until(self, did, want):
         for _ in range(300):
             r = self.app.get(f'/api/dispatch/{did}')
@@ -83,7 +98,7 @@ class DispatchServer(unittest.TestCase):
         self.assertRegex(r['id'], r'^d-[0-9a-f]{12}$')
         self.assertEqual((r['machine'], r['ok']), ('desk', True))
         self.assertTrue(r['job'].startswith('s-'))
-        (_, start), = self.f.verbs('start')
+        (_, start), = self.started()
         self.assertEqual(start['name'], 'Build the iOS widget and run its tests (for Tower)')
         self.assertEqual(start['folder'], 'switchboard')
         self.assertTrue(start['prompt'].startswith('Build the iOS widget and run its tests.\n\n'))
@@ -147,6 +162,127 @@ class DispatchServer(unittest.TestCase):
             time.sleep(0.01)
         app.jobs.clear()
         self.assertEqual(app.get(f'/api/dispatch/{r["id"]}')['error'], 'folder does not exist')
+
+    def unchecked(self, bg='abcd1234'):
+        """A task whose computer started the chat and could not say whether it runs: only its background id is known."""
+        self.now = [time.time()]
+        app = self.make(clock=lambda: self.now[0])
+        app.fleet.clock = lambda: self.now[0]
+        self.unseen(app, bg)
+        did = self.send()['id']
+        for _ in range(300):
+            if app.jobs[app.feat.dispatch.d[did]['job']]['state'] == 'done':
+                break
+            time.sleep(0.01)
+        return app, did
+
+    def unseen(self, app, bg):
+        app.feat.dispatch._poll_soon = lambda name: None
+        app.fleet.transport = lambda t, req, to: {'ok': True, 'state': 'done', 'sid': None, 'bg_id': bg, 'unchecked': True} \
+            if req['verb'] == 'job' else self.f(t, req, to)
+
+    def pass_(self, app, s=20):
+        self.now[0] += s
+        app.fleet.poll()
+        app.feat.dispatch.after_poll()
+
+    def came(self, **kw):
+        self.f.row = dict({'_m': 'desk', 'sid': CHILD, 'title': 'x', 'status': 'busy', 'ctx': 0, 'cold': False, 'mtime': 1.0,
+                           'kind': 'background', 'bg_id': 'abcd1234', 'url': 'https://claude.ai/code/session_CHILD'}, **kw)
+
+    def test_a_launch_nobody_could_check_is_followed_once_its_chat_shows_up(self):
+        app, did = self.unchecked()
+        w = app.get(f'/api/dispatch/{did}')
+        self.assertEqual((w['state'], w.get('error')), ('starting', None))  # "failed" would have the task sent twice
+        self.assertIn('Desk', w['note'])
+        self.came(sid='ee' + CHILD[2:], bg_id='99999999')  # someone else's chat
+        self.pass_(app)
+        self.assertEqual(app.get(f'/api/dispatch/{did}')['state'], 'starting')
+        app.jobs.clear()  # jobs are forgotten after an hour
+        self.assertEqual(app.get(f'/api/dispatch/{did}')['state'], 'starting')
+        self.came()
+        self.pass_(app)
+        w = app.get(f'/api/dispatch/{did}')
+        self.assertEqual((w['state'], w['sid'], w['url']), ('working', CHILD, 'https://claude.ai/code/session_CHILD'))
+        self.assertEqual(app.feat.dispatch.origin(f'desk/{CHILD}')['sid'], FROM)
+        self.came(status='idle', ctx=21000)
+        self.pass_(app)
+        self.assertEqual(app.get(f'/api/dispatch/{did}')['report'], self.f.report)
+
+    def test_a_repeat_of_an_unchecked_launch_gets_the_same_task(self):
+        app, _ = self.unchecked()
+        body = {'from': {'machine': 'tower', 'sid': FROM}, 'machine': 'desk', 'task': 'Build it.', 'id': 'd-0123456789ab'}
+        first = app.post('/api/dispatch', body)
+        for _ in range(300):
+            if app.jobs[first['job']]['state'] == 'done':
+                break
+            time.sleep(0.01)
+        app.jobs.clear()  # the job is forgotten: the task goes on by its background id, and is not a lost launch
+        self.pass_(app)
+        n = len(self.f.verbs('start'))
+        self.assertEqual(app.post('/api/dispatch', body), first)
+        self.assertEqual(app.get('/api/dispatch/d-0123456789ab')['state'], 'starting')
+        self.assertEqual(len(self.f.verbs('start')), n)
+        self.came()
+        self.pass_(app)
+        self.assertEqual(app.get('/api/dispatch/d-0123456789ab')['sid'], CHILD)
+
+    def test_an_unchecked_launch_already_finished_when_it_shows_up(self):
+        for status in ('idle', 'stopped'):
+            app, did = self.unchecked()
+            self.came(status=status, ctx=21000)
+            app.fleet.poll()
+            w = app.get(f'/api/dispatch/{did}')  # the sender's own check finds it too
+            self.assertEqual((w['state'], w['report']), ('done', self.f.report), status)
+            self.assertTrue(app.feat.dispatch.origin(f'desk/{CHILD}'))
+
+    def test_an_unchecked_launch_that_never_shows_up_fails_after_its_computer_answered_a_while(self):
+        app, did = self.unchecked()
+        state = lambda: app.get(f'/api/dispatch/{did}')['state']
+        self.pass_(app)
+        self.f.down.add('desk')  # away for hours: that says nothing
+        for _ in range(20):
+            self.pass_(app, 600)
+        self.assertIn("isn't answering", app.get(f'/api/dispatch/{did}')['note'])
+        self.f.down.clear()
+        self.f.extra = {'agents_ok': False}  # there, and Claude Code can't say what runs
+        for _ in range(20):
+            self.pass_(app)
+        self.f.extra = {}
+        for _ in range(4):
+            self.pass_(app)
+            for _ in range(5):  # looking more often is not more answers
+                self.assertEqual(state(), 'starting')
+        for _ in range(4):
+            self.pass_(app)
+        w = app.get(f'/api/dispatch/{did}')
+        self.assertEqual(w['state'], 'failed')
+        self.assertIn('may still have run', w['error'])
+        self.assertIn('Ask the user before', w['error'])
+
+    def test_an_unchecked_launch_outlives_a_server_restart(self):
+        app, did = self.unchecked()
+        for _ in range(3):
+            self.pass_(app)
+        app = self.app = server.App(fleet.Fleet(MACH, self.f), state_dir=self.state, web_dir=self.state, sleep=lambda s: None, poll_every=0,
+                                    retry_waits=(0, 0), cfg_dir=Path(mkdtemp()), pusher=lambda *a: None, clock=lambda: self.now[0])
+        app._refresh_soon = lambda *a, **k: None
+        app.fleet.clock = lambda: self.now[0]
+        self.unseen(app, 'abcd1234')
+        app.jobs.clear()
+        self.now[0] += 3600
+        self.assertEqual(app.get(f'/api/dispatch/{did}')['state'], 'starting')  # it has not asked Desk yet
+        self.pass_(app)
+        self.assertEqual(app.get(f'/api/dispatch/{did}')['state'], 'starting')
+        self.came(status='idle', ctx=21000)
+        self.pass_(app)
+        self.assertEqual(app.get(f'/api/dispatch/{did}')['report'], self.f.report)
+
+    def test_an_unchecked_launch_without_an_id_asks_before_it_is_sent_again(self):
+        app, did = self.unchecked(bg=None)
+        w = app.get(f'/api/dispatch/{did}')
+        self.assertEqual(w['state'], 'failed')
+        self.assertIn('Ask the user before', w['error'])
 
     def test_done_waits_for_its_subagents_and_commands(self):
         # Audit, server 4: the turn ended, so check() said done and handed over a report written before the
@@ -220,12 +356,79 @@ class DispatchServer(unittest.TestCase):
         self.assertIs({m['name']: m for m in app.sessions()['machines']}['desk']['agents_ok'], True)
         self.assertEqual(self.until(r['id'], 'done')['report'], self.f.report)
 
+    def missing(self):
+        """A task whose chat left its machine's list, well past the time it takes to show up there."""
+        self.now = [1_800_000_000.0]
+        app = self.make(clock=lambda: self.now[0])
+        self.f.busy = {'live': True, 'summary': 'Claude is still replying.'}
+        r = self.send()
+        self.until(r['id'], 'working')
+        self.was, self.f.row = self.f.row, None
+        self.now[0] += 3600
+        app.fleet.poll()
+        return app, r['id']
+
+    def test_a_chat_missing_from_the_list_has_not_failed(self):
+        app, did = self.missing()
+        w = app.get(f'/api/dispatch/{did}')
+        self.assertEqual((w['state'], w['note'], w.get('error')), ('working', 'Claude is still replying.', None))
+        app.feat.dispatch.after_poll()
+        self.assertEqual(app.feat.dispatch.d[did]['state'], 'working')
+        self.f.busy = {'live': False, 'status': 'stopped'}  # and once it stopped, its report is there
+        d = app.get(f'/api/dispatch/{did}')
+        self.assertEqual((d['state'], d['report']), ('done', self.f.report))
+
+    def test_a_missing_chat_that_waits_for_a_permission_is_not_done(self):
+        app, did = self.missing()
+        for busy, state, note in (({'live': False}, 'working', "It isn't in Desk's list"),  # an older helper: no status
+                                  ({'live': False, 'status': 'waiting', 'state': 'blocked'}, 'asked', 'Waiting for an answer'),
+                                  ({'live': False}, 'asked', 'Waiting for an answer'),
+                                  ({'live': True, 'summary': 'Claude is still replying.'}, 'working', 'still replying')):
+            self.f.busy = busy
+            app.feat.dispatch.after_poll()
+            w = app.get(f'/api/dispatch/{did}')
+            self.assertEqual((w['state'], w['report']), (state, None))
+            self.assertIn(note, w['note'])
+
+    def test_it_fails_once_its_machine_says_there_is_no_such_chat(self):
+        app, did = self.missing()
+        with app.feat.dispatch.lock:
+            app.feat.dispatch.d[did]['sid'] = 'dd' + CHILD[2:]
+        w = app.get(f'/api/dispatch/{did}')
+        self.assertEqual((w['state'], w['error']), ('failed', "The chat isn't on Desk anymore."))
+
+    def test_a_chat_that_was_replaced_hands_over_its_report(self):
+        app, did = self.missing()
+        self.f.extra = {'replaced': [{'sid': CHILD, 'title': 'x', 'status': 'stopped', 'ctx': 9, 'mtime': 1.0}]}
+        app.fleet.poll()
+        self.assertEqual(app.get(f'/api/dispatch/{did}')['state'], 'done')
+
+    def test_a_server_restart_while_the_machine_is_offline_fails_nothing(self):
+        _, did = self.missing()
+        self.f.down.add('desk')
+        app = server.App(fleet.Fleet(MACH, self.f), state_dir=self.state, web_dir=self.state, sleep=lambda s: None, poll_every=0,
+                         retry_waits=(0, 0), cfg_dir=Path(mkdtemp()), pusher=lambda *a: None, clock=lambda: self.now[0])
+        app._refresh_soon = lambda *a, **k: None
+        app.feat.dispatch._poll_soon = lambda name: None
+        for polled in (False, True):  # before its first answer, and after it was found to be away
+            if polled:
+                app.fleet.poll()
+            app.feat.dispatch.after_poll()
+            w = app.get(f'/api/dispatch/{did}')
+            self.assertEqual((w['state'], w.get('error')), ('working', None))
+            self.assertIn("Desk isn't answering", w['note'])
+        self.f.down.clear()
+        self.f.row = dict(self.was, status='idle', ctx=21000)
+        self.f.busy = {'live': False}
+        app.fleet.poll()
+        self.assertEqual(app.get(f'/api/dispatch/{did}')['report'], self.f.report)
+
     def test_auto_dispatch_says_where_and_why(self):
         app = self.make()
         self.f.answer = {'machine': 'desk', 'folder': 'switchboard', 'why': 'Has Xcode 26'}
         r = self.send(machine='auto', folder='')
         self.assertEqual((r['machine'], r['why']), ('desk', 'Has Xcode 26.'))
-        (_, start), = self.f.verbs('start')
+        (_, start), = self.started()
         self.assertEqual(start['folder'], 'switchboard')
         job = app.job('server', r['job'])
         self.assertEqual(job['picked'], 'Auto picked Desk. Has Xcode 26.')
@@ -258,7 +461,7 @@ class DispatchServer(unittest.TestCase):
     def test_long_tasks_get_a_name_that_fits(self):
         self.make()
         self.send(task='Refactor: the whole (very) long-winded module into smaller parts please, now!\nmore')
-        (_, start), = self.f.verbs('start')
+        (_, start), = self.started()
         self.assertLessEqual(len(start['name']), 64)
         self.assertEqual(start['name'], 'Refactor: the whole very long-winded module into (for Tower)')
 
@@ -275,6 +478,18 @@ class Report(unittest.TestCase):
         text, at = sb.last_reply(tp)
         self.assertEqual(text, 'Done.\n\nChanged: a.py')
         self.assertIsNotNone(at)
+
+    def test_it_says_when_the_turn_never_finished(self):
+        tmp = tempfile.mkdtemp()
+        sb = fresh_sb(tmp)
+        for last, is_open in ((assistant('2026-10-12T10:01:00Z', 'Done. Merge it?'), False),
+                              (assistant('2026-10-12T10:01:00Z', None, tools=[('Bash', {'command': 'ls'})]), True)):
+            last['message']['stop_reason'] = 'tool_use' if is_open else 'end_turn'
+            tp = write_transcript(tmp, [user('2026-10-12T10:00:00Z', 'go'), last])
+            sb.find_session = lambda sid: (tp, None)
+            self.assertIs(sb.rpc_report({'sid': CHILD})['open'], is_open)
+        tp = write_transcript(tmp, [user('2026-10-12T10:00:00Z', 'go'), assistant('2026-10-12T10:01:00Z', 'x' * 30_000 + ' Merge it?')])
+        self.assertTrue(sb.rpc_report({'sid': CHILD})['end'].endswith('Merge it?'), 'the end of a long report is kept')
 
 
 class Mcp(unittest.TestCase):
@@ -328,6 +543,7 @@ class Mcp(unittest.TestCase):
                     'report': 'R' if st == 'done' else None, 'url': 'https://claude.ai/code/x'}
         out, bad = self.sb.mcp_tool('run_on', {'machine': 'auto', 'task': 'Build it', 'folder': 'sb'}, call=call, me='desk', sid=FROM)
         self.assertEqual((out['id'], out['machine'], out['why'], bad), ('d-0123456789ab', 'laptop', 'Has Xcode 26.', False))
+        self.assertRegex(sent[0][2].pop('id'), r'^d-[0-9a-f]{12}$')
         self.assertEqual(sent[0], ('POST', '/api/dispatch', {'from': {'machine': 'desk', 'sid': FROM}, 'machine': 'auto',
                                                              'task': 'Build it', 'folder': 'sb', 'mode': 'normal',
                                                          'account': 'default'}))
@@ -372,6 +588,40 @@ class Mcp(unittest.TestCase):
         self.sb.my_session = lambda *a, **k: None
         out, bad = self.sb.mcp_tool('computer_use', {}, call=call, me='tower')
         self.assertTrue(bad)
+
+    def test_check_returns_a_question_at_once_and_only_the_first_time(self):
+        clock, sent = [0.0], []
+        states = iter([('asked', False), ('asked', True), ('asked', True), ('working', None), ('stopped', None)])
+
+        def call(method, path, body=None):
+            sent.append((method, path))
+            if method == 'POST':
+                return {'ok': True}
+            st, read = next(states)
+            return {'ok': True, 'state': st, 'question': 'Which one?' if st == 'asked' else None, 'question_read': read}
+        go = lambda **kw: self.sb.mcp_tool('check', dict({'id': 'd-0123456789ab', 'wait_s': 60}, **kw), call=call,
+                                           sleep=lambda s: clock.__setitem__(0, clock[0] + s), clock=lambda: clock[0])
+        self.assertEqual(go(), ({'state': 'asked', 'question': 'Which one?'}, False))
+        self.assertEqual(clock[0], 0)
+        out, bad = go(pass_on=True)  # known already: it waits for something new
+        self.assertEqual((out, bad, clock[0]), ({'state': 'stopped'}, False, 15))
+        self.assertEqual([x for x in sent if x[0] == 'POST'], [('POST', '/api/dispatch/d-0123456789ab/pass_on')])
+
+    def test_run_on_says_how_to_check_when_no_answer_came(self):
+        sent = []
+
+        def call(method, path, body=None):
+            sent.append(body)
+            e = self.sb.RpcError("Switchboard didn't answer in time.")
+            e.maybe_delivered = True
+            raise e
+        out, bad = self.sb.mcp_tool('run_on', {'machine': 'auto', 'task': 'Build it'}, call=call, me='desk', sid=FROM)
+        self.assertTrue(bad)
+        self.assertIn('may have started', out['error'])
+        self.assertIn(f'check("{sent[0]["id"]}"', out['error'])
+        out, bad = self.sb.mcp_tool('computer_use', {}, call=call, me='tower', sid=FROM)
+        self.assertTrue(bad)
+        self.assertTrue(self.sb.carry_take(FROM, self.sb.time.time()), 'the restart may still come, and picks its message up')
 
     def test_check_gives_up_at_the_wait(self):
         clock = [0.0]
@@ -465,6 +715,195 @@ class Mcp(unittest.TestCase):
         self.assertEqual(len(got[2]['result']['tools']), 8)
         self.assertTrue(got[3]['result']['isError'])
         self.assertEqual(p.stderr, '')
+
+
+class SlowServer(unittest.TestCase):
+    """run_on when the server takes its time: one request starts one chat (#301)."""
+    make, until = DispatchServer.make, DispatchServer.until
+
+    def serve(self, takes):
+        app, self.sb = self.make(), fresh_sb(tempfile.mkdtemp())
+        start = app.feat.dispatch.start
+
+        def slow(body):
+            time.sleep(takes)
+            return start(body)
+        app.feat.dispatch.start = slow
+        urls = []
+        for _ in range(2):  # the same server at two addresses
+            srv = server.make_server('127.0.0.1', 0, app)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            urls.append(f'http://127.0.0.1:{srv.server_port}')
+        return urls
+    BODY = {'from': {'machine': 'tower', 'sid': FROM}, 'machine': 'desk', 'task': 'Build it.', 'id': 'd-0123456789ab'}
+
+    def launched(self):
+        for _ in range(300):
+            if self.f.row:
+                break
+            time.sleep(0.01)
+        return len(self.f.verbs('start'))
+
+    def test_a_slow_first_address(self):
+        urls = self.serve(3)
+        r = self.sb.hub('POST', '/api/dispatch', self.BODY, timeout=2.5, servers=urls)
+        self.assertEqual((r['id'], r['machine']), ('d-0123456789ab', 'desk'))
+        self.assertEqual(self.launched(), 1)
+        self.assertEqual(len(self.app.feat.dispatch.d), 1)
+
+    def test_no_answer_at_all_is_not_called_unreachable(self):
+        urls = self.serve(1.5)
+        with self.assertRaises(self.sb.RpcError) as e:
+            self.sb.hub('POST', '/api/dispatch', self.BODY, timeout=0.3, servers=urls)
+        self.assertTrue(e.exception.maybe_delivered)
+        self.assertNotIn('not reachable', str(e.exception))
+        self.assertEqual(self.launched(), 1)
+        self.assertEqual(self.until('d-0123456789ab', 'working')['sid'], CHILD, 'check() finds it by the id run_on made')
+
+    def raw(self, answer):
+        """An address that reads a whole request, then answers with these bytes. None: it says nothing until the test ends."""
+        srv, over = socket.create_server(('127.0.0.1', 0)), threading.Event()
+        self.addCleanup(srv.close)
+        self.addCleanup(over.set)
+
+        def one(c):
+            with c:
+                got = b''
+                while b'\r\n\r\n' not in got or not got.endswith(b'}'):
+                    d = c.recv(65536)
+                    if not d:
+                        return  # only a look at whether anything is there
+                    got += d
+                if answer is None:
+                    over.wait(20)
+                else:
+                    c.sendall(answer)
+
+        def run():
+            while True:
+                try:
+                    c = srv.accept()[0]
+                except OSError:
+                    return
+                threading.Thread(target=one, args=(c,), daemon=True).start()
+        threading.Thread(target=run, daemon=True).start()
+        return f'http://127.0.0.1:{srv.getsockname()[1]}'
+
+    @staticmethod
+    def http(code, body=b''):
+        return b'HTTP/1.1 %d X\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' % (code, len(body), body)
+
+    def test_once_an_address_took_it_no_later_answer_says_it_was_not_delivered(self):
+        sb = fresh_sb(tempfile.mkdtemp())
+        silent, down = self.raw(None), 'http://127.0.0.1:1'
+        no = self.raw(self.http(400, b'{"ok": false, "error": "unknown machine"}'))
+        for why, servers, maybe in (
+                ('silent, then a proxy with nothing behind it', (silent, self.raw(self.http(502))), True),
+                ('silent, then a refusal', (silent, no), True),
+                ('silent, then down', (silent, down), True),
+                ('down, then silent', (down, silent), True),
+                ('hung up on after it was read', (self.raw(b''),), True),
+                ('an answer that is not from Switchboard', (self.raw(self.http(200, b'<html>')),), True),
+                ('a proxy that gave up waiting', (self.raw(self.http(504)),), True),
+                ('an error on the server halfway', (self.raw(self.http(500, b'{"ok": false, "error": "server error"}')),), True),
+                ('a refusal', (no, silent), False),
+                ('down, then a refusal', (down, no), False)):
+            with self.subTest(why):
+                with self.assertRaises(sb.RpcError) as e:
+                    sb.hub('POST', '/api/dispatch', self.BODY, timeout=0.3, servers=servers)
+                self.assertEqual(e.exception.maybe_delivered, maybe, str(e.exception))
+                self.assertEqual('may have gone through' in str(e.exception), maybe, str(e.exception))
+        with self.assertRaises(sb.RpcError) as e:  # reading changes nothing, so there is nothing to warn about
+            sb.hub('GET', '/api/sessions', body={}, timeout=0.3, servers=(silent, self.raw(self.http(502))))
+        self.assertFalse(e.exception.maybe_delivered)
+
+    def test_a_task_still_being_sent_is_not_an_unknown_one(self):
+        app = self.make()
+        go, submit = threading.Event(), app._submit
+        app._submit = lambda *a: go.wait(10) and submit(*a)
+        t = threading.Thread(target=app.post, args=('/api/dispatch', self.BODY))
+        t.start()
+        try:
+            for _ in range(300):
+                if app.feat.dispatch.arriving:
+                    break
+                time.sleep(0.01)
+            r = app.get('/api/dispatch/d-0123456789ab')  # "no such task" would have it sent again
+            self.assertEqual((r['state'], r['id']), ('starting', 'd-0123456789ab'))
+        finally:
+            go.set()
+            t.join(10)
+        self.assertEqual(self.until('d-0123456789ab', 'working')['sid'], CHILD)
+        self.assertFalse(app.feat.dispatch.arriving)
+
+    def test_one_task_id_starts_once_whatever_asks_at_the_same_moment(self):
+        app = self.make()
+        go, submit, out = threading.Event(), app._submit, []
+        app._submit = lambda *a: go.wait(10) and submit(*a)
+        ask = lambda rid: out.append(app.once(rid * 32, lambda: app.post('/api/dispatch', self.BODY)))
+        ts = [threading.Thread(target=ask, args=(c,)) for c in 'abc']
+        for t in ts:
+            t.start()
+        until(lambda: 'd-0123456789ab' in app.feat.dispatch.d, 'it is saved')
+        app.feat.dispatch.after_poll()  # saved, and with no job yet: that is not a lost launch
+        self.assertEqual(app.get('/api/dispatch/d-0123456789ab')['state'], 'starting')
+        go.set()
+        for t in ts:
+            t.join(10)
+        self.assertEqual([o['id'] for o in out], ['d-0123456789ab'] * 3)
+        self.assertEqual(len({o['job'] for o in out}), 1)
+        self.assertEqual(self.until('d-0123456789ab', 'working')['sid'], CHILD)
+        self.assertEqual(self.launched(), 1)
+
+    def test_a_launch_that_was_refused_leaves_no_task(self):
+        app = self.make()
+        submit = app._submit
+
+        def no(*a):
+            raise server.HttpError(400, 'no')
+        app._submit = no
+        with self.assertRaises(server.HttpError):
+            app.post('/api/dispatch', self.BODY)
+        with self.assertRaises(server.HttpError) as e:
+            app.get('/api/dispatch/d-0123456789ab')
+        self.assertEqual(e.exception.code, 404)
+        app._submit = submit
+        app.post('/api/dispatch', self.BODY)
+        self.assertEqual(self.launched(), 1)
+
+    def test_an_address_that_is_down_got_nothing(self):
+        sb = fresh_sb(tempfile.mkdtemp())
+        with self.assertRaises(sb.RpcError) as e:
+            sb.hub('POST', '/api/dispatch', {}, servers=('http://127.0.0.1:1',))
+        self.assertIn('not reachable', str(e.exception))
+        self.assertFalse(e.exception.maybe_delivered)
+
+    def test_it_waits_as_long_as_auto_may_take(self):
+        self.assertGreater(fresh_sb(tempfile.mkdtemp()).START_WAIT, features.CAPS_FRESH_S + features.ASK_TIMEOUT + 10)
+
+    def test_a_repeat_gets_the_first_answer(self):
+        app, ran = self.make(), []
+
+        def go(v):
+            ran.append(v)
+            if v == 'bad':
+                raise server.HttpError(400, 'no')
+            return {'n': len(ran)}
+        self.assertEqual([app.once('a' * 32, lambda: go('x')) for _ in range(2)], [{'n': 1}] * 2)
+        self.assertEqual(app.once('b' * 32, lambda: go('x')), {'n': 2})
+        self.assertEqual([app.once(None, lambda: go('x')) for _ in range(2)], [{'n': 3}, {'n': 4}])
+        for _ in range(2):
+            with self.assertRaises(server.HttpError):
+                app.once('c' * 32, lambda: go('bad'))
+        self.assertEqual(ran.count('bad'), 1)
+
+    def test_a_task_id_that_was_used_starts_nothing(self):
+        self.make()  # also after a restart, when the server remembers no requests
+        a, b = self.app.post('/api/dispatch', self.BODY), self.app.post('/api/dispatch', self.BODY)
+        self.assertEqual({k: a[k] for k in ('id', 'job', 'machine')}, {k: b[k] for k in ('id', 'job', 'machine')})
+        self.assertEqual(self.launched(), 1)
 
 
 class Hub(unittest.TestCase):

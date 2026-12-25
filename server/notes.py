@@ -1,5 +1,5 @@
 """The one status line every client shows under the plan gauges: the thing most worth knowing right now, from the
-user's own sessions and usage. In order: something needs them (a chat waiting on them that has not gone cold), a
+user's own sessions and usage. In order: something needs them (a chat waiting on them, warm or cold, for up to a day), a
 big warm chat is about to go cold, usage is climbing much faster than usual, the week or the 5-hour window is
 running out, then plain pace. Short and calm; None when there is nothing to say.
 
@@ -7,6 +7,8 @@ running out, then plain pace. Short and calm; None when there is nothing to say.
  "machine": "<name>", "sid": "<session id>"}   (machine and sid only when the line is about one chat)
 """
 import time
+
+from chatnames import name_letters
 
 GUARD_CTX = 150_000      # a chat this big re-reads a lot once its cache is cold
 COOLING_SOON = 5 * 60    # say so when a big warm chat has this long left
@@ -31,26 +33,16 @@ def _left(secs):
 
 def _title(s):
     t = ' '.join(str(s.get('title') or 'A chat').split())
-    return t if len(t) <= 48 else t[:47].rstrip() + '…'
+    letters = name_letters(t)
+    return t if len(letters) <= 48 else ''.join(letters[:47]).rstrip() + '…'
 
 
-def _cold(s, now):
-    """The chat's cache has run out. By `cold_at` against this moment when the server gave one, so a chat stops being
-    counted the second it turns cold and not at the next poll; else by what the row says."""
-    at = s.get('cold_at')
-    if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0:
-        return at <= now
-    return s.get('cache') == 'cold' or ('activity' not in s and bool(s.get('cold')))
-
-
-def _waiting(s, now):
-    """Claude waits on the person in this chat, and its cache is still warm (or nobody knows): a chat that went cold
-    while it waited no longer needs you. It is still there to answer, it is just not urgent any more."""
+def _waiting(s):
+    """Claude waits on the person in this chat. It does until they answer or dismiss it, or until it has waited a day
+    (derive() calls it parked then). A cache gone cold changes what an answer costs, not whether one is wanted."""
     if s.get('sent') and s.get('status') != 'waiting':
         # A task a chat sent (run_on) reports to that chat. A question in its last message is the chat's to read;
         # only a prompt it is stopped at (a permission, a question mid-turn) waits for the person.
-        return False
-    if _cold(s, now):
         return False
     if 'activity' in s:  # the server's derive() (fleet.py) already decided
         return s['activity'] == 'needs'
@@ -62,7 +54,9 @@ def _week_rate(sm, now):
     trace, week, reset = sm.get('week_trace') or [], sm.get('seven_day'), sm.get('seven_day_reset')
     if week is None or not reset or len(trace) < 2:
         return None
-    hours = (now - (reset - WEEK)) / 3600
+    since = sm.get('week_since') or 0  # the plan was reset inside the week: only what came after counts
+    trace = [x for x in trace if x[0] >= since]
+    hours = (now - max(reset - WEEK, since)) / 3600
     if hours < 6:  # too early in the week for an average
         return None
     ago = [p for t, p in trace if t <= now - 3600]
@@ -75,14 +69,13 @@ def pick(machines, sm, now=None, held=lambda m, sid: False):
     """machines: the snapshot's machines (sessions marked with stale, stalled); sm: the fleet summary."""
     now = time.time() if now is None else now
     live = [(m, s) for m in machines if m.get('online') is not False for s in m.get('sessions') or [] if not s.get('stale')]
-    # 1. Something needs you: Claude asked a question and the chat is not cold yet, or a message is held at the
-    # cold-chat guard (held is its own thing: the person just typed it, and it is cold by definition).
-    need = [(m, s) for m, s in live if _waiting(s, now) or held(m['name'], s.get('sid'))]
+    # 1. Something needs you: Claude asked a question less than a day ago, or a message is held at the cold-chat guard.
+    need = [(m, s) for m, s in live if _waiting(s) or held(m['name'], s.get('sid'))]
     if need:
         # the person's own chats first: a sent task leads the line only when nothing of theirs waits
         m, s = max(need, key=lambda x: (not x[1].get('sent'), x[1].get('active') or 0))
         more = len(need) - 1
-        if held(m['name'], s.get('sid')) and not _waiting(s, now):
+        if held(m['name'], s.get('sid')) and not _waiting(s):
             text = f'A message to {_title(s)} is waiting for your OK.'
         elif s.get('sent'):
             text = f'A task Claude sent is waiting on {m.get("label") or m["name"]}: {_title(s)}.'
@@ -126,7 +119,7 @@ def pick(machines, sm, now=None, held=lambda m, sid: False):
                 'text': aged(f'Your 5-hour window is at {round(five)}%. It frees up in {_left(five_reset - now)}.')}
     if proj is not None and proj > 100 and reset and reset > now:
         # At this pace the week is used up 100/proj of the way through it; the rest of the week is the shortfall.
-        short = min(WEEK * (1 - 100 / proj), reset - now)
+        short = min((reset - max(reset - WEEK, sm.get('week_since') or 0)) * (1 - 100 / proj), reset - now)
         return {'kind': 'week', 'tone': 'bad', 'text': aged(f"At this rate you'll run out {_left(short)} before the week resets. "
                 'Lighter chats make it last.')}
     if proj is not None and proj > 85:

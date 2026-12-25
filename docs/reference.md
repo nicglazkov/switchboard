@@ -63,7 +63,7 @@ These files are in `~/.config/switchboard/`.
 | `downloads.json` | Your own download page for updates, when you set one |
 | `apns.json` and `apns/` | The key for iPhone notifications, when you set one |
 | `term.key` | The key the server and the hub share for terminals |
-| `device.key` | This computer's device key, with `keys.lock` beside it |
+| `device.key` | This computer's device key, with `keys.lock` and `keys-next.lock` beside it |
 | `blocked.json` | The devices blocked on this computer, with device keys |
 | `backup.key` | The key that seals backups of the home computer, made from the recovery code, with device keys |
 | `home-move.json`, `home-stepdown.json` | A move of the home computer that is under way, and the note that this computer was the home computer and has stopped answering as it, with device keys |
@@ -78,9 +78,12 @@ it by hand.
 | `prefs.json` | The choices you make in the app's Settings that belong to the home computer |
 | `names.json`, `keep.json`, `tabs.json` | The names you gave chats, the chats you keep, and the tabs each app has open |
 | `machines.json`, `nodes.json` | The list of computers the server writes for the hub, and the computers linked with a code |
-| `devices.json`, `widget_tokens.json` | The phones to notify |
+| `devices.json`, `widget_tokens.json` | The phones to notify, and which paired device each one is |
+| `alerts.json` | Which questions you were alerted about, and the alerts still open |
+| `removed_phones.json` | Phones you removed, so they can't sign up for notifications again until you pair them |
 | `budget_state.json`, `spend.json`, `week_history.json` | Usage and budget history |
 | `jobs.json` | Chats sent by Claude |
+| `known.json` | What each computer could do when it last answered, and its accounts, so work can wait for one that's off |
 | `update/state.json` | The last update of the home computer |
 | `env` | Environment variables the installer set, such as `SWITCHBOARD_TZ` |
 | `paired.json` | The devices paired with this computer, and the home computer it is paired with |
@@ -98,6 +101,10 @@ it by hand.
 
 `switchboard logs` prints the last lines on every system. See [Commands](commands.md).
 
+Where the logs are files, each one stops at about 4 MB. It then becomes `server.log.1`, and the three newest old ones
+are kept. On Linux with systemd the journal has its own limit. A line that comes again and again is written once, then
+`(the same again, 12 more times)`.
+
 ### server.json {#serverjson}
 
 `server.json` sets where the server listens and who it answers. The server writes the file on its first start and
@@ -105,7 +112,7 @@ reads it only when it starts, so run `switchboard restart` after you change it.
 
 | Key | What it does | Default |
 |---|---|---|
-| `bind` | The addresses the server listens on. `0.0.0.0` is every address of the computer. | `["0.0.0.0"]` |
+| `bind` | The addresses the server listens on, IPv4 or IPv6. `0.0.0.0` is every IPv4 address of the computer, and `::` every IPv6 one. | `["0.0.0.0"]` |
 | `hosts` | The names and addresses that are the server's own. The server refuses a request for any other name. | Found at first start |
 | `origins` | The server's addresses as the apps and the hub are told them, such as `http://192.0.2.10:8130`. | Found at first start |
 | `allow` | The kinds of name the server also accepts: `private` for an address on a home network or Tailscale, `local` for a name that ends in `.local`, and `tailscale` for a name that ends in `.ts.net`. An empty list turns all three off. | All three |
@@ -115,7 +122,11 @@ reads it only when it starts, so run `switchboard restart` after you change it.
 
 The server always answers its own computer, private home and office networks, link-local addresses and Tailscale
 addresses. A request from any other address is refused unless `peers` lists it, and the server's log names the
-address it refused.
+address it refused. If a proxy passes a request on, the address in the proxy's headers is checked too, wherever the
+proxy runs.
+
+An entry the server can't use is left out, and the log names it. If `bind` has no address the server can use, the
+server doesn't start, because it could end up open to more than you meant.
 
 !!! note ""
     With `"peers": ["any"]`, anyone who can reach port 8130 can see and run your chats, because Switchboard has
@@ -129,7 +140,8 @@ was before the last change.
 A file that can't be read, for example after a power cut, a full disk or a wrong edit, is never thrown away. The
 server renames it `<name>.bad-<date>-<time>`, keeps the newest three of those, uses the `.bak` copy in its place and
 says so in its log. A file that is there but won't open is tried again, and if it still won't open, the server
-uses the `.bak` copy and leaves the file as it is.
+uses the `.bak` copy and leaves the file as it is. Until it opens again, nothing is saved to it, and a
+change you make in an app says so.
 
 When there is no good copy either, the server falls back to the safest choice:
 
@@ -166,13 +178,20 @@ The helper, the small program on each computer that reports its chats, treats it
 | Linux without systemd | A background process | `~/.local/share/switchboard/node.log` |
 | Windows | Logon task `SwitchboardNode` | None |
 
+Where the log is a file, it stops at about 4 MB. The end of it moves to a file with `.1` after its name, and the log
+starts again empty.
+
 ## The desktop app
 
 | What | macOS | Windows | Linux |
 |---|---|---|---|
-| The app | `/Applications/Switchboard.app`, or `~/Applications` | `%LOCALAPPDATA%\Programs\Switchboard\` | Wherever you unpacked it |
+| The app | `/Applications/Switchboard.app`, or `~/Applications` | `%LOCALAPPDATA%\Programs\Switchboard\` | `~/.local/bin/switchboard-app` from the download page's line, or wherever you unpacked it |
 | Settings | `~/Library/Application Support/com.glazkov.switchboard.desktop/` | `%APPDATA%\Switchboard\` | `~/.config/Switchboard/` <!-- leakscan: allow --> |
 | Logs | `~/Library/Logs/Switchboard/` | `%LOCALAPPDATA%\Switchboard\logs\` | `~/.local/state/switchboard/logs/` |
+
+On Linux, the download page's line used to save the app as `~/.local/bin/switchboard`, which is the name of the home
+computer's command. An app that's still there moves to its new name by itself the second time it starts after an
+update, or when you install the server. The old name stays as a link to it until the server needs the name.
 
 The settings file is `settings.json`. The log is `Switchboard.log`. Past 2 MB it becomes `Switchboard.log.1`, and
 five files are kept. A crash also writes `crash-<time>.txt` beside it, and the ten newest are kept. The log writes

@@ -79,8 +79,8 @@ fn row(title: impl Into<String>, sub: Option<String>, icon: PalIcon, key: Option
 /// Needs you first, then working; a chat parked for a day or more waits below the working ones.
 fn rank(s: &sb_core::Session, now: f64) -> u8 {
     match s.lamp(now) {
-        Lamp::Held | Lamp::Wait if s.parked(now) => 2,
         Lamp::Held | Lamp::Wait => 0,
+        _ if s.parked(now) => 2,
         Lamp::Run | Lamp::Stall => 1,
         Lamp::Warm => 3,
         Lamp::Cold => 4,
@@ -238,7 +238,7 @@ impl BoardView {
     fn local_rows(&self, cx: &App) -> Vec<PalRow> {
         let profiles = crate::state::profiles();
         let saved = self.app.read(cx).settings.term_profile.clone();
-        let def = sb_core::term::shells::pick_default(profiles, saved.as_deref()).map(|p| p.id.clone());
+        let def = sb_core::term::shells::pick_default(&profiles, saved.as_deref()).map(|p| p.id.clone());
         let cap = ui::term_cap("T");
         let mut rows: Vec<PalRow> = profiles
             .iter()

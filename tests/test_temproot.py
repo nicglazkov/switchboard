@@ -42,6 +42,16 @@ class TempRootTest(unittest.TestCase):
         self.assertEqual(os.path.dirname(out[0]), os.path.realpath(parent))
         self.assertFalse(os.path.exists(out[0]), 'removed when the run ended')
 
+    def test_a_thread_still_logging_at_the_end_does_not_abort_python(self):
+        code = ('import sys, threading; sys.path.insert(0, sys.argv[1]); import temproot\n'
+                'def logs():\n    while True: print("x" * 200, flush=True)\n'
+                'for _ in range(4): threading.Thread(target=logs, daemon=True).start()\n')
+        env = {k: v for k, v in os.environ.items() if k != temproot.KEY}
+        for _ in range(8):
+            r = subprocess.run([sys.executable, '-c', code, str(Path(__file__).resolve().parent)], env=env, capture_output=True,
+                               text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[-600:])
+
 
 if __name__ == '__main__':
     unittest.main()

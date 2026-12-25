@@ -101,6 +101,8 @@ fn install_in(dir: Option<PathBuf>) {
         if let Some(d) = &dir {
             write_crash(d, &text);
         }
+        // The draft and the settings saved last may still be on their way to the disk (save.rs).
+        crate::save::wait(std::time::Duration::from_secs(2));
         prev(info);
     }));
 }
@@ -109,8 +111,7 @@ fn install_in(dir: Option<PathBuf>) {
 mod tests {
     #[test]
     fn a_panic_leaves_a_note() {
-        let dir = std::env::temp_dir().join(format!("sb-panic-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testdir::path("sb-panic");
         super::install_in(Some(dir.clone()));
         let r = std::thread::Builder::new().name("t".into()).spawn(|| panic!("boom at the start")).unwrap().join();
         assert!(r.is_err());
@@ -126,8 +127,7 @@ mod tests {
 
     #[test]
     fn old_crash_files_go() {
-        let dir = std::env::temp_dir().join(format!("sb-crash-keep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testdir::path("sb-crash-keep");
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..14 {
             std::fs::write(dir.join(format!("crash-20260101-0000{i:02}.000.txt")), "x").unwrap();

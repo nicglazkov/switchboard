@@ -57,6 +57,9 @@ the computer's name.
 If Claude is still replying, Switchboard asks whether to move the chat when Claude finishes, or now, which
 stops the reply.
 
+A chat that waits to move makes one new chat, however often you ask. Choose another computer while it waits, and
+it goes there instead. If Switchboard restarts meanwhile, the chat goes on waiting.
+
 ### Open the new chat
 
 Writing the summary takes about a minute. The new chat then appears on the board under the other computer. The

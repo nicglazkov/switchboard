@@ -86,12 +86,32 @@ class GuardInjectedTest(unittest.TestCase):
             self.assertFalse(self.sb.is_injected(p), p)
         self.assertEqual(self.run_hook('fix the lights')['decision'], 'block')
 
+    MARKUP = ('<div> is broken', '<div class="x"> is off center, always keep it 12px from the edge', '<App/> never renders',
+              '<Button onClick={go}>', '<!-- why is this here -->', '<my-widget> flickers', '<channel><title>my feed</title>',
+              '<command>', '<message>hi</message>', '<<EOF is not closed', '<tasks>')
+
+    def test_a_message_that_starts_with_markup_is_typed_and_held(self):
+        for p in self.MARKUP:
+            self.assertFalse(self.sb.is_injected(p), p)
+            self.assertEqual(self.sb.typed_text(p), p)
+            self.assertEqual(self.sb._chat_user(user('2026-10-10T01:00:00Z', p), p)['text'], p)  # and the chat view shows it
+            self.assertEqual(self.run_hook(p)['decision'], 'block', p)
+            self.sb.held_clear('S1')
+
+    def test_every_tag_claude_code_writes_is_its_own_in_both_places(self):
+        for t in ('wake', 'relay', 'system-note', 'skill-watcher-idle-wake', 'artifact-room-event'):
+            self.assertIn(t, self.sb.CLAUDE_TAGS)
+        for t in self.sb.CLAUDE_TAGS:
+            for p in (f'<{t}>x</{t}>', f'\n<{t} from="a">x', f'<{t}\nfrom="a">x'):
+                self.assertTrue(self.sb.is_injected(p), p)
+                self.assertEqual(self.sb.typed_text(p), '', p)
+        self.assertTrue(self.sb.is_injected('<channel source="chat">hello</channel>'))
+
     def test_a_message_that_starts_with_pasted_text_is_typed_and_held(self):
         # A long paste arrives as <pasted_content id="...">: it starts with a tag, and it is the user's own message.
         for p in ('\n\n<pasted_content id="797f">\nplease fix the lights\n</pasted_content id="797f">\n',
                   '<pasted_content>\nno id on this one', '<pasted_content id="1">a</pasted_content id="1"> and typed words'):
             self.assertFalse(self.sb.is_injected(p), p)
-        self.assertTrue(self.sb.is_injected('<pasted_content_report>from an agent'))  # another tag: not a paste
         out = self.run_hook('\n\n<pasted_content id="797f">\nplease fix the lights\n</pasted_content id="797f">\n')
         self.assertEqual(out['decision'], 'block')
         self.assertIn('gone cold', out['reason'])
@@ -106,6 +126,23 @@ class GuardInjectedTest(unittest.TestCase):
         self.assertIsNone(self.run_hook('how is it going?'))
         self.assert_untouched()
         os.utime(f, (self.now - 3700, self.now - 3700))  # gone quiet for over an hour: back to normal
+        self.assertEqual(self.run_hook('how is it going?')['decision'], 'block')
+
+    def test_a_background_chats_command_keeps_it_warm(self):
+        claude = Path(self.tmp) / 'claude'  # its output is under the job's id, which the job's own file links to the chat
+        for job, sid in (('c0ffee02', 'S1'), ('c0ffee03', 'S2')):
+            (claude / 'jobs' / job).mkdir(parents=True)
+            (claude / 'jobs' / job / 'state.json').write_text('{"sessionId": "%s"}' % sid)
+        d = Path(tempfile.gettempdir()) / 'claude-test-guard' / '-w' / 'c0ffee02-1111-4111-8111-111111111111' / 'tasks'
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / 'b1.output'
+        f.write_text('building\n')
+        self.addCleanup(f.unlink)
+        os.utime(f, (self.now - 600, self.now - 600))
+        self.assertIsNone(self.run_hook('how is it going?'))
+        self.assertIsNone(self.run_hook(self.NOTICE))
+        self.assert_untouched()
+        os.utime(f, (self.now - 3700, self.now - 3700))
         self.assertEqual(self.run_hook('how is it going?')['decision'], 'block')
 
     def test_idle_compaction_uses_the_new_size(self):

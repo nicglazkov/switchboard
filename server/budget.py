@@ -148,18 +148,21 @@ def _with_room(cap, room):
 
 
 def when(ts, now, tz):
-    """A reset time in the server's zone: '4:10pm' today, else 'Mon 9am'."""
+    """A reset time in the server's zone, which it names: '4:10pm PDT' today, else 'Mon 9am PDT'. A server that runs
+    in UTC without SWITCHBOARD_TZ would otherwise give hours that look like the reader's own and are not."""
     try:
         zone = fleet_mod._zone(tz)
         t, today = datetime.fromtimestamp(ts, zone), datetime.fromtimestamp(now, zone).date()
     except (TypeError, ValueError, OverflowError, OSError):
         return None
     clock = t.strftime('%I:%M%p').lstrip('0').lower().replace(':00', '')
+    clock = f'{clock} {t.strftime("%Z")}'.strip()
     return clock if t.date() == today else f'{t.strftime("%a")} {clock}'
 
 
-def compute(settings, week, week_reset, five, five_reset, today, now, tz, updated=None):
-    """The budget's status from the plan limits (pure: the tests drive it directly)."""
+def compute(settings, week, week_reset, five, five_reset, today, now, tz, updated=None, since=None):
+    """The budget's status from the plan limits (pure: the tests drive it directly).
+    since: when the plan was reset inside this week, if it was."""
     s, h = settings, settings['hard']
     known = week is not None and bool(week_reset) and week_reset > now
     week_over = week is not None and bool(week_reset) and week_reset <= now
@@ -175,7 +178,7 @@ def compute(settings, week, week_reset, five, five_reset, today, now, tz, update
         five_state = 'reset' if five is not None and five_reset else 'none' if five is None and known else 'unknown'
         five, five_reset = None, None
     lifted = bool(s.get('lifted_until')) and now < s['lifted_until']
-    pace = fleet_mod._projected(week, week_reset, now) if known else None
+    pace = fleet_mod._projected(week, week_reset, now, since=since) if known else None
     # Near the weekly reset, and only there, a day may use whatever the week still has left.
     room = room_today(week, today, week_reset, now) if known and week_reset - now <= ROOM_NEAR else None
     daily = _with_room(s['daily'], room)
@@ -286,9 +289,11 @@ def block_text(s, st, tz=None):
             'Settings, or wait for the window to reset' + (f' at {at}.' if at else '.'))
 
 
-def stop_text(n, st):
-    """The notification and event when the hard limit stops chats."""
+def stop_text(n, st, left=0):
+    """The notification and event when the hard limit stops chats. left: chats that could not be stopped."""
     chats = 'No background chats were running' if n == 0 else f'Stopped {n} chat' + ('s' if n != 1 else '')
+    if left:
+        chats = (chats + '. ' if n else '') + f"Couldn't stop {left} chat{'s' if left != 1 else ''}, which may still be running"
     where = (f"You've used {fmt(st['today'])} of your weekly limit today" if st['hard_reason'] == 'daily'
              else f'Your 5-hour window is at {fmt(st["five_hour"])}')
     return f'{chats}. {where}.'
@@ -307,6 +312,7 @@ class Budget:
         # again by the thread that holds it). Two devices changing the budget, or a lift during a check, each read
         # the file, changed their part and wrote all of it back, and one of the two changes was lost.
         self.lock, self.busy = threading.RLock(), threading.Lock()
+        self.hard = None  # the day the hard limit was last acted on, also when that could not be written down
 
     # ---- settings
     def settings(self):
@@ -359,9 +365,14 @@ class Budget:
         lim = (f.limits(now, account=self.account) if other else f.limits(now)) if hasattr(f, 'limits') else {}
         week, reset = lim.get('seven_day'), lim.get('seven_day_reset')
         h = f.history_for(self.account) if other and hasattr(f, 'history_for') else getattr(f, 'history', None)
-        today = h.today(week, reset, now) if h is not None and hasattr(h, 'today') else None
+        today = since = None
+        try:
+            today = h.today(week, reset, now) if h is not None and hasattr(h, 'today') else None
+            since = h.since(reset) if hasattr(h, 'since') else None
+        except Exception:  # today is unknown then; the 5-hour limit does not need the history
+            log('usage history failed: ' + traceback.format_exc())
         st = compute(self.settings(), week, reset, lim.get('five_hour'), lim.get('five_hour_reset'), today, now,
-                     self._tz(), lim.get('updated'))
+                     self._tz(), lim.get('updated'), since)
         if other and hasattr(f, 'metered') and f.metered(self.account):
             # An API account (Silk Compute) pays by credit: no plan limits, so no budget by them and no hard stop.
             st.update(metered=True, blocking=False, over_budget=False, over_hard=False, notice=None, block=None,
@@ -399,7 +410,10 @@ class Budget:
         with self.lock:
             rows = _jload(self.events_path, [])
             rows.append(e)
-            _jsave(self.events_path, rows[-EVENTS_KEEP:])
+            try:
+                _jsave(self.events_path, rows[-EVENTS_KEEP:])
+            except durable.Broken as err:  # a line less in the list never stops what it is about
+                log(f'budget event not kept: {err}')
 
     def after_poll(self):
         if not self.busy.acquire(blocking=False):
@@ -419,15 +433,18 @@ class Budget:
             return None
         with self.lock:  # not while the machines are asked to stop: only the read, the change and the save
             state = self._state()
-            if state.get('hard_day') == st['day'] or state.get('lift_day') == st['day']:
+            if st['day'] in (state.get('hard_day'), state.get('lift_day'), self.hard):
                 return None  # once a day, and never again on a day it was lifted
-            state['hard_day'] = st['day']
-            _jsave(self.state_path, state)
+            state['hard_day'] = self.hard = st['day']
+            try:
+                _jsave(self.state_path, state)
+            except durable.Broken as e:  # the limit holds all the same
+                log(f'budget: {e}')
         stopped, failed = self.stop_all()
         n = len(stopped)
-        text = stop_text(n, st)
+        text = stop_text(n, st, sum(1 for f in failed if 'sid' in f))
         log(f'budget: hard limit hit ({st["hard_reason"]}, today {st["today"]}, 5h {st["five_hour"]}): '
-            f'stopped {n}' + (f', {len(failed)} machines failed' if failed else ''))
+            f'stopped {n}' + (f', {len(failed)} failed' if failed else ''))
         self._event({'kind': 'hard', 'day': st['day'], 'reason': st['hard_reason'], 'today': st['today'],
                      'five_hour': st['five_hour'], 'stopped': stopped, 'failed': failed, 'text': f'Hard limit hit: {text}'})
         title = 'Hard limit hit' if self.account == ACCOUNT_DEFAULT else f'Hard limit hit ({self.account})'
@@ -451,16 +468,20 @@ class Budget:
         def one(name):
             try:
                 r = self.app._call(name, dict(req), timeout=STOP_TIMEOUT)
-                return name, [s for s in r.get('stopped') or [] if isinstance(s, dict)], None
+                return (name, *([s for s in r.get(k) or [] if isinstance(s, dict)] for k in ('stopped', 'failed')), None)
             except Exception as e:
-                return name, [], str(e)[:160]
+                return name, [], [], str(e)[:160]
         stopped, failed = [], []
         if names:
             with ThreadPoolExecutor(len(names)) as ex:
-                for name, rows, err in ex.map(one, names):
+                for name, rows, left, err in ex.map(one, names):
                     for s in rows:
                         sid = s.get('sid') if isinstance(s.get('sid'), str) else None
                         stopped.append({'machine': name, 'sid': sid, 'title': self.app._title(name, sid) if sid else None})
+                    for s in left:  # a chat that did not stop: the user is told, it may still use the plan
+                        sid = s.get('sid') if isinstance(s.get('sid'), str) else None
+                        failed.append({'machine': name, 'sid': sid, 'title': self.app._title(name, sid) if sid else None,
+                                       'error': str(s.get('error') or '')[:160]})
                     if err:
                         failed.append({'machine': name, 'error': err})
                     if rows and hasattr(self.app, '_refresh_soon'):

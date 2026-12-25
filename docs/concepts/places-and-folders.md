@@ -58,6 +58,10 @@ decides.
 You add a place with the helper's `places add` command and give it a short name. It then shows in that
 computer's list under **Added on this computer**. See [Commands](../commands.md#sbpy-the-helper).
 
+These settings are in one file on that computer. While Switchboard can't read it, because another program holds it
+for example, the limits it last read stay in place. If it hasn't read them since it started, no chat starts there
+until it can. After damage to the file, no chat starts there until the server has checked in again.
+
 ## Private folders
 
 Some folders hold keys, tokens, mail and browser data. Switchboard never lists them and never opens them,

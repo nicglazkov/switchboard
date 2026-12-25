@@ -224,6 +224,11 @@ characters or more, works too. The helper answers:
 Removed example-mac. Its key no longer works here.
 ```
 
+The removal is saved before the helper answers. If the hub is down at that moment, the helper also says "The
+hub hasn't forgotten it yet. This finishes by itself when the hub answers." It asks the hub again every few
+seconds, also after a restart. Until then the **Devices** page and `switchboard-node status` say which computer is
+waiting. A removed computer never comes back by itself. It needs a new code.
+
 The device is disconnected right away. A removed computer stays on the board, offline, until you remove
 it in **Settings** too.
 
@@ -320,10 +325,11 @@ computer. Remove the device on the home computer, then pair each computer again.
 ### A port on this computer is in use
 
 ```text
-Problem: 127.0.0.1:8130 on this computer is in use by another program, so programs here cannot reach the home computer's server through it.
+Problem: 127.0.0.1:8130 on this computer is in use by another program, so programs here can't reach the home computer's server through it.
 ```
 
-Another program holds the port the helper needs. Stop that program, then restart the helper.
+Another program holds the port the helper needs. Stop that program. The helper tries the port again every few
+seconds, and the message goes away by itself.
 
 ### A computer needs an update
 
@@ -333,6 +339,15 @@ Problem: examplemac needs an update before it can use keys.
 
 This appears on the home computer for a computer that was on your board before keys and whose helper is too old.
 Update Switchboard on that computer. See [Updates](../updates.md).
+
+### A computer can't use keys yet
+
+```text
+Problem: Tower can't use keys yet: Its settings couldn't be saved (No space left on device). Check that its disk isn't full and that Switchboard may write to its settings folder. It's tried again by itself.
+```
+
+The computer is new enough, but something else is in the way. The message says what it is and what to do. If it
+can pass by itself, such as a full disk, the home computer asks again about every ten minutes.
 
 ### The list of paired devices cannot be read
 

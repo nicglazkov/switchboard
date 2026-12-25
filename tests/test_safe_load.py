@@ -162,7 +162,13 @@ class FreshTest(unittest.TestCase):
 
     def test_when_the_copy_cannot_be_made_the_old_one_does_not_stay(self):
         durable.put(self.p, '{"a": 1, "gone": 2}', fresh=True)
-        with mock.patch.object(durable, 'backup', return_value=False):
+        real = durable._write
+
+        def no_room(p, *a):
+            if '.bak' in p.name:
+                raise OSError(28, 'no space')
+            return real(p, *a)
+        with mock.patch.object(durable, '_write', no_room):
             durable.put(self.p, '{"a": 1}', fresh=True)
         self.assertFalse(self.bak.exists())
 

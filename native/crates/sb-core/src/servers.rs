@@ -115,9 +115,11 @@ impl Saved {
         true
     }
 
-    /// Adds what the server listed. Returns whether anything changed (so the caller saves).
+    /// Adds what the server listed. Returns whether the list is any different after it (so the caller saves): an
+    /// address a full list has no room for is added and dropped again, which is no change.
     pub fn learn(&mut self, listed: &[ApiAddress], now: f64) -> bool {
-        let mut changed = self.tidy();
+        let before = self.clone();
+        self.tidy();
         for a in listed {
             let Some(url) = normalize_base(&a.url) else { continue };
             if self.server_hidden.iter().any(|h| key(h) == key(&url)) {
@@ -129,28 +131,26 @@ impl Saved {
                     let n = self.server_notes.entry(self.servers[i].clone()).or_default();
                     if n.learned && kind.is_some() && n.kind != kind {
                         n.kind = kind;
-                        changed = true;
                     }
                     if n.advertised.is_none_or(|t| now - t >= NOTE_EVERY) {
                         n.advertised = Some(now);
-                        changed = true;
                     }
                 }
                 None => {
                     self.servers.push(url.clone());
                     self.server_notes
                         .insert(url, Note { learned: true, kind, advertised: Some(now), ..Note::default() });
-                    changed = true;
                 }
             }
         }
-        changed | self.cap()
+        self.cap();
+        *self != before
     }
 
     /// The address the app is using now answered. One found on the local network that is not saved yet joins the
     /// list as learned (unless the user removed it).
     pub fn worked(&mut self, url: &str, now: f64) -> bool {
-        let mut changed = false;
+        let before = self.clone();
         let i = match self.find(url) {
             Some(i) => i,
             None => {
@@ -160,19 +160,18 @@ impl Saved {
                 }
                 self.servers.push(u.clone());
                 self.server_notes.insert(u, Note { learned: true, ..Note::default() });
-                changed = true;
                 self.servers.len() - 1
             }
         };
         let u = self.servers[i].clone();
         let was_last = self.last_good().is_some_and(|l| l == u);
         let n = self.server_notes.entry(u).or_default();
-        changed |= n.failing_since.take().is_some();
+        n.failing_since = None;
         if !was_last || n.last_ok.is_none_or(|t| now - t >= NOTE_EVERY) {
             n.last_ok = Some(now);
-            changed = true;
         }
-        changed | self.cap()
+        self.cap();
+        *self != before
     }
 
     /// A probe of this address got a Switchboard answer (it was not the one picked, so it does not become the last
@@ -258,8 +257,7 @@ impl Saved {
     }
 
     /// No two entries for one address, and no notes for addresses that are gone.
-    fn tidy(&mut self) -> bool {
-        let before = (self.servers.len(), self.server_notes.len());
+    fn tidy(&mut self) {
         let mut seen: Vec<String> = Vec::new();
         self.servers.retain(|u| {
             let k = key(u);
@@ -269,13 +267,11 @@ impl Saved {
         });
         let keep = &self.servers;
         self.server_notes.retain(|u, _| keep.contains(u));
-        before != (self.servers.len(), self.server_notes.len())
     }
 
     /// Back to `MAX`, dropping learned ones: the longest failing first, then the ones used longest ago (never used
     /// counts as oldest), the newest added first among equals.
-    fn cap(&mut self) -> bool {
-        let mut changed = false;
+    fn cap(&mut self) {
         while self.servers.len() > MAX {
             let rank = |i: usize, u: &String| {
                 let n = self.server_notes.get(u)?;
@@ -297,9 +293,7 @@ impl Saved {
             let Some(i) = victim else { break };
             let u = self.servers.remove(i);
             self.server_notes.remove(&u);
-            changed = true;
         }
-        changed
     }
 }
 
@@ -517,7 +511,7 @@ mod tests {
 
     #[test]
     fn an_upgrade_reads_the_cache_an_older_build_wrote() {
-        let dir = std::env::temp_dir().join(format!("sb-servers-migrate-{}", std::process::id()));
+        let dir = crate::testdir::path("sb-servers-migrate");
         std::fs::create_dir_all(&dir).unwrap();
         let mut none = Saved::default();
         assert!(!none.migrate_from_cache(&dir, 1000.0), "no cache: nothing to seed");

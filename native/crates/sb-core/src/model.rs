@@ -564,15 +564,20 @@ impl Session {
     /// gone cold (going back is costly); a small cold chat sits with the quiet ones, its pill still says cold.
     /// The words every view shows come from `live::live`, which reads the same fields.
     ///
-    /// A chat that asked something is "Needs you" (Wait) only until its cache is cold, whatever its size
-    /// (`asked_cold`). From then on it is placed like a quiet cold chat: Cold when it is big, else with the quiet
-    /// ones. A held message stays Held: the guard holds it because the chat is cold, and it is the person's own.
+    /// A chat that asked something is "Needs you" (Wait) until it is answered, dismissed or a day old (`parked`).
+    /// Its cache does not come into it: cold is a fact of its own, and the row says what an answer then costs. A
+    /// parked one is placed like a quiet chat: Cold when it is cold and big, else with the quiet ones.
     pub fn lamp(&self, now: f64) -> Lamp {
         let cooled = || if self.ctx >= GUARD { Lamp::Cold } else { Lamp::Idle };
         match self.activity {
             Activity::Held => Lamp::Held,
-            // one Switchboard stopped while it waited is past "Needs you" too, whatever its row says of the cache
-            Activity::Needs | Activity::Parked if self.is_cold(now) || self.stopped() => cooled(),
+            Activity::Needs | Activity::Parked if self.parked(now) => {
+                if self.asked_cold(now) {
+                    cooled()
+                } else {
+                    Lamp::Idle
+                }
+            }
             Activity::Needs | Activity::Parked => Lamp::Wait,
             Activity::Stalled => Lamp::Stall,
             Activity::Working => Lamp::Run,
@@ -584,26 +589,18 @@ impl Session {
         }
     }
     /// Claude asked something and still waits for the answer (needs or parked), whatever the cache: what the
-    /// answer card and the reply actions go by. Not the same as "Needs you" (`needs_you`), which ends when the
-    /// cache goes cold.
+    /// answer card and the reply actions go by. Not the same as "Needs you" (`needs_you`), which ends after a day.
     pub fn asked(&self) -> bool {
         matches!(self.activity, Activity::Needs | Activity::Parked)
     }
-    /// It asked something and its cache has since gone cold: no longer "Needs you" anywhere (column, counts,
-    /// badges, notifications). It sits with the quiet chats and says "Asked".
+    /// It asked something and its cache has since gone cold (Switchboard stops a chat only once it has), so the
+    /// answer re-reads the whole chat. Said beside "Needs you", never instead of it.
     pub fn asked_cold(&self, now: f64) -> bool {
         self.asked() && (self.is_cold(now) || self.stopped())
     }
     /// The server lists it as stopped (not merely a row with no process named, which older rows and tests have).
     fn stopped(&self) -> bool {
         self.status.as_deref() == Some("stopped")
-    }
-    /// It asked something, its cache went cold, and Switchboard stopped it to free memory with its question kept
-    /// (the server sends it as stopped and "parked", with its `ask`). It reads exactly as a cold asked chat that
-    /// still runs: "Asked", with the question, and a reply brings it back and goes in. Never "Stopped", never
-    /// "Parked", and it never counts as needing you.
-    pub fn stopped_asked(&self) -> bool {
-        self.stopped() && !self.held && self.asked()
     }
     /// Switchboard stopped it by itself and it has not run since (the server's `reaped` with by "auto").
     pub fn auto_stopped(&self) -> bool {
@@ -631,8 +628,8 @@ impl Session {
         !link || (self.as_of > 0.0 && now - self.as_of > LIVE_STALE)
     }
     pub fn word(&self, now: f64) -> &'static str {
-        if self.asked_cold(now) {
-            return if self.parked(now) { "Parked" } else { "Asked" };
+        if self.parked(now) {
+            return "Parked";
         }
         // one that is not running reads as the quiet chat it is: it comes back when it is used
         self.lamp(now).word()
@@ -650,21 +647,20 @@ impl Session {
         !self.is_codex() && (self.held || self.lamp(now) == Lamp::Cold || self.needs_fresh(now))
     }
 
-    /// Waiting for an answer for more than a day (PARKED): still in the Needs you column while its cache is not
-    /// cold, but muted, and it no longer counts toward the badge or notifications. A held message is never parked.
+    /// Waiting for an answer for more than a day (PARKED): out of Needs you, with the quiet chats, and it no longer
+    /// counts toward the badge or notifications. A held message is never parked.
     ///
-    /// A chat Switchboard stopped while it waited comes from the server as "parked" whatever its age: that one is
-    /// not parked here, it is a cold asked chat (`stopped_asked`).
-    pub fn parked(&self, _now: f64) -> bool {
-        self.activity == Activity::Parked && !self.stopped()
+    /// Switchboard may stop a chat while it waits, with its question kept. An older server calls that one "parked"
+    /// whatever its age, so its age decides here.
+    pub fn parked(&self, now: f64) -> bool {
+        self.activity == Activity::Parked && !(self.stopped() && now - self.active <= PARKED)
     }
 
-    /// Needs you now: held, or waiting with a cache that is not cold, and not parked. What the badge, the counts
-    /// and notifications go by.
+    /// Needs you now: held, or waiting for less than a day. What the badge, the counts and notifications go by.
     /// A task a chat sent reports to that chat, so a question in its last message is not the person's to answer:
     /// it needs you only while it is stopped at a prompt (`sent_asks`).
     pub fn needs_you(&self, now: f64) -> bool {
-        self.lamp(now).needs_you() && !self.parked(now) && (self.sent.is_none() || self.sent_asks(now))
+        self.lamp(now).needs_you() && (self.sent.is_none() || self.sent_asks(now))
     }
 
     /// A chat started this one with run_on.
@@ -676,13 +672,13 @@ impl Session {
     /// permission, a question in the middle of its turn). Its machine says `waiting` for exactly that; a turn that
     /// ended with a question says `idle`, and its report has gone back to the sender.
     ///
-    /// Like any chat's need, it lasts until the cache is cold: after that the task is back in the "Sent by Claude"
-    /// line, where its row still says it asked (`sent_waits`).
+    /// Like any chat's need, it lasts a day: after that the task is back in the "Sent by Claude" line, where its row
+    /// still says it waits (`sent_waits`).
     pub fn sent_asks(&self, now: f64) -> bool {
         self.is_sent() && (self.held || (self.lamp(now) == Lamp::Wait && self.status.as_deref() == Some("waiting")))
     }
 
-    /// A sent task stopped at a prompt (or with a message held), whatever its cache: the truth its row tells.
+    /// A sent task stopped at a prompt (or with a message held), however long ago: the truth its row tells.
     pub fn sent_waits(&self) -> bool {
         self.is_sent() && (self.held || (self.asked() && self.status.as_deref() == Some("waiting")))
     }
@@ -714,7 +710,7 @@ impl Session {
         let ago = fmt::ago(self.sent_done_at(), now);
         Some(match self.sent_state(now)? {
             SentState::Asks if self.held => "Message on hold".to_string(),
-            SentState::Asks if self.asked_cold(now) => format!("Asked {}, gone cold", fmt::ago(self.active, now)),
+            SentState::Asks if self.parked(now) => self.waited_days(now),
             SentState::Asks => format!("Waiting for you {}", span(self.active)),
             SentState::Working => "Working".to_string(),
             SentState::Stalled => format!("Stalled, nothing for {}", span(self.active)),
@@ -740,8 +736,13 @@ impl Session {
         (((now - self.active) / 86400.0).floor() as u64).max(1)
     }
 
-    /// What a waiting chat says about itself: "Needs: <need>" while it is fresh, "Asked: <need>" once its cache is
-    /// cold, "Waiting 2 days: <need>" once it is parked ("Waiting 2 days" with no need known), or None when the
+    /// "Waiting 1 day", "Waiting 2 days"
+    fn waited_days(&self, now: f64) -> String {
+        let d = self.wait_days(now);
+        format!("Waiting {d} {}", if d == 1 { "day" } else { "days" })
+    }
+
+    /// What a waiting chat says about itself: "Needs: <need>" while it needs you, "Waiting 2 days: <need>" once it is parked ("Waiting 2 days" with no need known), or None when the
     /// server sent no need and it is not parked (then the usual words stand). `max` clips the need, for cards
     /// (None = all of it).
     pub fn wait_line(&self, now: f64, max: Option<usize>) -> Option<String> {
@@ -753,19 +754,17 @@ impl Session {
             None => n.to_string(),
         });
         if self.parked(now) {
-            let d = self.wait_days(now);
-            let head = format!("Waiting {d} {}", if d == 1 { "day" } else { "days" });
+            let head = self.waited_days(now);
             return Some(match need {
                 Some(n) => format!("{head}: {n}"),
                 None => head,
             });
         }
-        let head = if self.asked_cold(now) { "Asked" } else { "Needs" };
-        need.map(|n| format!("{head}: {n}"))
+        need.map(|n| format!("Needs: {n}"))
     }
 
     /// What to answer while it waits (not held): the agent's ask, else an open reply about its need. None otherwise.
-    /// A chat that asked and went cold can still be answered, so this does not go by the lamp.
+    /// A parked chat can still be answered, so this does not go by the lamp.
     pub fn ask_now(&self, _now: f64) -> Option<crate::ask::Ask> {
         if self.held || !self.asked() {
             return None;
@@ -776,8 +775,8 @@ impl Session {
     /// The one short phrase a row says about itself.
     pub fn phrase(&self, now: f64) -> String {
         let l = self.lamp(now);
-        if self.asked_cold(now) {
-            return self.wait_line(now, Some(NEEDS_CARD)).unwrap_or_else(|| "Asked, gone cold".into());
+        if let Some(line) = self.parked(now).then(|| self.wait_line(now, Some(NEEDS_CARD))).flatten() {
+            return line;
         }
         match l {
             Lamp::Warm => format!("Warm, {} left", fmt::mins(self.cache_left(now))),
@@ -1135,6 +1134,15 @@ pub struct Mem {
     pub orphan_mb: f64,
 }
 
+/// Memory as finely as it is shown (fmt::mem: tenths of a GB from 1000 MB), still on its side of MEM_WARN.
+fn mem_shown(mb: f64) -> f64 {
+    if mb < 1000.0 {
+        return mb.round();
+    }
+    let tenths = (mb / 100.0).round() * 100.0;
+    if mb > MEM_WARN { tenths.max(MEM_WARN + 1.0) } else { tenths }
+}
+
 impl Mem {
     fn from_api(m: Option<&ApiMem>) -> Option<Mem> {
         let m = m?;
@@ -1326,7 +1334,7 @@ impl Plan {
 }
 
 /// Everything one refresh brought, normalized.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub machines: Vec<Machine>,
     pub plan: Plan,
@@ -1357,6 +1365,9 @@ pub struct Snapshot {
     /// The home computer is away, and this board is what the other computers say about their own chats.
     #[serde(default)]
     pub away: Option<crate::api::ApiAway>,
+    /// Something to bring up about the optional settings.
+    #[serde(default)]
+    pub optional: Option<crate::api::ApiOptional>,
 }
 
 fn root_label(root: &str) -> String {
@@ -1754,6 +1765,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
         addresses: s.addresses.as_ref().map(|a| a.list.clone()).unwrap_or_default(),
         origins: raw.origins == Some(true),
         away: raw.away.clone(),
+        optional: raw.optional.clone().filter(|o| !o.ask.is_empty() || !o.new.is_empty()),
     }
 }
 
@@ -1772,6 +1784,7 @@ impl Snapshot {
             addresses: Vec::new(),
             origins: false,
             away: None,
+            optional: None,
         }
     }
     /// The group a chat is in, by its thread (its own sid when it has none), from `groups`.
@@ -1788,32 +1801,67 @@ impl Snapshot {
             }
         }
     }
-    /// True when `o` draws the same board: equal in everything but the fetch and scan times. A poll that
-    /// brings nothing new then costs no redraw.
+    /// True when `o`, a later answer, draws the same board: equal in everything but the times that move with every
+    /// answer. A poll that brings nothing new then costs no redraw.
     pub fn same_board(&self, o: &Snapshot) -> bool {
-        self.plan == o.plan
-            && self.away == o.away
-            && self.web == o.web
-            && self.cleanup == o.cleanup
-            && self.groups == o.groups
-            && self.machines.len() == o.machines.len()
-            && self.machines.iter().zip(&o.machines).all(|(a, b)| {
-                a.name == b.name
-                    && a.label == b.label
-                    && a.os == b.os
-                    && a.online == b.online
-                    && a.error == b.error
-                    && a.root == b.root
-                    && a.root_label == b.root_label
-                    && a.sessions == b.sessions
-                    && a.replaced == b.replaced
-                    && a.mem == b.mem
-                    && a.can == b.can
-                    && a.has_caps == b.has_caps
-                    && a.features == b.features
-                    && a.chrome == b.chrome
-                    && a.chrome_pref == b.chrome_pref
-            })
+        let new = o.drawn(o.fetched_at);
+        // Both when this one came and now: a computer can go quiet, or be back, between two answers.
+        self.drawn(self.fetched_at) == new && self.drawn(o.fetched_at) == new
+    }
+
+    /// This board as `same_board` compares it, drawn at `at`. Everything counts unless it is taken out here, so a
+    /// new field counts by itself. (Compared only, never shown.)
+    fn drawn(&self, at: f64) -> Snapshot {
+        let mut s = self.clone();
+        // Back to the server's clock: rounding to whole seconds (normalize) can move all times by one.
+        let offset = s.server_now.filter(|n| *n > 0.0).map_or(0.0, |n| (s.fetched_at - n).round());
+        let back = |t: &mut f64| {
+            if *t > 0.0 {
+                *t -= offset;
+            }
+        };
+        s.plan.updated = s.plan.updated.filter(|_| s.plan.limits_old(at));
+        for m in &mut s.machines {
+            m.updated = None;
+            if let Some(x) = &mut m.mem {
+                x.claude_mb = mem_shown(x.claude_mb);
+                x.orphan_mb = mem_shown(x.orphan_mb);
+            }
+            for a in &mut m.accounts {
+                if let Some(l) = &mut a.limits {
+                    l.updated = None;
+                }
+                if let Some(u) = &mut a.usage {
+                    (u.at, u.tried) = (None, None);
+                }
+            }
+            for c in &mut m.sessions {
+                // when its computer answered shows only once that is a while ago
+                if c.stale_data(at, true) {
+                    back(&mut c.as_of)
+                } else {
+                    c.as_of = 0.0
+                }
+                // a chat with no time of its own was given the time of the answer (session_at)
+                if c.active == s.fetched_at {
+                    c.active = 0.0
+                } else {
+                    back(&mut c.active)
+                }
+                back(&mut c.cache_until);
+                back(&mut c.working_since);
+                if let Some(x) = &mut c.sent {
+                    back(&mut x.done_at);
+                    back(&mut x.read_at);
+                    back(&mut x.stopped_at);
+                }
+                for n in c.stop_note.iter_mut().chain(&mut c.check) {
+                    back(&mut n.at);
+                }
+            }
+        }
+        (s.fetched_at, s.server_now, s.v) = (0.0, None, None);
+        s
     }
     /// v2: the machine Chrome sessions go to first, if one is set.
     pub fn chrome_machine(&self) -> Option<&Machine> {
@@ -2300,7 +2348,9 @@ mod tests {
     fn a_day_later_it_is_parked_and_stops_counting() {
         let s = waiting(2.0 * 86400.0 + 3600.0, Some("pick a name"), None);
         assert!(s.parked(NOW));
-        assert_eq!(s.lamp(NOW), Lamp::Wait, "still waiting, still in Needs you");
+        assert_eq!((s.lamp(NOW), s.word(NOW)), (Lamp::Idle, "Parked"), "out of Needs you, with the quiet chats");
+        assert_eq!(s.phrase(NOW), "Waiting 2 days: pick a name");
+        assert!(s.ask_now(NOW).is_some(), "it can still be answered");
         assert!(!s.needs_you(NOW));
         assert_eq!(s.wait_line(NOW, None).as_deref(), Some("Waiting 2 days: pick a name"));
         let one = waiting(PARKED + 60.0, None, None);
@@ -2310,7 +2360,7 @@ mod tests {
 
         let fresh = waiting(600.0, None, None);
         let t = board::tally([&s, &fresh], NOW);
-        assert_eq!((t.wait, t.parked, t.need), (2, 1, 1));
+        assert_eq!((t.wait, t.idle, t.need), (1, 1, 1));
     }
 
     /// One waiting chat on "studio", its cache as given (`cache` is the JSON after the activity).
@@ -2326,7 +2376,7 @@ mod tests {
     }
 
     #[test]
-    fn needs_you_lasts_only_until_the_cache_is_cold() {
+    fn a_question_needs_you_whatever_the_cache_and_cold_is_said_beside_it() {
         let warm = format!(r#""cache":"warm","cold_at":{}"#, NOW + 100.0);
         let snap = asking("needs", 40_000, &warm, "");
         let s = snap.session("studio:q1").unwrap();
@@ -2335,121 +2385,103 @@ mod tests {
             let lane = b.lane("studio").unwrap();
             (b.locate("studio:q1").map(|x| x.1), b.column_counts[0], lane.tally.need, lane.tally.wait)
         };
-        // Warm: it needs you, everywhere.
-        assert_eq!(s.lamp(NOW), Lamp::Wait);
-        assert!(s.needs_you(NOW) && !s.asked_cold(NOW));
-        assert_eq!(col(NOW), (Some(board::Column::Need), 1, 1, 1));
-        assert_eq!((s.word(NOW), s.phrase(NOW).as_str()), ("Waiting", "Needs: pick a name"));
-        // The second the cache runs out, on this computer's clock, it does not: with the quiet chats, out of the
-        // column, the counts and the badge. It still says it asked, and it can still be answered.
-        let later = NOW + 101.0;
-        assert_eq!(s.lamp(later), Lamp::Idle);
-        assert!(!s.needs_you(later) && s.asked_cold(later) && s.asked());
-        assert_eq!(col(later), (Some(board::Column::Quiet), 0, 0, 0));
-        assert_eq!((s.word(later), s.phrase(later).as_str()), ("Asked", "Asked: pick a name"));
-        assert_eq!(s.wait_line(later, None).as_deref(), Some("Asked: pick a name"));
-        assert!(s.ask_now(later).is_some(), "the answer card stays");
-        let said: String = s.explain(later).iter().map(|r| r.text.as_str()).collect();
-        assert!(said.starts_with("Claude asked something and is waiting for your answer"), "{said}");
-        assert!(said.ends_with("Its cache has gone cold, so your answer re-reads 40k tokens."), "{said}");
-        // Whatever its size: a big one goes cold the same way, and sits where big cold chats sit.
+        let explain = |now: f64| plain_text(&s.explain(now));
+        // Warm, and after the cache runs out: it needs you everywhere, in the same words.
+        for now in [NOW, NOW + 101.0] {
+            assert_eq!(s.lamp(now), Lamp::Wait);
+            assert!(s.needs_you(now) && s.asked() && s.ask_now(now).is_some());
+            assert_eq!(col(now), (Some(board::Column::Need), 1, 1, 1));
+            assert_eq!((s.word(now), s.phrase(now).as_str()), ("Waiting", "Needs: pick a name"));
+            assert!(explain(now).starts_with("Claude asked something and is waiting for your answer"));
+        }
+        // Cold is a fact of its own: what the answer costs.
+        assert!(!s.asked_cold(NOW) && !explain(NOW).contains("cold"));
+        assert!(s.asked_cold(NOW + 101.0));
+        assert!(explain(NOW + 101.0).ends_with("Its cache has gone cold, so your answer re-reads 40k tokens."));
+        // A big one too, and its row carries the cost.
         let big = asking("needs", 200_000, r#""cache":"cold","cold_at":1.0"#, "");
         let b = board::build(&big, NOW, &Default::default(), None);
-        assert_eq!(big.session("studio:q1").unwrap().lamp(NOW), Lamp::Cold);
-        assert_eq!((b.locate("studio:q1").map(|x| x.1), b.column_counts[0]), (Some(board::Column::Cold), 0));
-        // A cache nobody knows is not cold: it still needs you.
-        for cache in [r#""cache":"unknown""#, r#""ctx_limit":300000"#] {
+        assert_eq!((b.locate("studio:q1").map(|x| x.1), b.column_counts[0]), (Some(board::Column::Need), 1));
+        let l = crate::live::live(big.session("studio:q1").unwrap(), NOW, true, None);
+        assert_eq!((l.word, l.pill, l.expensive.as_deref()), ("Needs you", Some("cold"), Some("re-reads 200k")));
+        // A cache nobody knows, and an older server that said cold by a flag.
+        for cache in [r#""cache":"unknown""#, r#""ctx_limit":300000"#, r#""cold":true,"cache_left":0"#] {
             let u = asking("needs", 40_000, cache, "");
             assert!(u.session("studio:q1").unwrap().needs_you(NOW), "{cache}");
         }
-        // An older server said cold by a flag.
-        let old = asking("needs", 40_000, r#""cold":true,"cache_left":0"#, "");
-        assert!(!old.session("studio:q1").unwrap().needs_you(NOW));
     }
 
     #[test]
-    fn a_parked_chat_gone_cold_leaves_the_column_and_the_counts_stay_right() {
+    fn a_parked_chat_leaves_the_column_and_the_counts_stay_right() {
+        let at = |ctx: u64, cache: &str| {
+            let snap = asking("parked", ctx, cache, "");
+            let b = board::build(&snap, NOW, &Default::default(), None);
+            let s = snap.session("studio:q1").unwrap();
+            assert!(s.parked(NOW) && !s.needs_you(NOW));
+            assert_eq!((s.word(NOW), b.column_counts[0]), ("Parked", 0));
+            assert!(s.phrase(NOW).starts_with("Waiting 1 day: pick a name"));
+            b.locate("studio:q1").map(|x| x.1)
+        };
+        assert_eq!(at(40_000, r#""cache":"cold","cold_at":1.0"#), Some(board::Column::Quiet));
+        assert_eq!(at(40_000, r#""cache":"unknown""#), Some(board::Column::Quiet));
+        assert_eq!(at(200_000, r#""cache":"cold","cold_at":1.0"#), Some(board::Column::Cold), "a big cold one");
         let snap = asking("parked", 40_000, r#""cache":"cold","cold_at":1.0"#, "");
-        let p = snap.session("studio:q1").unwrap();
-        assert!(p.parked(NOW) && !p.needs_you(NOW));
-        assert_eq!((p.lamp(NOW), p.word(NOW)), (Lamp::Idle, "Parked"));
-        assert!(p.wait_line(NOW, None).unwrap().starts_with("Waiting 1 day: pick a name"));
-        // One that needs you now beside it: the parked cold one is not in `wait`, so it must not be taken off `need`.
         let fresh = waiting(600.0, None, None);
-        let t = board::tally([p, &fresh], NOW);
-        assert_eq!((t.wait, t.parked, t.need, t.idle), (1, 0, 1, 1));
-        // Parked with a cache that is not cold: in the column as before, muted, not counted.
-        let snap = asking("parked", 40_000, r#""cache":"unknown""#, "");
-        let b = board::build(&snap, NOW, &Default::default(), None);
-        assert_eq!((b.locate("studio:q1").map(|x| x.1), b.column_counts[0]), (Some(board::Column::Need), 0));
+        let t = board::tally([snap.session("studio:q1").unwrap(), &fresh], NOW);
+        assert_eq!((t.wait, t.need, t.idle), (1, 1, 1));
     }
 
-    /// A chat Switchboard stopped while it waited for an answer, as the 0.9.6 server sends it.
-    fn stopped_asking(ctx: u64, extra: &str) -> Snapshot {
+    /// A chat Switchboard stopped while it waited for an answer, `ago` seconds after it asked. `activity`: "needs" or
+    /// "parked" by its age from this server, always "parked" from an older one.
+    fn stopped_asking(ctx: u64, ago: f64, activity: &str, extra: &str) -> Snapshot {
         fleet(
             &format!(
                 r#"{{"sid":"q1","title":"Pick a name","kind":"background","status":"stopped","state":"blocked",
-                "activity":"parked","needs":"pick a name","ctx":{ctx},"active":{at},"cache":"cold","cold_at":1.0,
+                "activity":"{activity}","needs":"pick a name","ctx":{ctx},"active":{at},"cache":"cold","cold_at":1.0,
                 "ask":{{"kind":"choose","summary":"Which name should the app have?",
                         "options":[{{"label":"Harbor","reply":"Harbor"}},{{"label":"Pier","reply":"Pier"}}]}},
                 "reaped":{{"at":{at},"reason":"idle","idle_h":7,"by":"auto"}},
                 "stop_note":{{"kind":"asked","at":{at},"text":"Which name should the app have?","last":"Two names fit."}}{extra}}}"#,
-                at = NOW - 3.0 * 86400.0
+                at = NOW - ago
             ),
             true,
         )
     }
 
     #[test]
-    fn a_chat_stopped_while_it_waited_still_reads_asked_with_its_question() {
-        let snap = stopped_asking(40_000, "");
+    fn a_chat_stopped_while_it_waited_still_needs_you_with_its_question() {
+        for activity in ["needs", "parked"] {
+            let snap = stopped_asking(40_000, 3.0 * 3600.0, activity, "");
+            let s = snap.session("studio:q1").unwrap();
+            assert!(!s.alive && s.asked() && s.auto_stopped() && !s.parked(NOW));
+            // exactly as a cold asked chat that still runs: never Stopped, never Parked
+            assert_eq!((s.lamp(NOW), s.word(NOW)), (Lamp::Wait, "Waiting"));
+            assert_eq!(s.phrase(NOW), "Needs: pick a name");
+            assert_eq!(s.left_off(), None, "its question is the line; no second one");
+            let said = plain_text(&s.explain(NOW));
+            assert!(said.starts_with("Claude asked something and is waiting for your answer, on Studio."), "{said}");
+            assert!(said.ends_with("your answer re-reads 40k tokens.") && !said.contains("Stopped"), "{said}");
+            // the answer card stays, with the agent's own question and choices
+            assert_eq!(s.ask_now(NOW).unwrap().summary, "Which name should the app have?");
+            assert!(s.needs_you(NOW));
+            assert_eq!(snap.needs_count(NOW, None, |_| false), 1);
+            let b = board::build(&snap, NOW, &Default::default(), None);
+            assert_eq!((b.locate("studio:q1").map(|x| x.1), b.column_counts[0]), (Some(board::Column::Need), 1));
+            // the strip and the inspector's head
+            let l = crate::live::live(s, NOW, true, None);
+            assert_eq!((l.word, l.detail.as_str()), ("Needs you", "Which name should the app have?"));
+            assert_eq!(l.pill, Some("cold"), "not a parked pill");
+            // a reply resumes it first: the chat's own actions offer the resume
+            let acts = crate::actions::for_session(s, &snap, NOW);
+            assert!(acts.iter().any(|a| a.id == crate::actions::ActionId::Resume && !a.disabled));
+        }
+        // A day after it asked it is parked, as it would have been running.
+        let snap = stopped_asking(40_000, 3.0 * 86400.0, "parked", "");
         let s = snap.session("studio:q1").unwrap();
-        assert!(!s.alive && s.asked() && s.stopped_asked() && s.auto_stopped());
-        // exactly as a cold asked chat that still runs: never Stopped, never Parked, never "Waiting 3 days"
-        assert_eq!((s.lamp(NOW), s.word(NOW)), (Lamp::Idle, "Asked"));
-        assert!(!s.parked(NOW));
-        assert_eq!(s.phrase(NOW), "Asked: pick a name");
-        assert_eq!(s.wait_line(NOW, None).as_deref(), Some("Asked: pick a name"));
-        assert_eq!(s.left_off(), None, "its question is the line; no second one");
-        let said: String = s.explain(NOW).iter().map(|r| r.text.as_str()).collect();
-        assert!(said.starts_with("Claude asked something and is waiting for your answer, on Studio."), "{said}");
-        assert!(!said.contains("Stopped"), "{said}");
-        // the answer card stays, with the agent's own question and choices
-        let ask = s.ask_now(NOW).unwrap();
-        assert_eq!(ask.summary, "Which name should the app have?");
-        // with the quiet chats, and it counts toward nothing, as a cold asked chat does today
-        assert!(!s.needs_you(NOW));
-        assert_eq!(snap.needs_count(NOW, None, |_| false), 0);
-        let b = board::build(&snap, NOW, &Default::default(), None);
-        let lane = b.lane("studio").unwrap();
-        assert_eq!((b.locate("studio:q1").map(|x| x.1), b.column_counts[0]), (Some(board::Column::Quiet), 0));
-        assert_eq!((lane.tally.need, lane.tally.wait, lane.tally.parked), (0, 0, 0));
-        // the strip and the inspector's head
-        let l = crate::live::live(s, NOW, true, None);
-        assert_eq!((l.kind, l.word), (crate::live::LiveKind::Asked, "Asked"));
-        assert_eq!(l.detail, "Which name should the app have?");
-        assert_eq!(l.pill, Some("cold"), "not a parked pill");
-        // a reply resumes it first: the chat's own actions offer the resume
-        let acts = crate::actions::for_session(s, &snap, NOW);
-        assert!(acts.iter().any(|a| a.id == crate::actions::ActionId::Resume && !a.disabled));
-        // a big one sits where big cold chats sit, as a running one would
-        let big = stopped_asking(200_000, "");
+        assert!(s.parked(NOW) && !s.needs_you(NOW));
+        assert_eq!((s.lamp(NOW), s.phrase(NOW).as_str()), (Lamp::Idle, "Waiting 3 days: pick a name"));
+        let big = stopped_asking(200_000, 3.0 * 86400.0, "parked", "");
         assert_eq!(big.session("studio:q1").unwrap().lamp(NOW), Lamp::Cold);
-        // whatever the row says of its cache, a chat that is not running is past "Needs you"
-        let odd = fleet(
-            &format!(
-                r#"{{"sid":"q1","title":"Pick a name","kind":"background","status":"stopped","activity":"parked",
-                    "needs":"pick a name","ctx":40000,"active":{},"cache":"unknown"}}"#,
-                NOW - 600.0
-            ),
-            true,
-        );
-        let o = odd.session("studio:q1").unwrap();
-        assert!(!o.needs_you(NOW) && o.asked_cold(NOW));
-        assert_eq!((o.word(NOW), o.phrase(NOW).as_str()), ("Asked", "Asked: pick a name"));
-        // held outranks it, as everywhere
-        let held = stopped_asking(40_000, r#","held":true"#);
-        assert!(!held.session("studio:q1").unwrap().stopped_asked());
     }
 
     #[test]
@@ -2474,7 +2506,7 @@ mod tests {
         let snap = row("command", "npm run dev");
         let s = snap.session("studio:w1").unwrap();
         assert_eq!((s.word(NOW), s.left_off()), ("Idle", Some("npm run dev")));
-        assert!(s.auto_stopped() && !s.stopped_asked());
+        assert!(s.auto_stopped() && !s.asked());
         assert_eq!(
             board::build(&snap, NOW, &Default::default(), None).locate("studio:w1").map(|x| x.1),
             Some(board::Column::Quiet),
@@ -2521,7 +2553,7 @@ mod tests {
         assert_eq!(snap.needs_count(NOW, Some("studio"), |_| false), 1);
         assert_eq!(snap.needs_count(NOW, Some("laptop"), |_| false), 0, "a lane's window counts its own chats");
         assert_eq!(snap.needs_count(NOW, None, |k| k == "studio:q1"), 0, "one just acted on is left out");
-        assert_eq!(snap.needs_count(NOW + 200.0, None, |_| false), 0, "gone cold: it no longer needs you");
+        assert_eq!(snap.needs_count(NOW + 200.0, None, |_| false), 1, "gone cold: it still needs you");
     }
 
     #[test]
@@ -2536,16 +2568,23 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_task_at_a_prompt_gone_cold_goes_back_to_its_line_and_still_says_it_asked() {
-        let snap = asking("needs", 40_000, r#""cache":"cold","cold_at":1.0"#, &format!(",{FROM}}}"));
-        let s = snap.session("studio:q1").unwrap();
+    fn a_sent_task_at_a_prompt_needs_you_for_a_day_cold_or_not() {
+        let at = |activity: &str| {
+            let snap = asking(activity, 40_000, r#""cache":"cold","cold_at":1.0"#, &format!(",{FROM}}}"));
+            let s = snap.session("studio:q1").unwrap().clone();
+            let b = board::build(&snap, NOW, &Default::default(), None);
+            (s, b.lane("studio").unwrap().sent.len(), b.column_counts[0])
+        };
+        let (s, sent, need) = at("needs");
+        assert!(s.sent_asks(NOW) && s.needs_you(NOW));
+        assert_eq!((sent, need), (0, 1));
+        assert_eq!(s.sent_line(NOW).as_deref(), Some("Waiting for you 10m"));
+        // A day old: back in its own line, which still says it waits.
+        let (s, sent, need) = at("parked");
         assert!(s.sent_waits() && !s.sent_asks(NOW) && !s.needs_you(NOW));
+        assert_eq!((sent, need), (1, 0));
         assert_eq!(s.sent_state(NOW), Some(SentState::Asks), "not Done: it never finished");
-        assert_eq!(s.sent_line(NOW).as_deref(), Some("Asked 10m ago, gone cold"));
-        let b = board::build(&snap, NOW, &Default::default(), None);
-        let lane = b.lane("studio").unwrap();
-        assert_eq!(lane.sent, vec!["studio:q1".to_string()]);
-        assert_eq!((b.column_counts[0], lane.tally.need), (0, 0));
+        assert_eq!(s.sent_line(NOW).as_deref(), Some("Waiting 1 day"));
         assert!(s.sent_on_board(NOW + 30.0 * 86400.0), "it stays on the board while it waits");
     }
 

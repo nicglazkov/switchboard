@@ -12,7 +12,7 @@
 //! nudges the same way. Past three seconds it logs the window's state and samples the app once, so the next freeze
 //! says what stopped.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -95,6 +95,49 @@ pub struct FrameWatch {
     asked: Option<Asked>,
     stall: Option<Stall>,
     last_sample: Option<Instant>,
+}
+
+/// Whether the display sleeps, as last heard. Asking macOS can take long (a saved trace of a freeze was in that call,
+/// #251), so it's asked from a background thread, and only while the answer matters: the window looks covered, or a
+/// frame is late.
+#[derive(Default)]
+pub struct Display {
+    asking: bool,
+    heard: Option<(Instant, bool)>,
+}
+
+impl Display {
+    /// One look at `now`. True: ask, and hand the answer to `answer`.
+    pub fn ask(&mut self, needed: bool, now: Instant) -> bool {
+        if self.asking {
+            return false;
+        }
+        if !needed {
+            self.heard = None;
+            return false;
+        }
+        self.asking = self.heard.is_none_or(|(at, _)| now.saturating_duration_since(at) >= IDLE_TICK);
+        self.asking
+    }
+
+    pub fn answer(&mut self, asleep: bool, now: Instant) {
+        self.asking = false;
+        self.heard = Some((now, asleep));
+    }
+
+    /// None: not asked, or no answer yet.
+    pub fn asleep(&self) -> Option<bool> {
+        self.heard.map(|(_, asleep)| asleep)
+    }
+
+    /// For the log.
+    fn words(&self) -> &'static str {
+        match self.asleep() {
+            Some(true) => "display asleep",
+            Some(false) => "display awake",
+            None => "display not asked",
+        }
+    }
 }
 
 impl FrameWatch {
@@ -273,19 +316,23 @@ fn frames(window: &mut Window, cx: &mut App) {
             let mut wait = TICK;
             let mut covered_since: Option<Instant> = None;
             let mut last_said: Option<Instant> = None;
+            let display = Rc::new(RefCell::new(Display::default()));
             loop {
                 cx.background_executor().timer(wait).await;
-                let looked = cx.update(|window, _| {
+                let looked = cx.update(|window, cx| {
+                    let asleep = display.borrow().asleep();
+                    let says = display.borrow().words();
                     // macOS says the window is covered, so GPUI has stopped its display link, yet it is the key
                     // window of the active app: someone is using it. Draw it from here until that ends.
-                    let covered = covered_in_use(window);
+                    let looks_covered = covered_in_use(window);
+                    let covered = looks_covered && asleep == Some(false);
                     if covered {
                         if covered_since.is_none() {
                             covered_since = Some(Instant::now());
                             if last_said.is_none_or(|t| t.elapsed() >= SAY_COVERED_EVERY) {
                                 last_said = Some(Instant::now());
                                 log::warn!(
-                                    "window: macOS reports it covered though it is the key window of the active app; drawing it by timer. {}; in front: {}",
+                                    "window: macOS reports it covered though it is the key window of the active app; drawing it by timer. {}, {says}; in front: {}",
                                     describe(window),
                                     in_front(window)
                                 );
@@ -296,19 +343,30 @@ fn frames(window: &mut Window, cx: &mut App) {
                         log::warn!("window: no longer reported covered, after {:.1}s", t.elapsed().as_secs_f32());
                     }
                     if let Ok(mut seen) = LAST_SEEN.lock() {
-                        *seen = Some((Instant::now(), describe(window)));
+                        *seen = Some((Instant::now(), gist(window)));
                     }
                     if VIEW_LATE.swap(false, Ordering::Relaxed) {
                         log::warn!(
-                            "window: a change waited seconds for a frame; drawing it by hand. {}; in front: {}; {}",
+                            "window: a change waited seconds for a frame; drawing it by hand. {}, {says}; in front: {}; {}",
                             describe(window),
                             in_front(window),
                             board_state()
                         );
                         nudge(window);
                     }
-                    let watching = window.is_window_active() && on_screen(window);
+                    let front = window.is_window_active() && on_screen(window);
+                    let watching = front && asleep != Some(true);
                     let look = watch.look(served.get(), watching, Instant::now());
+                    // A frame that came is asked for again at once (`arm`): then nothing about the display matters.
+                    if display.borrow_mut().ask(looks_covered || (front && !look.arm), Instant::now()) {
+                        let (display, asked) =
+                            (display.clone(), cx.background_executor().spawn(async { display_asleep() }));
+                        cx.spawn(async move |_| {
+                            let asleep = asked.await;
+                            display.borrow_mut().answer(asleep, Instant::now());
+                        })
+                        .detach();
+                    }
                     if look.arm {
                         let served = served.clone();
                         window.on_next_frame(move |_, _| served.set(served.get() + 1));
@@ -318,7 +376,7 @@ fn frames(window: &mut Window, cx: &mut App) {
                     }
                     if let Some(r) = &look.report {
                         log::warn!(
-                            "window: no frames for {:.0}s though it is the active window and the main thread is alive ({} nudges); {}; {}",
+                            "window: no frames for {:.0}s though it is the active window and the main thread is alive ({} nudges); {}, {says}; {}",
                             r.stalled.as_secs_f32(),
                             r.kicks,
                             describe(window),
@@ -337,7 +395,8 @@ fn frames(window: &mut Window, cx: &mut App) {
                             after.as_secs_f32()
                         );
                     }
-                    (watching, covered)
+                    // (covered with no answer about the display yet: look again soon)
+                    (watching, looks_covered && asleep != Some(true))
                 });
                 match looked {
                     Ok((_, true)) => wait = PUMP,
@@ -418,8 +477,15 @@ mod mac {
         }
     }
 
-    /// The window is the key window of the active app, not minimized, on an awake display, and AppKit still says
-    /// it is not visible. GPUI stops drawing a window AppKit calls covered; this one is being used, so it must draw.
+    /// Whether the main display sleeps. This can block, so it's never called on the main thread.
+    pub fn display_asleep() -> bool {
+        // SAFETY: neither call takes a pointer or belongs to AppKit.
+        unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
+    }
+
+    /// The window is the key window of the active app and not minimized, and AppKit still says it is not visible.
+    /// GPUI stops drawing a window AppKit calls covered; unless its display sleeps, this one is being used, so it
+    /// must draw.
     pub fn covered_in_use(window: &Window) -> bool {
         let Some(view) = view(window) else { return false };
         // SAFETY: as in `nudge`; the window and the app are nil-checked.
@@ -436,7 +502,7 @@ mod mac {
             let key: BOOL = msg_send![win, isKeyWindow];
             let mini: BOOL = msg_send![win, isMiniaturized];
             let active: BOOL = msg_send![app, isActive];
-            key != NO && mini == NO && active != NO && CGDisplayIsAsleep(CGMainDisplayID()) == 0
+            key != NO && mini == NO && active != NO
         }
     }
 
@@ -502,22 +568,37 @@ mod mac {
         }
     }
 
-    /// AppKit shows the window (not covered, not on another Space, not minimized) and the display is awake.
+    /// AppKit shows the window (not covered, not on another Space, not minimized).
     pub fn on_screen(window: &Window) -> bool {
         let Some(view) = view(window) else { return false };
-        // SAFETY: as in `nudge`; the view's window is nil-checked, and the display calls take no pointers.
+        // SAFETY: as in `nudge`; the view's window is nil-checked.
         unsafe {
             let win: *mut Object = msg_send![view, window];
             if win.is_null() {
                 return false;
             }
             let occlusion: usize = msg_send![win, occlusionState];
-            occlusion & OCCLUSION_VISIBLE != 0 && CGDisplayIsAsleep(CGMainDisplayID()) == 0
+            occlusion & OCCLUSION_VISIBLE != 0
         }
     }
 
-    /// What AppKit says about the window, for the log.
+    /// What AppKit says about the window and the screens, for a line in the log. Only when one is written: the
+    /// screens are a question about the displays.
     pub fn describe(window: &Window) -> String {
+        let gist = gist(window);
+        let Some(view) = view(window) else { return gist };
+        // SAFETY: as in `nudge`; a message to a nil window or list answers nil or 0.
+        unsafe {
+            let win: *mut Object = msg_send![view, window];
+            let screen: *mut Object = msg_send![win, screen];
+            let screens: *mut Object = msg_send![class!(NSScreen), screens];
+            let count: usize = msg_send![screens, count];
+            format!("{gist}, has a screen {} of {count}", !screen.is_null())
+        }
+    }
+
+    /// What the window itself knows, which costs next to nothing: kept at every look for the quit line.
+    pub fn gist(window: &Window) -> String {
         let gpui = format!("gpui: active {}, visible {}", window.is_window_active(), window.visibility().is_visible());
         let Some(view) = view(window) else { return format!("{gpui}; no view") };
         // SAFETY: as in `nudge`; every object is nil-checked before it is messaged for anything but a count.
@@ -531,20 +612,15 @@ mod mac {
             let visible: BOOL = msg_send![win, isVisible];
             let key: BOOL = msg_send![win, isKeyWindow];
             let mini: BOOL = msg_send![win, isMiniaturized];
-            let screen: *mut Object = msg_send![win, screen];
-            let screens: *mut Object = msg_send![class!(NSScreen), screens];
-            let count: usize = if screens.is_null() { 0 } else { msg_send![screens, count] };
             let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
             let app_active: BOOL = if app.is_null() { NO } else { msg_send![app, isActive] };
             format!(
-                "{gpui}; AppKit: occlusion {occlusion:#x} (visible {}), on screen {}, key {}, minimized {}, has a screen {} of {count}, app active {}, display asleep {}",
+                "{gpui}; AppKit: occlusion {occlusion:#x} (visible {}), on screen {}, key {}, minimized {}, app active {}",
                 occlusion & OCCLUSION_VISIBLE != 0,
                 yes(visible),
                 yes(key),
                 yes(mini),
-                !screen.is_null(),
-                yes(app_active),
-                CGDisplayIsAsleep(CGMainDisplayID()) != 0
+                yes(app_active)
             )
         }
     }
@@ -553,7 +629,7 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub use mac::poke;
 #[cfg(target_os = "macos")]
-use mac::{covered_in_use, describe, in_front, nudge, on_screen};
+use mac::{covered_in_use, describe, display_asleep, gist, in_front, nudge, on_screen};
 
 #[cfg(not(target_os = "macos"))]
 fn nudge(window: &mut Window) {
@@ -569,6 +645,16 @@ fn on_screen(_: &Window) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn describe(_: &Window) -> String {
     String::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gist(_: &Window) -> String {
+    String::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn display_asleep() -> bool {
+    false
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -697,6 +783,33 @@ mod tests {
         assert_eq!(w.look(0, true, t1), Look::default());
         assert_eq!(w.look(0, true, t1 + ms(500)), Look::default(), "the wait starts over");
         assert!(w.look(0, true, t1 + ms(1500)).kick);
+    }
+
+    #[test]
+    fn the_display_is_only_asked_about_while_frames_are_late() {
+        let (mut d, mut w) = (Display::default(), FrameWatch::default());
+        let t0 = Instant::now();
+        // frames come: never asked
+        for i in 0..20 {
+            let look = w.look(u64::from(i), true, t0 + TICK * i);
+            assert!(!d.ask(!look.arm, t0 + TICK * i), "look {i}");
+        }
+        // one is late: asked at the look before the first nudge, and not again while the answer is on its way
+        let t1 = t0 + TICK * 20;
+        let look = w.look(19, true, t1);
+        assert!(!look.arm && !look.kick && d.ask(!look.arm, t1));
+        assert_eq!(d.asleep(), None);
+        assert!(!d.ask(true, t1 + Duration::from_secs(60)));
+        d.answer(true, t1 + ms(100));
+        assert_eq!(d.asleep(), Some(true));
+        // asleep: asked again every two seconds until it wakes
+        assert!(!d.ask(true, t1 + ms(600)));
+        assert!(d.ask(true, t1 + ms(2100)));
+        d.answer(false, t1 + ms(2200));
+        assert_eq!(d.asleep(), Some(false));
+        // nobody needs it any more: forgotten, so an old answer is never used
+        assert!(!d.ask(false, t1 + ms(2600)));
+        assert_eq!(d.asleep(), None);
     }
 
     #[test]

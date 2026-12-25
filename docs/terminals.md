@@ -75,8 +75,13 @@ row lists every shell Switchboard found:
 - On Windows: PowerShell 7 and Git Bash if they're installed, Windows PowerShell, Command Prompt, and one entry
   for each WSL distribution.
 
+A shell you install while Switchboard is open is in the list the next time you open it.
+
 A shell's tab says **This Mac** or **This PC** where a chat's tab names its computer. When the shell exits
 cleanly, its tab closes.
+
+While a program runs in the shell, closing its tab, floating sheet or window asks first on a Mac and on Linux.
+Opening another terminal in the sheet moves that shell to a tab.
 
 ### Arrange tabs
 
@@ -178,7 +183,8 @@ running in the shell, and asks again if you quit the app. On Windows it can't te
   [Prerequisites](#prerequisites). Without it you still get the board and your own shells.
 - Only background chats open in the app. If a chat is open in a terminal on its own computer, you have to type
   into it there.
-- Chat names take English letters, digits, spaces and a few punctuation marks.
+- A chat name can be in any language, with emoji and punctuation, up to 64 characters. It can't have line breaks or
+  hidden characters. The iPhone app still takes English letters only.
 
 ## Troubleshooting
 
@@ -192,7 +198,12 @@ The connection to the chat dropped. The chat itself is still running on its comp
 
 Keys you type while it reconnects are sent when it's back, if that happens within five seconds. After that
 they're dropped and the bar says so, because the screen may have changed and an ++enter++ could land on
-something you never saw. A paste isn't kept, so paste again once the terminal is back.
+something you never saw. Text you paste waits the same way, in order with what you typed, up to about 250 KB. An
+image or a file goes in once the terminal is back, and after a stopped chat starts, once it's ready for you to
+type. When a paste can't be kept, a note over the terminal says so.
+
+If the connection drops in the middle of a paste, the note **Paste cut off** shows once the terminal is back. The end
+of the paste may be missing, so check it before you send.
 
 ### The screen looks wrong
 

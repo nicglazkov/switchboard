@@ -42,9 +42,10 @@ A chat that uses Claude in Chrome goes to its Chrome computer. Only computers th
 part in Auto. You choose which ones in **Settings**, under **Computers**. See
 [Settings](../settings.md#computers).
 
-With **Let Claude pick for Auto** turned on in Settings, Claude makes the pick from your message and each
-computer's tools, free memory and repository names. If Claude can't answer, the rules above decide. This option uses
-your plan and sends the message to Claude.
+With **Let Claude pick for Auto** turned on in Settings, Claude makes the pick from your message, the folder
+and what it can choose from: each computer's name, system, processor, graphics card, memory, tools, connected phones,
+repository folders, how many chats are working on it, and what you wrote that it can do. If Claude can't answer, the
+rules above decide. This option uses your plan and sends all of that to Claude.
 
 ## Start a chat
 
@@ -141,7 +142,9 @@ first.**
 
 ## Limitations
 
-- The computer has to be online. You can't queue a chat for a computer that is asleep or off.
+- The computer has to be online. New chat can't queue a chat for a computer that is asleep or off yet. A chat can
+  already do that with a task it sends: see [Send a task to a computer that's
+  off](chats-sent-by-claude.md#send-a-task-to-a-computer-thats-off).
 - With an empty first message, Auto has only free memory to go by.
 - **Other flags** takes the flags Switchboard knows how to pass to Claude Code, and says so when a flag isn't
   one of them.

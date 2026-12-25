@@ -1,7 +1,8 @@
 """Auto machine: what each machine can do (caps), the rules, Claude's pick through the ask verb, and New session on Auto."""
-import json, socket, sys, tempfile, threading, time, unittest
+import json, os, socket, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest import mock
 from tests.helpers import fresh_sb
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import features, fleet, server  # noqa: E402
@@ -320,6 +321,31 @@ class CapsProbe(unittest.TestCase):
         self.assertIsInstance(c['cores'], int)
         json.dumps(c)
 
+    @unittest.skipIf(os.name == 'nt', "only a Mac has them, at paths Windows doesn't have")
+    def test_apples_stand_ins_are_never_run(self):
+        # macOS always has /usr/bin/python3 and git. Without the command line tools they only open an installer window.
+        sb, ran, tools = self.sb, [], Path(self.tmp) / 'CommandLineTools'
+        found = {'python3': '/usr/bin/python3', 'git': '/usr/bin/git'}
+        (Path(self.tmp) / '.git').mkdir()  # finding a project's folder runs no git at all
+
+        def out(argv, timeout=None):
+            ran.append(argv[0])
+            return str(tools) if argv == ['/usr/bin/xcode-select', '-p'] else 'Python 3.9.6'
+
+        with mock.patch.object(sb, 'IS_WIN', False), mock.patch.object(sb.sys, 'platform', 'darwin'), \
+                mock.patch.object(sb, '_which', found.get), mock.patch.object(sb, '_out', out), \
+                mock.patch.object(sb, 'paths', lambda: {'state': Path(self.tmp)}):
+            self.assertIsNone(sb._python())
+            self.assertIsNone(sb._git_exe())
+            self.assertTrue(sb._git_top(self.tmp))
+            self.assertEqual(set(ran), {'/usr/bin/xcode-select'})
+            tools.mkdir()  # installed since: it is real now
+            self.assertEqual(sb._python(), '3.9')
+            self.assertEqual(sb._git_exe(), '/usr/bin/git')
+            tools.rmdir()
+            found['python3'] = '/opt/homebrew/bin/python3'
+            self.assertEqual(sb._python(), '3.9')
+
     def test_repos_two_levels_down_newest_first(self):
         root = Path(self.tmp) / 'root'
         for rel in ('a', 'grp/b', 'grp/c/d', 'node_modules/x', '.hidden'):
@@ -418,6 +444,29 @@ class Ask(unittest.TestCase):
         with self.assertRaises(sb.RpcError) as e:
             sb.rpc_ask({'prompt': 'p', 'system': 's'}, time.time(), mac=True)
         self.assertIn('too long', str(e.exception))
+
+
+
+class TwoChangesAtOnce(unittest.TestCase):
+    """caps.json is read, changed and saved in one step (#313)."""
+    make = AutoServer.make
+
+    def test_two_computers_switched_off_at_the_same_moment_are_both_off(self):
+        app = self.make()
+        real = features.jload
+
+        def slow(p, *a, **kw):
+            d = real(p, *a, **kw)
+            if Path(p).parent == self.cfg:
+                time.sleep(0.1)  # both have read the file before either saves
+            return d
+        with mock.patch.object(features, 'jload', slow):
+            ts = [threading.Thread(target=app.feat.auto.set_setting, args=(n, {'on': False})) for n in ('desk', 'tower')]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(5)
+        self.assertEqual({n: v['on'] for n, v in app.feat.auto.settings().items()}, {'desk': False, 'tower': False})
 
 
 if __name__ == '__main__':

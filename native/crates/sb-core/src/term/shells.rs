@@ -2,9 +2,11 @@
 //! its arguments, never a chat; the desktop app runs it in a PTY of its own and shows it only as a tab.
 //!
 //! The rules are plain functions over facts (the text of /etc/shells, $SHELL, which files exist, what `wsl.exe -l -q`
-//! printed), so they are tested here on every system. `detect` gathers the facts on the computer it runs on.
+//! printed), so they are tested here on every system. `profiles` never waits for WSL, which can take long to answer:
+//! until it has, the list holds the other shells.
 
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
@@ -14,6 +16,13 @@ pub struct Profile {
     pub name: String,
     pub program: String,
     pub args: Vec<String>,
+}
+
+impl Profile {
+    /// PowerShell or Command Prompt on Windows. Not PowerShell on a Mac or Linux, which takes the keys bash takes.
+    pub fn is_windows_shell(&self) -> bool {
+        ["pwsh.exe", "powershell.exe", "cmd.exe"].iter().any(|n| base(&self.program).eq_ignore_ascii_case(n))
+    }
 }
 
 /// Shells that are only there for scripts or to lock an account out, left out unless they are the person's $SHELL.
@@ -101,11 +110,18 @@ pub fn windows_profiles(f: &WinFacts) -> Vec<Profile> {
         add(p.clone(), "Git Bash", p, &["--login", "-i"]);
     }
     if let Some(w) = &f.wsl_exe {
-        for d in &f.wsl {
-            add(format!("wsl:{d}"), d, w, &["-d", d, "--cd", "~"]);
-        }
+        out.extend(f.wsl.iter().map(|d| wsl_profile(d, w)));
     }
     out
+}
+
+fn wsl_profile(distro: &str, wsl_exe: &str) -> Profile {
+    Profile {
+        id: format!("wsl:{distro}"),
+        name: distro.to_string(),
+        program: wsl_exe.to_string(),
+        args: ["-d", distro, "--cd", "~"].map(String::from).to_vec(),
+    }
 }
 
 /// `wsl.exe -l -q` prints UTF-16 (little endian, sometimes with a BOM), one distro a line with CRLF. Docker Desktop's
@@ -148,12 +164,137 @@ pub fn env(lang: Option<&str>) -> Vec<(&'static str, String)> {
     v
 }
 
-/// The profiles on this computer. Reads files and, on Windows, runs `wsl.exe -l -q` once, so it is called off the UI
-/// thread or once at start.
-pub fn detect() -> Vec<Profile> {
+/// The shells found so far.
+#[derive(Clone, Default)]
+struct List {
+    shells: Arc<[Profile]>,
+    /// WSL has answered too.
+    all: bool,
+}
+
+fn is_wsl(p: &Profile) -> bool {
+    p.id.starts_with("wsl:")
+}
+
+struct Found(RwLock<Option<List>>);
+
+impl Found {
+    const fn new() -> Self {
+        Found(RwLock::new(None))
+    }
+
+    fn get(&self) -> Option<List> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Keeps what a look at files found. The WSL distros known from before stay until WSL has answered again. True if
+    /// the list is another one now.
+    fn looked(&self, mut shells: Vec<Profile>) -> bool {
+        self.change(|was| {
+            shells.extend(was.shells.iter().filter(|p| is_wsl(p)).cloned());
+            (shells, was.all)
+        })
+    }
+
+    /// WSL named its distros. The other shells stay as the newest look found them.
+    #[cfg(any(windows, test))]
+    fn answered(&self, wsl: Vec<Profile>) -> bool {
+        self.change(|was| (was.shells.iter().filter(|p| !is_wsl(p)).cloned().chain(wsl).collect(), true))
+    }
+
+    fn change(&self, f: impl FnOnce(&List) -> (Vec<Profile>, bool)) -> bool {
+        let mut list = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let was = list.clone().unwrap_or_default();
+        let (shells, all) = f(&was);
+        let new = list.is_none() || *was.shells != *shells;
+        *list = Some(List { shells: shells.into(), all });
+        new
+    }
+
+    fn now(&self, look: impl FnOnce() -> Vec<Profile>) -> List {
+        self.get().unwrap_or_else(|| {
+            self.looked(look());
+            self.get().unwrap_or_default()
+        })
+    }
+
+    /// The profile a new tab opens. A WSL distro saved as the default is opened by its name until WSL has answered:
+    /// another shell instead would be wrong, and so would waiting.
+    fn to_open(
+        &self,
+        look: impl FnOnce() -> Vec<Profile>,
+        saved: Option<&str>,
+        wsl_exe: Option<String>,
+    ) -> Option<Profile> {
+        let now = self.now(look);
+        if !now.all
+            && let Some(d) = saved.and_then(|s| s.strip_prefix("wsl:"))
+            && let Some(w) = wsl_exe
+        {
+            return Some(wsl_profile(d, &w));
+        }
+        pick_default(&now.shells, saved).cloned()
+    }
+}
+
+static FOUND: Found = Found::new();
+
+/// The shells on this computer. Never waits for another program, so a window can ask for it while it draws.
+pub fn profiles() -> Arc<[Profile]> {
+    FOUND.now(look).shells
+}
+
+/// The shell to open: the one with this id, else the first.
+pub fn to_open(saved: Option<&str>) -> Option<Profile> {
+    #[cfg(windows)]
+    let wsl_exe = wsl_exe();
+    #[cfg(not(windows))]
+    let wsl_exe = None;
+    FOUND.to_open(look, saved, wsl_exe)
+}
+
+/// Finds them all, and calls `changed` each time the list is another one: after a look at files, and on Windows again
+/// once WSL has named its distros. The first can stall on a network drive that's away, and `wsl.exe` may take long or
+/// never answer: call it on a thread of its own.
+pub fn find_all(changed: impl Fn()) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    if LOOKING.swap(true, Ordering::AcqRel) {
+        return; // an earlier look isn't back yet
+    }
+    #[cfg(windows)]
+    let wsl_exe = wsl_exe();
+    let new = FOUND.looked(look());
+    LOOKING.store(false, Ordering::Release);
+    if new {
+        changed();
+    }
     #[cfg(windows)]
     {
-        detect_windows()
+        static ASKING: AtomicBool = AtomicBool::new(false);
+        if ASKING.swap(true, Ordering::AcqRel) {
+            return; // an earlier look still waits for WSL
+        }
+        // (None: it couldn't be asked, so what is known of it stays)
+        let wsl = match &wsl_exe {
+            Some(w) => crate::quiet::command(w).args(["-l", "-q"]).output().ok().map(|o| {
+                let names = if o.status.success() { parse_wsl_list(&o.stdout) } else { Vec::new() };
+                names.iter().map(|d| wsl_profile(d, w)).collect()
+            }),
+            None => Some(Vec::new()),
+        };
+        ASKING.store(false, Ordering::Release);
+        if wsl.is_some_and(|wsl| FOUND.answered(wsl)) {
+            changed();
+        }
+    }
+}
+
+/// The shells a look at files finds.
+fn look() -> Vec<Profile> {
+    #[cfg(windows)]
+    {
+        windows_profiles(&windows_facts())
     }
     #[cfg(not(windows))]
     {
@@ -164,9 +305,21 @@ pub fn detect() -> Vec<Profile> {
 }
 
 #[cfg(windows)]
-fn detect_windows() -> Vec<Profile> {
-    use std::os::windows::process::CommandExt;
-    const NO_WINDOW: u32 = 0x0800_0000;
+fn system32() -> String {
+    let root = std::env::var("SystemRoot").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "C:\\Windows".into());
+    format!("{root}\\System32")
+}
+
+/// On its own, because each new tab asks for it: a search through PATH can stall on a network drive that's away.
+#[cfg(windows)]
+fn wsl_exe() -> Option<String> {
+    let p = format!("{}\\wsl.exe", system32());
+    Path::new(&p).is_file().then_some(p)
+}
+
+/// Everything but WSL's distros.
+#[cfg(windows)]
+fn windows_facts() -> WinFacts {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let file = |p: String| Path::new(&p).is_file().then_some(p);
     let on_path = |exe: &str| {
@@ -174,27 +327,17 @@ fn detect_windows() -> Vec<Profile> {
             std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file()).map(|p| p.display().to_string())
         })
     };
-    let root = env("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let sys = format!("{root}\\System32");
+    let sys = system32();
     let pf = env("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into());
-    let pwsh = on_path("pwsh.exe").or_else(|| file(format!("{pf}\\PowerShell\\7\\pwsh.exe")));
-    let git_bash = file(format!("{pf}\\Git\\bin\\bash.exe"))
-        .or_else(|| env("LOCALAPPDATA").and_then(|l| file(format!("{l}\\Programs\\Git\\bin\\bash.exe"))));
-    let wsl_exe = file(format!("{sys}\\wsl.exe"));
-    let wsl = wsl_exe
-        .as_ref()
-        .and_then(|w| std::process::Command::new(w).args(["-l", "-q"]).creation_flags(NO_WINDOW).output().ok())
-        .filter(|o| o.status.success())
-        .map(|o| parse_wsl_list(&o.stdout))
-        .unwrap_or_default();
-    windows_profiles(&WinFacts {
-        pwsh,
+    WinFacts {
+        pwsh: on_path("pwsh.exe").or_else(|| file(format!("{pf}\\PowerShell\\7\\pwsh.exe"))),
         powershell: file(format!("{sys}\\WindowsPowerShell\\v1.0\\powershell.exe")),
         cmd: file(format!("{sys}\\cmd.exe")).or_else(|| env("ComSpec")),
-        git_bash,
-        wsl,
-        wsl_exe,
-    })
+        git_bash: file(format!("{pf}\\Git\\bin\\bash.exe"))
+            .or_else(|| env("LOCALAPPDATA").and_then(|l| file(format!("{l}\\Programs\\Git\\bin\\bash.exe")))),
+        wsl: Vec::new(),
+        wsl_exe: wsl_exe(),
+    }
 }
 
 #[cfg(test)]
@@ -258,6 +401,10 @@ mod tests {
         assert_eq!(v[4].id, "wsl:Ubuntu");
         assert_eq!(v[4].args, ["-d", "Ubuntu", "--cd", "~"]);
         assert_eq!(v[3].args, ["--login", "-i"]);
+        let own: Vec<bool> = v.iter().map(Profile::is_windows_shell).collect();
+        assert_eq!(own, [true, true, true, false, false, false]);
+        let unix = unix_profiles("/usr/bin/pwsh\n", None, false, &|_| true);
+        assert!(!unix[0].is_windows_shell());
     }
 
     #[test]
@@ -296,6 +443,56 @@ mod tests {
     fn wsl_list_utf8_and_empty() {
         assert_eq!(parse_wsl_list(b"Ubuntu\nUbuntu\n"), ["Ubuntu"]);
         assert!(parse_wsl_list(b"").is_empty());
+    }
+
+    #[test]
+    fn the_list_does_not_wait_for_wsl() {
+        let facts = WinFacts {
+            powershell: Some("powershell.exe".into()),
+            wsl_exe: Some("wsl.exe".into()),
+            ..Default::default()
+        };
+        let quick = || windows_profiles(&facts);
+        let open = |f: &Found, id| f.to_open(quick, id, facts.wsl_exe.clone()).unwrap();
+        let f = Found::new();
+        assert_eq!(names(&f.now(quick).shells), ["Windows PowerShell"]);
+        assert_eq!(open(&f, None).name, "Windows PowerShell");
+        let early = open(&f, Some("wsl:Ubuntu"));
+        // WSL answers
+        let ubuntu = || vec![wsl_profile("Ubuntu", "wsl.exe")];
+        assert!(f.answered(ubuntu()));
+        assert_eq!(names(&f.now(|| panic!("found already")).shells), ["Windows PowerShell", "Ubuntu"]);
+        assert_eq!(open(&f, Some("wsl:Ubuntu")), early, "the same tab as before it answered");
+        assert_eq!(open(&f, Some("wsl:Gone")).name, "Windows PowerShell");
+        assert_eq!(Found::new().to_open(quick, Some("wsl:Ubuntu"), None).unwrap().name, "Windows PowerShell");
+    }
+
+    #[test]
+    fn a_shell_installed_later_shows_up() {
+        let mut facts = WinFacts {
+            powershell: Some("powershell.exe".into()),
+            wsl_exe: Some("wsl.exe".into()),
+            ..Default::default()
+        };
+        let f = Found::new();
+        // the first look is kept before WSL is asked, so a window never has to look
+        assert!(f.looked(windows_profiles(&facts)));
+        let now = || f.now(|| panic!("found already"));
+        assert_eq!(names(&now().shells), ["Windows PowerShell"]);
+        assert!(!now().all);
+        let ubuntu = || vec![wsl_profile("Ubuntu", "wsl.exe")];
+        f.answered(ubuntu());
+        // the menu is opened again: the same shells, then a new one, and the distro stays while WSL is asked
+        assert!(!f.looked(windows_profiles(&facts)), "nothing new to draw");
+        facts.pwsh = Some("pwsh.exe".into());
+        assert!(f.looked(windows_profiles(&facts)));
+        assert_eq!(names(&now().shells), ["PowerShell", "Windows PowerShell", "Ubuntu"]);
+        assert!(now().all);
+        // an answer to a question from before PowerShell was found doesn't take it away
+        assert!(!f.answered(ubuntu()));
+        // and the distro was removed
+        assert!(f.answered(vec![]));
+        assert_eq!(names(&now().shells), ["PowerShell", "Windows PowerShell"]);
     }
 
     #[test]

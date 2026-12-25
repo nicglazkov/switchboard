@@ -30,8 +30,10 @@ network. Where the two differ, this page says so.
 
 | What | Where it is kept |
 |---|---|
-| A chat's text | On the computer the chat runs on, in Claude Code's own files |
+| A chat's text | On the computer the chat runs on, in Claude Code's or Codex's own files |
+| The search index: what you and the agent said in each chat, without tool output | On the same computer, in a file only your user account can read (`~/.claude/switchboard/state/search`). It's made the first time you search what was said. It takes up to 512 MB, and the oldest chats go first when it's full. A chat you delete can't be found from then on, and its words are taken out of the file within about a minute while your server is connected, or after your next search. Uninstalling Switchboard deletes the file |
 | The board, your settings, the history and the library | On the home computer, in `~/.config/switchboard/` and `~/.local/share/switchboard/` |
+| Which folders are the same project: folder names, branches, and a short name for the repo | On the home computer. The address of a git remote and any sign-in in it stay on the computer the folder is on |
 | A secret that a library tool needs | In the keychain of each computer that uses the tool. Only its name is shared |
 | The app's log and its saved addresses | On the computer the app runs on |
 
@@ -81,14 +83,15 @@ A paired phone keeps these in the app. The phone apps that pair are not released
 |---|---|---|
 | The newest release's list of builds, and the builds | GitHub. The home computer fetches them | An app checks for updates, at most every 5 minutes, or downloads one. See [Updates](updates.md#where-updates-come-from) |
 | A request for the helper's programs | GitHub. The new computer fetches them | You add a computer with the app's line while your home computer has no downloads of its own |
-| iPhone notifications: chat names, computer names and short status lines | Apple's push service | Only once you add an Apple push key to the home computer. Each kind has its own switch |
-| A waiting chat's last message | Claude, on your own plan | Only with **Summarize waiting chats** on |
+| iPhone notifications: chat names, computer names, short status lines and what a chat asks you | Apple's push service | Only once you add an Apple push key to the home computer. Each kind has its own switch |
+| A waiting chat's last message, the command it's waiting to run and what it says it needs | Claude, on your own plan | Only with **Summarize waiting chats** on |
 | A new chat's first message | Claude, on your own plan | Only with **Name new chats** on |
-| A task sent to Auto, and each computer's tools, free memory and repo names | Claude, on your own plan | Only with **Let Claude pick for Auto** on |
+| A task sent to Auto and its folder, and each computer's name, system, processor, graphics card, memory, tools, connected phones, repo folders, how many chats are working, and what you wrote that it can do | Claude, on your own plan | Only with **Let Claude pick for Auto** on |
+| What a leftover command is doing, or a chat's scheduled task, last messages and recent tool errors | Claude, on your own plan | Only with **Check before putting a chat to sleep** on, at most once a day for each chat |
 | A condensed copy of a chat | Claude, on your own plan | When you use **Start fresh**, **Continue** or **Compact into one chat**, which write a summary |
 | Encrypted traffic between two of your computers | The relay | Only with device keys, a relay set, and no direct path between the two |
 
-The three switches are in **Settings**, **AI and your Claude setup**, and use Haiku. Summaries use Opus, or
+The four switches are in **Settings**, **AI and your Claude setup**, and use Haiku. Summaries use Opus, or
 Sonnet if you pick it. All of them run Claude Code on your own computers, on your own plan.
 
 !!! note ""
@@ -148,7 +151,8 @@ computers. You can run the relay yourself. See
 
 iPhone notifications are off until you add your own Apple push key to the home computer. The home computer then
 sends each notification straight to Apple, which delivers it to your phone. Apple can read what a notification
-says: chat names, computer names and short status lines.
+says: chat names, computer names, short status lines and what a chat asks you. **Hide text** leaves all of that out,
+and the link in the notification then holds only the chat's ID.
 
 ### The push gateway, Apple and Google
 
@@ -172,14 +176,15 @@ gateway address that doesn't start with `https://`.
 
 ## Changes to your Claude setup
 
-These settings are in **Settings**, **AI and your Claude setup**, and are off until you turn them on. Each
-applies to every computer:
+These settings are in **Settings**, **AI and your Claude setup**, and are off until you turn them on, there or
+in setup. Each applies to every computer:
 
 | Setting | What it changes | Turning it off |
 |---|---|---|
-| **Subagent model rule** | Adds a short rule to `~/.claude/CLAUDE.md`: Haiku for single lookups, Sonnet for search and reading, the default model for design and code | Removes only the rule it added |
+| **Subagent model rule** | Adds a short rule to `~/.claude/CLAUDE.md`: Haiku for single lookups, Sonnet for search and reading, the default model for design and code | Removes only the lines it added, after making a dated copy of the file. Anything you wrote around or between them stays |
 | **Explore agent on Sonnet** | Writes `~/.claude/agents/Explore.md`, so the Explore agent runs on Sonnet and only reads. One you wrote yourself is left alone | Deletes the file only if Switchboard wrote it |
 | **Share context between Claude and Codex** | Changes no file. A Codex chat's start includes your Claude Code instructions, Claude's memory for the folder and a list of your Claude skills, and those go to OpenAI with the chat. A Claude chat's start includes your Codex instructions and skills. MCP servers and their keys aren't shared. See [Shared context](features/shared-context.md) | The next chat starts with only its own agent's files |
+| **Show chats from your own Codex** | Changes no file. Reads the chats in your own `~/.codex` on each computer, to list and show them in [History](features/history.md#codex-chats) | The home computer forgets those chats' titles, folders and messages at once, and each computer does the next time it hears from the home computer. They aren't read again. A name you gave one in Switchboard stays on its computer |
 | **Compact long chats at** (**Settings**, **Context window**) | Sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to the value you pick in `~/.claude/settings.json`, such as 300000 for 300k. A computer where you chose a compact window yourself is left alone | On **Default**, removes it only if it's still the value Switchboard wrote |
 
 ## No passwords, on purpose
@@ -208,8 +213,8 @@ Whichever way you connect, Switchboard protects these:
   network. To let another network in, see [Ports, files and settings](reference.md#serverjson).
 - The home computer answers only to its own names. It checks the `Host` of each request against the
   addresses it knows, so a web page you visit can't reach it by renaming itself.
-- Updates are signed. The app installs only builds signed with the release key, and checks each file's
-  SHA-256. See [Updates](updates.md#why-you-can-trust-an-update).
+- Updates are signed. The app and the home computer install only builds signed with the release key, and check each
+  file's SHA-256. See [Updates](updates.md#why-you-can-trust-an-update).
 - Downloads are checked for damage. `install-agent.sh` checks `sb.py` and `switchboard-node` against the
   home computer's `SHA256SUMS` when it has one, and `get-server.sh` checks the kit against the `.sha256` beside
   it. The sums come from the same place as the files, so they catch a broken download, not a source that lies.

@@ -72,8 +72,24 @@ fn done_line(path: &str, pasted: bool) -> String {
     if pasted {
         format!("Pasted its path: {path}")
     } else {
-        format!("Not pasted, the terminal wasn't attached. Its path: {path}")
+        format!("Not pasted, the terminal wasn't ready. Its path: {path}")
     }
+}
+
+/// What a paste that waits for its chat's tab does next: `live`, ready for input; `ticks`, half-second looks so far.
+pub(crate) fn paste_step(live: bool, ticks: u32) -> ReplyStep {
+    if live {
+        ReplyStep::Type
+    } else if ticks < super::OPEN_WAIT_TICKS {
+        ReplyStep::Wait
+    } else {
+        ReplyStep::GiveUp
+    }
+}
+
+/// The notice when a pasted path never went in: its title, and the path to copy.
+pub(crate) fn not_pasted(path: &str) -> (&'static str, String) {
+    ("Not pasted, the terminal wasn't attached", format!("Its path: {}", path.trim()))
 }
 
 /// What a reply that waits for its chat's tab does next.
@@ -146,6 +162,41 @@ impl TermTab {
         cx.notify();
     }
 
+    /// Says over the terminal that something pasted did not go in, and why.
+    pub(crate) fn not_pasted_note(&mut self, why: &str, cx: &mut Context<Self>) {
+        self.note("Not pasted", why, cx);
+    }
+
+    /// The connection went before the hub had all of a paste, and is back.
+    pub(crate) fn paste_cut_note(&mut self, cx: &mut Context<Self>) {
+        self.note("Paste cut off", "The connection dropped, so the end may be missing. Check it before you send.", cx);
+    }
+
+    /// A card over the terminal, in place of an earlier one with this title.
+    fn note(&mut self, title: &str, why: &str, cx: &mut Context<Self>) {
+        self.uploads.retain(|u| !matches!(&u.state, UpState::Note(t, _) if t == title));
+        self.up_fail(String::new(), String::new(), cx);
+        if let Some(u) = self.uploads.last_mut() {
+            u.state = UpState::Note(title.into(), why.into());
+        }
+    }
+
+    /// Whether a sent file's path can go in: `Type` now, `Wait` for a link that is coming back or for what waits to
+    /// go in first (a chat that was just brought back is not ready at once), `GiveUp` when the terminal is not attached or
+    /// its chat never got ready.
+    pub(crate) fn path_step(&self) -> ReplyStep {
+        if self.link_away() || self.settling() || self.replies > 0 {
+            ReplyStep::Wait
+        } else if self.phase == Phase::Open && self.conn.as_ref().is_none_or(|c| c.is_closed()) {
+            // the link just went, and the tab is about to hear of it
+            ReplyStep::Wait
+        } else if self.phase == Phase::Open && (!self.never_ready || self.takes_input()) {
+            ReplyStep::Type
+        } else {
+            ReplyStep::GiveUp
+        }
+    }
+
     /// Sends one file to the chat's machine, then pastes its path there into the chat.
     pub fn send_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if bytes.is_empty() {
@@ -180,12 +231,19 @@ impl TermTab {
         cx.spawn(async move |this, cx| {
             let s2 = sent.clone();
             let res = cx.background_executor().spawn(async move { core.upload(&machine, &name, &bytes, &s2) }).await;
+            // Sent while the link was away: its path goes in once the link is back, behind what was typed.
+            for _ in 0..super::OPEN_WAIT_TICKS {
+                if res.is_err() || !matches!(this.update(cx, |t, _| t.path_step()), Ok(ReplyStep::Wait)) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+            }
             let _ = this.update(cx, |t, cx| {
                 let paste = match &res {
                     Ok(u) => Some(u.path.clone()),
                     Err(_) => None,
                 };
-                let pasted = paste.is_some() && t.phase == Phase::Open;
+                let pasted = paste.is_some() && t.path_step() == ReplyStep::Type;
                 if let Some(u) = t.uploads.iter_mut().find(|u| u.id == id) {
                     u.state = match res {
                         Ok(r) => UpState::Done(r.path, pasted),
@@ -232,8 +290,11 @@ impl TermTab {
         // a tab that let go of its connection while off screen gets it back first (a chat stopped meanwhile is
         // then resumed by the loop below, as for any tab the list still had as running)
         self.unpark(cx);
-        let was_live = self.live();
+        let was_live = self.ready();
         self.replies += 1;
+        if self.ahead.has_paste() {
+            self.not_pasted_note("Your reply went in instead. Paste it again.", cx);
+        }
         self.ahead.clear();
         self.settling = None;
         cx.spawn(async move |this, cx| {
@@ -436,12 +497,12 @@ mod quote_tests {
     #[test]
     fn a_path_not_pasted_says_so() {
         assert_eq!(done_line("/tmp/a.png", true), "Pasted its path: /tmp/a.png");
-        assert_eq!(done_line("/tmp/a.png", false), "Not pasted, the terminal wasn't attached. Its path: /tmp/a.png");
+        assert_eq!(done_line("/tmp/a.png", false), "Not pasted, the terminal wasn't ready. Its path: /tmp/a.png");
     }
 
     #[test]
     fn reading_a_file_to_send() {
-        let dir = std::env::temp_dir().join(format!("sb-upload-test-{}", std::process::id()));
+        let dir = crate::testdir::path("sb-upload-test");
         std::fs::create_dir_all(&dir).unwrap();
         let small = dir.join("a.txt");
         std::fs::write(&small, b"hello").unwrap();
@@ -460,10 +521,23 @@ mod tests {
     use sb_core::term::Need;
 
     use super::super::OPEN_WAIT_TICKS;
-    use super::{Phase, ReplyStep, reply_step};
+    use super::{Phase, ReplyStep, not_pasted, paste_step, reply_step};
 
     fn need(need: Need) -> Phase {
         Phase::Need { need, message: String::new() }
+    }
+
+    #[test]
+    fn a_path_for_a_chat_that_never_opens_is_not_pasted_and_says_so() {
+        let steps: Vec<_> = (0..=OPEN_WAIT_TICKS).map(|n| paste_step(false, n)).collect();
+        let (last, before) = steps.split_last().unwrap();
+        assert!(before.iter().all(|s| *s == ReplyStep::Wait));
+        assert_eq!(*last, ReplyStep::GiveUp, "never typed into a terminal that isn't open");
+        assert_eq!(paste_step(true, 3), ReplyStep::Type);
+        assert_eq!(paste_step(true, OPEN_WAIT_TICKS), ReplyStep::Type, "it made it just then");
+        let (title, sub) = not_pasted("'/tmp/my file.txt' ");
+        assert_eq!(title, "Not pasted, the terminal wasn't attached");
+        assert_eq!(sub, "Its path: '/tmp/my file.txt'");
     }
 
     #[test]

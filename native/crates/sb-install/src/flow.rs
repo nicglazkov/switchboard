@@ -259,10 +259,14 @@ pub struct Outcome {
     pub notes: Vec<String>,
 }
 
+/// Whether the user closed the window while this worked. What isn't started then stays undone, what is started finishes.
+pub type Stop<'a> = &'a dyn Fn() -> bool;
+
 /// Asks a running copy to quit and waits. Err when it is still running and the user would not have it forced.
 fn quit_running(
     p: &dyn Platform,
     app: &Path,
+    stop: Stop,
     ask_force: &mut dyn FnMut() -> bool,
     ev: &mut dyn FnMut(Event),
 ) -> Result<(), String> {
@@ -271,13 +275,20 @@ fn quit_running(
     }
     ev(Event::Start(Task::Quit));
     p.ask_to_quit(app);
-    if !wait_gone(p, app, QUIT_WAIT) {
+    let gone = wait_gone(p, app, QUIT_WAIT, stop);
+    if stop() {
+        return Err(swap::STOPPED.into());
+    }
+    if !gone {
         ev(Event::Stuck);
         if !ask_force() {
+            if stop() {
+                return Err(swap::STOPPED.into());
+            }
             return Err(format!("{NAME} is still open. Quit it, then try again. Nothing was changed."));
         }
         p.force_quit(app);
-        if !wait_gone(p, app, Duration::from_secs(5)) {
+        if !wait_gone(p, app, Duration::from_secs(5), &|| false) {
             return Err(format!("{NAME} couldn't be stopped. Nothing was changed."));
         }
         ev(Event::Done(Task::Quit, "stopped without asking".into()));
@@ -287,9 +298,9 @@ fn quit_running(
     Ok(())
 }
 
-fn wait_gone(p: &dyn Platform, app: &Path, within: Duration) -> bool {
+fn wait_gone(p: &dyn Platform, app: &Path, within: Duration, stop: Stop) -> bool {
     let start = Instant::now();
-    while start.elapsed() < within {
+    while start.elapsed() < within && !stop() {
         if p.running(app).is_empty() {
             return true;
         }
@@ -299,7 +310,7 @@ fn wait_gone(p: &dyn Platform, app: &Path, within: Duration) -> bool {
 }
 
 /// The swap's file operations through the platform (its copy and its check).
-struct PlatformFs<'a>(&'a dyn Platform);
+struct PlatformFs<'a>(&'a dyn Platform, Stop<'a>);
 
 impl swap::Fs for PlatformFs<'_> {
     fn exists(&self, p: &Path) -> bool {
@@ -317,13 +328,18 @@ impl swap::Fs for PlatformFs<'_> {
     fn verify(&self, app: &Path) -> std::io::Result<()> {
         self.0.verify_app(app)
     }
+    fn stopped(&self) -> bool {
+        (self.1)()
+    }
 }
 
-/// Installs or updates. `choices` are applied only when no first-run record exists yet.
+/// Installs or updates. `choices` are applied only when no first-run record exists yet. Stopped before the swap, it
+/// leaves everything as it was; from the swap on it goes through to the end.
 pub fn install(
     p: &dyn Platform,
     s: &Setup,
     choices: Choices,
+    stop: Stop,
     ask_force: &mut dyn FnMut() -> bool,
     ev: &mut dyn FnMut(Event),
 ) -> Result<Outcome, String> {
@@ -331,10 +347,10 @@ pub fn install(
         return Err(no);
     }
     let mut out = Outcome::default();
-    quit_running(p, &s.dest, ask_force, ev)?;
+    quit_running(p, &s.dest, stop, ask_force, ev)?;
 
     let plan = swap::plan(&s.payload, &s.dest, s.dest.symlink_metadata().is_ok());
-    let fs = PlatformFs(p);
+    let fs = PlatformFs(p, stop);
     let mut last: Option<Task> = None;
     let mut progress = |step: swap::Step| {
         let t = match step {
@@ -411,16 +427,18 @@ pub fn uninstall_plan(p: &dyn Platform, app: &Path, remove_data: bool) -> uninst
     uninstall::plan(&p.layout(app), remove_data, |q| q.symlink_metadata().is_ok())
 }
 
-/// Removes what the plan lists, after the app has quit. Stops at the first failure and says what is left.
+/// Removes what the plan lists, after the app has quit. Stops at the first failure and says what is left. The user can
+/// stop it while it waits for the app to quit; from then on it goes through to the end, so nothing is left without a word.
 pub fn uninstall(
     p: &dyn Platform,
     plan: &uninstall::Plan,
+    stop: Stop,
     ask_force: &mut dyn FnMut() -> bool,
     ev: &mut dyn FnMut(Event),
 ) -> Result<Outcome, String> {
     use uninstall::What;
     let app = plan.remove.iter().find(|i| i.what == What::App).map(|i| i.path.clone()).unwrap_or_default();
-    quit_running(p, &app, ask_force, ev)?;
+    quit_running(p, &app, stop, ask_force, ev)?;
     let mut out = Outcome::default();
     // The login item, the Dock icon and the shortcuts first, so nothing points at a missing app if a later step fails;
     // the Settings > Apps entry after the app, so a failed removal can still be retried from there.
@@ -438,12 +456,13 @@ pub fn uninstall(
                 What::LoginItem => p.set_login_item(&app, false),
                 What::Dock => p.set_in_dock(&app, false),
                 What::Registry => p.unregister(&app),
-                What::App => p.remove_app(&i.path).map(|_| Applied::Done),
+                What::App => p.remove_app(&i.path),
                 What::Node => remove_node(&i.path),
                 _ => swap::remove_tree(&i.path).map(|_| Applied::Done),
             };
             match res {
                 Ok(Applied::Done) => {}
+                Ok(Applied::Skipped(why)) if what == What::App => out.notes.push(why),
                 Ok(Applied::Skipped(why)) => out.notes.push(format!("Left {}: {why}.", lowercase_first(what.label()))),
                 Err(e) => return Err(format!("Couldn't remove {}: {e}.", i.path.display())),
             }
@@ -544,8 +563,7 @@ mod tests {
     }
 
     fn setup(tag: &str, locked_system: bool) -> Test {
-        let root = std::env::temp_dir().join(format!("sb-install-flow-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::testdir::path(&format!("sb-install-flow-{tag}"));
         std::fs::create_dir_all(root.join("Applications")).unwrap();
         if locked_system {
             #[cfg(unix)]
@@ -555,6 +573,70 @@ mod tests {
             }
         }
         Test { root, locked_system }
+    }
+
+    /// The window is closed the moment a step starts, for each step there is.
+    #[test]
+    fn closing_at_any_step_leaves_a_whole_app() {
+        let t = setup("closing", false);
+        let dest = t.root.join("Applications/Switchboard.app");
+        let old = prepare(&t, &opts(&t, "1.0.0")).unwrap();
+        install(&t, &old, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap();
+        let new = prepare(&t, &opts(&t, "1.0.1")).unwrap();
+        for (at, stops) in [(Task::Copy, true), (Task::Verify, true), (Task::Swap, false)] {
+            let closed = std::cell::Cell::new(false);
+            let mut ev = |e: Event| closed.set(closed.get() || matches!(e, Event::Start(x) if x == at));
+            let res = install(&t, &new, Choices::default(), &|| closed.get(), &mut || false, &mut ev);
+            assert!(closed.get(), "{at:?} was reached");
+            assert_eq!(res.err().as_deref(), stops.then_some(swap::STOPPED), "{at:?}");
+            assert_eq!(t.bundle_version(&dest).as_deref(), Some(if stops { "1.0.0" } else { "1.0.1" }), "{at:?}");
+            let left: Vec<_> =
+                std::fs::read_dir(dest.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(left, ["Switchboard.app"], "{at:?}: no copy stays behind");
+        }
+        // Uninstalling goes on to the end, whichever step the window was closed at.
+        let plan = uninstall_plan(&t, &dest, true);
+        uninstall(&t, &plan, &|| true, &mut || false, &mut |_| {}).unwrap();
+        assert!(!dest.exists() && !t.root.join("home/settings").exists());
+    }
+
+    #[test]
+    fn closing_while_the_old_app_quits_changes_nothing() {
+        struct Open(Test);
+        impl Platform for Open {
+            fn install_dirs(&self) -> Vec<Dir> {
+                self.0.install_dirs()
+            }
+            fn set_login_item(&self, a: &Path, on: bool) -> io::Result<Applied> {
+                self.0.set_login_item(a, on)
+            }
+            fn set_in_dock(&self, a: &Path, on: bool) -> io::Result<Applied> {
+                self.0.set_in_dock(a, on)
+            }
+            fn open_app(&self, a: &Path) -> io::Result<()> {
+                self.0.open_app(a)
+            }
+            fn settings_dir(&self) -> Option<PathBuf> {
+                self.0.settings_dir()
+            }
+            fn layout(&self, app: &Path) -> Layout {
+                self.0.layout(app)
+            }
+            fn running(&self, _: &Path) -> Vec<u32> {
+                vec![1]
+            }
+        }
+        let t = setup("closing-quit", false);
+        let old = prepare(&t, &opts(&t, "1.0.0")).unwrap();
+        install(&t, &old, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap();
+        let new = prepare(&t, &opts(&t, "1.0.1")).unwrap();
+        let o = Open(t);
+        let mut never = || panic!("nobody is there to ask");
+        let no = install(&o, &new, Choices::default(), &|| true, &mut never, &mut |_| {}).unwrap_err();
+        assert_eq!(no, swap::STOPPED);
+        let plan = uninstall_plan(&o, &new.dest, true);
+        assert_eq!(uninstall(&o, &plan, &|| true, &mut never, &mut |_| {}).unwrap_err(), swap::STOPPED);
+        assert_eq!(o.bundle_version(&new.dest).as_deref(), Some("1.0.0"));
     }
 
     impl Drop for Test {
@@ -589,7 +671,7 @@ mod tests {
         assert_eq!(s.title(), "Install Switchboard 0.8.3");
         let asked = Choices { open_at_login: true, add_to_dock: true, ..Default::default() };
         let mut events = vec![];
-        let out = install(&t, &s, asked, &mut || false, &mut |e| events.push(e)).unwrap();
+        let out = install(&t, &s, asked, &|| false, &mut || false, &mut |e| events.push(e)).unwrap();
         assert!(events.contains(&Event::Done(Task::Choices, "open at login on, Dock skipped".into())), "{events:?}");
         assert_eq!(out.notes, ["Skipped Dock: no Dock here."]);
         assert_eq!(record::read(&t.root.join("home/settings")).unwrap().choices, asked);
@@ -598,13 +680,13 @@ mod tests {
         assert_eq!(s.title(), "Update Switchboard, from 0.8.3 to 0.9.0");
         assert!(s.chosen_before());
         let mut events = vec![];
-        install(&t, &s, Choices::default(), &mut || false, &mut |e| events.push(e)).unwrap();
+        install(&t, &s, Choices::default(), &|| false, &mut || false, &mut |e| events.push(e)).unwrap();
         assert!(!events.iter().any(|e| matches!(e, Event::Start(Task::Choices))), "first-run choices applied twice");
         assert_eq!(crate::platform::info_plist_version(&s.dest).as_deref(), Some("0.9.0"));
 
         let s = prepare(&t, &opts(&t, "0.8.4")).unwrap();
         assert_eq!(s.kind, Kind::Downgrade { installed: Version::parse("0.9.0").unwrap() });
-        let no = install(&t, &s, Choices::default(), &mut || false, &mut |_| {}).unwrap_err();
+        let no = install(&t, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap_err();
         assert!(no.contains("0.9.0 is installed") && no.contains("newer than 0.8.4"), "{no}");
         assert_eq!(crate::platform::info_plist_version(&s.dest).as_deref(), Some("0.9.0"), "unchanged");
     }
@@ -650,7 +732,7 @@ mod tests {
         let s = prepare(&t, &opts(&t, "0.9.0")).unwrap();
         assert_eq!(s.kind, Kind::Update { from: Version::parse("0.8.3").unwrap() }, "{}", s.title());
         assert_eq!(crate::platform::info_plist_version(&s.dest).as_deref(), Some("0.8.3"));
-        install(&t, &s, Choices::default(), &mut || false, &mut |_| {}).unwrap();
+        install(&t, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap();
         assert_eq!(crate::platform::info_plist_version(&s.dest).as_deref(), Some("0.9.0"));
         assert!(!t.root.join("Applications/.Switchboard.app.old").exists(), "nothing left behind");
         // an app that is in place is never replaced by a leftover
@@ -664,18 +746,18 @@ mod tests {
     fn uninstall_keeps_data_unless_asked() {
         let t = setup("uninstall", false);
         let s = prepare(&t, &opts(&t, "1.0.0")).unwrap();
-        install(&t, &s, Choices::default(), &mut || false, &mut |_| {}).unwrap();
+        install(&t, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap();
         std::fs::create_dir_all(t.root.join("home/cache")).unwrap();
 
         let plan = uninstall_plan(&t, &s.dest, false);
-        uninstall(&t, &plan, &mut || false, &mut |_| {}).unwrap();
+        uninstall(&t, &plan, &|| false, &mut || false, &mut |_| {}).unwrap();
         assert!(!s.dest.exists() && !t.root.join("home/cache").exists());
         assert!(t.root.join("home/settings").exists(), "data kept");
         assert!(!t.root.join("home/settings/first-run.json").exists(), "choices are asked again next time");
 
         app(&s.dest, "1.0.0");
         let plan = uninstall_plan(&t, &s.dest, true);
-        uninstall(&t, &plan, &mut || false, &mut |_| {}).unwrap();
+        uninstall(&t, &plan, &|| false, &mut || false, &mut |_| {}).unwrap();
         assert!(!t.root.join("home/settings").exists());
     }
 
@@ -701,19 +783,19 @@ mod tests {
     fn uninstall_leaves_the_node_alone_unless_data_goes_too() {
         let t = setup("uninstall-node", false);
         let s = prepare(&t, &opts(&t, "1.0.0")).unwrap();
-        install(&t, &s, Choices::default(), &mut || false, &mut |_| {}).unwrap();
+        install(&t, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap();
         let node = fake_node(&t, true);
         let token = t.root.join("home/node.json");
 
         let plan = uninstall_plan(&t, &s.dest, false);
         assert_eq!(plan.keep.last().map(|i| i.what), Some(uninstall::What::Node));
-        uninstall(&t, &plan, &mut || false, &mut |_| {}).unwrap();
+        uninstall(&t, &plan, &|| false, &mut || false, &mut |_| {}).unwrap();
         assert!(node.exists() && token.exists(), "the computer stays linked");
 
         app(&s.dest, "1.0.0");
         let plan = uninstall_plan(&t, &s.dest, true);
         let mut done = vec![];
-        let out = uninstall(&t, &plan, &mut || false, &mut |e| {
+        let out = uninstall(&t, &plan, &|| false, &mut || false, &mut |e| {
             if let Event::Done(t, _) = e {
                 done.push(t);
             }
@@ -730,10 +812,10 @@ mod tests {
     fn a_node_that_cannot_remove_itself_is_left_whole_and_said() {
         let t = setup("uninstall-old-node", false);
         let s = prepare(&t, &opts(&t, "1.0.0")).unwrap();
-        install(&t, &s, Choices::default(), &mut || false, &mut |_| {}).unwrap();
+        install(&t, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap();
         let node = fake_node(&t, false);
         let plan = uninstall_plan(&t, &s.dest, true);
-        let out = uninstall(&t, &plan, &mut || false, &mut |_| {}).unwrap();
+        let out = uninstall(&t, &plan, &|| false, &mut || false, &mut |_| {}).unwrap();
         assert!(!s.dest.exists(), "the app itself is still uninstalled");
         assert!(node.exists() && t.root.join("home/node.json").exists(), "not half removed");
         assert_eq!(
@@ -770,6 +852,8 @@ mod tests {
     struct Registering {
         t: Test,
         calls: std::sync::Mutex<Vec<String>>,
+        /// The app's folder is open in a terminal: it can be emptied but not removed.
+        folder_stays: bool,
     }
 
     impl Registering {
@@ -803,8 +887,16 @@ mod tests {
             self.said(format!("register {version}"));
             Ok("start menu".into())
         }
+        fn remove_app(&self, app: &Path) -> io::Result<Applied> {
+            swap::remove_tree(app)?;
+            if self.folder_stays {
+                std::fs::create_dir_all(app)?;
+                return Ok(Applied::Skipped("The empty folder is still there.".into()));
+            }
+            Ok(Applied::Done)
+        }
         fn unregister(&self, app: &Path) -> io::Result<Applied> {
-            assert!(!app.exists(), "the entry goes after the app");
+            assert!(!app.join("Contents").exists(), "the entry goes after the app");
             self.said("unregister".into());
             Ok(Applied::Done)
         }
@@ -824,22 +916,35 @@ mod tests {
 
     #[test]
     fn a_registering_system_registers_every_install_and_applies_choices_once() {
-        let r = Registering { t: setup("registering", false), calls: Default::default() };
+        let r = Registering { t: setup("registering", false), calls: Default::default(), folder_stays: false };
         let s = prepare(&r, &opts(&r.t, "0.8.3")).unwrap();
         let asked = Choices { desktop_shortcut: true, ..Default::default() };
         let mut events = vec![];
-        install(&r, &s, asked, &mut || false, &mut |e| events.push(e)).unwrap();
+        install(&r, &s, asked, &|| false, &mut || false, &mut |e| events.push(e)).unwrap();
         assert!(events.contains(&Event::Done(Task::Register, "start menu".into())), "{events:?}");
         assert!(
             events.contains(&Event::Done(Task::Choices, "open at login off, desktop shortcut on".into())),
             "the Dock is not offered, so not mentioned: {events:?}"
         );
         let s = prepare(&r, &opts(&r.t, "0.9.0")).unwrap();
-        install(&r, &s, Choices { open_at_login: true, ..Default::default() }, &mut || false, &mut |_| {}).unwrap();
+        install(&r, &s, Choices { open_at_login: true, ..Default::default() }, &|| false, &mut || false, &mut |_| {})
+            .unwrap();
         assert_eq!(*r.calls.lock().unwrap(), ["register 0.8.3", "desktop true", "register 0.9.0"]);
 
         let plan = uninstall_plan(&r, &s.dest, false);
-        uninstall(&r, &plan, &mut || false, &mut |_| {}).unwrap();
+        uninstall(&r, &plan, &|| false, &mut || false, &mut |_| {}).unwrap();
         assert_eq!(r.calls.lock().unwrap().last().unwrap(), "unregister");
+    }
+
+    #[test]
+    fn an_empty_folder_that_stays_does_not_stop_the_uninstall() {
+        let r = Registering { t: setup("folder-stays", false), calls: Default::default(), folder_stays: true };
+        let s = prepare(&r, &opts(&r.t, "1.0.0")).unwrap();
+        install(&r, &s, Choices::default(), &|| false, &mut || false, &mut |_| {}).unwrap();
+        let plan = uninstall_plan(&r, &s.dest, true);
+        let out = uninstall(&r, &plan, &|| false, &mut || false, &mut |_| {}).unwrap();
+        assert_eq!(r.calls.lock().unwrap().last().unwrap(), "unregister", "no dead entry in Settings");
+        assert!(!r.t.root.join("home/settings").exists(), "the settings went too");
+        assert_eq!(out.notes, ["The empty folder is still there."]);
     }
 }

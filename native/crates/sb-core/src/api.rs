@@ -36,6 +36,18 @@ pub struct ApiSessions {
     /// board together from what the other computers say about their own chats (sb-link standin.rs).
     #[serde(default, deserialize_with = "lenient_opt")]
     pub away: Option<ApiAway>,
+    /// Something to bring up about the optional settings. Missing when there's nothing, and on older servers.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub optional: Option<ApiOptional>,
+}
+
+/// The settings an earlier install is asked about, or the ones an update brought: keys of GET /api/setup/options.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiOptional {
+    #[serde(default)]
+    pub ask: Vec<String>,
+    #[serde(default)]
+    pub new: Vec<String>,
 }
 
 /// The home computer is away, and what is shown in its place. Every sentence is the stand-in's own.
@@ -575,8 +587,14 @@ fn yes() -> bool {
     true
 }
 
-/// The four kinds in the server's order, with its words, for a reply that only has `{kind: bool}`.
-const NOTIFY_KINDS: [(&str, &str, &str); 4] = [
+/// The kinds in the server's order, with its words, for a reply that only has `{kind: bool}`.
+const NOTIFY_KINDS: [(&str, &str, &str); 6] = [
+    ("ask", "Questions", "When a chat asks you something or needs a permission. One per question."),
+    (
+        "finished",
+        "Finished chats",
+        "When a chat finishes working after five minutes or more. Not for chats that other chats sent.",
+    ),
     (
         "held",
         "Held messages",
@@ -648,6 +666,57 @@ pub struct ApiOption {
     pub explain: String,
     #[serde(default)]
     pub off: String,
+}
+
+/// GET /api/setup/options: every optional setting, in the words of server/options.py, for the setup screen.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiSetupOptions {
+    pub options: Vec<ApiSetupOption>,
+    /// The ones an update brought that nobody has been told about yet.
+    #[serde(default)]
+    pub new: Vec<String>,
+    /// The one-time question to an earlier install, while nobody has answered it.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub ask: Option<ApiOptionAsk>,
+    /// The note about settings an update brought.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub news: Option<ApiOptionNews>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiOptionAsk {
+    pub keys: Vec<String>,
+    pub title: String,
+    pub text: String,
+    /// The two answers' labels.
+    pub keep: String,
+    pub off: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiOptionNews {
+    pub keys: Vec<String>,
+    pub title: String,
+    pub text: String,
+    pub done: String,
+}
+
+/// One of them: what it does, what it sends or changes, what it uses of a plan (empty: nothing), and where it is
+/// changed later.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiSetupOption {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub does: String,
+    #[serde(default)]
+    pub sends: String,
+    #[serde(default)]
+    pub usage: String,
+    #[serde(default)]
+    pub on: bool,
+    #[serde(default, rename = "where")]
+    pub place: String,
 }
 
 /// iPhone notifications: `ready` once the server has its APNs key, `explain` in words, and `setup`, the file to add
@@ -2928,6 +2997,10 @@ mod places_tests {
         assert_eq!(keys, ["held", "jobs", "cleanup", "budget"], "in the server's order, with its words");
         assert!(!p.notify[0].on && p.notify[1].on);
         assert_eq!(p.notify[3].label, "Hard limit");
+        let new: ApiPrefs =
+            serde_json::from_str(r#"{"notify": {"finished": false, "held": true, "ask": true}}"#).unwrap();
+        let words: Vec<(&str, bool)> = new.notify.iter().map(|n| (n.label.as_str(), n.on)).collect();
+        assert_eq!(words, [("Questions", true), ("Finished chats", false), ("Held messages", true)]);
         let none: ApiPrefs = serde_json::from_str(r#"{"ok": true}"#).unwrap();
         assert!(none.notify.is_empty());
         let odd: ApiPrefs = serde_json::from_str(r#"{"notify": "x"}"#).unwrap();

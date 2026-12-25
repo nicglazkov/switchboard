@@ -20,14 +20,22 @@
 //! A computer that is not home also answers its home computer, and nobody else, about taking over as the home
 //! computer (keys/home.rs has the steps, and what each does on disk):
 //!
-//!   GET  /own/v1/home/status    {"ok", "state": idle | staged, "staged": <sha256> | null, "can_host", "version"}
-//!   POST /own/v1/home/receive?sha256=<hex>   the home computer's state as one stream (server/homestate.py): it
+//!   GET  /own/v1/home/status    {"ok", "state": idle | staged | committed, "staged": <sha256> | null, "can_host",
+//!                                "keeps_moves", "version"}
+//!   POST /own/v1/home/receive?sha256=<hex>&move=<id>   the home computer's state as one stream (server/homestate.py): it
 //!                                is unpacked into a staging folder and checked; nothing here changes yet
-//!   POST /own/v1/home/commit    {"staged", "epoch", "key", "old": {"id" | null, "name", "machine"}, "retire"}:
+//!   POST /own/v1/home/commit    {"staged", "epoch", "key", "old": {"id" | null, "name", "machine"}, "retire",
+//!                                "move": <id>, "moves": [<id>]}:
 //!                                this computer becomes the home computer. {"ok", "epoch"}
-//!   POST /own/v1/home/discard   {}: what was staged is thrown away
+//!   POST /own/v1/home/discard   {"move": <id>}: the move is undone, and what was staged is thrown away. 409
+//!                                `committed` when this computer has taken over
 //!
 //! Any other caller gets 403 `not_home`, whatever it sent.
+//!
+//! The home computer answers every computer on its list about how it became home:
+//!
+//!   GET  /own/v1/home/holds     {"ok", "home": <id>, "moves": [<id>]}: the moves that made it home
+//!   POST /own/v1/home/left      {}: the caller was home before and retires. It is taken off the list
 //!
 //! A refusal is `{"ok": false, "error": "<sentence>", "kind": "<word>"}`: `bad_request` (400), `not_here` (404,
 //! or 200 with `need` where the server's `/api/term` answers that way), `busy` (the chat is open in a terminal
@@ -81,9 +89,15 @@ pub trait Moves: Send + Sync + 'static {
     /// Whether the parts a home computer needs are on this computer.
     fn can_host(&self) -> bool;
     fn status(&self) -> MoveFut<'_>;
-    fn receive(&self, sha256: String, body: axum::body::Body) -> MoveFut<'_>;
+    fn receive(&self, sha256: String, move_id: String, body: axum::body::Body) -> MoveFut<'_>;
     fn commit(&self, ask: Value) -> MoveFut<'_>;
-    fn discard(&self) -> MoveFut<'_>;
+    fn discard(&self, move_id: String) -> MoveFut<'_>;
+}
+
+/// The home computer's side after a move (keys/home.rs).
+pub trait Holds: Send + Sync + 'static {
+    fn holds(&self) -> Result<Value, MoveNo>;
+    fn left(&self, caller: DeviceId) -> Result<Value, MoveNo>;
 }
 
 /// The device a request came from.
@@ -101,6 +115,8 @@ pub struct Surface {
     lists: Arc<dyn Lists>,
     /// Set once, on a computer that is not home.
     moves: std::sync::OnceLock<Arc<dyn Moves>>,
+    /// Set once, on the home computer.
+    holds: std::sync::OnceLock<Arc<dyn Holds>>,
     board: tokio::sync::Mutex<Option<(Instant, Value)>>,
     pings: Mutex<HashMap<String, Value>>,
     /// The terminals of this computer's chats: a hub of its own, with one machine and a ticket key made for this
@@ -173,6 +189,7 @@ impl Surface {
             config,
             lists,
             moves: std::sync::OnceLock::new(),
+            holds: std::sync::OnceLock::new(),
             board: tokio::sync::Mutex::new(None),
             pings: Mutex::default(),
             hub,
@@ -186,6 +203,10 @@ impl Surface {
     /// Who answers the `home/` routes here. Without it they refuse everybody.
     pub fn set_moves(&self, moves: Arc<dyn Moves>) {
         let _ = self.moves.set(moves);
+    }
+
+    pub fn set_holds(&self, holds: Arc<dyn Holds>) {
+        let _ = self.holds.set(holds);
     }
 
     /// What the home computer calls a device, for the log.
@@ -326,7 +347,11 @@ async fn roster_post(State(s): State<Arc<Surface>>, headers: HeaderMap, bytes: a
         return no(StatusCode::BAD_REQUEST, "bad_request", "That isn't a list of devices.");
     };
     match s.lists.offer(&envelope) {
-        Ok(took) => yes(json!({"ok": true, "took": took, "have": s.lists.held().map(|r| r.stamp())})),
+        // (`used`: whether the list says something about this home)
+        Err(RosterError::NotUsed) => {
+            yes(json!({"ok": true, "took": false, "used": false, "have": s.lists.held().map(|r| r.stamp())}))
+        }
+        Ok(took) => yes(json!({"ok": true, "took": took, "used": true, "have": s.lists.held().map(|r| r.stamp())})),
         Err(e) => no(StatusCode::BAD_REQUEST, "bad_request", format!("That list of devices wasn't taken: {e}.")),
     }
 }
@@ -375,7 +400,7 @@ async fn home_receive(
     let Some(sha) = sha else {
         return no(StatusCode::BAD_REQUEST, "bad_request", "The request doesn't say which file it sends.");
     };
-    moved(m.receive(sha.to_ascii_lowercase(), body).await)
+    moved(m.receive(sha.to_ascii_lowercase(), q.get("move").cloned().unwrap_or_default(), body).await)
 }
 
 async fn home_commit(
@@ -394,11 +419,29 @@ async fn home_commit(
     }
 }
 
-async fn home_discard(State(s): State<Arc<Surface>>, Extension(caller): Extension<Caller>) -> Response {
+async fn home_discard(
+    State(s): State<Arc<Surface>>,
+    Extension(caller): Extension<Caller>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    // (an older home computer sends nothing that says which move)
+    let ask: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     match from_home(&s, &caller) {
-        Ok(m) => moved(m.discard().await),
+        Ok(m) => moved(m.discard(ask["move"].as_str().unwrap_or("").to_string()).await),
         Err(r) => *r,
     }
+}
+
+fn not_home() -> MoveNo {
+    (StatusCode::NOT_FOUND, "not_here", "This computer doesn't answer that.".into())
+}
+
+async fn home_holds(State(s): State<Arc<Surface>>) -> Response {
+    moved(s.holds.get().ok_or_else(not_home).and_then(|h| h.holds()))
+}
+
+async fn home_left(State(s): State<Arc<Surface>>, Extension(caller): Extension<Caller>) -> Response {
+    moved(s.holds.get().ok_or_else(not_home).and_then(|h| h.left(caller.id)))
 }
 
 async fn board(State(s): State<Arc<Surface>>) -> Response {
@@ -495,7 +538,7 @@ async fn action(
     yes(r)
 }
 
-/// The routes. The home computer has the first three only.
+/// The routes. The home computer has the first three, and what it says about how it became home.
 pub fn router(s: Arc<Surface>) -> Router {
     let mut r =
         Router::new().route("/own/v1/hello", get(hello)).route("/own/v1/roster", get(roster_get).post(roster_post));
@@ -507,6 +550,8 @@ pub fn router(s: Arc<Surface>) -> Router {
             .route("/own/v1/home/status", get(home_status))
             .route("/own/v1/home/commit", post(home_commit))
             .route("/own/v1/home/discard", post(home_discard));
+    } else {
+        r = r.route("/own/v1/home/holds", get(home_holds)).route("/own/v1/home/left", post(home_left));
     }
     let mut r = r.layer(axum::extract::DefaultBodyLimit::max(BODY_MAX));
     if !s.home {
@@ -586,7 +631,7 @@ mod spike {
 
     async fn get_over<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, path: &str) -> String {
         let req = format!("GET {path} HTTP/1.1\r\nHost: own\r\nConnection: close\r\n\r\n");
-        s.write_all(req.as_bytes()).await.unwrap();
+        let _ = s.write_all(req.as_bytes()).await; // (one that refuses may have closed already)
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await.unwrap();
         String::from_utf8_lossy(&out).into_owned()
@@ -670,7 +715,6 @@ mod tests {
     use sb_link::http1;
     use sb_link::paired::Kind;
     use sb_link::roster::{self, Body, RosterCache, RosterDevice};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -719,7 +763,9 @@ esac
         Body {
             home: lab_home.id(),
             home_name: "Home".into(),
+            restore: None,
             epoch: 1,
+            turn: 0,
             seq,
             at: now_f64() as u64,
             relay: None,
@@ -732,13 +778,7 @@ esac
     }
 
     fn lab(tag: &str, home: bool) -> Lab {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "sbnode-own-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testdir::path(&format!("sbnode-own-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let sb = dir.join("sb.sh");
         std::fs::write(&sb, SB).unwrap();

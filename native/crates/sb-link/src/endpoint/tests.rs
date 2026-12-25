@@ -530,7 +530,17 @@ fn listed(home: &DeviceKey, seq: u64, at: u64, ids: &[DeviceId]) -> roster::Enve
             addrs: vec![],
         })
         .collect();
-    let body = roster::Body { home: home.id(), home_name: "Home".into(), epoch: 1, seq, at, relay: None, devices };
+    let body = roster::Body {
+        home: home.id(),
+        home_name: "Home".into(),
+        restore: None,
+        epoch: 1,
+        turn: 0,
+        seq,
+        at,
+        relay: None,
+        devices,
+    };
     roster::sign(home, body).unwrap().envelope
 }
 

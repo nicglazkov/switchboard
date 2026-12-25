@@ -230,8 +230,7 @@ async fn send(ws: &mut (impl Sink<Message> + Unpin), m: Message, patience: Durat
 
 async fn serve_link(hub: Arc<Hub>, ws: WebSocket, name: String) {
     let patience = hub.cfg.link_patience;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(crate::link::LINK_BACKLOG);
-    let link = Arc::new(Link::new(&name, hub.links.next_era(), unix_now(), tx));
+    let link = Arc::new(Link::new(&name, hub.links.next_era(), unix_now()));
     hub.links.insert(link.clone());
     log(format!("node {name} linked ({} linked)", hub.links.len()));
     // Writing has a task of its own, as on the node. A send to a node that is slow to take it can wait for as long
@@ -239,14 +238,15 @@ async fn serve_link(hub: Arc<Hub>, ws: WebSocket, name: String) {
     // node was saying went unread (output, answers, a terminal's exit), and so did the check that it still says
     // anything.
     let (mut sink, mut stream) = ws.split();
-    // Pings and the closing message, which go ahead of whatever is waiting in `rx`.
+    // Pings and the closing message, which go ahead of whatever is waiting on the link.
     let (first_tx, mut first_rx) = tokio::sync::mpsc::channel::<Message>(2);
+    let out = link.clone();
     let mut writer = tokio::spawn(async move {
         loop {
             let m = tokio::select! {
                 biased;
                 Some(m) = first_rx.recv() => m,
-                m = rx.recv() => match m {
+                m = out.next_out() => match m {
                     Some(m) => m,
                     None => return "closed",
                 },

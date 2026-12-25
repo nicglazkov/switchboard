@@ -1,6 +1,7 @@
-import json, sys, threading, time, unittest, unittest.mock, urllib.request, urllib.error
+import json, os, sys, threading, time, unittest, unittest.mock, urllib.request, urllib.error
 from pathlib import Path
 from tempfile import mkdtemp
+from tests.helpers import curl_sent, until
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, guard, apns, server  # noqa: E402
 
@@ -203,7 +204,7 @@ class ApnsTest(unittest.TestCase):
 
     def runner(self, status='200', body=''):
         def run(args, **kw):
-            self.ran.append(args)
+            self.ran.append((args, kw.get('input')))
             class R: pass
             r = R(); r.returncode = 0; r.stdout = body + '\n' + status; r.stderr = ''
             return r
@@ -237,10 +238,10 @@ class ApnsTest(unittest.TestCase):
         a = apns.Apns(self.kp, 'KID', 'TEAM', 'com.example.switchboard', runner=self.runner())
         status, _ = a.push('ab' * 32, 'Cold session held', 'body', '/s/desk/S1')
         self.assertEqual(status, 200)
-        args = self.ran[0]
+        args, stdin = self.ran[0]
         self.assertIn('--http2', args)
-        self.assertTrue(args[-1].endswith('/3/device/' + 'ab' * 32))
-        payload = json.loads(args[args.index('-d') + 1])
+        _, payload, to = curl_sent(stdin)
+        self.assertTrue(to.endswith('/3/device/' + 'ab' * 32))
         self.assertEqual(payload['url'], '/s/desk/S1')
         self.assertEqual(payload['aps']['alert']['title'], 'Cold session held')
         self.assertNotIn('category', payload['aps'])   # plain notification, no action buttons
@@ -259,6 +260,8 @@ class HttpTest(unittest.TestCase):
         cls.pushes = []
         cls.app = server.App(fleet.Fleet(MACH, cls.t), state_dir=cls.state, web_dir=Path(__file__).resolve().parents[1] / 'server' / 'web',
                              pusher=lambda *a: cls.pushes.append(a), guard_delay=0.05)
+        # The poll a second after an action would land in whichever test runs then, and undo the state it set up.
+        cls.app._refresh_soon = lambda *a, **k: None
         cls.app.fleet.poll()
         cls.httpd = server.make_server('127.0.0.1', 0, cls.app)
         cls.port = cls.httpd.server_address[1]
@@ -335,6 +338,30 @@ class HttpTest(unittest.TestCase):
         finally:
             st['features'] = had
 
+    def test_subagents_need_a_computer_that_lists_them(self):
+        sid = '11111111-2222-3333-4444-555555555555'
+        st = self.app.fleet.state['desk']
+        had, said = st.get('features'), self.t.replies['desk'].get('features')
+
+        def feats(v):  # a list reply that lands mid-test says the same
+            st['features'] = self.t.replies['desk']['features'] = v
+        feats(['transcript'])
+        try:
+            self.assertEqual(self.req(f'/api/subagents/desk/{sid}')[0], 409)
+            # an older helper does not know `subagent` and would answer with the chat itself
+            self.assertEqual(self.req(f'/api/transcript/desk/{sid}?subagent=a1')[0], 409)
+            feats(['transcript', 'subagents'])
+            echo = lambda path: json.loads(self.req(path)[1])['echo']
+            self.assertEqual(echo(f'/api/subagents/desk/{sid}'), {'verb': 'subagents', 'sid': sid})
+            self.assertEqual(echo(f'/api/transcript/desk/{sid}?subagent=a1b2&after=5'),
+                             {'verb': 'transcript', 'sid': sid, 'subagent': 'a1b2', 'after': 5})
+            for bad in ('../x', 'a%2Fb', 'a' * 81):
+                self.assertEqual(self.req(f'/api/transcript/desk/{sid}?subagent={bad}')[0], 400, bad)
+            self.assertEqual(self.req('/api/subagents/desk/not-a-chat')[0], 404)
+        finally:
+            feats(said)
+            st['features'] = had
+
     def test_places_and_the_trust_question_before_new(self):
         st = self.app.fleet.state['desk']
         had = st.get('features')
@@ -391,9 +418,10 @@ class HttpTest(unittest.TestCase):
         st, body = self.req('/api/server')
         self.assertEqual(st, 200)
         i = json.loads(body)
-        self.assertEqual(i['mode'], 'checkout')        # tests run from the repository
+        win = os.name == 'nt'
+        self.assertEqual(i['mode'], 'windows' if win else 'checkout')  # tests run from the repository
         self.assertFalse(i['can_manage'])
-        self.assertIn('git pull', i['why_not'])
+        self.assertIn('run the server installer again' if win else 'git pull', i['why_not'])
         self.assertEqual(self.req('/api/server/logs?part=../x')[0], 400)
         self.assertEqual(self.req('/api/server/update', {'version': '9.9.9', 'sha256': 'a' * 64})[0], 409)
         self.assertEqual(self.req('/api/server/restart', {})[0], 409)
@@ -431,7 +459,8 @@ class HttpTest(unittest.TestCase):
         self.req('/api/event', {'event': 'guard', 'machine': 'desk', 'session_id': 'S1', 'ctx': 640000, 'idle': 3600 * 9, 'title': 'Lights'})
         self.req('/api/event', {'event': 'guard', 'machine': 'desk', 'session_id': 'S2', 'ctx': 640000, 'idle': 3600 * 9, 'title': 'Other'})
         self.req('/api/event', {'event': 'guard_answer', 'machine': 'desk', 'session_id': 'S2'})
-        time.sleep(0.3)
+        until(lambda: self.pushes, 'the push')
+        time.sleep(0.3)  # and no second one
         self.assertEqual(len(self.pushes), 1)
         self.assertIn('Lights', self.pushes[0][1])
         self.assertEqual(self.pushes[0][2], '/s/desk/S1')
@@ -469,18 +498,18 @@ class HttpTest(unittest.TestCase):
             calls.append(name)
             raise OSError('gone')
         with unittest.mock.patch.object(server.threading, 'Timer', T), unittest.mock.patch.object(self.app.fleet, 'poll_one', boom):
-            self.app._refresh_soon('desk', 0)
-            made[0].join(2)
+            server.App._refresh_soon(self.app, 'desk', 0)
+            made[0].join(30)
         self.assertTrue(made[0].daemon)
         self.assertEqual(calls, ['desk'])
 
     def test_each_kind_of_notification_can_be_turned_off(self):
         st, b = self.req('/api/prefs')
-        self.assertEqual([n['key'] for n in json.loads(b)['notify_kinds']], ['held', 'jobs', 'cleanup', 'budget'])
+        self.assertEqual([n['key'] for n in json.loads(b)['notify_kinds']], ['ask', 'finished', 'held', 'jobs', 'cleanup', 'budget'])
         self.assertTrue(all(n['on'] for n in json.loads(b)['notify_kinds']))
         st, b = self.req('/api/prefs', {'notify': {'held': False}})
         self.assertEqual(st, 200, b)
-        self.assertEqual(json.loads(b)['notify'], {'held': False, 'jobs': True, 'cleanup': True, 'budget': True})
+        self.assertEqual(json.loads(b)['notify'], {'ask': True, 'finished': True, 'held': False, 'jobs': True, 'cleanup': True, 'budget': True})
         self.assertEqual(self.req('/api/prefs', {'notify': {'held': 'no'}})[0], 400)
         self.assertEqual(self.req('/api/prefs', {'notify': {'spam': True}})[0], 400)
         try:
@@ -678,7 +707,8 @@ class OddBodiesTest(unittest.TestCase):
              '/api/action': ['machine', 'verb', 'sid', 'when', 'flags', 'name', 'to', 'on'],
              '/api/new': ['machine', 'folder', 'model', 'mode', 'effort', 'flags', 'other', 'tools', 'chrome_machine', 'name', 'prompt'],
              '/api/continue': ['machine', 'to', 'sid', 'folder', 'model'],
-             '/api/prefs': ['chrome_machine', 'presets', 'last', 'appearance', 'notify'],
+             '/api/prefs': ['chrome_machine', 'presets', 'last', 'appearance', 'notify', 'quiet_hours', 'hide_alert_text'],
+             '/api/alerts': ['dismiss', 'machine', 'sid'],
              '/api/event': ['machine', 'session_id', 'event', 'why', 'ctx', 'ts', 'cache_expires_at', 'title', 'idle'],
              '/api/term': ['machine', 'sid', 'bg'], '/api/setup_fix': ['machine', 'fix'], '/api/chrome': ['machine', 'sid', 'chrome_machine'],
              '/api/compact': ['machine', 'sid'], '/api/dispatch': ['from', 'machine', 'task', 'folder', 'mode'],

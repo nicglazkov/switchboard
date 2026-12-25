@@ -3,7 +3,7 @@
 //! same for every OS to read and test; then the list is carried out and each thing removed is said.
 //!
 //! The hub is not told: this computer stays in Switchboard's list, offline, until it is removed in Settings,
-//! Machines. Logs are left where they are.
+//! Machines. The log, and the helper for Claude Code, are named when they stay.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -56,6 +56,21 @@ pub struct Places {
     pub key: Vec<PathBuf>,
     /// paired.json and its copies (a home computer has one).
     pub paired: Vec<PathBuf>,
+    /// Where its log can be (see `logs`).
+    pub logs: Vec<PathBuf>,
+}
+
+/// Where the node's log is, by how it was started: by launchd, or by hand on a computer with no service manager
+/// (`switchboard link` and install-agent.sh). systemd keeps its own, and on Windows it writes none.
+pub fn logs(os: Os, home: &Path) -> Vec<PathBuf> {
+    match os {
+        // (.1: the end of the last full one)
+        Os::Mac => ["", ".1"].map(|n| home.join(format!("Library/Logs/switchboard-node.log{n}"))).to_vec(),
+        Os::Linux => ["node.log", "node.log.1", "logs/node.log", "logs/node.log.1"]
+            .map(|f| home.join(".local/share/switchboard").join(f))
+            .to_vec(),
+        Os::Windows => vec![],
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +80,11 @@ pub enum Step {
     Run { cmd: &'static str, args: Vec<String>, did: String, only_if_says: &'static str },
     /// A file. One that is not there is passed over without a word.
     Remove { what: &'static str, path: PathBuf },
+    /// A folder that is Switchboard's, when nothing is left in it. Not worth a word.
+    RemoveEmpty { path: PathBuf },
+    /// The Linux service, which an earlier version may have written in a way that ends chats when it stops: put right
+    /// first (unit.rs). When that can't be done, nothing after it is done either.
+    KeepChats { unit: PathBuf },
     /// A file that has to stay for now, and why.
     Leave { path: PathBuf, why: &'static str },
     /// Something to say, when any of these files is there.
@@ -90,9 +110,9 @@ fn literal(s: &str) -> String {
 /// Everything `uninstall` does, in order.
 ///
 /// On a Mac and on Linux the node is stopped last, after its files are gone. `uninstall` may itself be running
-/// under the node (asked for from Switchboard, in a terminal the node opened), and stopping the service stops
-/// everything it started: stopped first, the uninstaller would end there with the program and the token still
-/// in place. Windows has to stop the node first, since a program that is running cannot be deleted there, and
+/// under the node (asked for from Switchboard, in a terminal the node opened), and stopping the service closes
+/// that terminal: stopped first, the uninstaller would end there with the program and the token still in place.
+/// Chats started from the node keep running. Windows has to stop the node first, since a program that is running cannot be deleted there, and
 /// stopping it there does not stop what it started.
 pub fn plan(p: &Places) -> Vec<Step> {
     let program = p.program.display().to_string();
@@ -108,13 +128,16 @@ pub fn plan(p: &Places) -> Vec<Step> {
             last.push(by_hand());
         }
         Os::Linux => {
+            let unit = crate::unit::path(&p.home);
+            steps.push(Step::KeepChats { unit: unit.clone() });
             // (out of what starts at login, while its file is still there to say where that is)
             steps.push(run("systemctl", &["--user", "disable", "switchboard-node"], ""));
-            let unit = p.home.join(".config/systemd/user/switchboard-node.service");
             steps.push(Step::Remove { what: "its user service", path: unit });
-            steps.push(run("systemctl", &["--user", "daemon-reload"], ""));
+            // systemd reads its files again only after the stop: once it has seen that this one is gone it is back
+            // to its defaults, and stopping the service then ends every chat started from it.
             let did = "Stopped the user service switchboard-node";
             last.push(run("systemctl", &["--user", "stop", "switchboard-node"], did));
+            last.push(run("systemctl", &["--user", "daemon-reload"], ""));
             last.push(by_hand());
         }
         Os::Windows => {
@@ -155,6 +178,20 @@ pub fn plan(p: &Places) -> Vec<Step> {
     }
     steps.push(Step::Remove { what: "its lock file", path: p.lock.clone() });
     steps.extend(keys_plan(p));
+    for log in &p.logs {
+        steps.push(if p.purge {
+            Step::Remove { what: "its log", path: log.clone() }
+        } else {
+            Step::Leave { path: log.clone(), why: "its log. uninstall --purge removes it too" }
+        });
+    }
+    let why = "the helper, which is still in Claude Code. To take it out, run its uninstall: sb.py uninstall";
+    steps.push(Step::Leave { path: p.home.join(".claude/switchboard/sb.py"), why });
+    if p.purge {
+        for f in [Some(&p.config), p.paired.first()].into_iter().flatten() {
+            steps.extend(f.parent().map(|d| Step::RemoveEmpty { path: d.into() }));
+        }
+    }
     steps.extend(last);
     steps
 }
@@ -244,6 +281,31 @@ pub fn carry_out_saying(steps: &[Step], sh: Sh, patience: Duration, say: &mut dy
                     say(format!("{did}."));
                 }
             }
+            Step::KeepChats { unit } => {
+                let ctl = |args: &[&str]| {
+                    sh("systemctl", &["--user"].iter().chain(args).map(|a| a.to_string()).collect::<Vec<_>>())
+                };
+                if let Err(e) = crate::unit::keep_chats(unit, &ctl) {
+                    let then = match (crate::unit::loaded(&ctl), unit.exists()) {
+                        (Err(_), _) => {
+                            format!("Where systemd isn't running, delete {} and try again.", unit.display())
+                        }
+                        (Ok(_), true) => "Remove the KillMode line there, run: systemctl --user daemon-reload. Then \
+                                          uninstall again."
+                            .into(),
+                        (Ok(_), false) => {
+                            "Remove any KillMode line there, run: systemctl --user daemon-reload. Then install again \
+                             before you uninstall."
+                                .into()
+                        }
+                    };
+                    say(format!(
+                        "Nothing was removed: stopping the user service now could end chats that are running, and it \
+                         couldn't be changed ({e}). {then}"
+                    ));
+                    return true;
+                }
+            }
             Step::Remove { what, path } => match remove(path, patience) {
                 Ok(()) => say(format!("Removed {what}: {}", path.display())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -252,6 +314,9 @@ pub fn carry_out_saying(steps: &[Step], sh: Sh, patience: Duration, say: &mut dy
                     say(format!("Couldn't remove {what}, {} ({e}).", path.display()));
                 }
             },
+            Step::RemoveEmpty { path } => {
+                let _ = std::fs::remove_dir(path);
+            }
             Step::Leave { path, why } => {
                 if path.exists() {
                     say(format!("Left {}: {why}.", path.display()));
@@ -318,14 +383,41 @@ mod tests {
             purge: false,
             key: vec![],
             paired: vec![],
+            logs: vec![],
         }
+    }
+
+    #[test]
+    fn the_log_and_the_helper_are_named_and_purge_takes_the_log_and_empty_folders() {
+        let home = crate::testdir::path("sbnode-log");
+        let none = |_: &str, _: &[String]| Err("nothing".to_string());
+        for os in [Os::Mac, Os::Linux] {
+            let _ = std::fs::remove_dir_all(&home);
+            let share = home.join(".local/share/switchboard");
+            let mut p = places(os, &home);
+            p.logs = logs(os, &home);
+            p.paired = vec![share.join("paired.json")];
+            let (log, sb) = (p.logs[0].clone(), home.join(".claude/switchboard/sb.py"));
+            for f in [&p.config, &p.paired[0], &log, &sb] {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, "x").unwrap();
+            }
+            let (said, failed) = carry_out(&plan(&p), &none, Duration::ZERO);
+            assert!(!failed && log.exists() && sb.exists(), "{said:?}");
+            assert!(said.iter().any(|l| l.contains(&log.display().to_string())), "{said:?}");
+            assert!(said.iter().any(|l| l.contains(&sb.display().to_string())), "{said:?}");
+            p.purge = true;
+            let (said, failed) = carry_out(&plan(&p), &none, Duration::ZERO);
+            assert!(!failed && !log.exists() && sb.exists(), "{said:?}");
+            assert!(!share.exists() && !p.config.parent().unwrap().exists(), "empty folders go: {said:?}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn the_copies_kept_beside_node_json_go_with_it() {
         // each may hold the token (durable.rs keeps node.json.bak, and a damaged node.json as node.json.bad-<time>)
-        let home = std::env::temp_dir().join(format!("sbnode-copies-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::testdir::path("sbnode-copies");
         let mut p = places(Os::Linux, &home);
         let dir = p.config.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
@@ -349,6 +441,8 @@ mod tests {
             .map(|s| match s {
                 Step::Run { cmd, args, .. } => format!("run {cmd} {}", args.join(" ")),
                 Step::Remove { path, .. } => format!("rm {}", rel(path)),
+                Step::RemoveEmpty { path } => format!("rmdir {}", rel(path)),
+                Step::KeepChats { unit } => format!("keep chats {}", rel(unit)),
                 Step::Leave { path, .. } => format!("leave {}", rel(path)),
                 Step::Note { text, .. } => format!("say {text}"),
             })
@@ -365,6 +459,7 @@ mod tests {
                 "rm .local/bin/switchboard-node",
                 "rm .config/switchboard/node.json",
                 "rm .config/switchboard/node.lock",
+                "leave .claude/switchboard/sb.py",
                 // last: run from a terminal the node opened, this is where the uninstaller itself may end
                 "run launchctl bootout gui/501/com.switchboard.node",
                 r"run pkill -f /Users/you/\.local/bin/switchboard-node run",
@@ -374,13 +469,16 @@ mod tests {
         assert_eq!(
             lines(&places(Os::Linux, home)),
             [
+                "keep chats .config/systemd/user/switchboard-node.service",
                 "run systemctl --user disable switchboard-node",
                 "rm .config/systemd/user/switchboard-node.service",
-                "run systemctl --user daemon-reload",
                 "rm .local/bin/switchboard-node",
                 "rm .config/switchboard/node.json",
                 "rm .config/switchboard/node.lock",
+                "leave .claude/switchboard/sb.py",
                 "run systemctl --user stop switchboard-node",
+                // (only now: a service whose file systemd knows to be gone ends its chats when it stops)
+                "run systemctl --user daemon-reload",
                 r"run pkill -f /home/you/\.local/bin/switchboard-node run",
             ]
         );
@@ -397,7 +495,13 @@ mod tests {
         let ends = |program: &str| {
             let mut all: Vec<String> = common.iter().map(|s| s.to_string()).collect();
             all.extend(
-                [program, "rm .config/switchboard/node.json", "rm .config/switchboard/node.lock"].map(String::from),
+                [
+                    program,
+                    "rm .config/switchboard/node.json",
+                    "rm .config/switchboard/node.lock",
+                    "leave .claude/switchboard/sb.py",
+                ]
+                .map(String::from),
             );
             all
         };
@@ -413,8 +517,7 @@ mod tests {
 
     #[test]
     fn the_key_and_the_paired_devices_stay_unless_purged() {
-        let home = std::env::temp_dir().join(format!("sb-node-uninstall-keys-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::testdir::path("sb-node-uninstall-keys");
         let cfg = home.join(".config/switchboard");
         let share = home.join(".local/share/switchboard");
         let files = || {
@@ -467,11 +570,10 @@ mod tests {
                 "Removed a copy of the list of paired devices",
             ]
         );
-        assert!(
-            std::fs::read_dir(&cfg).unwrap().next().is_none() && std::fs::read_dir(&share).unwrap().next().is_none()
-        );
+        assert!(!cfg.exists() && !share.exists(), "both folders were left empty, so they went too");
 
         // a computer that never had keys hears nothing about them, purged or not
+        std::fs::create_dir_all(&cfg).unwrap();
         std::fs::write(cfg.join("node.json"), "x").unwrap();
         for purge in [false, true] {
             let (said, _) = carry_out(&plan(&with_keys(purge)), &quiet, Duration::ZERO);
@@ -480,10 +582,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    const SHOWN: &str = "KillMode=process\nMainPID=77\nDropInPaths=\n";
+
+    #[test]
+    fn a_service_that_would_end_chats_is_put_right_first_or_nothing_is_done() {
+        let home = crate::testdir::path("sb-node-uninstall-old");
+        let p = places(Os::Linux, &home);
+        let unit = crate::unit::path(&home);
+        for (f, text) in [(&p.program, "x"), (&p.config, "x"), (&unit, "[Service]\nRestart=always\n")] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+        let (said, failed) = carry_out(&plan(&p), &|_, _| Err("no bus".into()), Duration::ZERO);
+        assert!(failed && said.len() == 1 && said[0].starts_with("Nothing was removed: "), "{said:?}");
+        assert!(said[0].contains("Where systemd isn't running, delete "), "{said:?}");
+        assert!(p.program.exists() && p.config.exists() && unit.exists());
+        // systemd runs it and a file beside the unit ends chats: nobody is told to delete the unit, and nothing is
+        // stopped when it is gone
+        let text = std::fs::read_to_string(&unit).unwrap();
+        for there in [true, false] {
+            let stuck = |_: &str, args: &[String]| match args[1].as_str() {
+                "show" => Ok("KillMode=control-group\nMainPID=77\nDropInPaths=/h/mine.conf\n".to_string()),
+                "daemon-reload" if there => Ok(String::new()),
+                other => panic!("{other} with the unit there: {there}"),
+            };
+            let (said, failed) = carry_out(&plan(&p), &stuck, Duration::ZERO);
+            assert!(failed && said.len() == 1 && said[0].contains("see /h/mine.conf"), "{said:?}");
+            assert!(said[0].contains("daemon-reload") && !said[0].contains("delete"), "{said:?}");
+            assert!(p.program.exists() && p.config.exists());
+            let _ = std::fs::remove_file(&unit);
+        }
+        std::fs::write(&unit, text).unwrap();
+        let ran = std::sync::Mutex::new(vec![]);
+        let sh = |cmd: &str, args: &[String]| {
+            let has = std::fs::read_to_string(&unit).is_ok_and(|t| t.contains("KillMode=process"));
+            if args[1] == "show" {
+                return Ok(SHOWN.into());
+            }
+            ran.lock().unwrap().push(format!("{cmd} {} {has}", args.join(" ")));
+            Ok(String::new())
+        };
+        assert!(!carry_out(&plan(&p), &sh, Duration::ZERO).1);
+        assert_eq!(
+            ran.lock().unwrap()[..4],
+            [
+                "systemctl --user daemon-reload true",
+                "systemctl --user disable switchboard-node true",
+                "systemctl --user stop switchboard-node false",
+                "systemctl --user daemon-reload false",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn uninstall_removes_what_is_there_and_says_only_that() {
-        let home = std::env::temp_dir().join(format!("sb-node-uninstall-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::testdir::path("sb-node-uninstall");
         let p = places(Os::Linux, &home);
         let unit = home.join(".config/systemd/user/switchboard-node.service");
         for f in [&p.program, &p.config, &unit] {
@@ -495,6 +649,9 @@ mod tests {
         let ran = std::sync::Mutex::new(vec![]);
         // the service was there to stop; nothing ran outside it (pkill found nothing)
         let sh = |cmd: &str, args: &[String]| {
+            if args.iter().any(|a| a == "show") {
+                return Ok(SHOWN.into());
+            }
             ran.lock().unwrap().push(format!("{cmd} {}", args.join(" ")));
             if cmd == "pkill" { Err("nothing".to_string()) } else { Ok(String::new()) }
         };
@@ -526,8 +683,7 @@ mod tests {
     #[test]
     fn an_uninstall_ended_by_stopping_its_own_node_has_removed_and_said_everything_by_then() {
         // run from a terminal the node opened: stopping the service is the end of the uninstaller too
-        let home = std::env::temp_dir().join(format!("sb-node-uninstall-own-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::testdir::path("sb-node-uninstall-own");
         for os in [Os::Linux, Os::Mac] {
             let p = places(os, &home);
             for f in [&p.program, &p.config, &p.lock] {
@@ -560,53 +716,66 @@ mod tests {
         assert_eq!(carry_out(&[step], &one, Duration::ZERO).0, ["Stopped the node."]);
     }
 
+    /// Holds a file so it can't be deleted until the result is called. The file stays where it is all along: one
+    /// that is gone for even an instant counts as removed already.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> impl FnOnce() + Send + 'static {
+        use std::os::windows::fs::OpenOptionsExt;
+        let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+        move || drop(open)
+    }
+
+    /// The same where an open file can be deleted: its folder is read-only meanwhile (which doesn't stop root).
+    #[cfg(unix)]
+    fn hold(path: &Path) -> impl FnOnce() + Send + 'static {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = path.parent().unwrap().to_path_buf();
+        let mode = move |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        move || mode(0o755)
+    }
+
     #[test]
     fn a_file_still_held_for_a_moment_is_tried_again() {
-        // What Windows does with the program of a node that was just stopped: for a moment it will not be
-        // deleted. Here a folder stands where the file should be for that moment, which fails the same way.
-        let dir = std::env::temp_dir().join(format!("sb-node-held-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        // What Windows does with the program of a node that was just stopped: for a moment it will not be deleted.
+        let dir = crate::testdir::path("sb-node-held");
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("switchboard-node.exe");
-        let held = |path: &Path| {
-            std::fs::create_dir_all(path).unwrap();
-            let path = path.to_path_buf();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(350));
-                std::fs::remove_dir(&path).unwrap();
-                std::fs::write(&path, "x").unwrap();
-            })
-        };
+        std::fs::write(&path, "x").unwrap();
         let step = [Step::Remove { what: "the program", path: path.clone() }];
         let nothing = |_: &str, _: &[String]| Err(String::new());
         // with no patience it is reported as not removed, as it was
-        let let_go = held(&path);
+        let let_go = hold(&path);
         let (said, failed) = carry_out(&step, &nothing, Duration::ZERO);
         assert!(failed && said[0].starts_with("Couldn't remove the program"), "{said:?}");
-        let_go.join().unwrap();
-        std::fs::remove_file(&path).unwrap();
-        // with it, the file goes once it is let go, well inside the two seconds
-        let let_go = held(&path);
-        let began = Instant::now();
-        let (said, failed) = carry_out(&step, &nothing, WINDOWS_PATIENCE);
-        let_go.join().unwrap();
-        assert_eq!((said, failed), (vec![format!("Removed the program: {}", path.display())], false));
-        assert!(!path.exists() && began.elapsed() < Duration::from_millis(1500), "{:?}", began.elapsed());
-        // one that never lets go is given up on after the patience, and a missing file is not waited for
-        std::fs::create_dir_all(&path).unwrap();
+        // one that never lets go is given up on after the patience
         let began = Instant::now();
         let (_, failed) = carry_out(&step, &nothing, Duration::from_millis(300));
         assert!(failed && began.elapsed() >= Duration::from_millis(300) && began.elapsed() < Duration::from_secs(2));
-        std::fs::remove_dir(&path).unwrap();
+        // with it, the file goes once it is let go, well inside the two seconds
         let began = Instant::now();
-        assert_eq!(carry_out(&step, &nothing, WINDOWS_PATIENCE), (vec![], false));
-        assert!(began.elapsed() < Duration::from_millis(100));
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            let_go();
+        });
+        let (said, failed) = carry_out(&step, &nothing, WINDOWS_PATIENCE);
+        let took = began.elapsed();
+        letting_go.join().unwrap();
+        assert_eq!((said, failed), (vec![format!("Removed the program: {}", path.display())], false));
+        assert!(!path.exists() && took < Duration::from_millis(1500), "{took:?}");
+        // and a missing file is not waited for (a wait would show every time, a busy computer doesn't)
+        let at_once = (0..20).any(|_| {
+            let began = Instant::now();
+            assert_eq!(carry_out(&step, &nothing, WINDOWS_PATIENCE), (vec![], false));
+            began.elapsed() < Duration::from_millis(100)
+        });
+        assert!(at_once);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn older_copies_of_the_program_are_found_beside_it() {
-        let dir = std::env::temp_dir().join(format!("sb-node-old-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testdir::path("sb-node-old");
         std::fs::create_dir_all(&dir).unwrap();
         for n in
             ["switchboard-node.exe", "switchboard-node.812.old", "Switchboard-Node.9.OLD", "switchboard.ps1", "x.old"]

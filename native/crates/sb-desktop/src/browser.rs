@@ -4,7 +4,7 @@
 //! last answer, read from the transcript on its machine) with what brings it back: Resume, Open in Claude, a
 //! terminal, and a name.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui::{
@@ -20,6 +20,50 @@ use sb_core::{JobKind, fmt, names};
 use crate::state::{AppEvent, AppState, BringBack, bring_back, copy_text, open_link};
 use crate::theme::{NUM, Theme};
 use crate::ui;
+
+/// How many chats' answers History keeps.
+const KEPT: usize = 40;
+
+/// What was read about the chats clicked last. A chat is read again after an error, and once it has moved on.
+struct Answers<T>(Vec<Answer<T>>);
+
+struct Answer<T> {
+    key: String,
+    /// When the chat was last active, as known when it was asked about.
+    active: f64,
+    asking: bool,
+    got: Option<Result<T, String>>,
+}
+
+impl<T> Answers<T> {
+    fn get(&self, key: &str) -> Option<&Result<T, String>> {
+        self.0.iter().find(|a| a.key == key)?.got.as_ref()
+    }
+
+    /// The chat is shown, last active at `active`: whether to read it now. An answer it has stays until the new one.
+    fn ask(&mut self, key: &str, active: f64) -> bool {
+        let old = self.0.iter().position(|a| a.key == key).map(|i| self.0.remove(i));
+        let read = !old.as_ref().is_some_and(|a| a.active >= active && (a.asking || matches!(a.got, Some(Ok(_)))));
+        let got = old.as_ref().is_some_and(|a| matches!(a.got, Some(Ok(_))));
+        self.0.push(match old {
+            Some(a) if !read => a,
+            Some(a) if got => Answer { active, asking: true, ..a },
+            _ => Answer { key: key.to_string(), active, asking: true, got: None },
+        });
+        if self.0.len() > KEPT {
+            self.0.remove(0);
+        }
+        read
+    }
+
+    /// The answer to the question asked at `active`; one asked since counts instead.
+    fn answer(&mut self, key: &str, active: f64, res: Result<T, String>) {
+        if let Some(a) = self.0.iter_mut().find(|a| a.key == key && a.active == active) {
+            a.asking = false;
+            a.got = Some(res);
+        }
+    }
+}
 
 /// The state filter. The server also tells a chat that is not running ("stopped") from a quiet one that is; a
 /// person does not have to, so both are Quiet here (`states_asked`, `state_shown`).
@@ -154,7 +198,6 @@ fn key(machine: &str, sid: &str) -> String {
     format!("{machine}:{sid}")
 }
 
-/// A chat name the server takes: letters, digits, spaces and . , : ' + # ( ) - _ (up to 64).
 fn size_text(bytes: f64) -> String {
     if bytes >= 1_000_000. {
         format!("{:.1} MB", bytes / 1_000_000.)
@@ -196,12 +239,12 @@ pub struct BrowserView {
     /// The chat shown on the right ("machine:sid"), and its row (a row of the list or an older chat of its thread).
     sel: Option<String>,
     sel_row: Option<ApiBrowseRow>,
-    sums: HashMap<String, Result<ApiChatSummary, String>>,
+    sums: Answers<ApiChatSummary>,
     /// The thread whose chats Additional history lists: the list row picked last ("machine:sid"). Picking one of
     /// its earlier chats keeps it, so the list stays put.
     head: Option<String>,
     /// Written summaries, read when a chat that has one is shown.
-    notes: HashMap<String, Result<String, String>>,
+    notes: Answers<String>,
     /// Compact into one fresh chat: the thread it is for, and its cost once the server has worked it out.
     compact: Option<(String, Option<Result<ApiCompact, String>>)>,
     renaming: bool,
@@ -259,9 +302,9 @@ impl BrowserView {
             sel: None,
             sel_row: None,
             loaded_at: 0.,
-            sums: HashMap::new(),
+            sums: Answers(vec![]),
             head: None,
-            notes: HashMap::new(),
+            notes: Answers(vec![]),
             compact: None,
             renaming: false,
             list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.)),
@@ -434,13 +477,16 @@ impl BrowserView {
     /// summary, when one is written).
     fn show(&mut self, r: ApiBrowseRow, cx: &mut Context<Self>) {
         let k = key(&r.machine, &r.sid);
-        if r.handoff == Some(true) && !self.notes.contains_key(&k) {
+        // the list may be a while old: the board knows how far a running chat is
+        let live = self.app.read(cx).snap.session(&k).map_or(0., |s| s.active);
+        let active = row_at(&r).unwrap_or(0.).max(live);
+        if r.handoff == Some(true) && self.notes.ask(&k, active) {
             let core = self.app.read(cx).core.clone();
             let (m, sid, k2) = (r.machine.clone(), r.sid.clone(), k.clone());
             cx.spawn(async move |this, cx| {
                 let res = cx.background_executor().spawn(async move { core.handoff_text(&m, &sid) }).await;
                 let _ = this.update(cx, |s, cx| {
-                    s.notes.insert(k2, res.map_err(|e| e.to_string()));
+                    s.notes.answer(&k2, active, res.map_err(|e| e.to_string()));
                     cx.notify();
                 });
             })
@@ -457,7 +503,7 @@ impl BrowserView {
             .snap
             .machine(&r.machine)
             .is_none_or(|m| m.features.is_empty() || m.features.iter().any(|f| f == "summary"));
-        if self.sums.contains_key(&k) || !can {
+        if !can || !self.sums.ask(&k, active) {
             return;
         }
         let core = self.app.read(cx).core.clone();
@@ -465,7 +511,7 @@ impl BrowserView {
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.chat_summary(&m, &sid) }).await;
             let _ = this.update(cx, |s, cx| {
-                s.sums.insert(k, res.map_err(|e| e.to_string()));
+                s.sums.answer(&k, active, res.map_err(|e| e.to_string()));
                 cx.notify();
             });
         })
@@ -622,14 +668,7 @@ impl BrowserView {
         let typed = self.rn.read(cx).value().to_string();
         let name = names::given(&typed, r.title.as_deref().unwrap_or(""));
         if name.is_empty() && !typed.trim().is_empty() {
-            self.app.update(cx, |s, cx| {
-                s.toast(
-                    "A name needs letters or digits.",
-                    Some("Use letters, digits, spaces and . , : ' + # ( ) - _".into()),
-                    true,
-                    cx,
-                )
-            });
+            self.app.update(cx, |s, cx| s.toast(names::name_wrong("").unwrap_or_default(), None, true, cx));
             return;
         }
         let me = cx.entity().downgrade();
@@ -1807,5 +1846,42 @@ mod tests {
         assert!(is_old(1000., 1031.));
         assert!(is_old(0., 1000.), "never loaded");
         assert!(is_old(1000., 900.), "the clock moved back");
+    }
+}
+
+#[cfg(test)]
+mod answers_tests {
+    use super::{Answers, KEPT};
+
+    #[test]
+    fn a_chat_is_read_again_after_an_error_or_newer_activity() {
+        let mut a = Answers(vec![]);
+        assert!(a.ask("studio:a", 5.));
+        assert!(!a.ask("studio:a", 5.), "on its way");
+        a.answer("studio:a", 5., Err("asleep".into()));
+        assert_eq!(a.get("studio:a"), Some(&Err("asleep".into())));
+
+        assert!(a.ask("studio:a", 5.), "tried again");
+        assert_eq!(a.get("studio:a"), None, "reading it");
+        a.answer("studio:a", 5., Ok("one"));
+        assert!(!a.ask("studio:a", 5.), "nothing new");
+
+        assert!(a.ask("studio:a", 9.), "it moved on");
+        assert_eq!(a.get("studio:a"), Some(&Ok("one")), "the old one shows until then");
+        a.answer("studio:a", 5., Ok("late"));
+        assert_eq!(a.get("studio:a"), Some(&Ok("one")));
+        a.answer("studio:a", 9., Ok("two"));
+        assert_eq!(a.get("studio:a"), Some(&Ok("two")));
+    }
+
+    #[test]
+    fn only_the_last_chats_are_kept() {
+        let mut a = Answers(vec![]);
+        for i in 0..KEPT + 1 {
+            a.ask(&i.to_string(), 1.);
+            a.answer(&i.to_string(), 1., Ok(i));
+        }
+        assert_eq!(a.0.len(), KEPT);
+        assert!(a.get("0").is_none() && a.get("1").is_some());
     }
 }

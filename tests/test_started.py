@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import features, fleet, server  # noqa: E402
-from tests.helpers import fresh_sb  # noqa: E402
+from tests.helpers import fresh_sb, hub_says, job_app, job_over  # noqa: E402
 from tests.test_dispatch import CHILD, FROM, Box  # noqa: E402
 from tests.test_server import MACH  # noqa: E402
 
@@ -35,9 +35,10 @@ class Base(unittest.TestCase):
         self.f, self.pushes = getattr(self, 'f', None) or Rows(), []
         self.state, cfg = state or Path(mkdtemp()), Path(mkdtemp())
         (cfg / 'caps.json').write_text(json.dumps({'desk': True, 'tower': True}))
-        app = server.App(fleet.Fleet(MACH, self.f, clock=lambda: self.now[0]), state_dir=self.state, web_dir=self.state, sleep=lambda s: None, poll_every=0,
-                         retry_waits=(0, 0), cfg_dir=cfg, pusher=lambda *a: self.pushes.append(a[:3]), clock=lambda: self.now[0])
+        app = job_app(fleet.Fleet(MACH, self.f, clock=lambda: self.now[0]), state_dir=self.state, web_dir=self.state, sleep=lambda s: None, poll_every=0,
+                      retry_waits=(0, 0), cfg_dir=cfg, pusher=lambda *a: self.pushes.append(a[:3]), clock=lambda: self.now[0])
         app._refresh_soon = lambda *a, **k: None
+        hub_says(app.feat.reaper)  # not the hub that may run on this computer
         app.check_folder = lambda *a, **k: None
         app.fleet.poll()
         app.feat.dispatch._poll_soon = lambda name: app.fleet.poll_one(name)
@@ -59,12 +60,7 @@ class Base(unittest.TestCase):
 
     def new(self, ua='', **kw):
         r = self.app.post('/api/new', dict({'machine': 'desk', 'folder': 'p', 'prompt': 'go'}, **kw), ua)
-        for _ in range(300):  # the launch job runs on its own thread
-            if (self.app.feat.started.d.get(f'desk/{CHILD}') or {}).get('src') == 'job':
-                break
-            time.sleep(0.01)
-        else:
-            self.fail('the start never finished')
+        self.assertTrue(job_over(self.app, r['job']), 'the start never finished')
         self.app.fleet.poll()
         return r
 

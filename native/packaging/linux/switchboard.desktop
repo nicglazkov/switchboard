@@ -2,7 +2,7 @@
 Type=Application
 Name=Switchboard
 Comment=The Claude Code chats from all your computers on one board
-Exec=Switchboard
+Exec=switchboard-app
 Icon=switchboard
 Terminal=false
 Categories=Development;Utility;

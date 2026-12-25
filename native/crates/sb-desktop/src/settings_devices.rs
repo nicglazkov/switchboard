@@ -41,6 +41,8 @@ const RESTART_TICKS: u32 = 60;
 #[derive(Default)]
 pub(super) struct Pane {
     devices: Option<Result<Vec<Device>, String>>,
+    /// Computers that were removed and that the home computer's hub has not forgotten yet.
+    unfinished: Vec<String>,
     loading: bool,
     /// Add a device: the code showing.
     add: Option<Add>,
@@ -311,9 +313,13 @@ impl SettingsView {
         self.dev.loading = true;
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.keys_devices() }).await;
+            let res = cx.background_executor().spawn(async move { core.keys_devices_and_removing() }).await;
             let _ = this.update(cx, |v, cx| {
                 v.dev.loading = false;
+                let res = res.map(|(list, unfinished)| {
+                    v.dev.unfinished = unfinished;
+                    list
+                });
                 v.devices_took(res.map_err(|e| e.to_string()), cx);
                 cx.notify();
             });
@@ -1158,6 +1164,10 @@ impl SettingsView {
             )
             .children(self.dev.add_err.as_ref().map(|e| self.devices_trouble(t, &format!("Couldn't get a code. {e}"))))
             .children(self.dev.error.as_ref().map(|e| self.devices_trouble(t, e)))
+            .children(
+                keys::removing_line(&self.dev.unfinished)
+                    .map(|l| div().text_size(px(12.5)).text_color(t.ink2).child(l)),
+            )
             .into_any_element()
     }
 

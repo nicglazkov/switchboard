@@ -12,6 +12,8 @@ pub const KEEP: Duration = Duration::from_secs(5);
 pub const REVIVE_KEEP: Duration = Duration::from_secs(120);
 /// And at most this much of it: a few lines of typing. More means something is leaning on the keyboard.
 pub const MAX: usize = 4096;
+/// Pasted text waits too, in its place among the keys, up to this much of it (a long log, not a whole file).
+pub const PASTE_MAX: usize = 256 * 1024;
 
 /// What the bar says about it.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -26,6 +28,8 @@ pub enum Held {
 #[derive(Default)]
 pub struct Typeahead {
     bytes: Vec<u8>,
+    /// How much of `bytes` was pasted, not typed.
+    pasted: usize,
     since: Option<Instant>,
     dropped: bool,
     /// How long these keys wait, when not `KEEP`.
@@ -50,14 +54,37 @@ impl Typeahead {
 
     /// A key typed at `now` while the link is away. False when it is not kept (and nothing typed before it either).
     pub fn key(&mut self, bytes: &[u8], now: Instant) -> bool {
-        if self.dropped || self.late(now) || self.bytes.len() + bytes.len() > MAX {
+        if self.dropped || self.late(now) || self.bytes.len() - self.pasted + bytes.len() > MAX {
             self.dropped = true;
             self.bytes.clear();
+            self.pasted = 0;
             return false;
         }
         self.since.get_or_insert(now);
         self.bytes.extend_from_slice(bytes);
         true
+    }
+
+    /// A paste at `now` while the link is away: it waits behind what was typed before it. False when it is not kept;
+    /// what waits already stays.
+    pub fn paste(&mut self, bytes: &[u8], now: Instant) -> bool {
+        if self.dropped || self.late(now) || !self.paste_fits(bytes.len()) {
+            return false;
+        }
+        self.since.get_or_insert(now);
+        self.pasted += bytes.len();
+        self.bytes.extend_from_slice(bytes);
+        true
+    }
+
+    /// There is room for a paste of `len` behind what waits.
+    pub fn paste_fits(&self, len: usize) -> bool {
+        self.pasted + len <= PASTE_MAX
+    }
+
+    /// Pasted text is among what waits.
+    pub fn has_paste(&self) -> bool {
+        self.pasted > 0
     }
 
     pub fn state(&self, now: Instant) -> Held {
@@ -178,5 +205,21 @@ mod tests {
         assert!(!t.key(b"b", t0), "never a part of what was typed");
         assert_eq!(t.state(t0), Held::Dropped);
         assert_eq!(t.open(t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_paste_waits_in_its_place_among_the_keys() {
+        let t0 = Instant::now();
+        let mut t = Typeahead::default();
+        assert!(t.key(b"look at ", t0));
+        let log = vec![b'x'; MAX * 2];
+        assert!(t.paste(&log, t0), "longer than typing may be");
+        assert!(t.key(b"!", t0), "a long paste leaves room for keys");
+        assert!(!t.paste(&vec![b'y'; PASTE_MAX], t0), "too long to hold");
+        assert_eq!(t.state(t0), Held::Waiting, "what waits already stays");
+        assert_eq!(t.open(t0), Some([b"look at ".as_slice(), &log, b"!"].concat()));
+        assert!(!t.has_paste());
+        assert!(t.key(b"a", t0));
+        assert!(!t.paste(b"b", t0 + KEEP), "too late to go in order");
     }
 }

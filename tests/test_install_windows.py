@@ -1,0 +1,535 @@
+"""scripts/install/install-server.ps1, run for real by PowerShell on Linux or a Mac, in a throwaway folder whose name has
+letters outside plain English in it. Skipped where there is no pwsh (or SB_TEST_PWSH, the path of one).
+
+What only Windows has is a stand-in: schtasks, tar.exe, and `powershell -File switchboard.ps1`, which starts the server
+the way Windows Script Host and cmd would, from the paths in SwitchboardServer.vbs. switchboard.ps1 itself is not run
+here, and neither is Windows: file locks, code pages and logon tasks need a real PC."""
+import hashlib, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, unittest, urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+INSTALL = ROOT / 'scripts' / 'install'
+PWSH = os.environ.get('SB_TEST_PWSH') or shutil.which('pwsh')
+
+SERVER = '''import http.server, os, socket
+socket.getfqdn = lambda *a: ""  # (http.server looks up a name before it listens, which can take long)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(VERSION.encode())
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(('127.0.0.1', int(os.environ['SWITCHBOARD_PORT'])), H).serve_forever()
+'''
+BAD = 'raise SystemExit(3)\n'
+
+# `powershell -NoProfile -ExecutionPolicy Bypass -File <switchboard.ps1> <verb>`
+CONTROL = r'''#!%(python)s
+import os, re, signal, subprocess, sys
+from pathlib import Path
+ctl = Path(sys.argv[sys.argv.index('-File') + 1])
+verb, base = sys.argv[sys.argv.index('-File') + 2], ctl.parent
+with open(os.environ['FAKE_LOG'], 'a') as f:
+    f.write('ctl ' + verb + '\n')
+pid = Path(os.environ['FAKE_LOG'] + '.pid')
+def stop():
+    if pid.exists():
+        try:
+            os.kill(int(pid.read_text()), signal.SIGKILL)
+        except OSError:
+            pass
+        pid.unlink()
+def start():
+    raw = (base / 'SwitchboardServer.vbs').read_bytes()
+    text = raw.decode('utf-16') if raw[:2] == b'\xff\xfe' else raw.decode('ascii')
+    line = text.split('.Run "', 1)[1].rsplit('", 0', 1)[0].replace('""', '"').replace('\\', '/')
+    folder, py, script = re.search(r'cd /d "([^"]+)".*&& "([^"]+)" -u "([^"]+)"', line).groups()
+    if not all(os.path.exists(p) for p in (folder, py, script)):
+        sys.exit('The system cannot find the path specified.')
+    p = subprocess.Popen([sys.executable, script], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pid.write_text(str(p.pid))
+if verb in ('stop', 'restart'):
+    stop()
+if verb == 'stop' and os.environ.get('FAKE_AT_STOP') and not Path(os.environ['FAKE_LOG'] + '.once').exists():
+    Path(os.environ['FAKE_LOG'] + '.once').write_text('')
+    subprocess.run(['bash', '-c', os.environ['FAKE_AT_STOP']], cwd=base, check=True)
+if verb in ('start', 'restart'):
+    start()
+'''
+SCHTASKS = r'''#!/bin/sh
+echo "schtasks $*" >> "$FAKE_LOG"
+case "$*" in *"/Create"*"/TN ${FAKE_NO_TASK:-none} "*) exit 1 ;; esac
+verb=$1
+while [ $# -gt 0 ]; do [ "$1" = /TN ] && name=$2; shift; done
+d="$(dirname "$0")/../tasks"; mkdir -p "$d"
+case "$verb" in
+  /Create) touch "$d/$name" ;;
+  /Query) [ -z "$FAKE_NO_QUERY" ] || { echo "ERROR: Access is denied." >&2; exit 1; }
+          [ -e "$d/$name" ] || { echo "ERROR: The system cannot find the file specified." >&2; exit 1; } ;;
+  /Delete) [ -e "$d/$name" ] && [ "$name" != "${FAKE_KEEP_TASK:-}" ] || { echo "ERROR: Access is denied." >&2; exit 1; }
+           rm "${d:?}/${name:?}" ;;
+esac
+exit 0
+'''
+
+# The list of processes, which only Windows has: what procs.json says, for the names a filter asks for.
+CIM = r'''function Get-CimInstance([string]$Class, [string]$Filter) {
+    Get-Content -Raw "$env:FAKE_LOG.procs" -ErrorAction SilentlyContinue | ConvertFrom-Json |
+        ForEach-Object { $_ } | Where-Object { $Filter -like "*Name = '$($_.Name)'*" }
+}
+'''
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+class Encodings(unittest.TestCase):
+    """Read, not run, so this part runs everywhere."""
+
+    def test_no_path_is_written_as_plain_ascii(self):
+        plain = ("(Join-Path $new '.pin')", "\\SHA256SUMS')", 'Set-Content -Path $ByHandNote ')  # these hold no path
+        for name in ('install-server.ps1', 'switchboard.ps1', 'install-agent.ps1'):
+            text = (INSTALL / name).read_text(encoding='utf-8')
+            text.encode('ascii')  # Windows PowerShell reads a script with no mark at its start as the PC's code page
+            for line in text.splitlines():
+                if 'Set-Content' in line and not any(p in line for p in plain):
+                    self.assertIn('-Encoding unicode', line, name)
+                self.assertNotIn('print(sys.executable)', line, 'a path read through a pipe')
+
+
+@unittest.skipUnless(PWSH and os.name != 'nt', 'needs pwsh, on Linux or a Mac')
+class Windows(unittest.TestCase):
+    USER = 'José 山田'
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sb-win-')).resolve()
+        self.addCleanup(self.cleanup)
+        self.home = self.tmp / self.USER
+        self.base = self.home / 'AppData' / 'Local' / 'Switchboard'
+        self.fake = self.tmp / 'bin'
+        self.base.parent.mkdir(parents=True)
+        self.fake.mkdir()
+        self.log = self.tmp / 'calls.log'
+        for name, text in (('powershell', CONTROL % {'python': sys.executable}), ('schtasks', SCHTASKS), ('ssh', '#!/bin/sh\n'),
+                           ('tar.exe', '#!/bin/sh\nexec tar "$@"\n'), ('python', f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')):
+            (self.fake / name).write_text(text)
+            (self.fake / name).chmod(0o755)
+        cim = self.home / '.local' / 'share' / 'powershell' / 'Modules' / 'CimCmdlets'
+        cim.mkdir(parents=True)
+        (cim / 'CimCmdlets.psm1').write_text(CIM)
+        self.port = free_port()
+        self.env = dict(HOME=str(self.home), LOCALAPPDATA=str(self.base.parent), PATH=f'{self.fake}:/usr/bin:/bin', LANG='C.UTF-8',
+                        SWITCHBOARD_PORT=str(self.port), SWITCHBOARD_INSTALL_WAIT='4', FAKE_LOG=str(self.log),
+                        DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1', POWERSHELL_TELEMETRY_OPTOUT='1')
+
+    def cleanup(self):
+        try:
+            os.kill(int(Path(f'{self.log}.pid').read_text()), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+        subprocess.run(['chmod', '-R', 'u+rwx', str(self.tmp)])
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def kit(self, version, server=SERVER, python=True):
+        d = self.tmp / f'kit-{version}'
+        shutil.rmtree(d, ignore_errors=True)
+        for sub in ('server', 'agent', 'scripts/install', 'native/dist', 'python/tree/python'):
+            (d / sub).mkdir(parents=True)
+        (d / 'server' / 'server.py').write_text(f'VERSION = {version!r}\n' + server)
+        (d / 'agent' / 'sb.py').write_text('# the agent\n')
+        (d / 'VERSION').write_text(f'{version} (abc1234)\n')
+        for f in ('switchboard-hub.exe', 'switchboard-node.exe'):
+            (d / 'native' / 'dist' / f).write_text(f'{f} {version}')
+        for f in ('install-server.ps1', 'switchboard.ps1', 'setup.py', 'install-agent.sh', 'install-agent.ps1'):
+            shutil.copy(INSTALL / f, d / 'scripts' / 'install' / f)
+        with open(d / 'scripts' / 'install' / 'switchboard.ps1', 'a') as f:
+            f.write(f'# {version}\n')
+        if python:
+            exe = d / 'python' / 'tree' / 'python' / 'python.exe'
+            exe.write_text(f'#!/bin/sh\n# {version}\nexec "{sys.executable}" "$@"\n')
+            exe.chmod(0o755)
+            arc = d / 'python' / 'python-windows-x86_64.tar.gz'
+            subprocess.run(['tar', '-czf', str(arc), '-C', str(d / 'python' / 'tree'), 'python'], check=True)
+            (d / 'python' / 'SHA256SUMS').write_text(f'{hashlib.sha256(arc.read_bytes()).hexdigest()}  {arc.name}\n')
+        return d
+
+    def install(self, kit, *args, **env):
+        for f in (self.log, Path(f'{self.log}.once')):
+            f.unlink(missing_ok=True)
+        r = subprocess.run([PWSH, '-NoProfile', '-File', str(kit / 'scripts/install/install-server.ps1'), '-NoSetup', '-NoLink', *args],
+                           env={k: v for k, v in dict(self.env, **env).items() if v is not None}, cwd=str(self.tmp),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
+        return r.returncode, re.sub(r'\x1b\[[0-9;]*m', '', (r.stdout + r.stderr).decode('utf-8', 'replace'))
+
+    def answer(self, within=5):
+        end = time.time() + within
+        while True:
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/', timeout=2) as r:
+                    return r.read().decode()
+            except OSError:
+                if time.time() > end:
+                    return None
+                time.sleep(0.1)
+
+    def announcers(self):
+        """Apple's dns-sd as our server leaves it running, then others like it that are not ours."""
+        rows, ps = [], []
+        for name, line in (('dns-sd.exe', f'"C:\\Windows\\System32\\dns-sd.exe" -R "Switchboard on pc" _switchboard._tcp local {self.port} url=http://192.0.2.5'),
+                           ('dns-sd.exe', 'dns-sd.exe -R x _switchboard._tcp local 1 url=http://192.0.2.5'),  # a second server here
+                           ('dns-sd.exe', f'dns-sd.exe -R x _http._tcp local {self.port} url=http://192.0.2.5'),
+                           ('dns-sd.exe', 'dns-sd.exe -B _switchboard._tcp'),
+                           ('mDNSResponder.exe', f'mDNSResponder.exe _switchboard._tcp local {self.port} url=x')):
+            p = subprocess.Popen(['sleep', '600'])
+            self.addCleanup(lambda p=p: (p.kill(), p.wait()))
+            ps.append(p)
+            rows.append({'Name': name, 'CommandLine': line, 'ProcessId': p.pid, 'ExecutablePath': None})
+        Path(f'{self.log}.procs').write_text(json.dumps(rows))
+        return ps
+
+    def only_ours_ended(self, ps):
+        ps[0].wait(5)
+        self.assertEqual([p.poll() for p in ps[1:]], [None] * 4)
+
+    def calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def files(self):
+        """Everything in the server's folder but its logs, with what is in it."""
+        return {str(p.relative_to(self.base)): p.read_bytes() for p in sorted(self.base.rglob('*')) if p.is_file() and '/logs/' not in str(p)}
+
+    def installed(self, version='1.0.0', **kw):
+        code, out = self.install(self.kit(version, **kw))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.answer(), version)
+        return out
+
+
+class Names(Windows):
+    def test_a_first_install_starts_and_leaves_nothing_behind(self):
+        out = self.installed()
+        self.assertIn('Switchboard 1.0.0 is running now.', out)
+        self.assertEqual({p.name for p in self.base.iterdir()},
+                         {'app', 'python', 'downloads', 'logs', 'switchboard-hub.exe', 'switchboard.ps1', 'python.txt',
+                          'SwitchboardServer.vbs', 'SwitchboardHub.vbs', 'SwitchboardDownloads.vbs'})
+        for part in ('Server', 'Hub', 'Downloads'):
+            text = (self.base / f'Switchboard{part}.vbs').read_bytes()
+            self.assertEqual(text[:2], b'\xff\xfe')
+            self.assertIn(self.USER, text.decode('utf-16'))
+        self.assertEqual((self.base / 'python.txt').read_text('utf-16').strip().replace('\\', '/'), str(self.base / 'python' / 'python.exe'))
+
+    def test_this_pcs_own_python_in_that_folder_is_found(self):
+        here = self.home / 'Python'
+        here.mkdir()
+        (here / 'python').symlink_to(sys.executable)
+        code, out = self.install(self.kit('1.0.0', python=False), PATH=f'{here}:{self.env["PATH"]}')
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.base / 'python.txt').read_text('utf-16').strip(), str(here / 'python'))
+
+    def test_an_update_writes_the_old_files_again(self):
+        self.installed()
+        for f in ('python.txt', 'SwitchboardServer.vbs', 'SwitchboardHub.vbs', 'SwitchboardDownloads.vbs'):  # as before: ? for each letter
+            p = self.base / f
+            p.write_bytes(p.read_text('utf-16').encode('ascii', 'replace'))
+        (self.base / 'SwitchboardNode.vbs').write_text('cd /d "Jos?"')
+        self.installed('2.0.0')
+        for f in ('python.txt', 'SwitchboardServer.vbs', 'SwitchboardNode.vbs'):
+            self.assertIn(self.USER, (self.base / f).read_text('utf-16'))
+
+
+class FailedUpdate(Windows):
+    """Whatever fails, the server from before is there again, whole, and running."""
+
+    def test_each_step_that_fails_puts_everything_back(self):
+        self.installed()
+        before = self.files()
+        steps = {
+            'the server': dict(FAKE_AT_STOP='rm -r new/app'),
+            'the hub': dict(FAKE_AT_STOP='rm new/switchboard-hub.exe'),
+            'the downloads': dict(FAKE_AT_STOP='rm -r new/downloads'),
+            'Python': dict(FAKE_AT_STOP='rm -r python.new'),
+            'the command': dict(FAKE_AT_STOP=f'rm "{self.tmp}/kit-2.0.0/scripts/install/switchboard.ps1"'),
+            'the server task': dict(FAKE_NO_TASK='SwitchboardServer'),
+            'the downloads task': dict(FAKE_NO_TASK='SwitchboardDownloads'),
+        }
+        for step, env in steps.items():
+            with self.subTest(step=step):
+                code, out = self.install(self.kit('2.0.0'), **env)
+                self.assertEqual(code, 1, out)
+                self.assertIn('The server that was here before was put back. Switchboard 1.0.0 is running now.', out)
+                self.assertEqual(self.answer(), '1.0.0')
+                self.assertEqual(self.files(), before)
+        with self.subTest(step='the new server does not start'):
+            code, out = self.install(self.kit('2.0.0', server=BAD))
+            self.assertEqual(code, 1, out)
+            self.assertIn('install-server: the new server did not start. The server that was here before was put back. '
+                          'Switchboard 1.0.0 is running now.', out)
+            self.assertEqual((self.answer(), self.files()), ('1.0.0', before))
+        self.installed('2.0.0')
+
+    def test_a_copy_that_fails_never_stops_the_server(self):
+        self.installed()
+        before = self.files()
+        for f in ('native/dist/switchboard-hub.exe', 'native/dist/switchboard-node.exe', 'server/server.py'):
+            with self.subTest(file=f):
+                kit = self.kit('2.0.0')
+                (kit / f).chmod(0)
+                code, out = self.install(kit)
+                self.assertEqual(code, 1, out)
+                self.assertIn('Nothing was changed.', out)
+                self.assertNotIn('ctl stop', self.calls())
+                self.assertEqual((self.answer(), self.files()), ('1.0.0', before))
+
+    def test_a_file_that_cannot_be_deleted_does_not_put_one_server_in_the_other(self):
+        self.installed()
+        kit = self.kit('2.0.0', server=BAD)
+        held = kit / 'server' / 'held'
+        held.mkdir()
+        (held / 'x').write_text('')
+        code, out = self.install(kit, FAKE_AT_STOP='chmod 555 new/app/server/held')
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.answer(), '1.0.0')
+        self.assertEqual(sorted(p.name for p in (self.base / 'app').iterdir()), ['VERSION', 'agent', 'install', 'server'])
+
+    def test_nothing_is_moved_into_a_folder_that_is_there(self):
+        text = (INSTALL / 'install-server.ps1').read_text()
+        move = text[text.index('function MoveTo('):text.index('function SetAside(')]
+        for d in ('a', 'b'):
+            (self.tmp / d).mkdir()
+        r = subprocess.run([PWSH, '-NoProfile', '-c', f"$ErrorActionPreference='Stop'; $Tries=1; {move}\nMoveTo '{self.tmp}/a' '{self.tmp}/b'"],
+                           env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(list((self.tmp / 'b').iterdir()), [])
+
+    def test_a_folder_moves_whole_or_not_at_all(self):
+        """Move-Item copies and deletes when a file in the folder is open, and leaves half of it in each place."""
+        text = (INSTALL / 'install-server.ps1').read_text()
+        move = text[text.index('function MoveTo('):text.index('function SetAside(')]
+        half = "function Move-Item { Rename-Item (Join-Path $args[1] 'x') 'half'; throw 'in use' }"
+        (self.tmp / 'a').mkdir()
+        (self.tmp / 'a' / 'x').write_text('')
+        (self.tmp / 'f').write_text('one file')
+        r = subprocess.run([PWSH, '-NoProfile', '-c', f"$ErrorActionPreference='Stop'; $Tries=1; {half}; {move}\nMoveTo '{self.tmp}/a' '{self.tmp}/b'; "
+                            f"MoveTo '{self.tmp}/f' '{self.tmp}/g'"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(([p.name for p in (self.tmp / 'b').iterdir()], (self.tmp / 'g').read_text()), (['x'], 'one file'))
+        self.assertFalse((self.tmp / 'a').exists() or (self.tmp / 'f').exists())
+
+    def test_a_run_that_was_killed_is_undone_by_the_next_one(self):
+        self.installed()
+        before = self.files()
+        old = self.base / 'old'
+        old.mkdir()
+        (old / 'had.txt').write_text('\n'.join(p.name for p in self.base.iterdir() if p != old) + '\n*running', encoding='utf-16')
+        for n in ('app', 'python', 'switchboard-hub.exe'):
+            (self.base / n).rename(old / n)
+        (self.base / 'app').mkdir()  # half of a new server
+        (self.base / 'by-hand.txt').write_text('new')
+        code, out = self.install(self.kit('2.0.0', server=BAD))
+        self.assertEqual(code, 1, out)
+        self.assertIn('The last update stopped before it finished.', out)
+        self.assertEqual((self.answer(), self.files()), ('1.0.0', before))
+
+    def test_a_first_install_that_does_not_start_says_so(self):
+        code, out = self.install(self.kit('1.0.0', server=BAD))
+        self.assertEqual(code, 1, out)
+        self.assertIn('install-server: the server did not start. See: powershell -File', out)
+        self.assertNotIn('put back', out)
+        self.assertTrue((self.base / 'switchboard.ps1').exists(), 'for its logs')
+
+
+class Announcer(Windows):
+    """dns-sd outlives a server that is ended, and runs in its app folder, so that folder could not be replaced."""
+
+    def test_an_update_ends_the_one_the_old_server_left(self):
+        self.installed()
+        ps = self.announcers()
+        self.installed('2.0.0')  # (switchboard.ps1 is a stand-in here, as the one on the PC may be an old one)
+        self.only_ours_ended(ps)
+
+    def test_stopping_the_server_ends_it(self):
+        self.base.mkdir()
+        shutil.copy(INSTALL / 'switchboard.ps1', self.base)
+        ps = self.announcers()
+        r = subprocess.run([PWSH, '-NoProfile', '-File', str(self.base / 'switchboard.ps1'), 'stop'], env=self.env, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, 'Stopped.'), r.stderr)
+        self.only_ours_ended(ps)
+
+    def test_a_second_server_never_ends_the_first_ones(self):
+        """With only SWITCHBOARD_BASE set, the port is in that server's env.txt. Without one nobody knows it."""
+        kit, second = self.kit('1.0.0'), self.home / 'second'
+        env = dict(SWITCHBOARD_BASE=str(second), SWITCHBOARD_PORT=None, FAKE_LOG=str(self.log))
+        for what, files, ended in (('noted', {'by-hand.txt': '', 'env.txt': 'SWITCHBOARD_PORT=9130'}, True),
+                                   ('no env.txt', {'by-hand.txt': ''}, False), ('no port in it', {'by-hand.txt': '', 'env.txt': 'SWITCHBOARD_TZ=UTC'}, False),
+                                   ('no notes at all', {}, False)):
+            for how in ('uninstall', 'stop', 'stop, run from its folder with nothing set'):
+                if 'nothing set' in how and not files:
+                    continue  # (only its by-hand.txt says that it's a server of its own)
+                with self.subTest(what, how=how):
+                    shutil.rmtree(second, ignore_errors=True)
+                    second.mkdir()
+                    for name, text in files.items():
+                        (second / name).write_text(text, encoding='utf-16')
+                    self.announcers()
+                    rows = json.loads(Path(f'{self.log}.procs').read_text())[:2]
+                    ps = []
+                    for row, port in zip(rows, (8130, 9130)):
+                        ps.append(subprocess.Popen(['sleep', '600']))
+                        self.addCleanup(lambda p=ps[-1]: (p.kill(), p.wait()))
+                        row.update(ProcessId=ps[-1].pid, CommandLine=f'dns-sd.exe -R x _switchboard._tcp local {port} url=http://192.0.2.5')
+                    Path(f'{self.log}.procs').write_text(json.dumps(rows))
+                    if how == 'uninstall':
+                        code, out = self.install(kit, '-Uninstall', **env)
+                    else:
+                        shutil.copy(INSTALL / 'switchboard.ps1', second)
+                        r = subprocess.run([PWSH, '-NoProfile', '-File', str(second / 'switchboard.ps1'), 'stop'], capture_output=True, text=True,
+                                           env={k: v for k, v in dict(self.env, **env).items() if v is not None and (how == 'stop' or k != 'SWITCHBOARD_BASE')})
+                        code, out = r.returncode, r.stdout + r.stderr
+                    self.assertEqual(code, 0, out)
+                    if ended:
+                        ps[1].wait(5)
+                    self.assertEqual([p.poll() is None for p in ps], [True, not ended])
+
+
+class Again(Windows):
+    """What an earlier run was told is kept by the next one (#321)."""
+
+    def test_the_hub_stays_on_the_address_it_was_given(self):
+        code, out = self.install(self.kit('1.0.0'), SWITCHBOARD_HUB_LISTEN='127.0.0.1:8132')
+        self.assertEqual(code, 0, out)
+        self.installed('2.0.0')
+        self.assertIn('SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132', (self.base / 'SwitchboardHub.vbs').read_text('utf-16'))
+
+    def test_a_server_run_by_hand_keeps_its_ports(self):
+        code, out = self.install(self.kit('1.0.0'), '-NoTasks', SWITCHBOARD_HUB_PORT='9132')
+        self.assertEqual(code, 0, out)
+        code, out = self.install(self.kit('2.0.0'), '-NoTasks', SWITCHBOARD_PORT=None)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls().count('ctl restart'), 1)
+        kept = (self.base / 'env.txt').read_text('utf-16')
+        self.assertIn(f'SWITCHBOARD_PORT={self.port}', kept)
+        self.assertIn('SWITCHBOARD_HUB_PORT=9132', kept)
+
+    def test_keys_only_is_not_opened(self):
+        kit = self.kit('1.0.0')
+        (kit / 'server' / 'keys.py').write_text("print('only')\n")
+        code, out = self.install(kit, '-Keys')
+        self.assertEqual(code, 0, out)
+        self.assertIn('Keys only is on here and stays on.', out)
+        self.assertNotIn('ctl keys', self.calls())
+
+    def test_optional_settings_and_what_starts_at_sign_in(self):
+        kit = self.kit('1.0.0')
+        (kit / 'scripts' / 'install' / 'setup.py').write_text('import sys\nprint(sys.argv[1:])\n')
+        code, out = self.install(kit, '-Set', 'ai_chat_names=on,ai_ask_cards=off')
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"['--server', 'http://127.0.0.1:{self.port}', '--set', 'ai_chat_names=on,ai_ask_cards=off']", out)
+        self.assertEqual(out.count('The server starts when you sign in'), 2, 'before it and in the last lines')
+        code, out = self.install(kit, '-NoTasks')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('--set', out)
+        self.assertEqual(out.count("The server doesn't start by itself."), 2)
+        code, out = self.install(kit, '-NoStart', '-Set', 'ai_chat_names=on')
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.calls(), [], 'said before anything is touched')
+
+
+class NoHub(Windows):
+    def hub(self):
+        return ((self.base / 'switchboard-hub.exe').exists(), (self.base / 'SwitchboardHub.vbs').exists(), (self.tmp / 'tasks' / 'SwitchboardHub').exists())
+
+    def test_the_hub_that_was_here_goes_once_the_new_server_runs(self):
+        self.installed()
+        before = self.files()
+        code, out = self.install(self.kit('2.0.0', server=BAD), '-NoHub')
+        self.assertEqual(code, 1, out)
+        self.assertNotIn('is stopped and removed', out)
+        self.assertEqual((self.answer(), self.files(), self.hub()), ('1.0.0', before, (True, True, True)))
+        for version, said in (('3.0.0', 1), ('4.0.0', 0)):
+            code, out = self.install(self.kit(version), '-NoHub')
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count('The hub that was here is stopped and removed (-NoHub).'), said, out)
+            self.assertNotIn('could not be removed', out)
+            self.assertEqual((self.answer(), self.hub()), (version, (False, False, False)))
+        self.installed('5.0.0')
+        self.assertEqual(self.hub(), (True, True, True))
+
+    def test_a_logon_task_that_stays_is_named(self):
+        self.installed()
+        code, out = self.install(self.kit('2.0.0'), '-NoHub', FAKE_KEEP_TASK='SwitchboardHub')
+        self.assertEqual(code, 0, out)
+        self.assertIn('The logon task SwitchboardHub could not be removed', out)
+        self.assertEqual(self.answer(), '2.0.0')
+
+
+class Standby(Windows):
+    ALL = ['SwitchboardDownloads', 'SwitchboardHub', 'SwitchboardServer']
+
+    def tasks(self):
+        return sorted(p.name for p in (self.tmp / 'tasks').iterdir())
+
+    def test_a_standby_starts_nothing_at_sign_in_until_it_is_installed_again(self):
+        for flag in ('-Standby', '-NoTasks'):
+            with self.subTest(flag=flag):
+                self.installed()
+                self.assertEqual(self.tasks(), self.ALL)
+                code, out = self.install(self.kit('1.0.0'), flag)
+                self.assertEqual(code, 0, out)
+                self.assertIn('Switchboard no longer starts when you sign in.', out)
+                self.assertEqual(self.tasks(), [])
+                self.assertEqual(self.answer(0.5), None if flag == '-Standby' else '1.0.0')
+        self.installed()
+        self.assertEqual(self.tasks(), self.ALL)
+        self.assertFalse((self.base / 'by-hand.txt').exists())
+
+    def test_a_task_that_cannot_be_removed_puts_the_server_back(self):
+        self.installed()
+        before = self.files()
+        code, out = self.install(self.kit('2.0.0'), '-Standby', FAKE_KEEP_TASK='SwitchboardDownloads')
+        self.assertEqual(code, 1, out)
+        self.assertIn('could not remove the logon task SwitchboardDownloads', out)
+        self.assertEqual((self.tasks(), self.answer(), self.files()), (self.ALL, '1.0.0', before))
+
+    def test_an_update_of_a_standby_that_was_killed_starts_nothing(self):
+        self.installed()
+        code, out = self.install(self.kit('1.0.0'), '-Standby')
+        self.assertEqual(code, 0, out)
+        # killed right after the list was written; the next run ends before it gets to stop anything
+        kit = self.kit('2.0.0')
+        self.install(kit, '-Standby', FAKE_AT_STOP='cp old/had.txt "$FAKE_LOG.had"')
+        had = Path(f'{self.log}.had').read_text('utf-16')
+        self.assertIn('app', had.split())
+        self.assertNotIn('*running', had)
+        old = self.base / 'old'
+        old.mkdir()
+        shutil.copy(f'{self.log}.had', old / 'had.txt')
+        self.log.write_text('')
+        code, out = self.install(self.kit('3.0.0'), '-Standby')
+        self.assertEqual(code, 0, out)
+        self.assertIn('The last update stopped before it finished.', out)
+        self.assertNotIn('ctl start', self.calls())
+        self.assertIsNone(self.answer(0.5))
+
+    def test_a_killed_update_of_a_running_server_is_written_down_as_one(self):
+        self.installed()
+        self.install(self.kit('2.0.0'), FAKE_AT_STOP='cp old/had.txt "$FAKE_LOG.had"')
+        self.assertIn('*running', Path(f'{self.log}.had').read_text('utf-16').split())
+
+    def test_logon_tasks_that_could_not_be_looked_for_are_named(self):
+        code, out = self.install(self.kit('1.0.0'), '-Standby', FAKE_NO_QUERY='1')
+        self.assertEqual(code, 0, out)
+        self.assertIn('Windows did not say whether the logon task SwitchboardServer is still there', out)
+
+    def test_a_second_server_leaves_the_real_ones_tasks(self):
+        self.installed()
+        code, out = self.install(self.kit('2.0.0'), '-NoTasks', '-NoStart', SWITCHBOARD_BASE=str(self.tmp / 'second'), SWITCHBOARD_PORT=str(free_port()))
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.tasks(), self.answer()), (self.ALL, '1.0.0'))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -52,9 +52,15 @@ update key, is built into the app. The app uses it in three checks:
 3. The file. The app compares the downloaded file's size and SHA-256 with the signed list, and deletes the file
    if either is wrong.
 
-So neither your home computer nor GitHub can change what the app installs. The home computer's own update
-relies on the same check: the app reads the expected SHA-256 from the signed list, and the home computer installs
-the download only if it matches.
+So neither your home computer nor GitHub can change what the app installs.
+
+The home computer checks its own updates too. It has the update key from the kit it was installed from. Before it
+downloads a new version, it reads that release's list and signature and stops if the signature is missing or wrong,
+or if the list is for another version. It installs the download only if its SHA-256 is the one in the signed list.
+When an update is refused, **Settings**, **Server** says why.
+
+The install line doesn't check the signature. It checks the kit against the `.sha256` file next to it, which catches
+a damaged download but not a file that somebody swapped along with its number.
 
 ### Builds without updates {#builds-without-updates}
 
@@ -104,7 +110,15 @@ app reconnects automatically when the home computer is back. **What's new** open
 
 !!! note ""
     A home computer on Windows, one you start by hand from a copy of the code, and one older than version 0.8.11
-    can't update themselves from the app. Update them by hand.
+    can't update themselves from the app. Update them by hand. The same goes for one installed from a kit that was
+    made without an update key. It says "This server has no release key".
+
+    On Windows, that means getting the new version and running `install-server.ps1` from it on that PC. The steps are
+    under **Windows** in the next section.
+
+    A home computer on a Mac or Linux that you set up from inside the app, with version 0.9.23 or older, can't take
+    0.9.24 from the app either: **Update server** fails. Run the install line below on it once. Later updates work
+    from the app again.
 
 ### Update the home computer by hand
 
@@ -130,6 +144,10 @@ Updating by hand keeps your computers, settings and history.
     ```powershell
     powershell -ExecutionPolicy Bypass -File scripts\install\install-server.ps1
     ```
+
+    If any part of the update fails, the installer puts the old server back, starts it, and says which version is
+    running. If a file is in use and the old server can't go back, it stays in `%LOCALAPPDATA%\Switchboard\old`.
+    Restart the PC and run the installer again, and it goes back first.
 
 === "Started by hand"
 
@@ -176,7 +194,11 @@ back to an older release.
   **Try it again**.
 - The home computer: Switchboard keeps the old version until the new one answers. If the new one hasn't
   answered after a minute, it puts the old one back and starts it again, and **Settings**, **Server** says what
-  happened. **Update server** tries again.
+  happened. **Update server** tries again. An update that fails before it starts installing, such as a download that
+  isn't signed by us, changes nothing and restarts nothing.
+
+On Linux with systemd, an update writes the service files again. Put your own settings for the server, such as
+`SWITCHBOARD_TZ`, in `~/.config/switchboard/server.env`, one `KEY=value` per line. An update leaves that file alone.
 
 An update replaces only the program, so a version that was put back finds your settings as they were.
 
@@ -223,6 +245,16 @@ The new version crashed or didn't open in its first 20 seconds, so Switchboard w
 1. Keep using the version you have. The app offers the next release as usual.
 2. To try the same version once more, open **Settings**, select **Updates**, and click **Try it again**.
 3. If it fails again, report it. See [Get help](support.md).
+
+### The server can't tell its version {#version-unknown}
+
+Its files don't all come from one version, or it runs from a copy with no `VERSION` file. It won't update itself
+then, because it can't tell a newer version from an older one. Run the install line again on the home computer.
+
+### An update is already running
+
+Only one update or install of the home computer runs at a time. Wait until the first one ends, then try again. If it
+never ends, restart the home computer.
 
 ### Update server isn't offered
 

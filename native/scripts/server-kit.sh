@@ -18,7 +18,11 @@ for f in server/server.py agent/sb.py native/crates/sb-core/src/term/schemes.jso
   [ -f "$SRC/$f" ] || { echo "server-kit: no $SRC/$f" >&2; exit 1; }
 done
 case "$(uname -s)" in Darwin) OSN=mac ;; *) OSN=linux ;; esac
-rm -rf "$KIT"
+# Only a kit from an earlier run is removed, never another folder that was named by mistake.
+if [ -L "$KIT" ] || { [ -e "$KIT" ] && [ ! -f "$KIT/scripts/install/install-server.sh" ] && [ -n "$(ls -A "$KIT")" ]; } || [ -e "$KIT/.git" ]; then
+  echo "server-kit: $KIT has something else in it, so it was left alone" >&2; exit 1
+fi
+rm -rf "${KIT:?}"
 mkdir -p "$KIT/agent" "$KIT/scripts/install" "$KIT/native/dist"
 # The server without caches, everything else as it is in the repository.
 ( cd "$SRC" && tar -cf - --exclude '__pycache__' --exclude '*.pyc' server ) | ( cd "$KIT" && tar -xf - )
@@ -28,8 +32,18 @@ cp "$SRC/native/crates/sb-core/src/term/schemes.json" "$KIT/native/crates/sb-cor
 for f in install-server.sh setup.py switchboard install-agent.sh install-agent.ps1; do
   if [ -f "$SRC/scripts/install/$f" ]; then cp "$SRC/scripts/install/$f" "$KIT/scripts/install/$f"; fi
 done
+# Which version this is (install-server.sh puts it next to the server). Without it the server can't say its version,
+# and then takes no update. (Cargo.toml is the one beside this script: the build scripts' kit/ has none.)
+VER=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$(dirname "$0")/../Cargo.toml" 2>/dev/null | head -n 1 || true)
+if [ -n "$VER" ]; then
+  printf '%s\n' "$VER" > "$KIT/VERSION"
+  CODE=$(python3 -B "$KIT/server/serverctl.py" codeprint "$KIT" 2>/dev/null || true)
+  [ -z "$CODE" ] || printf 'code %s\n' "$CODE" >> "$KIT/VERSION"
+fi
 chmod 755 "$KIT/scripts/install/install-server.sh" "$KIT/scripts/install/switchboard"
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d ' ' -f 1; else shasum -a 256 "$1" | cut -d ' ' -f 1; fi; }
+# The key this kit's server checks updates with (see pack-server-kit.sh); a build without one makes a kit without it.
+if [ -n "${SB_UPDATE_PUBKEY:-}" ]; then printf '%s\n' "$SB_UPDATE_PUBKEY" > "$KIT/server/update.pub"; fi
 PYS=""
 if [ -f "$SRC/python/SHA256SUMS" ]; then
   for a in "$SRC"/python/python-"$OSN"-*.tar.gz; do

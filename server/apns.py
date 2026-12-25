@@ -1,4 +1,4 @@
-"""Apple push: straight to Apple over HTTP/2 via curl with an ES256 provider token (Apns), or through a push
+"""Apple push: straight to Apple over HTTP/2 via curl (on Windows its own web client, winhttp.py) with an ES256 provider token (Apns), or through a push
 gateway that holds the key (Gateway). Router works with either."""
 import base64, hashlib, hmac, json, os, re, subprocess, threading, time, urllib.error, urllib.request
 from pathlib import Path
@@ -34,7 +34,7 @@ class Apns:
             return self._tok
 
     def _auth(self):
-        """The authorization header for curl's `-H @-`: on stdin, never in argv, which `ps` shows every local user."""
+        """The authorization header for curl's `-H @-` (_run puts it in what curl reads on stdin)."""
         return f'authorization: bearer {self.jwt()}\n'
 
     def _host(self, sandbox=None):
@@ -42,10 +42,39 @@ class Apns:
         the caller names the other (Router)."""
         return HOSTS[bool(self.sandbox if sandbox is None else sandbox)]
 
+    def _hidden(self, args):
+        """(args, config): the headers, the body and the address leave the command line, which `ps` shows every local
+        user, for a config curl reads on stdin (`-K -`). Nothing is written to disk."""
+        shown, lines, it = [], [], iter(args)
+        for a in it:
+            if a in ('-H', '-d'):
+                name, v = 'header' if a == '-H' else 'data', next(it)
+                v = self._auth().strip() if v == '@-' else v
+            elif '://' in a:
+                name, v = 'url', a
+            else:
+                shown.append(a)
+                continue
+            lines.append(f'{name} = {json.dumps(v, ensure_ascii=False)}\n')  # curl reads \\ \" \n \r \t as JSON does
+        return [*shown, '-K', '-'], ''.join(lines)
+
+    def _windows(self, args):
+        """The same request without curl: Windows' own can't do HTTP/2."""
+        import winhttp
+        it = list(zip(args, args[1:]))
+        heads = [self._auth().strip() if v == '@-' else v for a, v in it if a == '-H']
+        try:
+            return winhttp.post(args[-1], heads, next(v for a, v in it if a == '-d').encode())
+        except OSError as e:
+            return 0, e.strerror or type(e).__name__
+
     def _run(self, args):
         """(HTTP status, Apple's answer). Status 0 when curl itself failed: Apple was not reached."""
+        if os.name == 'nt' and self.runner is subprocess.run:
+            return self._windows(args)
+        args, config = self._hidden(args)
         try:
-            r = self.runner(args, input=self._auth(), capture_output=True, text=True, timeout=20)
+            r = self.runner(args, input=config, capture_output=True, text=True, timeout=20)
         except (OSError, subprocess.SubprocessError) as e:
             return 0, str(e)[:200]
         lines = (r.stdout or '').rstrip('\n').rsplit('\n', 1)
@@ -84,8 +113,10 @@ class Apns:
         other; one that cannot be delivered within a day is dropped, not shown late."""
         if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
             raise ValueError('bad device token')
-        payload = json.dumps({'aps': {'alert': {'title': title, 'body': body}, 'sound': 'default',
-                                      'thread-id': thread}, 'url': url})
+        aps = {'alert': {'title': title, 'body': body}, 'sound': 'default', 'thread-id': thread}
+        if thread in ('ask', 'finished'):
+            aps['category'] = 'chat'  # no buttons: with it the app hears when the person swipes the alert away
+        payload = json.dumps({'aps': aps, 'url': url})
         extra = ['-H', f'apns-collapse-id: {collapse[:64]}'] if collapse else []
         args = ['curl', '-sS', '--http2', '--max-time', '15', '-w', '\n%{http_code}',
                 '-H', '@-', '-H', f'apns-topic: {self.topic}',
@@ -93,6 +124,18 @@ class Apns:
                 '-H', f'apns-expiration: {int(time.time()) + 86400}', *extra, '-d', payload,
                 f'{self._host(sandbox)}/3/device/{token}']
         return self._run(args)
+
+
+    def push_clear(self, token, collapse, before, sandbox=None):
+        """Silent: the app takes the alert sent with this `collapse` off the screen, unless it came after `before`."""
+        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+            raise ValueError('bad device token')
+        payload = json.dumps({'aps': {'content-available': 1}, 'clear': collapse[:64], 'before': int(before)})
+        return self._run(['curl', '-sS', '--http2', '--max-time', '15', '-w', '\n%{http_code}',
+                          '-H', '@-', '-H', f'apns-topic: {self.topic}',
+                          '-H', 'apns-push-type: background', '-H', 'apns-priority: 5',  # Apple refuses 10 for these
+                          '-H', f'apns-expiration: {int(self.clock()) + 86400}', '-d', payload,
+                          f'{self._host(sandbox)}/3/device/{token}'])
 
 
 SENT, GONE, RETRY, FAILED = 'sent', 'gone', 'retry', 'failed'
@@ -127,6 +170,20 @@ def why(status, resp):
     if status >= 500:
         return "Apple's notification service has a problem right now. It will be tried again."
     return f'Apple refused the notification: {reason or (resp[:80] if resp else status)}.'
+
+
+def cannot_send(run=subprocess.run):
+    """Why this computer can't reach Apple with what it has, in words, or None."""
+    if os.name == 'nt':
+        import winhttp
+        return winhttp.problem()
+    try:
+        r = run(['curl', '--version'], capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        return 'curl is missing, and notifications are sent with it. Install curl.'
+    except (OSError, subprocess.SubprocessError):
+        return None  # not known: each push says what went wrong
+    return None if r.returncode or 'HTTP2' in r.stdout else "The curl on this computer can't do HTTP/2, which Apple asks for. Install a newer curl."
 
 
 def setup_problem(e):
@@ -311,8 +368,15 @@ class Gateway:
         if sealed:
             b['ciphertext'] = sealed
         if collapse:
-            b['collapse'] = _b64(hmac.new(self._collapse_key, str(collapse).encode(), hashlib.sha256).digest()[:16])
+            b['collapse'] = self._collapse(collapse)
         return self._run(b)
+
+    def _collapse(self, v):
+        return _b64(hmac.new(self._collapse_key, str(v).encode(), hashlib.sha256).digest()[:16])
+
+    def push_clear(self, token, collapse, before, sandbox=None):
+        self._token(token, 'device')
+        return self._run(dict(self._base('clear', token, sandbox), collapse=self._collapse(collapse), before=int(before)))
 
     def push_widgets(self, token, sandbox=None):
         self._token(token, 'widget push')

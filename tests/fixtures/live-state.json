@@ -542,8 +542,8 @@
     "needs": "confirm option 1 or 2"
    },
    "expect": {
-    "kind": "asked",
-    "word": "Asked",
+    "kind": "needs",
+    "word": "Needs you",
     "detail": "confirm option 1 or 2",
     "pill": "cold",
     "left": 0,
@@ -581,8 +581,8 @@
     "heavy": false
    },
    "expect": {
-    "kind": "asked",
-    "word": "Asked",
+    "kind": "needs",
+    "word": "Needs you",
     "detail": "waiting for your answer",
     "pill": "cold",
     "left": 0,
@@ -620,8 +620,8 @@
     "heavy": true
    },
    "expect": {
-    "kind": "asked",
-    "word": "Asked",
+    "kind": "needs",
+    "word": "Needs you",
     "detail": "waiting for your answer",
     "pill": "cold",
     "left": 0,
@@ -697,6 +697,141 @@
     "cache": "cold",
     "cold_at": 1791605909.0,
     "heavy": false
+   },
+   "expect": {
+    "kind": "parked",
+    "word": "Parked",
+    "detail": "waiting 2d",
+    "pill": "parked",
+    "left": 0,
+    "urgent": false,
+    "expensive": null,
+    "stale": null,
+    "hint": false
+   }
+  },
+  {
+   "name": "asked, then stopped",
+   "server_now": 1791782309.0,
+   "received": 1791782319.0,
+   "now": 1791782321.0,
+   "link": true,
+   "out_ago": null,
+   "machine": {
+    "name": "studio",
+    "label": "Studio",
+    "online": true,
+    "as_of": 1791782304.0,
+    "updated": 1791782304.0
+   },
+   "session": {
+    "sid": "11111111-2222-3333-4444-555555555555",
+    "title": "Fix the lights",
+    "kind": "background",
+    "status": "stopped",
+    "active": 1791771509.0,
+    "mtime": 1791782009.0,
+    "ctx": 41000,
+    "activity": "needs",
+    "cache": "cold",
+    "cold_at": 1791775109.0,
+    "heavy": false,
+    "stop_note": {
+     "kind": "asked",
+     "at": 1791778709.0,
+     "text": "pick one"
+    },
+    "needs": "pick one"
+   },
+   "expect": {
+    "kind": "needs",
+    "word": "Needs you",
+    "detail": "pick one",
+    "pill": "cold",
+    "left": 0,
+    "urgent": false,
+    "expensive": null,
+    "stale": null,
+    "hint": false
+   }
+  },
+  {
+   "name": "asked, then stopped, older server",
+   "server_now": 1791782309.0,
+   "received": 1791782319.0,
+   "now": 1791782321.0,
+   "link": true,
+   "out_ago": null,
+   "machine": {
+    "name": "studio",
+    "label": "Studio",
+    "online": true,
+    "as_of": 1791782304.0,
+    "updated": 1791782304.0
+   },
+   "session": {
+    "sid": "11111111-2222-3333-4444-555555555555",
+    "title": "Fix the lights",
+    "kind": "background",
+    "status": "stopped",
+    "active": 1791771509.0,
+    "mtime": 1791782009.0,
+    "ctx": 41000,
+    "activity": "parked",
+    "cache": "cold",
+    "cold_at": 1791775109.0,
+    "heavy": false,
+    "stop_note": {
+     "kind": "asked",
+     "at": 1791778709.0,
+     "text": "pick one"
+    },
+    "needs": "pick one"
+   },
+   "expect": {
+    "kind": "needs",
+    "word": "Needs you",
+    "detail": "pick one",
+    "pill": "cold",
+    "left": 0,
+    "urgent": false,
+    "expensive": null,
+    "stale": null,
+    "hint": false
+   }
+  },
+  {
+   "name": "asked, then stopped, two days ago",
+   "server_now": 1791782309.0,
+   "received": 1791782319.0,
+   "now": 1791782321.0,
+   "link": true,
+   "out_ago": null,
+   "machine": {
+    "name": "studio",
+    "label": "Studio",
+    "online": true,
+    "as_of": 1791782304.0,
+    "updated": 1791782304.0
+   },
+   "session": {
+    "sid": "11111111-2222-3333-4444-555555555555",
+    "title": "Fix the lights",
+    "kind": "background",
+    "status": "stopped",
+    "active": 1791602309.0,
+    "mtime": 1791782009.0,
+    "ctx": 41000,
+    "activity": "parked",
+    "cache": "cold",
+    "cold_at": 1791605909.0,
+    "heavy": false,
+    "stop_note": {
+     "kind": "asked",
+     "at": 1791609509.0,
+     "text": "pick one"
+    },
+    "needs": "pick one"
    },
    "expect": {
     "kind": "parked",
@@ -1281,8 +1416,8 @@
     "cold": true
    },
    "expect": {
-    "kind": "asked",
-    "word": "Asked",
+    "kind": "needs",
+    "word": "Needs you",
     "detail": "waiting for your answer",
     "pill": "cold",
     "left": 0,

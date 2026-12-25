@@ -2,16 +2,20 @@
 """Look for things that must not be published: personal names, home paths, private addresses,
 secrets, em dashes, and stock filler phrases in prose.
 
-    leakscan.py [--deny FILE] [--history] PATH...
+    leakscan.py [--deny FILE] [--history] [--strict] PATH...
 
-PATH is a folder or a file. With --history, PATH must be a git checkout and every commit
-message, author, committer and blob in its history is checked too.
+PATH is a folder or a file. The names of files and folders are checked like what is in them. With
+--history, PATH must be a git checkout and every commit message, author, committer, file name and
+blob in its history is checked too.
+
+What isn't checked is listed: build folders (SKIP_DIRS) and files over 20 MB. With --strict no folder
+but .git is passed over, and anything that still wasn't checked counts as a problem. export.py uses that.
 
 --deny FILE adds your own patterns, one regular expression per line (case-insensitive,
 # starts a comment). Keep that file outside the repository: it is the list of what is private
 to you. SWITCHBOARD_DENYLIST names a default one.
 
-A line that contains "leakscan: allow" is skipped. Exit status is 1 when anything is found.
+A line that contains "leakscan: allow" is skipped. Exit status is 1 when anything is found, or with --strict when anything was skipped.
 """
 
 import argparse
@@ -27,7 +31,7 @@ SKIP_DIRS = {'.git', 'target', 'node_modules', '__pycache__', '.pytest_cache', '
 DOC_IPS = re.compile(r'^(192\.0\.2|198\.51\.100|203\.0\.113)\.')
 PLACEHOLDER_USERS = {'you', 'yourname', 'shared', 'public', 'runner', 'example'}
 # Not folders: the paths of the helper's own API for the home computer (sb-node control.rs, own.rs).
-HOME_ROUTES = {'status', 'move', 'backup', 'restore', 'receive', 'commit', 'discard'}
+HOME_ROUTES = {'status', 'move', 'backup', 'restore', 'receive', 'commit', 'discard', 'holds', 'left'}
 OK_EMAIL_DOMAINS = ('example.com', 'example.org', 'example.net', 'users.noreply.github.com',
                     'anthropic.com', 'example', '.local', '.lan', '.internal', '.ts.net')
 # GitHub's own addresses: it commits pull request merge refs and web-UI merges, and Dependabot's update messages name
@@ -125,8 +129,27 @@ def decode(data):
     return data.decode('utf-8', 'replace'), True
 
 
-def scan_file(path, shown, deny, found):
+def check_name(where, name, deny, found):
+    """The same rules for a file's path. The private terms are looked for in third-party files' names too."""
+    for rule, rx in RULES:
+        # (a folder called home somewhere inside docs/ is not a home folder)
+        for m in rx.finditer(name):
+            if rule == 'home folder' and m.start() > 0 and m.group(1) == '/home/':
+                continue
+            if not allowed(rule, m):
+                found.append(f'{where}: name: {rule}: {m.group(0)!r}')
+    for rx in deny:
+        for m in rx.finditer(name):
+            found.append(f'{where}: name: private term: {m.group(0)!r}')
+
+
+def too_big(size):
+    return f'{size / 1048576:.0f} MB, over the {TEXT_LIMIT // 1048576} MB this reads'
+
+
+def scan_file(path, shown, deny, found, skipped):
     if os.path.getsize(path) > TEXT_LIMIT:
+        skipped.append(f'{shown}: {too_big(os.path.getsize(path))}')
         return
     with open(path, 'rb') as f:
         text, is_text = decode(f.read())
@@ -134,24 +157,37 @@ def scan_file(path, shown, deny, found):
                os.path.basename(shown) in THIRD_PARTY)
 
 
-def scan_tree(root, deny, found):
+def scan_tree(root, deny, found, skipped, strict=False):
     if os.path.isfile(root):
-        scan_file(root, root, deny, found)
+        # (a path under this folder is what gets published; where it is on this computer is not)
+        rel = os.path.relpath(root)
+        check_name(root, os.path.basename(root) if rel.startswith('..') else rel, deny, found)
+        scan_file(root, root, deny, found, skipped)
         return
-    for d, dirs, files in os.walk(root):
-        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
-        for name in sorted(files):
+
+    def failed(e):
+        raise e
+
+    for d, dirs, files in os.walk(root, onerror=failed):
+        dirs[:], files = [x for x in dirs if x != '.git'], [x for x in files if x != '.git']  # (a file in a worktree)
+        for name in sorted(dirs + files):
             p = os.path.join(d, name)
-            if os.path.islink(p):
-                continue
-            scan_file(p, os.path.relpath(p, root), deny, found)
+            shown = os.path.relpath(p, root)
+            check_name(shown, shown if name in files or os.path.islink(p) else name, deny, found)
+            if os.path.islink(p):  # what it points to is published as text
+                check_text(shown + ' (link)', os.readlink(p), deny, False, found)
+            elif name in files:
+                scan_file(p, shown, deny, found, skipped)
+            elif name in SKIP_DIRS and not strict:
+                skipped.append(f'{shown}/: a build or cache folder')
+        dirs[:] = sorted(x for x in dirs if strict or x not in SKIP_DIRS)
 
 
 def git(root, *args):
     return subprocess.run(['git', '-C', root, *args], check=True, capture_output=True).stdout
 
 
-def scan_history(root, deny, found):
+def scan_history(root, deny, found, skipped):
     log = git(root, 'log', '--all', '--format=%H%x00%an <%ae>%x00%cn <%ce>%x00%B%x01').decode('utf-8', 'replace')
     for entry in log.split('\x01'):
         parts = entry.strip('\n').split('\x00')
@@ -160,6 +196,10 @@ def scan_history(root, deny, found):
         sha, author, committer, body = parts
         check_text(f'commit {sha[:10]} author', author + '\n' + committer, deny, False, found)
         check_text(f'commit {sha[:10]} message', body, deny, True, found)
+    # Every name a file ever had. (rev-list below gives one name for each content, not all of them.)
+    names = git(root, 'log', '--all', '--root', '-m', '--no-renames', '--name-only', '-z', '--format=')
+    for name in sorted({n.strip('\n') for n in names.decode('utf-8', 'replace').split('\0')} - {''}):
+        check_name(f'history {name}', name, deny, found)
     blobs = git(root, 'rev-list', '--all', '--objects').decode().split('\n')
     seen = set()
     for line in blobs:
@@ -174,6 +214,7 @@ def scan_history(root, deny, found):
             continue
         data = git(root, 'cat-file', 'blob', sha)
         if len(data) > TEXT_LIMIT:
+            skipped.append(f'history {sha[:10]} {path}: {too_big(len(data))}')
             continue
         text, is_text = decode(data)
         check_text(f'history {sha[:10]} {path}', text, deny, is_text and path.endswith(PROSE_SUFFIXES), found,
@@ -185,19 +226,25 @@ def main():
     ap.add_argument('paths', nargs='+')
     ap.add_argument('--deny', default=os.environ.get('SWITCHBOARD_DENYLIST'))
     ap.add_argument('--history', action='store_true')
+    ap.add_argument('--strict', action='store_true')
     a = ap.parse_args()
     deny = load_deny(a.deny)
-    found = []
+    found, skipped = [], []
     for p in a.paths:
-        scan_tree(p, deny, found)
+        scan_tree(p, deny, found, skipped, a.strict)
         if a.history:
-            scan_history(p, deny, found)
+            scan_history(p, deny, found, skipped)
     for line in found:
         print(line)
+    for line in skipped:
+        print(f'not checked: {line}')
     if found:
         print(f'leakscan: {len(found)} problem(s)', file=sys.stderr)
         return 1
-    print('leakscan: clean', file=sys.stderr)
+    if skipped and a.strict:
+        print(f'leakscan: {len(skipped)} not checked', file=sys.stderr)
+        return 1
+    print('leakscan: clean' + (f', but {len(skipped)} not checked (listed above)' if skipped else ''), file=sys.stderr)
     return 0
 
 

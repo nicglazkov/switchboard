@@ -2,7 +2,7 @@
 import datetime as dt, json, os, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
-from tests.helpers import fresh_sb, write_transcript, user, assistant
+from tests.helpers import Waits, fresh_sb, until, write_transcript, user, assistant
 from tests.test_rpc import NOW, SID_A
 from tests.test_jobs import JobBase
 
@@ -49,8 +49,8 @@ class NotifyReachesServerTest(unittest.TestCase):
 # 2. A job reported as failed must never run later.
 class FinalJobStateTest(JobBase):
     def test_mac_job_reported_failed_never_launches(self):
+        jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'build it'})
         with mock.patch.object(self.sb, 'IS_WIN', False):
-            jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'build it'})
             self.assertEqual(self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 90, agents=[])['state'], 'error')
             self.drain()   # the launcher shows up after the user opened a session, as the error said to
             self.assertEqual(self.launched, [])
@@ -80,8 +80,8 @@ class FinalJobStateTest(JobBase):
         self.assertEqual(self.launched, [])
 
     def test_job_claimed_by_the_launcher_is_not_expired(self):
+        jid = self.job({'verb': 'start', 'folder': 'proj'})
         with mock.patch.object(self.sb, 'IS_WIN', False):
-            jid = self.job({'verb': 'start', 'folder': 'proj'})
             seen = []
             def run(argv, cwd, env):
                 seen.append(self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 90, agents=[])['state'])
@@ -108,8 +108,8 @@ class SeedPathTest(HookBase):
         used = list(self.sb.paths_q()['seeds'].glob(f'{old_id}*'))
         self.assertEqual(len(used), 1)
         os.utime(used[0], (time.time() - 8 * 86400,) * 2)
-        new_id, _ = self.sb._seed('new', None, self.now)
-        self.hook(self.ups(f'[switchboard:{new_id}] x'))
+        with mock.patch.object(self.sb, 'claude_procs', return_value={}):
+            self.sb.prune_seeds(time.time())  # part of the hourly tidy
         self.assertFalse(used[0].exists())
 
 
@@ -185,12 +185,12 @@ class LauncherBeatTest(JobBase):
         beat = self.sb.paths_q()['queue'] / '.launcher'
         seen = []
         def long_job():
-            seen.append(self.sb._jget(beat)['ts'])
-            time.sleep(0.35)
-            seen.append(self.sb._jget(beat)['ts'])
+            # (Windows refuses a look at it for the instant the next beat replaces it)
+            seen.append(until(lambda: self.sb._jdict(beat).get('ts'), 'a beat'))
+            seen.append(until(lambda: next((t for t in [self.sb._jdict(beat).get('ts')] if t and t > seen[0]), None), 'another beat'))
         with mock.patch.object(self.sb, 'LAUNCHER_BEAT', 0.05), mock.patch.object(self.sb, 'launch_queue', long_job):
             self.sb.launcher_daemon(me=me, sleep=lambda _: os.utime(me, (1, 1)))
-        self.assertGreater(seen[1], seen[0] + 0.15)
+        self.assertGreater(seen[1], seen[0])
 
     def test_launcher_yields_to_another_live_launcher(self):
         me = self.tmp / 'sb_copy.py'; me.write_text('x')
@@ -235,13 +235,13 @@ class SmallHelperFixesTest(JobBase):
         def refused(base):
             raise OSError('connection refused')
         for stagger in (None, 0.05):
-            t0 = time.time()
-            self.assertFalse(self.sb._post_any({'event': 'x'}, 5, ['http://127.0.0.1:9', 'http://127.0.0.1:10'], send=refused,
-                                               stagger=stagger))
-            self.assertLess(time.time() - t0, 0.3, stagger)
-        t0 = time.time()
-        self.assertFalse(self.sb._post_any({'event': 'x'}, 5, []))
-        self.assertLess(time.time() - t0, 0.3)
+            with Waits(self.sb) as waits:
+                self.assertFalse(self.sb._post_any({'event': 'x'}, 30, ['http://127.0.0.1:9', 'http://127.0.0.1:10'], send=refused,
+                                                   stagger=stagger))
+            self.assertTrue(waits[-1][1], f'it waited until the time was up: {waits}')
+        with Waits(self.sb) as waits:
+            self.assertFalse(self.sb._post_any({'event': 'x'}, 30, []))
+        self.assertTrue(all(came for _, came in waits), waits)
         # one that takes it still wins, however the other answers
         self.assertTrue(self.sb._post_any({'event': 'x'}, 5, ['a', 'b'], send=lambda b: refused(b) if b == 'a' else None))
         self.assertTrue(self.sb._post_any({'event': 'x'}, 5, ['a', 'b'], send=lambda b: refused(b) if b == 'b' else None, stagger=0.05))
@@ -336,7 +336,7 @@ class SmallHelperFixesTest(JobBase):
             seen.append(self.sb.handle_hook({'hook_event_name': 'UserPromptSubmit', 'session_id': 'S9', 'transcript_path': '/none',
                                              'prompt': argv[-1]}, NOW + 6, None))
             return 0, '  claude stop 3022c163    stop this session\n'
-        self.sb.run_claude_cmd = lambda args, **kw: ''
+        self.sb.run_claude_cmd = lambda args, **kw: f'stopped {args[1]}' if args[0] == 'stop' else ''
         self.drain(runner=run, live=lambda bg: next(health))
         self.assertEqual(len(seen), 2)
         for out in seen:

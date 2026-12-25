@@ -1,6 +1,6 @@
 """Linked machines on the server side (nodes.py): RPCs through the hub, the fleet following the hub's paired list,
 and POST /api/pair. A small fake hub stands in for sb-hub's /internal routes."""
-import json, sys, threading, unittest
+import json, sys, threading, unittest, urllib.error
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,7 +43,7 @@ class FakeHub:
                 if self.path.startswith('/internal/rpc/'):
                     name = self.path.split('/')[3].split('?')[0]
                     if name in hub.down:
-                        return self._send(503, {'ok': False, 'error': 'Lab box is not linked to the hub right now.'})
+                        return self._send(503, {'ok': False, 'error': "Lab box isn't linked to the hub right now."})
                     if body.get('verb') == 'list':
                         return self._send(200, {'ok': True, 'sessions': [{'sid': 's1', 'title': 'On the lab', 'mtime': 1.0}], 'replaced': []})
                     return self._send(200, {'ok': False, 'error': 'nope'})
@@ -76,7 +76,7 @@ class NodesTest(unittest.TestCase):
         self.hub.down.add('lab')
         with self.assertRaises(OSError) as e:
             nodes.transport('node:lab', {'verb': 'list'}, 15, hub=self.hub.url)
-        self.assertEqual(str(e.exception), 'Lab box is not linked to the hub right now.')
+        self.assertEqual(str(e.exception), "Lab box isn't linked to the hub right now.")
         with self.assertRaises(OSError) as e:
             nodes.transport('node:lab', {'verb': 'list'}, 1, hub='http://127.0.0.1:9')
         self.assertIn('the hub is not reachable', str(e.exception))
@@ -96,7 +96,7 @@ class NodesTest(unittest.TestCase):
         self.fleet.poll()
         lab = next(m for m in self.fleet.snapshot()['machines'] if m['name'] == 'lab')
         self.assertFalse(lab['online'])
-        self.assertIn('not linked', lab['error'])
+        self.assertIn("isn't linked", lab['error'])
 
         # the name the user gave a machine in Settings stays; an ssh machine's name is never taken over
         self.hub.nodes = [{'name': 'lab', 'label': 'Lab', 'os': 'linux'}, {'name': 'desk', 'label': 'Fake', 'os': 'linux'}]
@@ -165,7 +165,7 @@ class NodesTest(unittest.TestCase):
         ask = lambda: nodes.transport('node:lab', {'verb': 'start'}, 5, hub=hub.url)
         for code, msg, maybe in ((504, 'Lab box did not answer in 40 s.', True),
                                  (503, 'The link to Lab box dropped before it answered.', True),
-                                 (503, 'Lab box is not linked to the hub right now.', False),
+                                 (503, "Lab box isn't linked to the hub right now.", False),
                                  (404, 'No linked machine is named lab.', False)):
             said['now'] = (code, {'ok': False, 'error': msg})
             with self.assertRaises(OSError) as e:
@@ -175,6 +175,10 @@ class NodesTest(unittest.TestCase):
         with self.assertRaises(OSError) as e:
             nodes.transport('node:lab', {'verb': 'start'}, 1, hub='http://127.0.0.1:9')
         self.assertNotIsInstance(e.exception, fleet.MaybeDelivered, 'nothing listens there: it never left')
+        for boom in (BrokenPipeError(32, 'Broken pipe'), ConnectionResetError(54, 'reset')):  # it broke off on the way
+            with mock.patch.object(nodes, 'direct_open', mock.Mock(side_effect=urllib.error.URLError(boom))), \
+                    self.assertRaises(fleet.MaybeDelivered):
+                nodes.transport('node:lab', {'verb': 'start'}, 5, hub=hub.url)
 
     def test_an_answer_cut_off_part_way_is_an_oserror_like_any_other(self):
         import http.client, socket
@@ -188,6 +192,88 @@ class NodesTest(unittest.TestCase):
                 with self.assertRaises(OSError) as e:
                     nodes.control_call('GET', '/status', control='http://127.0.0.1:9')
                 self.assertIn('did not answer', str(e.exception))
+
+    def busy(self, times):
+        """The machine turns this many requests away; returns what was sent and the waits in between."""
+        sent, slept, now = [], [], [0.0]
+
+        def call(method, path, body=None, timeout=10, hub=None):
+            sent.append(path)
+            return {'ok': False, 'node_busy': True, 'error': 'busy'} if len(sent) <= times else {'ok': True, 'sessions': []}
+
+        def sleep(s):
+            slept.append(s)
+            now[0] += s
+        p = mock.patch.object(nodes, 'hub_call', call)
+        p.start()
+        self.addCleanup(p.stop)
+        return sent, slept, lambda t, r, to: nodes.transport(t, r, to, sleep=sleep, clock=lambda: now[0])
+
+    def test_a_request_a_busy_machine_turned_away_is_sent_again(self):
+        sent, slept, go = self.busy(3)
+        self.assertTrue(go('node:lab', {'verb': 'start'}, 40)['ok'])
+        self.assertEqual((len(sent), slept), (4, [0.5, 1, 2]))
+        self.assertTrue(sent[-1].endswith('timeout=36'), 'all tries share the one time limit')
+
+    def test_a_request_never_starts_with_little_of_its_time_left(self):
+        # The machine as sb-node lanes.rs has it: a request waits up to 5 s or half its time for its turn, and then
+        # runs with what is left. With the line full it is turned away at once.
+        for limit in (4, 15, 40, 90):
+            for full in (False, True):
+                for turn in (x / 4 for x in range(limit * 4 + 1)):
+                    now, had = [0.0], []
+
+                    def call(method, path, body=None, timeout=10, hub=None):
+                        left = int(path.rsplit('=', 1)[1])
+                        wait = 0 if full else min(5, left / 2)
+                        if turn > now[0] + wait:
+                            now[0] += wait
+                            return {'ok': False, 'node_busy': True}
+                        had.append(left - max(0, turn - now[0]))
+                        return {'ok': True}
+
+                    def sleep(s):
+                        now[0] += s
+                    with mock.patch.object(nodes, 'hub_call', call):
+                        try:
+                            nodes.transport('node:lab', {'verb': 'start'}, limit, sleep=sleep, clock=lambda: now[0])
+                        except fleet.Busy:
+                            self.assertEqual(had, [])
+                    self.assertTrue(all(h >= limit / 2 for h in had), (limit, full, turn, had))
+
+    def test_a_busy_answer_starts_the_count_of_slow_polls_over(self):
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.fleet.poll()
+
+        def failing(e):
+            def go(t, r, to):
+                raise e
+            return go
+        for _ in range(3):
+            self.fleet.transport = failing(fleet.MaybeDelivered('timed out'))
+            for _ in range(fleet.SLOW_POLLS - 1):
+                self.fleet.poll_one('lab')
+            self.fleet.transport = failing(fleet.Busy('it has too many requests to answer'))
+            self.fleet.poll_one('lab')
+            self.assertTrue(self.fleet.state['lab']['online'])
+
+    def test_a_machine_that_stays_busy_is_not_offline(self):
+        nodes.sync(self.fleet, hub=self.hub.url)
+        self.fleet.poll()
+        said = lambda: next(m for m in self.fleet.snapshot()['machines'] if m['name'] == 'lab')
+        before = said()['sessions']
+        self.assertTrue(said()['online'] and before)
+        _, slept, self.fleet.transport = self.busy(10 ** 6)
+        for _ in range(fleet.SLOW_POLLS + 1):
+            self.fleet.poll_one('lab')
+        with self.assertRaises(fleet.FleetError) as e:
+            self.fleet.call('lab', {'verb': 'start'}, 40)
+        self.assertIn('is busy right now', str(e.exception))
+        self.assertNotIn('not reachable', str(e.exception))
+        self.assertFalse(e.exception.maybe_delivered, 'nothing was started: it is safe to try again')
+        self.assertTrue(said()['online'])
+        self.assertEqual([s['sid'] for s in said()['sessions']], [s['sid'] for s in before])
+        self.assertLess(sum(slept), 15 * (fleet.SLOW_POLLS + 1) + 40)
 
     def test_an_empty_fleet_polls(self):
         f = fleet.Fleet([], lambda t, r, to: nodes.transport(t, r, to, hub=self.hub.url))
@@ -368,6 +454,17 @@ class ControlProxyTest(unittest.TestCase):
         with mock.patch.object(nodes, 'hub_call', down):
             self.assertEqual(self.app.post('/api/keys/devices', {'remove': 'id-lab-0001'}), {'ok': True})
         self.assertNotIn('lab', f.order)
+
+    def test_a_removal_the_hub_has_not_heard_of_is_passed_on(self):
+        real = nodes.control_call
+
+        def half_done(method, path, *a, **kw):
+            v = real(method, path, *a, **kw)
+            return dict(v, waiting=True) if path == '/devices/remove' else dict(v, removing=['Lab', 5, ''])
+        with mock.patch.object(nodes, 'control_call', half_done):
+            self.assertEqual(self.app.post('/api/keys/devices', {'remove': 'id-tower-0001'}), {'ok': True, 'waiting': True})
+            self.assertEqual(self.app.get('/api/keys/devices')['removing'], ['Lab'])
+        self.assertNotIn('removing', self.app.get('/api/keys/devices'))
 
     def test_a_device_the_node_refuses_to_remove_keeps_its_computer(self):
         f = self.app.fleet

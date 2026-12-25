@@ -1,8 +1,70 @@
-import json, unittest
+import json, sys, unicodedata, unittest
+from pathlib import Path
 from unittest import mock
 from tests.test_jobs import JobBase
 from tests.test_rpc import NOW, SID_A
 from tests.helpers import write_transcript, sb_options
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'server'))
+import chatnames  # noqa: E402
+import features  # noqa: E402
+
+
+class AnyLanguageTest(JobBase):
+    """#248: one rule in the server and the helper (the apps' copy, sb-core names.rs, reads the same file)."""
+    def setUp(self):
+        super().setUp()
+        self.cases = json.loads((ROOT / 'tests' / 'fixtures' / 'chat_names.json').read_text(encoding='utf-8'))
+
+    def test_the_server_and_the_helper_agree(self):
+        for m in (chatnames, self.sb):
+            for c in self.cases['good']:
+                with self.subTest(m.__name__, name=c['name']):
+                    self.assertIsNone(m.name_wrong(c['name']))
+                    self.assertEqual(len(m.name_letters(c['name'])), c['seen'])
+                    self.assertEqual(m.name_clean(c['name']), unicodedata.normalize('NFC', ' '.join(c['name'].split())))
+            for c in self.cases['bad']:
+                with self.subTest(m.__name__, name=ascii(c['name'])):
+                    self.assertEqual(m.name_wrong(c['name']), c['why'])
+            for c in self.cases['clean']:
+                with self.subTest(m.__name__, typed=ascii(c['typed'])):
+                    self.assertEqual(m.name_clean(c['typed'], c['room']), c['name'])
+        self.assertEqual(chatnames.NAME_ERRORS, self.sb.NAME_ERRORS)
+        self.assertEqual(chatnames.name_wrong('\ud800'), 'hidden')  # half of a character, which JSON can carry
+
+    def test_rename_and_start_fresh_keep_the_name(self):
+        self.transcript(SID_A, str(self.root / 'proj'), NOW - 7200, title='A title')
+        r = self.sb.rpc({'verb': 'rename', 'sid': SID_A, 'name': 'Починить вход 🚀'}, NOW, agents=[])
+        self.assertEqual((r['ok'], r['name'], r['in_transcript']), (True, 'Починить вход 🚀', True))
+        self.job({'verb': 'fresh', 'sid': SID_A})
+        self.drain()
+        argv = self.launched[0]['argv']
+        self.assertTrue(argv[argv.index('--name') + 1].endswith('Починить вход 🚀 (part 2)'), argv)
+        r = self.sb.rpc({'verb': 'rename', 'sid': SID_A, 'name': 'a\nb'}, NOW, agents=[])
+        self.assertEqual((r['ok'], r['error']), (False, self.sb.NAME_ERRORS['hidden']))
+        self.assertEqual(self.sb.split_title('修复登录 (part 2)')[0], '修复登录')
+        self.assertEqual(self.sb.compose_name('修复登录', 'part 3'), '修复登录 (part 3)')
+        self.assertEqual(self.sb.compose_name('修' * 80, 'part 3'), '修' * 55 + ' (part 3)')
+
+    def test_a_new_chat_takes_the_name_and_one_made_from_its_words(self):
+        self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'x', 'name': 'Café: "вход" & 登录'})
+        self.drain()
+        argv = self.launched[0]['argv']
+        self.assertEqual(argv[argv.index('--name') + 1], 'Café: "вход" & 登录')
+        self.assertEqual(self.sb.quick_title('Почини страницу входа. Потом тесты'), 'Почини страницу входа')
+
+    def test_a_cmd_shim_still_starts(self):
+        argv = self.sb.launch_argv({'prompt': 'go', 'name': 'Вход & "тест" 50%'}, exe='claude.cmd')
+        self.assertEqual(argv[argv.index('--name') + 1], 'Вход тест 50')
+        argv = self.sb.launch_argv({'prompt': 'go', 'name': 'Вход & "тест" 50%'}, exe='claude.exe')
+        self.assertEqual(argv[argv.index('--name') + 1], 'Вход & "тест" 50%')
+
+    def test_sent_tasks_and_search(self):
+        self.assertEqual(features.quick_topic('Почини (быстро) вход\nи тесты', 50), 'Почини быстро вход')
+        self.assertEqual(features.quick_topic('Fix вход now', 50, any_name=False), 'Fix now')
+        self.assertEqual(features.quick_topic('вход', 50, any_name=False), 'Task')
+        self.assertEqual(features.query_words('Cafe\u0301 ВХОД'), features.query_words('caf\u00e9 вход'))
 
 
 class NameRulesTest(JobBase):
@@ -28,17 +90,17 @@ class NameRulesTest(JobBase):
         t = time.mktime((2026, 10, 11, 15, 40, 0, 0, 0, -1))
         self.assertEqual(self.sb.name_stamp(t), 'Oct 11 3:40p')
         self.assertEqual(self.sb.name_stamp(t - 15 * 3600 - 35 * 60), 'Oct 11 12:05a')
-        self.assertEqual(self.sb.compose_name('Kitchen / remodel', 'fresh', 'Oct 11 3:40p'), 'Oct 11 3:40p Kitchen remodel (fresh)')
+        self.assertEqual(self.sb.compose_name('Kitchen / remodel', 'fresh', 'Oct 11 3:40p'), 'Oct 11 3:40p Kitchen / remodel (fresh)')
         n = self.sb.compose_name('word ' * 30, 'fresh 12', 'Oct 11 12:40p')
         self.assertTrue(n.startswith('Oct 11 12:40p word') and n.endswith('(fresh 12)') and len(n) <= 64, n)
-        self.assertTrue(self.sb.SESSION_NAME_RE.fullmatch(n))
+        self.assertIsNone(self.sb.name_wrong(n))
 
     def test_compose_name_cuts_the_topic_at_a_word_never_the_tag(self):
         n = self.sb.compose_name('word ' * 30, 'fresh 12')
         self.assertLessEqual(len(n), 64)
         self.assertTrue(n.endswith('word (fresh 12)'), n)
-        self.assertEqual(self.sb.compose_name('a/b <x> & "y"', 'new, iPhone'), 'a b x y (new, iPhone)')
-        self.assertTrue(self.sb.SESSION_NAME_RE.fullmatch(n))
+        self.assertEqual(self.sb.compose_name('a/b <x> & "y"', 'new, iPhone'), 'a/b <x> & "y" (new, iPhone)')
+        self.assertIsNone(self.sb.name_wrong(n))
 
     def test_quick_title_drops_filler(self):
         self.assertEqual(self.sb.quick_title('ultracode can you build a widget that shows the week. Then more'),
@@ -97,7 +159,7 @@ class LaunchNamesTest(JobBase):
 
     def test_bad_details_are_refused(self):
         for req in [{'mode': 'turbo'}, {'origin': 'Fridge'}, {'from': 'a;b'}, {'mode': 'ultracode', 'model': 'haiku'},
-                    {'name': 'x & y'}]:
+                    {'name': 'x\u202ey'}]:
             r = self.sb.rpc(dict({'verb': 'start', 'folder': 'proj'}, **req), NOW, agents=[])
             self.assertFalse(r['ok'], req)
 

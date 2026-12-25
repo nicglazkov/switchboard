@@ -1,8 +1,9 @@
 """Keys on the server side (server/keys.py): server.json's "keys", who still connects by address, the report that
 says whether keys only is safe yet, and the downloads port that is not served with keys only."""
-import contextlib, io, json, sys, threading, unittest, urllib.error, urllib.request
+import contextlib, io, json, socket, sys, threading, unittest, urllib.error, urllib.request
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import downloads, fleet, keys, nodes, server  # noqa: E402
@@ -176,7 +177,59 @@ class DirectTest(unittest.TestCase):
         self.p = Path(mkdtemp()) / 'state' / 'direct_seen.json'
 
     def direct(self):
-        return keys.Direct(self.p, clock=lambda: self.now[0])
+        d = keys.Direct(self.p, clock=lambda: self.now[0])
+        d.spawn = lambda fn: fn()  # the file is written on a thread of its own: here at once
+        return d
+
+    def test_a_request_does_not_wait_for_the_disk(self):
+        # A chat list got no answer within 5 s on a busy Windows computer: this file was written first.
+        d, go, wrote, put = keys.Direct(self.p, clock=lambda: self.now[0]), threading.Event(), threading.Event(), keys.durable.put
+
+        def slow(*a, **kw):
+            go.wait(20)
+            put(*a, **kw)
+            wrote.set()
+        self.addCleanup(go.set)
+        with mock.patch.object(keys.durable, 'put', slow):
+            t = threading.Thread(target=lambda: [d.note('10.0.0.7', ua) for ua in ('SwitchboardApp/1', 'curl/8', 'SwitchboardApp/1')], daemon=True)
+            t.start(); t.join(10)
+            self.assertFalse(t.is_alive(), 'three requests, and the disk has not answered yet')
+            self.assertEqual(d.view()['seen'], {'iPhone': NOW, 'other': NOW})
+            go.set()
+            self.assertTrue(wrote.wait(10))
+            d.flush()
+        self.assertEqual(json.loads(self.p.read_text())['seen'], {'iPhone': NOW, 'other': NOW})
+
+    def test_a_thread_that_cannot_start_is_tried_again(self):
+        d = self.direct()
+
+        def none(fn):
+            raise RuntimeError("can't start new thread")
+        spawn, d.spawn = d.spawn, none
+        d.note('10.0.0.7', 'SwitchboardApp/1')
+        self.assertEqual(json.loads(self.p.read_text())['seen'], {})
+        d.spawn = spawn
+        d.note('10.0.0.7', 'SwitchboardApp/1')
+        self.assertEqual(json.loads(self.p.read_text())['seen'], {'iPhone': NOW})
+
+    def test_a_kind_first_seen_during_a_write_is_written_too(self):
+        d, put, puts = self.direct(), keys.durable.put, []
+
+        def busy(*a, **kw):
+            puts.append(1)
+            if len(puts) == 1:
+                d.note('10.0.0.8', 'curl/8')
+            put(*a, **kw)
+        with mock.patch.object(keys.durable, 'put', busy):
+            d.note('10.0.0.7', 'SwitchboardApp/1')
+        self.assertEqual((len(puts), json.loads(self.p.read_text())['seen']), (2, {'iPhone': NOW, 'other': NOW}))
+
+        def full(*a, **kw):
+            puts.append(1)
+            raise OSError('no room')
+        with mock.patch.object(keys.durable, 'put', full):
+            d.note('10.0.0.7', 'Python-urllib/3.9')
+        self.assertEqual((len(puts), d._saving), (3, False), 'a full disk is not tried in a circle')
 
     def test_requests_from_this_computer_are_not_noted(self):
         d = self.direct()
@@ -535,7 +588,7 @@ class DownloadsTest(unittest.TestCase):
         if cfg:
             write(d / 'cfg' / 'server.json', cfg)
         (d / 'files' / 'node').mkdir(parents=True)
-        (d / 'files' / 'node' / 'SHA256SUMS').write_text('abc  switchboard-node-mac\n')
+        (d / 'files' / 'node' / 'SHA256SUMS').write_bytes(b'abc  switchboard-node-mac\n')
         return d
 
     def test_the_folder_is_served_as_before(self):
@@ -543,12 +596,30 @@ class DownloadsTest(unittest.TestCase):
         self.assertTrue(downloads.serves(d / 'cfg'))
         httpd = downloads.make_server(d / 'files', 0, '127.0.0.1')
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        self.addCleanup(httpd.shutdown)
         self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)  # (this one runs first)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             with urllib.request.urlopen(f'http://127.0.0.1:{httpd.server_address[1]}/node/SHA256SUMS', timeout=5) as r:
                 self.assertEqual(r.read(), b'abc  switchboard-node-mac\n')
+
+    def test_neither_the_server_nor_the_downloads_look_up_a_name_before_they_listen(self):
+        # where DNS is slow or missing that took so long that an update gave the new server up
+        d = self.home(bind=['0.0.0.0'])
+
+        def slow(*a, **kw):
+            raise AssertionError(f'looked up {a}')
+        with mock.patch.multiple(socket, getfqdn=slow, gethostbyaddr=slow, gethostbyname=slow, gethostbyname_ex=slow):
+            made = [server.make_server('127.0.0.1', 0, None), server.make_server('', 0, None),
+                    downloads.make_server(d / 'files', 0)]
+            if socket.has_ipv6:
+                try:
+                    made.append(server.make_server('::1', 0, None))
+                except OSError:
+                    pass  # this computer has no IPv6 address
+        for s in made:
+            self.assertEqual((s.server_name, s.server_port), s.server_address[:2])
+            s.server_close()
 
     def test_with_keys_only_it_stays_up_and_listens_on_nothing(self):
         d = self.home(keys='only')

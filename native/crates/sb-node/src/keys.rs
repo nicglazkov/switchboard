@@ -11,6 +11,10 @@
 //! - neither: off. No key is made, no port is opened, nothing is dialled. Home wins when both are true.
 //!
 //! One process at a time may use this computer's key: it holds `keys.lock` (next to node.json) while it does.
+//! One that waits for it holds `keys-next.lock`, and goes on holding that until it has reached home with the key.
+//! That is how a helper an update replaced, which on Windows keeps running, knows how the new one is doing: it lets
+//! go of the key when the new one waits for it, and leaves once the new one has reached home (`step_aside`). A new
+//! one that can't start keys, or reaches nobody, gives the key back (`give_back`).
 
 use crate::link::log;
 use crate::own::{self, Surface};
@@ -25,13 +29,16 @@ use sb_link::identity::{DeviceId, DeviceKey, Found};
 use sb_link::paired::{Device, Kind, Paired, Via};
 use sb_link::pairing::{self, About, Binding, Grant, Offers, PairError, Request, Secret, Select, Welcome};
 use sb_link::reach::Others;
-use sb_link::roster::{self, Blocks, Body, Envelope, Roster, RosterCache, RosterDevice, RosterError, RosterGate};
+use sb_link::roster::{
+    self, Blocks, Body, Claim, Envelope, Restore, Roster, RosterCache, RosterDevice, RosterError, RosterGate,
+};
 use sb_link::standin::{self, StandIn};
 use sb_link::tunnel::{Target, Targets};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -42,6 +49,13 @@ pub const BUILT_IN_RELAY: &str = match option_env!("SB_RELAY_DEFAULT") {
     Some(r) => r,
     None => "",
 };
+
+/// `s` with a capital in front and a full stop behind it.
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    let first = c.next().map(|f| f.to_uppercase().to_string()).unwrap_or_default();
+    format!("{first}{}{}", c.as_str(), if s.ends_with('.') { "" } else { "." })
+}
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -56,6 +70,8 @@ pub struct Places {
     pub key: PathBuf,
     /// Held by the one process that is using the key: keys.lock next to node.json.
     pub lock: PathBuf,
+    /// Held by a process that waits for the key, until it works there: keys-next.lock next to node.json.
+    pub next: PathBuf,
     /// Home's list of paired devices.
     pub paired: PathBuf,
     /// The server's settings, read for "keys" and never written.
@@ -82,6 +98,7 @@ impl Places {
             config: config.to_path_buf(),
             key: config.with_file_name("device.key"),
             lock: config.with_file_name("keys.lock"),
+            next: config.with_file_name("keys-next.lock"),
             roster: config.with_file_name("roster.json"),
             blocked: config.with_file_name("blocked.json"),
             roster_state: paired.with_file_name("roster-state.json"),
@@ -98,6 +115,21 @@ pub(crate) fn removed_line(device: Option<&sb_link::paired::Device>, id: &Device
     let name = device.map(|d| d.name.trim()).filter(|n| !n.is_empty()).unwrap_or("a device");
     let machine = device.and_then(|d| d.machine.as_deref()).map(|m| format!(", the computer {m}")).unwrap_or_default();
     format!("keys: removed {name} ({}){machine}: it is refused from now on", id.short())
+}
+
+/// What came of removing a device: all of it, or the hub still has to forget the computer's token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removed {
+    Done,
+    Waiting,
+}
+
+/// What `status` says about a removal the hub has not heard of yet.
+pub fn removing_line(name: &str) -> String {
+    format!(
+        "{name} is removed and its key no longer works, but the hub hasn't forgotten it yet. This finishes by \
+         itself when the hub answers."
+    )
 }
 
 /// The addresses keys use, all on this computer.
@@ -279,21 +311,71 @@ const LOCAL_NETWORK: &str = "This Mac isn't letting switchboard-node use the loc
                              Settings, Privacy & Security, Local Network.";
 
 /// The two numbers home signs its list of devices with. `seq` rises whenever who is on the list changes;
-/// `epoch` only when the home computer moves or is restored.
-#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+/// `epoch` when the home computer moves or is restored, or goes above another one that it outranks.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Counters {
     v: u32,
     epoch: u64,
     seq: u64,
-    /// When this home computer was brought back from a backup, and the epoch it has used since. For seven days
-    /// it takes what the other devices show it of the list as it was after the backup was made (home.rs).
+    /// With `epoch`, what this home computer's claim is made of (sb-link roster.rs `Claim`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore: Option<Restore>,
+    #[serde(default)]
+    turn: u64,
+    /// When this home computer was brought back from a backup. For seven days after that, phones from a list of one of
+    /// `lines` are added by themselves (home.rs `adopt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    restored_epoch: Option<u64>,
-    /// The newest list it took that way.
+    /// What this home computer takes changes from: the home its backup was made on, and the one before that if it
+    /// was brought back from a backup too. Like `restored`, it stays when the home computer moves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lines: Vec<Lineage>,
+    /// What versions before `lines` have: the newest list taken that way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adopted: Option<roster::Stamp>,
+    /// The last list of another home computer that this one took changes from or went above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    above: Option<roster::Stamp>,
+}
+
+/// A home computer up to the moment a backup of it was made, and what is known of it since.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Lineage {
+    /// The newest list of it that was taken.
+    seen: roster::Stamp,
+    /// The devices that came with the backup or from a later list, each with the time it was paired: what a list
+    /// may take away. A device paired since is not among them, whatever the clock says.
+    known: Vec<(DeviceId, u64)>,
+}
+
+/// So many homes before this one are remembered.
+const LINES_MAX: usize = 4;
+
+impl Lineage {
+    /// Whether that home computer signed a list. Another restore, a trial for example, knows nothing of what was
+    /// paired or removed here, and has another `restore`. Versions before that field raise the epoch only: a list
+    /// that may be from one of them doesn't count.
+    fn signed(&self, list: &roster::Stamp) -> bool {
+        list.restore == self.seen.restore && (list.restore.is_some() || list.turn != 0 || list.epoch <= self.seen.epoch)
+    }
+}
+
+impl Counters {
+    /// What a version before `lines` noted, as one of them.
+    fn upgrade(&mut self, paired: &Paired) {
+        if let (Some(seen), Some(at)) = (self.adopted.take(), self.restored)
+            && self.lines.is_empty()
+        {
+            let known = paired.list().iter().filter(|d| d.paired <= at).map(|d| (d.id, d.paired)).collect();
+            self.lines.push(Lineage { seen, known });
+        }
+    }
+
+    fn claim(&self) -> Claim {
+        // (one that an older version brought back has only the time)
+        let restore = self.restore.or(self.restored.map(|at| Restore { at, id: 0 }));
+        Claim { restore, epoch: self.epoch, turn: self.turn }
+    }
 }
 
 /// Takes a list of devices the home computer signed, if it is newer than the one held: the blocks it outdates
@@ -345,7 +427,7 @@ fn took_of(answer: &Value) -> Option<bool> {
 }
 
 /// The home computer's own surface holds the list it signed, and takes none from anybody. It does look at what
-/// it is shown: a list its own key signed with a higher epoch means another computer answers as this home
+/// it is shown: a list its own key signed with another claim means another computer answers as this home
 /// (home.rs `home_sees`).
 struct HomeLists(Arc<RosterCache>, std::sync::Weak<Shared>);
 
@@ -356,7 +438,7 @@ impl own::Lists for HomeLists {
     fn offer(&self, envelope: &Envelope) -> Result<bool, RosterError> {
         match self.1.upgrade() {
             Some(s) => s.home_sees(envelope),
-            None => Ok(false),
+            None => Err(RosterError::NotSaved),
         }
     }
 }
@@ -386,17 +468,64 @@ struct HomeSide {
     held: Arc<RosterCache>,
     /// Held while the list is signed, so two changes never sign with one number.
     signing: tokio::sync::Mutex<()>,
+    /// When this home computer last looked for one that replaced it (home.rs `look_around`).
+    looked: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// The linked computers the list was sent to since this helper started: whether each took it (false: its
     /// helper is too old to know what a list is). The next list says so of each (`RosterDevice::own`), which is
     /// how it outlives this process and reaches the other computers.
     took: Mutex<HashMap<String, bool>>,
-    /// The computers the hub lists that were asked to switch to keys: the version that was asked, and what
-    /// came of it.
-    asked: Mutex<HashMap<String, (String, String)>>,
-    /// Machines removed here: never asked again by this process.
-    removed: Mutex<HashSet<String>>,
+    /// The computers the hub lists that were asked to switch to keys, and what came of it.
+    asked: Mutex<HashMap<String, Asked>>,
+    /// Held while the hub is told to forget a computer, and while a new token is made for one, so a late
+    /// "forget it" never takes the new token away.
+    tokens: tokio::sync::Mutex<()>,
     /// The computers on the list, as this home computer reaches them to ask which list they hold (home.rs).
     witness: Arc<Others>,
+}
+
+/// What came of asking a linked computer to switch to keys.
+struct Asked {
+    /// The version its helper had then: another one is asked again.
+    version: String,
+    /// "paired", "needs update" or "can't".
+    state: &'static str,
+    /// What stands in the way, and what to do about it.
+    why: Option<String>,
+    /// When to ask the same version again, for what can pass by itself.
+    again: Option<std::time::Instant>,
+}
+
+/// How long after a computer said no for a reason that can pass it is asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(600);
+
+/// What a computer's no to `node.keys` means, from its "kind": what to tell the person, and whether it can pass
+/// by itself. None for a helper too old to know the question, which answers without a kind.
+fn why_not(name: &str, a: &Value) -> Option<(String, bool)> {
+    let said = a["error"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(300).collect::<String>();
+    Some(match a["kind"].as_str()? {
+        "other_home" => (
+            format!(
+                "{name} is paired with another home computer, so it doesn't use keys with this one. To move it here, \
+                 pair it again with a code from this computer."
+            ),
+            true,
+        ),
+        "key_in_use" => (
+            format!(
+                "{name} can't use keys yet: another switchboard-node there is using its key. Quit that one, or \
+                 restart {name}. It's tried again by itself."
+            ),
+            true,
+        ),
+        "files" => (
+            format!(
+                "{name} can't use keys yet: {said} Check that its disk isn't full and that Switchboard may write to \
+                 its settings folder. It's tried again by itself."
+            ),
+            true,
+        ),
+        _ => (format!("{name} can't use keys: {said}"), false),
+    })
 }
 
 /// A computer that is not home, as the stand-in sees it (sb-link standin.rs): how the home computer and the
@@ -461,7 +590,7 @@ impl standin::Backend for Reach {
 struct MemberSide {
     home: HomeConfig,
     tunnel: Arc<Tunnel>,
-    forwards: Vec<ForwardRow>,
+    forwards: Arc<Mutex<Vec<ForwardRow>>>,
     reach: Arc<Reach>,
     standin: Arc<StandIn>,
     /// The home computer's list of devices: who may reach this computer's own chats.
@@ -477,6 +606,8 @@ pub struct Runtime {
     /// What it was started from: when this no longer matches the files, it is stopped and started again.
     print: String,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// From here on it writes nothing that belongs to the home computer.
+    stopped: AtomicBool,
     home: Option<HomeSide>,
     member: Option<MemberSide>,
 }
@@ -511,8 +642,27 @@ pub struct Shared {
     runtime: RwLock<Option<Arc<Runtime>>>,
     /// Held while keys are started, stopped or paired, so those never overlap.
     busy: tokio::sync::Mutex<()>,
+    /// Set by `shutdown`: nothing here starts again after it.
+    over: std::sync::atomic::AtomicBool,
     reload: tokio::sync::Notify,
-    lock: Mutex<Option<std::fs::File>>,
+    lock: Mutex<Option<crate::link::Held>>,
+    /// When this process took keys.lock.
+    since: Mutex<Option<std::time::Instant>>,
+    /// keys-next.lock, while this process waits for keys.lock, and after that until keys work here.
+    next: Mutex<Option<crate::link::Held>>,
+    /// Set after `give_back`: until then the key is left to the process this one had it from.
+    rests: Mutex<Option<std::time::Instant>>,
+    /// Whether a home move that was left half done is still to be looked for: once each time this process gets
+    /// the key.
+    look_for_move: std::sync::atomic::AtomicBool,
+    /// Whether an update replaced this process's program (Windows, where it keeps running): set by `run`.
+    superseded: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// While the new one has the key, or is about to.
+    let_go: Mutex<Option<LetGo>>,
+    /// Set once a new one failed: when this process lets go of the key again.
+    lets_go_again: Mutex<Option<std::time::Instant>>,
+    /// Told when the new one has the key for good: this process has nothing left to do.
+    leave: tokio::sync::Notify,
     control: Mutex<Option<JoinHandle<()>>>,
     /// The last reason the control port could not be opened, so it is logged once.
     control_said: Mutex<Option<String>>,
@@ -522,8 +672,70 @@ pub struct Shared {
     pub kit: home::Kit,
 }
 
+/// How a helper that an update replaced sees the new one: when it let go of the key, whether the new one took it, and
+/// since when that one has worked.
+#[derive(Clone, Copy)]
+struct LetGo {
+    at: std::time::Instant,
+    taken: bool,
+    works: Option<std::time::Instant>,
+}
+
+/// How the key goes from a helper that an update replaced to the new one. The old one waits TAKES_IT for it to be
+/// taken, and leaves when the new one has worked for WORKS_FOR. A new one that has not reached home after REACHES_IN
+/// gives the key back and leaves it alone for RESTS, and the old one keeps it for TRIES_AGAIN.
+#[cfg(not(test))]
+mod handover {
+    use std::time::Duration;
+    pub const TAKES_IT: Duration = Duration::from_secs(60);
+    pub const WORKS_FOR: Duration = Duration::from_secs(15);
+    pub const REACHES_IN: Duration = Duration::from_secs(60);
+    pub const RESTS: Duration = Duration::from_secs(30);
+    pub const TRIES_AGAIN: Duration = Duration::from_secs(600);
+}
+#[cfg(test)]
+mod handover {
+    use std::time::Duration;
+    pub const TAKES_IT: Duration = Duration::from_millis(1500);
+    pub const WORKS_FOR: Duration = Duration::from_millis(400);
+    pub const REACHES_IN: Duration = Duration::from_secs(5);
+    pub const RESTS: Duration = Duration::from_millis(600);
+    pub const TRIES_AGAIN: Duration = Duration::from_secs(1);
+}
+use handover::*;
+
+/// What is in a lock, whatever became of the thread that had it.
+fn inside<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How often a port to the home computer that another program has is tried again.
+const PORT_AGAIN: Duration = Duration::from_secs(5);
+
 /// How often a computer that is not home asks the home computer for its list of devices.
 const PULL_EVERY: Duration = Duration::from_secs(60);
+
+/// Opens a port to the home computer that another program had, once that one lets go of it, and serves it.
+async fn open_later(addr: SocketAddr, target: Target, standin: Arc<StandIn>, forwards: Arc<Mutex<Vec<ForwardRow>>>) {
+    let listener = loop {
+        tokio::time::sleep(PORT_AGAIN).await;
+        if let Ok(l) = tokio::net::TcpListener::bind(addr).await {
+            break l;
+        }
+    };
+    if let (Target::Hub, Ok(at)) = (target, listener.local_addr()) {
+        standin.set_hub_port(at.port());
+    }
+    let row = ForwardRow { target: target.name().into(), addr: addr.to_string(), ok: true, error: None };
+    for f in forwards.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|f| f.target == row.target) {
+        *f = row.clone();
+    }
+    log(format!("keys: {addr} on this computer is free again and leads to the home computer"));
+    standin.serve(listener, target).await;
+}
+
+/// How often home asks the hub again to forget a computer that was removed.
+const FORGET_EVERY: Duration = Duration::from_secs(5);
 
 fn print_of(role: &Role, relay: &Option<String>) -> String {
     match role {
@@ -547,8 +759,17 @@ impl Shared {
             clocks: Clocks::default(),
             runtime: RwLock::new(None),
             busy: tokio::sync::Mutex::new(()),
+            over: std::sync::atomic::AtomicBool::new(false),
             reload: tokio::sync::Notify::new(),
             lock: Mutex::new(None),
+            next: Mutex::new(None),
+            superseded: std::sync::OnceLock::new(),
+            let_go: Mutex::new(None),
+            lets_go_again: Mutex::new(None),
+            since: Mutex::new(None),
+            rests: Mutex::new(None),
+            look_for_move: std::sync::atomic::AtomicBool::new(true),
+            leave: tokio::sync::Notify::new(),
             control: Mutex::new(None),
             control_said: Mutex::new(None),
             trouble: Mutex::new(None),
@@ -604,25 +825,127 @@ impl Shared {
 
     /// Takes keys.lock. False when another process on this computer has it.
     fn take_lock(&self) -> bool {
-        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = inside(&self.lock);
         if held.is_some() {
             return true;
         }
         if let Some(dir) = self.places.lock.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&self.places.lock);
-        match file {
-            Ok(f) if !matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)) => {
-                *held = Some(f);
-                true
-            }
-            _ => false,
+        *held = crate::link::Held::take_if_free(&self.places.lock);
+        if held.is_some() {
+            *inside(&self.since) = Some(std::time::Instant::now());
+        }
+        held.is_some()
+    }
+
+    /// Says to the process that has the key that this one waits for it, for as long as it does.
+    fn wait_in_line(&self) {
+        let mut next = inside(&self.next);
+        if next.is_none() {
+            *next = crate::link::Held::take(&self.places.next);
         }
     }
 
+    /// For a helper that waited for the key and has it: says so once it has reached home with it (a home computer has
+    /// nobody to reach), and gives the key back when that takes too long.
+    async fn prove(&self, rt: &Runtime) {
+        if inside(&self.next).is_none() {
+            return;
+        }
+        if rt.member.as_ref().is_none_or(|m| m.tunnel.status().connected) {
+            *inside(&self.next) = None;
+        } else if !self.kit.frozen() && inside(&self.since).is_some_and(|t| t.elapsed() >= REACHES_IN) {
+            self.give_back("it couldn't reach the home computer".into()).await;
+        }
+    }
+
+    /// Lets go of the key again, for the process this one had it from.
+    async fn give_back(&self, why: String) {
+        log(format!("keys: this switchboard-node leaves the key to the one it replaced for now: {why}"));
+        self.set_trouble(Some(why));
+        *inside(&self.rests) = Some(std::time::Instant::now() + RESTS);
+        self.let_go_of_key().await;
+    }
+
+    /// Stops keys here and frees the key and the ports for another process.
+    async fn let_go_of_key(&self) {
+        self.stop().await;
+        if let Some(c) = inside(&self.control).take() {
+            c.abort();
+        }
+        self.drop_lock();
+    }
+
+    /// Once each time this process gets the key: a home move that was left half done is finished or called off.
+    /// Only the process with the key does that.
+    fn finish_moves(self: &Arc<Shared>) {
+        if self.look_for_move.swap(false, std::sync::atomic::Ordering::SeqCst) && self.kit.unfinished() {
+            tokio::spawn(self.clone().recover());
+        }
+    }
+
+    fn has_key(&self) -> bool {
+        inside(&self.lock).is_some()
+    }
+
+    /// Gives the key to the helper an update put in this one's place. `superseded` says whether this process's
+    /// program was replaced.
+    pub fn hand_over_when(&self, superseded: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.superseded.set(Box::new(superseded));
+    }
+
+    /// Returns once the new helper has the key for good.
+    pub async fn replaced(&self) {
+        self.leave.notified().await
+    }
+
+    /// For a helper whose program an update replaced: lets go of the key once the new one is there and waits for
+    /// it, and tells `replaced` once the new one has worked with it for a while. When the new one does not take it,
+    /// gives it back or ends, this one goes on as before, and waits longer until it lets go again. True while it is
+    /// out of the way.
+    async fn step_aside(&self) -> bool {
+        let now = std::time::Instant::now();
+        let let_go = *inside(&self.let_go);
+        let Some(mut g) = let_go else {
+            if !self.has_key()
+                || self.kit.frozen()
+                || inside(&self.lets_go_again).is_some_and(|t| now < t)
+                || !self.superseded.get().is_some_and(|f| f())
+                || !(self.places.next.exists() && crate::link::held_elsewhere(&self.places.next))
+                // (it could not take the key back)
+                || !matches!(DeviceKey::load(&self.places.key), Ok(Some(_)))
+            {
+                return false;
+            }
+            log("keys: an update replaced this switchboard-node and the new one is running: it gets the key");
+            self.let_go_of_key().await;
+            *inside(&self.let_go) = Some(LetGo { at: now, taken: false, works: None });
+            return true;
+        };
+        if self.held_elsewhere() {
+            g.taken = true;
+            // (the new one lets go of keys-next.lock when it has reached home)
+            let works = !crate::link::held_elsewhere(&self.places.next);
+            g.works = works.then(|| g.works.unwrap_or(now));
+            *inside(&self.let_go) = Some(g);
+            if g.works.is_some_and(|t| now - t >= WORKS_FOR) {
+                self.leave.notify_one();
+            }
+            return true;
+        }
+        if (!g.taken && now - g.at < TAKES_IT) || !self.take_lock() {
+            return true;
+        }
+        log("keys: the new switchboard-node didn't get keys working, so this one goes on");
+        *inside(&self.lets_go_again) = Some(now + TRIES_AGAIN);
+        *inside(&self.let_go) = None;
+        false
+    }
+
     fn drop_lock(&self) {
-        *self.lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *inside(&self.lock) = None;
+        self.look_for_move.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether another process on this computer is using the key right now.
@@ -645,6 +968,9 @@ impl Shared {
     async fn stop(&self) {
         let old = self.runtime.write().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(rt) = old {
+            rt.stopped.store(true, Ordering::SeqCst);
+            // (a list that is being signed right now is on the disk before anything else is done with the files)
+            drop(self.kit.claiming.lock().unwrap_or_else(|e| e.into_inner()));
             rt.stop().await;
         }
     }
@@ -663,14 +989,43 @@ impl Shared {
     /// One look at the files: starts, restarts or stops keys to match them.
     pub async fn tick(self: &Arc<Shared>) {
         let _busy = self.busy.lock().await;
+        if self.over.load(Ordering::SeqCst) {
+            return; // (what was still waiting to look, such as the start as the new home computer)
+        }
         if self.kit.held_back() {
             return; // an answer is on its way to the computer that asked this one to take over
         }
+        if self.step_aside().await {
+            return;
+        }
         // (a stop half way through taking over as the home computer is finished first)
-        if let Err(e) = self.settle_locked().await {
-            log(format!("keys: taking over as the home computer is not finished yet: {e}"));
+        // (only by the helper that has the key: another one may be in the middle of it)
+        let settled = match self.kit.arriving() && !self.held_elsewhere() {
+            true => match self.kit.changing(Duration::ZERO).await {
+                Ok(_files) => self.settle_locked().await,
+                Err(_) => Ok(false),
+            },
+            false => Ok(false),
+        };
+        match settled {
+            Ok(true) => {
+                // (whoever was to start the server after this was stopped as well)
+                let me = self.clone();
+                tokio::spawn(async move {
+                    drop(me.busy.lock().await);
+                    me.start_parts().await;
+                });
+            }
+            Ok(false) => {}
+            Err(e) => log(format!("keys: taking over as the home computer is not finished yet: {e}")),
         }
         self.kit.look();
+        self.kit.note_again();
+        // (while another helper has the key, what it left half done is its own to finish)
+        if !self.held_elsewhere() && self.kit.first_look() {
+            self.kit.tidy();
+            self.finish_stop();
+        }
         let cfg = self.config();
         let role = role_of(self.mode(), cfg.as_ref());
         let home = match &role {
@@ -682,7 +1037,8 @@ impl Shared {
         let mut was_on = false;
         if let Some(rt) = self.runtime() {
             if rt.print == print {
-                return self.upkeep(&rt, cfg.as_ref());
+                self.upkeep(&rt, cfg.as_ref());
+                return self.prove(&rt).await;
             }
             if role != Role::Off {
                 log("keys: the settings changed, starting again");
@@ -696,25 +1052,57 @@ impl Shared {
             if was_on {
                 log("keys: off");
             }
-            self.drop_lock();
+            if !self.kit.unfinished() {
+                self.drop_lock();
+                *inside(&self.next) = None;
+            } else if self.take_lock() {
+                // (between two home computers: the key stays with the process that finishes the move)
+                *inside(&self.next) = None;
+                self.finish_moves();
+            } else {
+                self.wait_in_line();
+            }
             self.set_trouble(None);
             self.start_control().await;
             return;
         }
+        if inside(&self.rests).is_some_and(|t| std::time::Instant::now() < t) {
+            return;
+        }
         if !self.take_lock() {
+            *inside(&self.rests) = None;
+            if inside(&self.lets_go_again).is_some() {
+                // (the new one has it after all: this one doesn't get in line behind it)
+                *inside(&self.let_go) = Some(LetGo { at: std::time::Instant::now(), taken: true, works: None });
+                return;
+            }
+            self.wait_in_line();
             return self.set_trouble(Some(
                 "another switchboard-node on this computer is already using this computer's key, so this one \
                  leaves keys alone"
                     .into(),
             ));
         }
+        if inside(&self.rests).take().is_some() {
+            *inside(&self.next) = None; // (nobody took it back)
+        }
+        self.finish_moves();
         self.start_control().await;
         match self.start(&role, relay, print).await {
             Ok(rt) => {
-                *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Some(rt);
+                *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Some(rt.clone());
                 self.set_trouble(None);
+                self.prove(&rt).await;
             }
-            Err(e) => self.set_trouble(Some(e)),
+            Err(e) if inside(&self.next).is_some() => self.give_back(e).await,
+            Err(e) => {
+                // (one that took over a moment ago keeps it too: the old home computer looks for this helper, and the
+                // port it answered on can take a moment to come free)
+                if !self.kit.unfinished() && !self.kit.takes_over_now() {
+                    self.drop_lock();
+                }
+                self.set_trouble(Some(e));
+            }
         }
     }
 
@@ -808,6 +1196,8 @@ impl Shared {
                 // one's: the first list signed here replaces it)
                 let held = Arc::new(RosterCache::load(&self.places.roster, id));
                 let _ = held.trouble();
+                // (then the computer that was home stepped down a moment ago: nobody has to be asked)
+                let just_arrived = self.kit.just_arrived();
                 let home = HomeSide {
                     paired,
                     offers: Offers::new(),
@@ -815,13 +1205,17 @@ impl Shared {
                     key: DeviceKey::from_bytes(*key.secret_bytes()),
                     held: held.clone(),
                     signing: tokio::sync::Mutex::new(()),
+                    looked: tokio::sync::Mutex::new(just_arrived.then(std::time::Instant::now)),
                     took: Mutex::default(),
                     asked: Mutex::default(),
-                    removed: Mutex::default(),
+                    tokens: tokio::sync::Mutex::new(()),
                     witness: {
                         let me = Arc::downgrade(self);
                         let take: sb_link::reach::Take = Arc::new(move |envelope: &Envelope| match me.upgrade() {
-                            Some(s) => s.home_sees(envelope),
+                            Some(s) => match s.home_sees(envelope) {
+                                Err(RosterError::NotUsed) => Ok(false), // (that computer answered, as any other)
+                                r => r,
+                            },
                             None => Ok(false),
                         });
                         Arc::new(Others::new(ep.clone(), held.clone(), take, Arc::new(|_| {})))
@@ -830,19 +1224,35 @@ impl Shared {
                 let machine = self.config().map(|c| c.machine).unwrap_or_default();
                 let lists = Arc::new(HomeLists(held.clone(), Arc::downgrade(self)));
                 let surface = Surface::new(id, true, self.places.config.clone(), &machine, lists);
+                surface.set_holds(Arc::new(home::Holder(Arc::downgrade(self))));
                 let rt = Arc::new(Runtime {
                     id,
                     ep: ep.clone(),
                     relay,
                     print,
                     tasks: Mutex::default(),
+                    stopped: AtomicBool::new(false),
                     home: Some(home),
                     member: None,
                 });
                 let targets = Targets { api: Some(self.ports.api_target), hub: Some(self.ports.hub_target) };
                 let (tx, mut rx) = mpsc::channel::<PairIncoming>(8);
                 let (owns, own_streams) = mpsc::channel::<OwnIncoming>(64);
-                rt.spawn(async move { ep.serve_with(targets, tx, Some(owns)).await });
+                // A home that was moved or restored before first asks whether it was replaced, and only then lets
+                // anybody in. A computer that is off doesn't hold that up for long.
+                let most = match (just_arrived, self.in_doubt(&rt)) {
+                    (true, _) => 0,
+                    (false, true) => 10,
+                    (false, false) if self.epoch_now(&rt) > 1 => 3,
+                    _ => 0,
+                };
+                let (first_look, mut first) = tokio::sync::watch::channel(false);
+                rt.spawn(async move {
+                    if most > 0 {
+                        let _ = tokio::time::timeout(Duration::from_secs(most), first.wait_for(|done| *done)).await;
+                    }
+                    ep.serve_with(targets, tx, Some(owns)).await
+                });
                 rt.spawn(own::serve(surface, own_streams));
                 let (me, r) = (self.clone(), rt.clone());
                 rt.spawn(async move {
@@ -853,14 +1263,18 @@ impl Shared {
                 let (me, r) = (self.clone(), rt.clone());
                 rt.spawn(async move {
                     me.publish(&r).await;
-                    tokio::time::sleep(Duration::from_secs(3)).await;
                     let (mut round, mut heard) = (0u64, false);
                     loop {
                         // Has another computer taken this one's place? Asked at the start, again every few
                         // seconds until one computer has answered (a minute at most, then once a minute), and
                         // every ten minutes after that.
                         if !heard || round.is_multiple_of(10) {
-                            heard = me.ask_witnesses(&r).await;
+                            let fresh = Duration::from_secs(if round == 0 { 60 } else { 0 });
+                            heard = me.look_around(&r, fresh).await && !me.in_doubt(&r);
+                            first_look.send_replace(true);
+                        }
+                        if round == 0 {
+                            tokio::time::sleep(Duration::from_secs(3)).await; // (the computers link again first)
                         }
                         round = round.wrapping_add(1);
                         me.walk(&r).await;
@@ -868,6 +1282,14 @@ impl Shared {
                         me.publish(&r).await;
                         let wait = if !heard && round <= 12 { 5 } else { 60 };
                         tokio::time::sleep(Duration::from_secs(wait)).await;
+                    }
+                });
+                // A removal the hub has not heard of yet is finished as soon as the hub answers.
+                let (me, r) = (self.clone(), rt.clone());
+                rt.spawn(async move {
+                    loop {
+                        me.finish_removals(&r).await;
+                        tokio::time::sleep(FORGET_EVERY).await;
                     }
                 });
                 log(format!(
@@ -920,7 +1342,7 @@ impl Shared {
                 let standin = StandIn::new(reach.clone(), opts);
                 standin.set_hub_port(self.ports.hub_forward.map_or(8132, |a| a.port()));
                 tasks.push(tokio::spawn(standin.clone().run()));
-                let mut forwards = vec![];
+                let forwards = Arc::new(Mutex::new(vec![]));
                 for (addr, target) in [(self.ports.api_forward, Target::Api), (self.ports.hub_forward, Target::Hub)] {
                     let Some(addr) = addr else { continue };
                     let mut row =
@@ -945,9 +1367,12 @@ impl Shared {
                                 if target == Target::Api { "server" } else { "hub" }
                             ));
                             (row.ok, row.error) = (false, Some(e.to_string()));
+                            if addr.ip().to_canonical().is_loopback() {
+                                tasks.push(tokio::spawn(open_later(addr, target, standin.clone(), forwards.clone())));
+                            }
                         }
                     }
-                    forwards.push(row);
+                    forwards.lock().unwrap_or_else(|e| e.into_inner()).push(row);
                 }
                 log(format!(
                     "keys: on, connecting to the home computer {} ({}), relay {}",
@@ -961,6 +1386,7 @@ impl Shared {
                     relay,
                     print,
                     tasks: Mutex::new(tasks),
+                    stopped: AtomicBool::new(false),
                     home: None,
                     member: Some(MemberSide {
                         home: home.clone(),
@@ -994,8 +1420,12 @@ impl Shared {
                                 Err(_) => Duration::from_secs(5),
                             };
                         }
-                        if up && (!was_up || last.is_none_or(|t| t.elapsed() >= PULL_EVERY)) {
+                        // (a list the home computer has not confirmed is shown again soon)
+                        let owed = r.member.as_ref().is_some_and(|m| m.reach.others.unshown());
+                        let every = if owed { Duration::from_secs(5) } else { PULL_EVERY };
+                        if up && (!was_up || last.is_none_or(|t| t.elapsed() >= every)) {
                             let _ = me.pull(&r).await;
+                            me.drop_kept(&tunnel, &r.member.as_ref().map_or(r.id, |m| m.home.id)).await;
                             last = Some(std::time::Instant::now());
                         }
                         was_up = up;
@@ -1053,6 +1483,14 @@ impl Shared {
         }
         let rt = self.runtime().ok_or_else(|| self.idle())?;
         let home = Shared::home_of(&rt).map_err(|e| Refusal::new("not_home", e))?;
+        // A home computer that was replaced while it was off or asleep must not take a new device.
+        self.look_around(&rt, Duration::from_secs(60)).await;
+        if self.kit.stood_down().is_some() {
+            return Err(self.idle());
+        }
+        if self.in_doubt(&rt) {
+            return Err(Refusal::new("unsure", home::UNSURE));
+        }
         let now = unix_now();
         let (secret, expires) = home.offers.mint_link(now);
         let link = PairLink { home: rt.id, relay: rt.relay.0.clone(), secret, name: home.name.clone() }.to_string();
@@ -1123,12 +1561,10 @@ impl Shared {
                 log(format!("keys: paired {} ({})", j.about.name, j.id.short()));
                 self.publish(&rt).await;
             }
-            Err(PairError::Undelivered { machine, error }) => {
+            Err(PairError::Undelivered { error, .. }) => {
                 // it was added and never heard so: take it out again, here and at the hub
-                let _ = home.paired.remove(&joiner);
-                if let Some(m) = machine {
-                    let _ = self.hub("POST", &format!("/internal/unpair/{m}"), Some(&json!({})), 20).await;
-                }
+                let _ = home.paired.expel(&joiner);
+                self.finish_removals(&rt).await;
                 log(format!("keys: a device paired and the answer never reached it ({error}); it was not kept"));
             }
             Err(e) => log(format!("keys: a pairing attempt failed: {e}")),
@@ -1147,9 +1583,19 @@ impl Shared {
             return Err(home::MOVING.into());
         }
         let home = Shared::home_of(rt)?;
+        if self.kit.stood_down().is_some() {
+            return Err(self.idle().text);
+        }
+        if self.in_doubt(rt) {
+            return Err(home::UNSURE.into());
+        }
         let before = home.paired.get(&req.id);
         let mut grant = Grant::default();
         if req.about.kind == Kind::Computer {
+            // (a computer that was removed and now has a new code: its old token goes first)
+            self.finish_removals(rt).await;
+            let _one = home.tokens.lock().await;
+            let removing = home.paired.removing();
             // a computer that pairs again keeps its name: its old link is taken away first
             let known = before.and_then(|d| d.machine);
             if let Some(m) = &known {
@@ -1159,6 +1605,9 @@ impl Shared {
             let mut made = None;
             for n in 1..=9u32 {
                 let name = if n == 1 { base.clone() } else { format!("{}{n}", &base[..base.len().min(31)]) };
+                if removing.iter().any(|r| r.machine == name) {
+                    continue; // the hub is still to forget the computer that had this name
+                }
                 let (status, v) = self.hub("POST", "/internal/pair", Some(&json!({})), 20).await?;
                 let Some(code) = v["code"].as_str().filter(|_| status == 200) else {
                     return Err(format!("the hub on the home computer answered {status}"));
@@ -1178,7 +1627,7 @@ impl Shared {
                 }
             }
             let (machine, token) = made.ok_or("every name for this computer is taken at the hub")?;
-            home.removed.lock().unwrap_or_else(|e| e.into_inner()).remove(&machine);
+            home.asked.lock().unwrap_or_else(|e| e.into_inner()).remove(&machine);
             grant = Grant { machine: Some(machine), token: Some(token) };
         }
         let device = Device {
@@ -1203,12 +1652,15 @@ impl Shared {
     pub fn devices(&self) -> Result<Vec<DeviceRow>, String> {
         let rt = self.running()?;
         let home = Shared::home_of(&rt)?;
+        // never an empty list for one that cannot be read: the server forgets the phones that are not on it
+        let listed = home
+            .paired
+            .read_list()
+            .map_err(|why| format!("The list of paired devices can't be read ({why}), so every device is refused."))?;
         let peers = rt.ep.peers();
         let held = home.held.get();
         let took = home.took.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok(home
-            .paired
-            .list()
+        Ok(listed
             .into_iter()
             .map(|d| {
                 let peer = peers.iter().find(|p| p.id == d.id);
@@ -1232,15 +1684,17 @@ impl Shared {
     }
 
     /// Forgets a device: it is refused from now on, what it had open is closed, and a computer's link at the
-    /// hub is taken away with it. Ok(false) when no such device was paired.
-    pub async fn remove(self: &Arc<Shared>, id: &DeviceId) -> Result<bool, String> {
+    /// hub is taken away with it. None when no such device was paired. A hub that is down hears of it later
+    /// (`finish_removals`): the removal is on disk by then, and `Removed::Waiting` says part of it is still to
+    /// come.
+    pub async fn remove(self: &Arc<Shared>, id: &DeviceId) -> Result<Option<Removed>, String> {
         if self.kit.frozen() {
             return Err(home::MOVING.into());
         }
         let rt = self.running()?;
         let home = Shared::home_of(&rt)?;
         let device = home.paired.get(id);
-        let was = home.paired.remove(id).map_err(|e| format!("The list of paired devices couldn't be saved ({e})."))?;
+        let was = home.paired.expel(id).map_err(|e| format!("The list of paired devices couldn't be saved ({e})."))?;
         rt.ep.cut(id);
         rt.ep.sweep();
         if was {
@@ -1249,15 +1703,51 @@ impl Shared {
             let (me, r) = (self.clone(), rt.clone());
             tokio::spawn(async move { me.publish(&r).await });
         }
-        if let Some(m) = device.and_then(|d| d.machine) {
-            home.removed.lock().unwrap_or_else(|e| e.into_inner()).insert(m.clone());
-            match self.hub("POST", &format!("/internal/unpair/{m}"), Some(&json!({})), 20).await {
-                Ok((200 | 404, _)) => {}
-                Ok((s, _)) => log(format!("keys: removed {m}, but the hub answered {s} when asked to forget it")),
-                Err(e) => log(format!("keys: removed {m}, but the hub could not be told ({e})")),
-            }
+        if !was {
+            return Ok(None);
         }
-        Ok(was)
+        let Some(m) = device.and_then(|d| d.machine) else { return Ok(Some(Removed::Done)) };
+        for (m, why) in self.finish_removals(&rt).await {
+            log(format!("keys: removed {m}, but the hub has not forgotten it yet ({why}): asking again until it has"));
+        }
+        let waiting = home.paired.removing().iter().any(|r| r.machine == m);
+        Ok(Some(if waiting { Removed::Waiting } else { Removed::Done }))
+    }
+
+    /// Asks the hub to forget each computer that was removed and that it may still know. Until it has, the
+    /// computer's token opens the hub, so this is asked again every few seconds, and after a restart. The ones
+    /// still to do, each with why.
+    async fn finish_removals(&self, rt: &Runtime) -> Vec<(String, String)> {
+        let Some(home) = &rt.home else { return vec![] };
+        if home.paired.removing().is_empty() {
+            return vec![];
+        }
+        let _one = home.tokens.lock().await;
+        let mut left = vec![];
+        for r in home.paired.removing() {
+            let m = r.machine;
+            let why = match self.hub("POST", &format!("/internal/unpair/{m}"), Some(&json!({})), 5).await {
+                Ok((200 | 404, _)) => match home.paired.forgotten(&m) {
+                    Ok(()) => {
+                        // (a computer that gets this name with a new code is a new one)
+                        home.asked.lock().unwrap_or_else(|e| e.into_inner()).remove(&m);
+                        continue;
+                    }
+                    Err(e) => format!("the list of paired devices couldn't be saved: {e}"),
+                },
+                Ok((s, _)) => format!("it answered {s}"),
+                Err(e) => e,
+            };
+            left.push((m, why));
+        }
+        left
+    }
+
+    /// The computers that were removed and that the hub has not forgotten yet, by the names people know.
+    pub fn removing(&self) -> Vec<String> {
+        let Some(rt) = self.runtime() else { return vec![] };
+        let named = |r: sb_link::paired::Removing| if r.name.is_empty() { r.machine } else { r.name };
+        rt.home.as_ref().map(|h| h.paired.removing().into_iter().map(named).collect()).unwrap_or_default()
     }
 
     // ---- home: the signed list of devices ---------------------------------------------------------------------
@@ -1329,20 +1819,32 @@ impl Shared {
                     addrs,
                 });
             }
+            // (a claim only ever rises, and stays as it is once this computer has stepped back)
+            let _claim = self.kit.claiming.lock().unwrap_or_else(|e| e.into_inner());
+            if self.kit.stood_down().is_some() {
+                return;
+            }
+            // (nor does one that was stopped while it asked the hub: what is on the disk is another one's by now)
+            if rt.stopped.load(Ordering::SeqCst) {
+                return;
+            }
             let store = Store::new(&self.places.roster_state).private().bak(Bak::Fresh);
             let mut c = store.load_json::<Counters>().0.unwrap_or_default();
+            let mut claim = c.claim();
             if let Some(l) = &last
-                && (l.body.epoch, l.body.seq) > (c.epoch, c.seq)
+                && (l.stamp().claim(), l.body.seq) > (claim, c.seq)
             {
-                (c.epoch, c.seq) = (l.body.epoch, l.body.seq);
+                (claim, c.seq) = (l.stamp().claim(), l.body.seq);
             }
-            (c.v, c.epoch) = (1, c.epoch.max(1));
+            (c.v, c.restore, c.epoch, c.turn) = (1, claim.restore, claim.epoch.max(1), claim.turn);
             let now = unix_now();
             let at = now.max(last.as_ref().map_or(0, |l| l.body.at + 1));
             let body = |seq: u64, devices: Vec<RosterDevice>| Body {
                 home: rt.id,
                 home_name: label.clone(),
+                restore: c.restore,
                 epoch: c.epoch,
+                turn: c.turn,
                 seq,
                 at,
                 relay: rt.relay.0.clone(),
@@ -1360,7 +1862,9 @@ impl Shared {
                 (b.home_name.clone(), b.relay.clone(), devices)
             };
             let vers = |b: &Body| b.devices.iter().map(|d| (d.ver.clone(), d.own)).collect::<Vec<_>>();
-            let same = last.as_ref().is_some_and(|l| who(&l.body) == who(&draft.body));
+            // (a home that was moved or restored signs again at once: its claim is how the others know it)
+            let same =
+                last.as_ref().is_some_and(|l| l.stamp().claim() == c.claim() && who(&l.body) == who(&draft.body));
             // (an address nobody was told yet: without it two computers on one network would not find each
             // other when there is no relay)
             let news = |l: &Roster| {
@@ -1393,7 +1897,7 @@ impl Shared {
                     Err(e) => return no(e),
                 }
             };
-            if let Err(e) = home.held.offer(&signed.envelope, at) {
+            if let Err(e) = home.held.offer_own(&signed.envelope, at) {
                 return no(e);
             }
             if let Some(t) = home.held.trouble() {
@@ -1561,17 +2065,27 @@ impl Shared {
     /// Asks each computer the hub lists as online, and that is not paired yet, to switch to keys. A helper that
     /// knows how makes its key, notes where home is and answers with its id, and is paired on the spot (it
     /// already holds a token for the hub, which is how the question reached it). An older helper answers with
-    /// an error: it needs an update. Each is asked once per version.
+    /// an error: it needs an update. One that knows the question and says no says why (`why_not`). Each is asked
+    /// once per version, and again after a while when what is in the way can pass.
+    ///
+    /// A computer that was removed is never asked: until the hub has forgotten its token it is still in
+    /// `removing`, and after that only a new code links it. (Who is paired is read before the hub's list, so a
+    /// computer removed in between is still seen as paired this time.)
     pub async fn walk(&self, rt: &Runtime) {
         let Some(home) = &rt.home else { return };
-        let Ok((200, v)) = self.hub("GET", "/internal/nodes", None, 20).await else { return };
         let paired = home.paired.list();
+        let Ok((200, v)) = self.hub("GET", "/internal/nodes", None, 20).await else { return };
         for n in v["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
             let (Some(name), true) = (n["name"].as_str(), n["online"].as_bool().unwrap_or(false)) else { continue };
             let version = n["version"].as_str().unwrap_or("").to_string();
             if paired.iter().any(|d| d.machine.as_deref() == Some(name))
-                || home.removed.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
-                || home.asked.lock().unwrap_or_else(|e| e.into_inner()).get(name).is_some_and(|a| a.0 == version)
+                || home.paired.removing().iter().any(|r| r.machine == name)
+                || home
+                    .asked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(name)
+                    .is_some_and(|a| a.version == version && a.again.is_none_or(|t| std::time::Instant::now() < t))
             {
                 continue;
             }
@@ -1582,11 +2096,11 @@ impl Shared {
             else {
                 continue;
             };
-            if matches!(status, 503 | 504) || a["is_home"] == true {
-                continue; // not linked just now, or it is this computer: nothing to note
+            if status != 200 || a["is_home"] == true {
+                continue; // the question did not get there, or it is this computer: nothing to note
             }
             let id = a["id"].as_str().and_then(|s| s.parse::<DeviceId>().ok()).filter(|id| id.is_key() && *id != rt.id);
-            let state = match (a["ok"].as_bool(), id) {
+            let (state, why, passes) = match (a["ok"].as_bool(), id) {
                 (Some(true), Some(id)) => {
                     let label = n["label"].as_str().filter(|l| !l.is_empty()).unwrap_or(name);
                     let device = Device {
@@ -1600,7 +2114,7 @@ impl Shared {
                     match home.paired.add(device) {
                         Ok(()) => {
                             log(format!("keys: {name} switched to keys ({})", id.short()));
-                            "paired"
+                            ("paired", None, false)
                         }
                         Err(e) => {
                             log(format!("keys: {name} could not be added to the paired list ({e})"));
@@ -1608,12 +2122,19 @@ impl Shared {
                         }
                     }
                 }
-                _ => {
-                    log(format!("keys: {name} needs an update before it can use keys"));
-                    "needs update"
-                }
+                _ => match why_not(name, &a) {
+                    None => ("needs update", Some(format!("{name} needs an update before it can use keys.")), false),
+                    Some((why, passes)) => ("can't", Some(why), passes),
+                },
             };
-            home.asked.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), (version, state.to_string()));
+            let again = passes.then(|| std::time::Instant::now() + ASK_AGAIN);
+            let mut asked = home.asked.lock().unwrap_or_else(|e| e.into_inner());
+            let was = asked.insert(name.to_string(), Asked { version, state, why: why.clone(), again });
+            if let Some(w) = why
+                && was.and_then(|a| a.why).as_ref() != Some(&w)
+            {
+                log(format!("keys: {w}"));
+            }
         }
     }
 
@@ -1627,38 +2148,45 @@ impl Shared {
 
     /// A computer's answer to home's `node.keys`, which reached it over the hub link it already has: makes
     /// this computer's key, notes where home is, and says who this computer is.
+    ///
+    /// A no carries a "kind", which is how home tells it from a helper that does not know the question:
+    /// `bad_request`, `other_home`, `key_in_use` (by another helper here) or `files` (the settings or the key can't
+    /// be read or saved).
     pub fn node_keys(&self, req: &Value) -> Value {
-        let refuse = |why: &str| json!({"ok": false, "error": why});
+        let refuse = |kind: &str, why: &str| json!({"ok": false, "kind": kind, "error": why});
         if self.mode() != Mode::Off {
             return json!({"ok": false, "is_home": true, "error": "This is the home computer."});
         }
         let h = &req["home"];
         let Some(id) = h["id"].as_str().and_then(|s| s.parse::<DeviceId>().ok()).filter(DeviceId::is_key) else {
-            return refuse("The home computer didn't say who it is.");
+            return refuse("bad_request", "The home computer didn't say who it is.");
         };
         let relay = h["relay"].as_str().filter(|r| !r.is_empty()).map(str::to_string);
         if relay.as_deref().is_some_and(|r| !valid_relay(r)) {
-            return refuse("The relay address isn't one.");
+            return refuse("bad_request", "The relay address isn't one.");
         }
         let addrs: Vec<SocketAddr> = h["addrs"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str()?.parse().ok()).take(8).collect())
             .unwrap_or_default();
-        let Some(mut cfg) = self.config() else { return refuse("This computer has no settings file.") };
+        let Some(mut cfg) = self.config() else { return refuse("files", "Its settings can't be read.") };
         if cfg.home.as_ref().is_some_and(|old| old.id != id) {
-            return refuse("This computer is paired with another home computer. Pair it again to move it.");
+            return refuse(
+                "other_home",
+                "This computer is paired with another home computer. Pair it again to move it.",
+            );
         }
         if self.held_elsewhere() {
-            return refuse("Another switchboard-node on this computer is using its key.");
+            return refuse("key_in_use", "Another switchboard-node on this computer is using its key.");
         }
         let key = match self.key() {
             Ok(k) => k,
-            Err(e) => return refuse(&e),
+            Err(e) => return refuse("files", &sentence(&e)),
         };
         let name: String = h["name"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(64).collect();
         cfg.home = Some(HomeConfig { id, relay, name, addrs });
         if let Err(e) = crate::save_to(&self.places.config, &cfg) {
-            return refuse(&format!("The settings couldn't be saved ({e})."));
+            return refuse("files", &format!("Its settings couldn't be saved ({e})."));
         }
         self.reload.notify_one();
         json!({"ok": true, "id": key.id().to_string(), "name": crate::hostname_label(), "os": crate::os_name(),
@@ -1851,7 +2379,7 @@ impl Shared {
 
     /// Why nothing is running here: keys are off, or they are on and could not start.
     pub fn idle(&self) -> Refusal {
-        if let Some(note) = home::stood_down(&self.kit.folders.config) {
+        if let Some(note) = self.kit.stood_down() {
             return Refusal::new("stood_down", home::stood_down_line(&note));
         }
         if self.role() == Role::Off {
@@ -1914,7 +2442,8 @@ impl Shared {
                     None => {}
                 }
             }
-            for f in m.forwards.iter().filter(|f| !f.ok) {
+            forwarders = m.forwards.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for f in forwarders.iter().filter(|f| !f.ok) {
                 problems.push(format!(
                     "{} on this computer is in use by another program, so programs here can't reach the home \
                      computer's {} through it.",
@@ -1922,7 +2451,6 @@ impl Shared {
                     if f.target == "api" { "server" } else { "hub" }
                 ));
             }
-            forwarders = m.forwards.clone();
             away = m.standin.away();
             if m.blocks.unread() {
                 problems.push(
@@ -1960,12 +2488,14 @@ impl Shared {
             if h.paired.unread() {
                 problems.push("The list of paired devices can't be read, so every device is refused.".into());
             }
+            problems.extend(self.removing().iter().map(|n| removing_line(n)));
             let asked = h.asked.lock().unwrap_or_else(|e| e.into_inner());
-            updates = asked.iter().map(|(m, a)| UpdateRow { machine: m.clone(), state: a.1.clone() }).collect();
+            updates = asked
+                .iter()
+                .map(|(m, a)| UpdateRow { machine: m.clone(), state: a.state.into(), why: a.why.clone() })
+                .collect();
             updates.sort_by(|a, b| a.machine.cmp(&b.machine));
-            for u in updates.iter().filter(|u| u.state != "paired") {
-                problems.push(format!("{} needs an update before it can use keys.", u.machine));
-            }
+            problems.extend(updates.iter().filter_map(|u| u.why.clone()));
         }
         Ok(Status {
             ok: true,
@@ -2000,11 +2530,13 @@ impl Shared {
     /// Stops everything (the process is ending).
     pub async fn shutdown(&self) {
         let _busy = self.busy.lock().await;
+        self.over.store(true, Ordering::SeqCst);
         self.stop().await;
         if let Some(c) = self.control.lock().unwrap_or_else(|e| e.into_inner()).take() {
             c.abort();
         }
         self.drop_lock();
+        *inside(&self.next) = None;
     }
 }
 

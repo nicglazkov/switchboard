@@ -1,7 +1,11 @@
-//! "Run the server on this computer": a guided sheet over the empty board. Intro (what being the server means),
-//! the checks (a laptop, Python 3, the ports, another server on the network), a confirm, the bundled installer's
-//! progress, then Done (connected to http://localhost:8130, how to keep it awake, how the other devices find it), or
-//! the installer's last lines and Try again. The decisions and the words for the checks are in sb_core::hostsetup.
+//! Setup: "Run the server on this computer", then the optional settings, the accounts, the phone, the other computers
+//! and a first chat. Settings opens it again ("Run setup again"), and then it starts at the optional settings.
+//!
+//! It fills the window under the header: the picture (setupscene.rs) shows what's true, and the strip under it has one
+//! step at a time. Intro (what being the server means), the checks (a laptop, Python 3, the ports, another server on
+//! the network), a confirm, the bundled installer's progress, the optional settings (all off, in the server's own
+//! words), then the steps that can wait. The decisions and the words for the checks are in sb_core::hostsetup. Each
+//! screen's words are together in its own function.
 //!
 //! The installer is the kit's own `install-server.sh --yes --no-setup`, run as the user with its output piped (so it
 //! prints plain `== <step>` lines), never with sudo. The app changes no power settings itself: Done opens the right
@@ -9,33 +13,79 @@
 
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, Hsla, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, FocusHandle, FontWeight, Hsla, IntoElement, ParentElement, Role,
+    ScrollHandle, StatefulInteractiveElement, Styled, Toggled, Window, div, prelude::*, px, relative,
 };
+use sb_core::accounts::{Account, Agent, State};
 use sb_core::hostsetup::{
-    self, Check, Facts, Install, Key, Kit, LOCAL_URL, Mark, Os, Power, Python, StepState, Verdict,
+    self, Check, Choices, Facts, Install, Key, Kit, LOCAL_URL, Mark, Os, Power, Python, StepState, Verdict,
 };
+use sb_core::keys;
 
+use crate::setupscene::{self, Held, Strip, Who, main_btn, named, side_btn};
 use crate::theme::{NUM, Theme};
 use crate::ui;
-use crate::view::{BoardView, Ctx};
+use crate::view::{BoardView, Ctx, Go, Leave};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    /// The first page when setup is opened again.
+    Again,
     Intro,
     Checks,
     Confirm,
     Running,
-    Done,
     Failed,
+    /// The optional settings, once the server runs. Three pages of them (`Setup::opt`).
+    Options,
+    Account,
+    Phone,
+    Computers,
+    Chat,
+    Done,
 }
 
-/// The sheet's state.
+/// The installer said nothing for this long: the bridge stops building and the page says it's still working.
+const QUIET: Duration = Duration::from_secs(45);
+/// How often the phone page asks whether a phone has been added.
+const PHONE_EVERY: Duration = Duration::from_secs(5);
+
+/// Settles who is first: a save that leaves, or closing setup, which calls it off.
+#[derive(Clone, Default)]
+struct Ticket(Arc<AtomicBool>);
+
+impl Ticket {
+    /// True for the first one to ask.
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// Setup's state.
 pub struct Setup {
     pub page: Page,
+    /// Opened again from Settings: the server was there before.
+    again: bool,
+    /// The server whose settings these are.
+    base: String,
+    /// Which page of optional settings.
+    opt: usize,
+    /// The strip has the focus when a page opens, so Enter does what the main button does and Tab goes to the first
+    /// control.
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    /// The page has not been given the focus yet (that takes a window: setup_focus).
+    fresh: bool,
+    /// When the installer last said something, and whether that was too long ago.
+    heard: Instant,
+    slow: bool,
+    /// The newest phone in the server's list of devices.
+    phone: Option<String>,
     os: Os,
     power: Option<Power>,
     python: Option<Python>,
@@ -49,6 +99,15 @@ pub struct Setup {
     install: Install,
     /// Counts check runs, so a slow one that was overtaken is dropped.
     pass: u64,
+    /// The optional settings as picked so far; None until the server has said what there is.
+    choices: Option<Choices>,
+    /// Why they could not be read or saved.
+    choices_err: Option<String>,
+    saving: bool,
+    /// The save that `saving` is about.
+    ticket: Ticket,
+    /// One for each switch, so that Tab brings the one it reaches into sight.
+    rows: Vec<FocusHandle>,
     /// `shots`: fixed facts, nothing runs.
     shot: bool,
     /// `shots`: whether the kit has a hub, since the frames' kit is not on disk.
@@ -71,9 +130,18 @@ pub fn shown_os() -> Os {
 }
 
 impl Setup {
-    fn new() -> Setup {
+    fn new(cx: &mut App) -> Setup {
         Setup {
             page: Page::Intro,
+            again: false,
+            base: LOCAL_URL.into(),
+            opt: 0,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            fresh: true,
+            heard: Instant::now(),
+            slow: false,
+            phone: None,
             os: shown_os(),
             power: None,
             python: None,
@@ -84,6 +152,11 @@ impl Setup {
             laptop_yes: false,
             install: Install::new(&hostsetup::plan(shown_os(), true)),
             pass: 0,
+            choices: None,
+            choices_err: None,
+            saving: false,
+            ticket: Ticket::default(),
+            rows: vec![],
             shot: false,
             hub_shot: None,
         }
@@ -91,6 +164,34 @@ impl Setup {
 
     fn laptop(&self) -> bool {
         matches!(self.power, Some(Power::Laptop(_)))
+    }
+
+    /// The optional settings have arrived.
+    fn show_choices(&mut self, c: Choices, cx: &mut App) {
+        self.rows = c.rows.iter().map(|_| cx.focus_handle().tab_stop(true)).collect();
+        self.choices = Some(c);
+        self.turn(Page::Options);
+    }
+
+    /// Another page: it starts at its top and takes the keyboard.
+    fn turn(&mut self, page: Page) {
+        self.page = page;
+        (self.fresh, self.scroll) = (true, ScrollHandle::new());
+    }
+
+    /// The page of optional settings that shows: its stretch of pier and its rows, and how many pages there are.
+    fn opt_page(&self) -> Option<(u8, Vec<usize>, usize)> {
+        let mut all = setupscene::option_pages(self.choices.as_ref()?);
+        let n = all.len();
+        let at = self.opt.min(n.checked_sub(1)?);
+        let (pier, rows) = all.swap_remove(at);
+        Some((pier, rows, n))
+    }
+
+    /// How much of the installer's work is done.
+    fn part(&self) -> f32 {
+        let steps = &self.install.steps;
+        steps.iter().filter(|x| x.state == StepState::Done).count() as f32 / steps.len().max(1) as f32
     }
 
     fn hub(&self) -> bool {
@@ -106,26 +207,102 @@ enum Said {
 
 impl BoardView {
     pub fn open_setup(&mut self, cx: &mut Context<Self>) {
-        self.setup = Some(Setup::new());
+        self.view_board(cx);
+        self.setup = Some(Setup::new(cx));
+    }
+
+    /// From Settings: the same steps again on the server in use, from the optional settings on. A setup that is open
+    /// already stays where it is.
+    pub fn open_setup_again(&mut self, cx: &mut Context<Self>) {
+        self.set_tab(0, cx);
+        if self.setup.is_none() {
+            let mut s = Setup::new(cx);
+            let core = &self.app.read(cx).core;
+            s.base = core.server().or_else(|| core.servers().first().cloned()).unwrap_or_else(|| LOCAL_URL.into());
+            (s.again, s.page) = (true, Page::Again);
+            self.setup = Some(s);
+            self.watch_phone(cx);
+        }
         cx.notify();
     }
 
-    fn close_setup(&mut self, cx: &mut Context<Self>) {
+    pub fn close_setup(&mut self, cx: &mut Context<Self>) {
+        self.leave_setup(Go::Board, cx);
+    }
+
+    /// Closes setup to show `to`. False: setup stays in front, because the installer runs, or because switches were
+    /// picked and not saved. Then it asks first, and OK goes on to `to`.
+    pub fn leave_setup(&mut self, to: Go, cx: &mut Context<Self>) -> bool {
         if self.setup.as_ref().is_some_and(|s| s.page == Page::Running) {
-            return;
+            return false;
         }
-        self.setup = None;
-        cx.notify();
+        if self.setup_unsaved() {
+            self.ask_leave_setup(to, cx);
+            return false;
+        }
+        if self.setup.take().is_some() {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Closes setup without saving, as was asked. A save that hasn't left yet doesn't leave any more.
+    pub fn drop_setup(&mut self) {
+        if let Some(s) = self.setup.take().filter(|s| s.saving) {
+            s.ticket.take();
+        }
+    }
+
+    /// The picked switches are on their way to the server.
+    pub fn setup_saving(&self) -> bool {
+        self.setup.as_ref().is_some_and(|s| s.saving)
+    }
+
+    /// Switches were picked in setup and not saved.
+    pub fn setup_unsaved(&self) -> bool {
+        self.setup.as_ref().and_then(|s| s.choices.as_ref()).is_some_and(|c| c.unsaved())
     }
 
     fn setup_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        if let Some(s) = &mut self.setup {
-            s.page = page;
-        }
-        if page == Page::Checks {
-            self.run_checks(cx);
+        let Some(s) = &mut self.setup else { return };
+        s.turn(page);
+        let shot = s.shot;
+        match page {
+            Page::Checks => self.run_checks(cx),
+            Page::Account if !shot => self.app.update(cx, |a, cx| a.refresh_accounts(cx)),
+            _ => {}
         }
         cx.notify();
+    }
+
+    /// Asks the server for its devices: once now, then now and then while the phone page shows.
+    fn watch_phone(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut first = true;
+            loop {
+                let core = this.update(cx, |v, cx| {
+                    let s = v.setup.as_ref().filter(|s| !s.shot)?;
+                    Some((first || s.page == Page::Phone).then(|| v.app.read(cx).core.clone()))
+                });
+                let Ok(Some(core)) = core else { break };
+                if let Some(core) = core {
+                    let got = cx.background_executor().spawn(async move { core.keys_devices() }).await;
+                    let phone = got.ok().and_then(|d| {
+                        let phones = d.into_iter().filter(|d| d.kind == "phone");
+                        phones.max_by(|a, b| a.paired.total_cmp(&b.paired)).map(|d| d.name)
+                    });
+                    let _ = this.update(cx, |v, cx| {
+                        if let Some(s) = v.setup.as_mut().filter(|s| phone.is_some() && s.phone != phone) {
+                            s.phone = phone;
+                            cx.notify();
+                        }
+                    });
+                    first = false;
+                }
+                cx.background_executor().timer(PHONE_EVERY).await;
+            }
+        })
+        .detach();
     }
 
     /// Looks at this computer again: battery, Python, ports and the kit (the network search was already done).
@@ -191,8 +368,9 @@ impl BoardView {
     /// Runs the kit's installer and follows its lines.
     fn run_install(&mut self, cx: &mut Context<Self>) {
         let Some(s) = &mut self.setup else { return };
-        s.page = Page::Running;
+        s.turn(Page::Running);
         s.install = Install::new(&hostsetup::plan(s.os, s.hub()));
+        (s.heard, s.slow) = (Instant::now(), false);
         cx.notify();
         if s.shot {
             return;
@@ -200,7 +378,7 @@ impl BoardView {
         let Some(kit) = s.kit.clone() else {
             s.install.line("install-server.sh: this copy of the app does not carry the server.");
             s.install.finish(false);
-            s.page = Page::Failed;
+            s.turn(Page::Failed);
             return;
         };
         let (prog, args) = kit.command(s.os);
@@ -212,7 +390,7 @@ impl BoardView {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
         let (tx, rx) = smol::channel::unbounded::<Said>();
         let spawned = std::thread::Builder::new().name("sb-install".into()).spawn(move || {
-            let mut cmd = std::process::Command::new(&prog);
+            let mut cmd = sb_core::quiet::command(&prog);
             cmd.args(&args)
                 .env("PATH", path)
                 .stdin(std::process::Stdio::null())
@@ -251,7 +429,7 @@ impl BoardView {
         if let Err(e) = spawned {
             s.install.line(&format!("Couldn't start the installer: {e}"));
             s.install.finish(false);
-            s.page = Page::Failed;
+            s.turn(Page::Failed);
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -264,249 +442,438 @@ impl BoardView {
             }
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let going = this.update(cx, |v, cx| {
+                    let Some(s) = v.setup.as_mut().filter(|s| s.page == Page::Running) else { return false };
+                    let slow = s.heard.elapsed() >= QUIET;
+                    if slow != s.slow {
+                        s.slow = slow;
+                        cx.notify();
+                    }
+                    true
+                });
+                if !going.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn installer_said(&mut self, said: Said, cx: &mut Context<Self>) {
         let Some(s) = &mut self.setup else { return };
+        (s.heard, s.slow) = (Instant::now(), false);
         match said {
             Said::Line(l) => s.install.line(&l),
             Said::End(ok) => {
                 s.install.finish(ok);
-                s.page = if ok { Page::Done } else { Page::Failed };
                 if ok {
-                    let _ = self.app.update(cx, |a, cx| a.use_server(LOCAL_URL, cx));
+                    let _ = self.app.update(cx, |a, cx| {
+                        // Notifications here are optional too. On an app that never had a server they start off.
+                        if a.settings.saved.servers.is_empty() && a.settings.notify.is_none() {
+                            a.settings.notify = Some(false);
+                        }
+                        a.use_server(LOCAL_URL, cx)
+                    });
+                    self.open_options(cx);
+                    self.watch_phone(cx);
+                } else {
+                    s.turn(Page::Failed);
                 }
             }
         }
         cx.notify();
     }
 
-    /// The sheet over the window.
-    pub fn setup_box(&self, c: &Ctx, s: &Setup) -> impl IntoElement {
+    /// The optional settings page: asks the server what there is and what is on.
+    fn open_options(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.setup else { return };
+        s.turn(Page::Options);
+        s.pass += 1;
+        (s.choices, s.choices_err, s.saving, s.opt) = (None, None, false, 0);
+        cx.notify();
+        if s.shot {
+            return;
+        }
+        let (pass, base) = (s.pass, s.base.clone());
+        let core = self.app.read(cx).core.clone();
+        cx.spawn(async move |this, cx| {
+            let got = cx.background_executor().spawn(async move { core.setup_options(&base) }).await;
+            let _ = this.update(cx, |v, cx| {
+                let here = v.app.read(cx).notify_on();
+                if let Some(s) = v.setup.as_mut().filter(|s| s.pass == pass) {
+                    match got {
+                        Ok(d) => s.show_choices(Choices::new(d, here), cx),
+                        Err(e) => s.choices_err = Some(format!("Couldn't load these settings. {e}")),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The next page of optional settings, or after the last one: save.
+    fn next_options(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.setup.as_mut().filter(|s| !s.saving) else { return };
+        let Some((_, _, n)) = s.opt_page() else { return };
+        if s.opt + 1 < n {
+            s.opt += 1;
+            s.turn(Page::Options);
+            cx.notify();
+        } else {
+            self.save_options(cx);
+        }
+    }
+
+    fn flip(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(c) = self.setup.as_mut().filter(|s| !s.saving).and_then(|s| s.choices.as_mut()) {
+            c.toggle(key);
+            cx.notify();
+        }
+    }
+
+    /// Saves what is picked, all at once, and goes on to the accounts. A save that fails says why and changes nothing.
+    fn save_options(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.setup else { return };
+        let Some(c) = s.choices.clone().filter(|_| !s.saving) else { return };
+        if s.shot {
+            s.turn(Page::Account);
+            cx.notify();
+            return;
+        }
+        (s.saving, s.choices_err, s.ticket) = (true, None, Ticket::default());
+        let ticket = s.ticket.clone();
+        cx.notify();
+        let (pass, base) = (s.pass, s.base.clone());
+        let core = self.app.read(cx).core.clone();
+        cx.spawn(async move |this, cx| {
+            let (mut c, body) = (c.clone(), c.body());
+            let send = async move { ticket.take().then(|| core.save_setup_options(&base, &body)) };
+            // None: setup was closed before it left.
+            let Some(res) = cx.background_executor().spawn(send).await else { return };
+            let _ = this.update(cx, |v, cx| {
+                if res.is_ok() {
+                    v.app.update(cx, |a, cx| {
+                        a.settings.notify = Some(c.here());
+                        a.save_settings();
+                        a.load_prefs(|_, _| {}, cx);
+                    });
+                }
+                let Some(s) = v.setup.as_mut().filter(|s| s.pass == pass) else { return };
+                s.saving = false;
+                match res {
+                    Ok(_) => {
+                        c.keep();
+                        s.choices = Some(c);
+                        if matches!(v.leave_asked(), Some(Leave::Setup(_))) {
+                            v.drop_confirm();
+                        }
+                        v.setup_page(Page::Account, cx)
+                    }
+                    Err(e) => {
+                        s.choices_err = Some(format!("That didn't save, so nothing changed. {e}"));
+                        // The question said it was being saved.
+                        if let Some(&Leave::Setup(to)) = v.leave_asked() {
+                            v.ask_leave_setup(to, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Gives a page the keyboard when it opens (from render, which has the window). Not under a sheet: that has it.
+    pub fn setup_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let free = self.overlay.is_none();
+        if let Some(s) = self.setup.as_mut().filter(|s| s.fresh && free) {
+            s.fresh = false;
+            window.focus(&s.focus, cx);
+        }
+    }
+
+    /// What gets the keyboard when nothing in a setup page has it: the page.
+    pub fn setup_handle(&self) -> Option<&FocusHandle> {
+        self.setup.as_ref().map(|s| &s.focus)
+    }
+
+    /// Enter with no control focused: what the page's main button does. The page before the installer runs has no such
+    /// default, so that Enter held down on the page before it installs nothing.
+    pub fn setup_enter(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = &self.setup else { return };
+        match s.page {
+            Page::Again => self.open_options(cx),
+            Page::Intro => self.setup_page(Page::Checks, cx),
+            Page::Checks => {
+                let list = hostsetup::checks(s.os, &self.facts(s));
+                if hostsetup::verdict(&list, s.laptop_yes) == Verdict::Go {
+                    self.setup_page(Page::Confirm, cx);
+                }
+            }
+            Page::Confirm | Page::Running => {}
+            Page::Failed => self.setup_page(Page::Checks, cx),
+            Page::Options if s.choices.is_none() && s.choices_err.is_some() => self.open_options(cx),
+            Page::Options => self.next_options(cx),
+            Page::Account => self.setup_page(Page::Phone, cx),
+            Page::Phone => self.setup_page(Page::Computers, cx),
+            Page::Computers => self.setup_page(Page::Chat, cx),
+            Page::Chat => self.setup_page(Page::Done, cx),
+            Page::Done => self.close_setup(cx),
+        }
+    }
+
+    /// After Tab: the switches are scrolled into sight when one of them has the focus.
+    pub fn setup_follow(&self, window: &Window) {
+        if let Some(s) = self.setup.as_ref().filter(|s| s.rows.iter().any(|h| h.is_focused(window))) {
+            // The strip's title is item 0.
+            s.scroll.scroll_to_item(1);
+        }
+    }
+
+    /// Whether the server in use is on another computer, and that computer's name if it's known.
+    fn elsewhere(app: &crate::state::AppState, s: &Setup) -> Option<Option<String>> {
+        let node = app.keys.node.as_ref();
+        if node.is_some_and(|n| n.role == keys::Role::Member) {
+            return Some(node.and_then(|n| n.home.as_ref()).map(|h| h.name.clone()));
+        }
+        (s.again && !keys::loopback_base(&s.base)).then_some(None)
+    }
+
+    /// This computer's name in the list of computers.
+    fn here_name(app: &crate::state::AppState) -> Option<String> {
+        let node = app.keys.node.as_ref().and_then(|n| n.machine.clone());
+        let all = &app.snap.machines;
+        let known = |n: &String| all.iter().any(|m| m.name == *n);
+        node.or_else(|| crate::library::this_mac().map(str::to_string))
+            .filter(known)
+            .or_else(|| (all.len() == 1).then(|| all[0].name.clone()))
+    }
+
+    /// This computer's account with `agent`: the default one, or the first.
+    fn account_here(app: &crate::state::AppState, agent: Agent) -> Option<(Account, State)> {
+        let here = Self::here_name(app)?;
+        let state = |a: &Account| a.machines.iter().find(|m| m.machine == here).map(|m| m.state.clone());
+        let mut all: Vec<_> = app
+            .accounts()
+            .into_iter()
+            .filter(|a| a.agent == agent && !a.api_key)
+            .filter_map(|a| state(&a).map(|s| (a, s)))
+            .collect();
+        all.sort_by_key(|(a, s)| (*s != State::SignedIn, !a.default));
+        (!all.is_empty()).then(|| all.swap_remove(0))
+    }
+
+    /// What the picture shows for a setup page. Everything in it is something the app knows.
+    pub fn setup_scene(&self, app: &crate::state::AppState, s: &Setup) -> (sb_scene::Setup, Who) {
+        use sb_scene::{Link, Step};
+        let step = match s.page {
+            Page::Again => Step::Open,
+            Page::Intro | Page::Checks | Page::Confirm | Page::Running | Page::Failed => Step::Home,
+            Page::Options => Step::Options(s.opt_page().map_or(0, |o| o.0)),
+            Page::Account => Step::Account,
+            Page::Phone => Step::Phone,
+            Page::Computers => Step::Computers,
+            Page::Chat => Step::Chat,
+            Page::Done => Step::Done,
+        };
+        let far = Self::elsewhere(app, s);
+        // The server in use answers. An error is the last thing it, or the way to it, said.
+        let server = match () {
+            _ if s.shot => Link::On,
+            _ if app.error.is_some() => Link::Failed,
+            _ if app.live => Link::On,
+            _ => Link::Working(0.),
+        };
+        let here = match s.page {
+            Page::Intro | Page::Checks | Page::Confirm => Link::Off,
+            Page::Running if s.slow => Link::Stalled(s.part()),
+            Page::Running => Link::Working(s.part()),
+            Page::Failed => Link::Failed,
+            _ if far.is_none() => server,
+            _ => Link::On,
+        };
+        let host = if far.is_some() { server } else { Link::Off };
+        let mut who = Who { host: far.clone().flatten(), ..Default::default() };
+        let mut now = sb_scene::Setup { step, here, host, ..Default::default() };
+        now.flags = setupscene::flags(s.choices.as_ref());
+        if matches!(s.page, Page::Intro | Page::Checks | Page::Confirm | Page::Running | Page::Failed) {
+            return (now, who);
+        }
+        let sign = |agent| match Self::account_here(app, agent) {
+            Some((_, State::SignedIn)) => sb_scene::Account::On,
+            Some((a, _)) if app.sign_in_waiting(&a.id) => sb_scene::Account::Waiting,
+            _ => sb_scene::Account::Off,
+        };
+        (now.claude, now.codex) = (sign(Agent::Claude), sign(Agent::Codex));
+        now.phone = s.phone.is_some();
+        let mine = Self::here_name(app);
+        let home = who.host.as_ref().map(|h| h.to_lowercase());
+        let other = app
+            .snap
+            .machines
+            .iter()
+            .filter(|m| Some(&m.name) != mine.as_ref() && Some(m.name.to_lowercase()) != home)
+            .nth(usize::from(far.is_some() && home.is_none()));
+        if let Some(m) = other.filter(|_| mine.is_some()) {
+            now.added = Link::On;
+            who.added = Some(m.label.clone());
+        }
+        let last = app.snap.sessions().into_iter().next();
+        now.chat = last.is_some();
+        who.chat = last.map(|x| x.title.clone()).filter(|x| !x.is_empty());
+        (now, who)
+    }
+
+    /// Setup, in the window's place for the board.
+    pub fn setup_view(&self, c: &Ctx, s: &Setup) -> AnyElement {
         let t = c.t;
-        let cx = c.cx;
-        let body = match s.page {
+        let strip = match s.page {
+            Page::Again => self.setup_again(c, s),
             Page::Intro => self.setup_intro(c, s),
             Page::Checks => self.setup_checks(c, s),
             Page::Confirm => self.setup_confirm(c, s),
             Page::Running | Page::Failed => self.setup_running(c, s),
+            Page::Options => self.setup_options(c, s),
+            Page::Account => self.setup_account(c, s),
+            Page::Phone => self.setup_phone(c, s),
+            Page::Computers => self.setup_computers(c),
+            Page::Chat => self.setup_chat(c),
             Page::Done => self.setup_done(c, s),
         };
-        let closable = s.page != Page::Running;
-        div()
-            .absolute()
-            .inset_0()
-            .bg(t.scrim)
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(16.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .id("setup-sheet")
-                    .relative()
-                    .w(px(560.))
-                    .max_w_full()
-                    .max_h_full()
-                    .overflow_y_scroll()
-                    .rounded(px(ui::R_SHEET))
-                    .border_1()
-                    .border_color(t.line2)
-                    .bg(t.panel2)
-                    .shadow(t.drop())
-                    .occlude()
-                    .child(
-                        div()
-                            .px(px(26.))
-                            .pt(px(22.))
-                            .pb(px(22.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.))
-                            .child(progress(&t, s.page))
-                            .child(body),
-                    )
-                    .when(closable, |d| {
-                        d.child(
-                            div().absolute().top(px(12.)).right(px(12.)).child(
-                                ui::icon_btn(&t, "setup-close", "x", 26.)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx))),
-                            ),
-                        )
-                    }),
-            )
+        let mut over = vec![];
+        if s.page == Page::Options
+            && let (Some(ch), Some((_, rows, _))) = (&s.choices, s.opt_page())
+            && let Some(at) = self.picture.as_ref().and_then(|p| p.read(c.cx).flags_at())
+        {
+            // A click on a flag flips its switch. The switch under it is the real control, so this has no name.
+            let flags = rows.into_iter().map(|i| ch.rows[i].key.clone()).filter(|k| setupscene::has_flag(k));
+            for (key, [from, to]) in flags.zip(at) {
+                let hit = div()
+                    .id(gpui::ElementId::from(format!("flag-{key}")))
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .left(relative(from))
+                    .w(relative(to - from))
+                    .cursor_pointer()
+                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.flip(&key, cx)));
+                over.push(hit.into_any_element());
+            }
+        }
+        if s.page != Page::Running {
+            let x = ui::icon_btn(&t, "setup-close", "x", 30.)
+                .bg(t.panel2)
+                .shadow(vec![Theme::ring(t.line2)])
+                .role(Role::Button)
+                .aria_label("Close setup")
+                .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)));
+            over.push(div().absolute().top(px(12.)).right(px(12.)).child(x).into_any_element());
+        }
+        self.scene_screen(c, strip, Held { focus: Some(&s.focus), scroll: Some(&s.scroll), over })
     }
 
-    fn setup_intro(&self, c: &Ctx, s: &Setup) -> AnyElement {
+    /// A button that goes to another page.
+    fn to(&self, c: &Ctx, id: &'static str, label: &str, page: Page, main: bool) -> AnyElement {
+        let b = if main { main_btn(&c.t, id, label.to_string()) } else { side_btn(&c.t, id, label.to_string()) };
+        b.on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.setup_page(page, cx))).into_any_element()
+    }
+
+    fn setup_again(&self, c: &Ctx, _s: &Setup) -> Strip {
+        let t = c.t;
+        Strip {
+            title: "Go through setup again".into(),
+            sub: "The optional settings, your accounts, your phone and your other computers. What's already set up \
+                  stays as it is."
+                .into(),
+            buttons: vec![
+                side_btn(&t, "setup-notnow", "Close")
+                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)))
+                    .into_any_element(),
+                main_btn(&t, "setup-start", "Start")
+                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)))
+                    .into_any_element(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn setup_intro(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
         let this = s.os.this_one();
-        let point = |ic: &str, title: &str, body: String| {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex_none()
-                        .mt(px(1.))
-                        .size(px(28.))
-                        .rounded(px(ui::R_CTRL))
-                        .bg(t.bg)
-                        .border_1()
-                        .border_color(t.line)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(ui::icon(ic, 14., t.ink2)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            ui::wrap(title.to_string())
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.ink),
-                        )
-                        .child(ui::wrap(body).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim)),
-                )
-        };
-        div()
+        let body = div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(title_block(
+            .gap(px(12.))
+            .child(point(
                 &t,
-                if s.os == Os::Mac { "mac" } else { "desktop" },
-                t.accent,
-                format!("Set up {this} as your Switchboard server?"),
-                "One computer runs Switchboard, and everything else connects to it.".into(),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(point(
-                        "remote",
-                        "It serves all your computers and phones",
-                        format!(
-                            "{} keeps the list of your Claude Code chats and computers. The apps on your other \
-                             computers and your phone connect to it.",
-                            capital(this)
-                        ),
-                    ))
-                    .child(point(
-                        "clock",
-                        "It needs to stay on and awake, 24/7",
-                        "If it sleeps or shuts down, your phone and your other computers lose Switchboard until it's \
-                         back."
-                            .into(),
-                    ))
-                    .child(point(
-                        "lock",
-                        "It stays on your network",
-                        "Your devices talk to it directly, at home or over Tailscale. It's not a cloud service, and \
-                         there's no account."
-                            .into(),
-                    )),
-            )
-            .child(footer(
-                &t,
-                Some(
-                    ui::line_btn(&t, "setup-notnow", 32.)
-                        .px(px(14.))
-                        .text_size(px(13.))
-                        .child("Not now")
-                        .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)))
-                        .into_any_element(),
+                "It serves all your computers and phones",
+                format!(
+                    "{} keeps the list of your Claude Code chats and computers. The apps on your other computers and \
+                     your phone connect to it.",
+                    capital(this)
                 ),
-                ui::primary_btn(&t, "setup-check", 32.)
-                    .px(px(16.))
-                    .child(format!("Check {this}"))
-                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.setup_page(Page::Checks, cx)))
-                    .into_any_element(),
             ))
-            .into_any_element()
+            .child(point(
+                &t,
+                "It needs to stay on and awake, 24/7",
+                "If it sleeps or shuts down, your phone and your other computers lose Switchboard until it's back.",
+            ))
+            .child(point(
+                &t,
+                "It stays on your network",
+                "Your devices talk to it directly, at home or over Tailscale. It's not a cloud service, and there's \
+                 no account.",
+            ));
+        Strip {
+            title: format!("Set up {this} as your Switchboard server?"),
+            sub: "One computer runs Switchboard, and everything else connects to it.".into(),
+            body: Some(body.into_any_element()),
+            buttons: vec![
+                side_btn(&t, "setup-notnow", "Not now")
+                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)))
+                    .into_any_element(),
+                self.to(c, "setup-check", &format!("Check {this}"), Page::Checks, true),
+            ],
+            ..Default::default()
+        }
     }
 
-    fn setup_checks(&self, c: &Ctx, s: &Setup) -> AnyElement {
+    fn setup_checks(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
-        let cx = c.cx;
         let list = hostsetup::checks(s.os, &self.facts(s));
         let verdict = hostsetup::verdict(&list, s.laptop_yes);
         let rows = list.iter().enumerate().map(|(i, ch)| self.check_row(c, s, ch, i));
-        let note = match verdict {
-            Verdict::Checking => None,
+        let hint = match verdict {
             Verdict::Blocked => Some("Fix what's marked, then check again.".to_string()),
             Verdict::NeedsYes => Some("Decide whether to use this laptop anyway.".to_string()),
-            Verdict::Go => None,
+            Verdict::Checking | Verdict::Go => None,
         };
-        let go = verdict == Verdict::Go;
-        let next = ui::primary_btn(&t, "setup-next", 32.)
-            .px(px(16.))
-            .child("Continue")
-            .when(!go, |b| b.opacity(0.45).cursor_default())
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if go {
-                    this.setup_page(Page::Confirm, cx);
-                }
-            }));
-        let again = (verdict == Verdict::Blocked).then(|| {
-            ui::line_btn(&t, "setup-recheck", 32.)
-                .px(px(14.))
-                .text_size(px(13.))
-                .child("Check again")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.setup_page(Page::Checks, cx)))
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .child(title_block(
-                &t,
-                "search",
-                t.accent,
-                format!("Checking {}", s.os.this_one()),
-                "A few things the server needs first.".into(),
-            ))
-            .child(
-                div()
-                    .rounded(px(ui::R_CARD))
-                    .border_1()
-                    .border_color(t.line)
-                    .bg(t.panel)
-                    .overflow_hidden()
-                    .children(rows),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        ui::line_btn(&t, "setup-back1", 32.)
-                            .px(px(14.))
-                            .text_size(px(13.))
-                            .child("Back")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.setup_page(Page::Intro, cx))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .children(note.map(|n| ui::wrap(n).text_right().text_size(px(12.)).text_color(t.faint))),
-                    )
-                    .children(again)
-                    .child(next),
-            )
-            .into_any_element()
+        let mut buttons = vec![self.to(c, "setup-back1", "Back", Page::Intro, false)];
+        if verdict == Verdict::Blocked {
+            buttons.push(self.to(c, "setup-recheck", "Check again", Page::Checks, true));
+        } else {
+            let go = verdict == Verdict::Go;
+            let next = main_btn(&t, "setup-next", "Continue")
+                .when(!go, |b| b.opacity(0.45).cursor_default().aria_description("Not ready yet"))
+                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if go {
+                        this.setup_page(Page::Confirm, cx);
+                    }
+                }));
+            buttons.push(next.into_any_element());
+        }
+        Strip {
+            title: format!("Checking {}", s.os.this_one()),
+            sub: "A few things the server needs first.".into(),
+            wide: true,
+            hint,
+            body: Some(card(&t).overflow_hidden().children(rows).into_any_element()),
+            buttons,
+        }
     }
 
     fn check_row(&self, c: &Ctx, s: &Setup, ch: &Check, i: usize) -> AnyElement {
@@ -600,9 +967,8 @@ impl BoardView {
             .into_any_element()
     }
 
-    fn setup_confirm(&self, c: &Ctx, s: &Setup) -> AnyElement {
+    fn setup_confirm(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
-        let cx = c.cx;
         let this = s.os.this_one();
         let hub = s.hub();
         let item = |ic: &str, text: String| {
@@ -611,81 +977,53 @@ impl BoardView {
                 .items_start()
                 .gap(px(10.))
                 .child(div().flex_none().pt(px(2.)).child(ui::icon(ic, 13., t.dim)))
-                .child(ui::wrap(text).flex_1().text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
+                .child(ui::wrap(text).flex_1().text_size(px(13.)).line_height(relative(1.45)).text_color(t.ink2))
         };
         let services = match s.os {
             Os::Mac => "It starts now and each time you log in, as your own background items. No admin password.",
             Os::Linux => "It starts now and each time you log in, as your own user services. No admin password.",
             Os::Windows => "It starts now and each time you log in, as your own logon tasks.",
         };
-        div()
+        let body = div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(title_block(
-                &t,
-                if s.os == Os::Mac { "mac" } else { "desktop" },
-                t.accent,
-                format!("Set up {this} as your Switchboard server"),
-                "This is what happens next. It takes about a minute.".into(),
-            ))
-            .child(
-                div()
-                    .p(px(14.))
-                    .rounded(px(ui::R_CARD))
-                    .border_1()
-                    .border_color(t.line)
-                    .bg(t.panel)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(item("folder", "The server goes in your home folder, in ~/.local/share/switchboard.".into()))
-                    .child(item("relaunch", services.into()))
-                    .child(if hub {
-                        item(
-                            "term",
-                            "The hub comes with it, for terminals and for linking computers with a code.".into(),
-                        )
-                    } else {
-                        item(
-                            "info",
-                            "This build has no hub, so there are no terminals and computers are added over ssh \
-                             instead of with a code. Running the installer again from a full copy adds it."
-                                .into(),
-                        )
-                    })
-                    .child(item(
-                        "globe",
-                        format!(
-                            "It answers on ports {}, on your network only.",
-                            hostsetup::and_list(
-                                &hostsetup::ports(s.os).iter().map(|p| p.to_string()).collect::<Vec<_>>()
-                            )
-                        ),
-                    )),
-            )
-            .child(footer(
-                &t,
-                Some(
-                    ui::line_btn(&t, "setup-back2", 32.)
-                        .px(px(14.))
-                        .text_size(px(13.))
-                        .child("Back")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.setup_page(Page::Checks, cx)))
-                        .into_any_element(),
+            .gap(px(10.))
+            .child(item("folder", "The server goes in your home folder, in ~/.local/share/switchboard.".into()))
+            .child(item("relaunch", services.into()))
+            .child(item("info", hostsetup::login_tip(s.os, false)))
+            .child(if hub {
+                item("term", "The hub comes with it, for terminals and for linking computers with a code.".into())
+            } else {
+                item(
+                    "info",
+                    "This build has no hub, so there are no terminals and computers are added over ssh instead of \
+                     with a code. Running the installer again from a full copy adds it."
+                        .into(),
+                )
+            })
+            .child(item(
+                "globe",
+                format!(
+                    "It answers on ports {}, on your network only.",
+                    hostsetup::and_list(&hostsetup::ports(s.os).iter().map(|p| p.to_string()).collect::<Vec<_>>())
                 ),
-                ui::primary_btn(&t, "setup-run", 32.)
-                    .px(px(16.))
-                    .child(format!("Set up {this} as your Switchboard server"))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_install(cx)))
+            ));
+        Strip {
+            title: format!("Set up {this} as your Switchboard server"),
+            sub: "This is what happens next. It takes about a minute.".into(),
+            body: Some(body.into_any_element()),
+            buttons: vec![
+                self.to(c, "setup-back2", "Back", Page::Checks, false),
+                main_btn(&t, "setup-run", "Set up")
+                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.run_install(cx)))
                     .into_any_element(),
-            ))
-            .into_any_element()
+            ],
+            ..Default::default()
+        }
     }
 
-    fn setup_running(&self, c: &Ctx, s: &Setup) -> AnyElement {
+    fn setup_running(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
-        let cx = c.cx;
         let failed = s.page == Page::Failed;
         let steps = s.install.steps.iter().enumerate().map(|(i, st)| {
             let lead: AnyElement = match st.state {
@@ -706,7 +1044,7 @@ impl BoardView {
                     .text_size(px(13.))
                     .when(st.state == StepState::Now, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .text_color(match st.state {
-                        StepState::Todo => t.faint,
+                        StepState::Todo => t.dim,
                         StepState::Failed => t.bad,
                         _ => t.ink,
                     }),
@@ -733,150 +1071,348 @@ impl BoardView {
                 .gap(px(2.))
                 .font_family(NUM)
                 .text_size(px(11.5))
-                .text_color(if failed { t.ink2 } else { t.faint })
+                .text_color(if failed { t.ink2 } else { t.dim })
                 .children(shown.into_iter().map(ui::wrap))
         });
-        let (ic, color, title, sub) = if failed {
-            (
-                "warn",
-                t.bad,
-                "Setup didn't finish".to_string(),
-                "Here's the last thing the installer said. Fix that, then try again.".to_string(),
-            )
+        let (title, sub) = if failed {
+            ("Setup didn't finish".into(), "Here's the last thing the installer said. Fix that, then try again.")
+        } else if s.slow {
+            (format!("Setting up {}", s.os.this_one()), "This is taking longer than usual. It's still working.")
         } else {
-            (
-                "update",
-                t.accent,
-                format!("Setting up {}", s.os.this_one()),
-                "This takes about a minute. Keep the app open.".to_string(),
-            )
+            (format!("Setting up {}", s.os.this_one()), "This takes about a minute. Keep the app open.")
         };
-        div()
+        let mut buttons = vec![];
+        if failed {
+            let close = side_btn(&t, "setup-fail-close", "Close")
+                .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)));
+            buttons = vec![close.into_any_element(), self.to(c, "setup-retry", "Try again", Page::Checks, true)];
+        }
+        let body = div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .child(title_block(&t, ic, color, title, sub))
-            .child(
-                div()
-                    .p(px(14.))
-                    .rounded(px(ui::R_CARD))
-                    .border_1()
-                    .border_color(t.line)
-                    .bg(t.panel)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .children(steps),
-            )
-            .children(log)
-            .when(failed, |d| {
-                d.child(footer(
-                    &t,
-                    Some(
-                        ui::line_btn(&t, "setup-fail-close", 32.)
-                            .px(px(14.))
-                            .text_size(px(13.))
-                            .child("Close")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)))
-                            .into_any_element(),
-                    ),
-                    ui::primary_btn(&t, "setup-retry", 32.)
-                        .px(px(16.))
-                        .child("Try again")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.setup_page(Page::Checks, cx)))
-                        .into_any_element(),
-                ))
-            })
-            .into_any_element()
+            .gap(px(14.))
+            .child(div().flex().flex_col().gap(px(8.)).children(steps))
+            .children(log);
+        Strip { title, sub: sub.into(), body: Some(body.into_any_element()), buttons, ..Default::default() }
     }
 
-    fn setup_done(&self, c: &Ctx, s: &Setup) -> AnyElement {
+    fn setup_options(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
         let cx = c.cx;
-        let this = s.os.this_one();
-        let (awake, btn) = hostsetup::awake_tip(s.os, s.laptop());
-        let section = |ic: &str, title: &str, body: String, action: Option<AnyElement>| {
+        let err = s.choices_err.clone().map(|e| ui::wrap(e).text_size(px(13.)).text_color(t.bad));
+        let mut strip = Strip {
+            title: "Optional settings".into(),
+            sub: "Some of these send chat text to Claude or change your Claude setup, so nothing is on unless you \
+                  turn it on."
+                .into(),
+            wide: true,
+            ..Default::default()
+        };
+        let (Some(ch), Some((_, on_page, pages))) = (&s.choices, s.opt_page()) else {
+            if err.is_some() {
+                strip.buttons = vec![
+                    self.to(c, "setup-opt-skip", "Skip", Page::Account, false),
+                    main_btn(&t, "setup-opt-again", "Try again")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)))
+                        .into_any_element(),
+                ];
+                strip.body = err.map(|e| e.into_any_element());
+            } else {
+                strip.body = Some(ui::loading(&t, "setup-opt-load", "Asking the server").into_any_element());
+            }
+            return strip;
+        };
+        // Each switch is under its own flag: there's room for four, also on a page with fewer.
+        let narrow = self.win_w < 940.;
+        let cols = on_page.iter().filter_map(|&i| Some((&ch.rows[i], s.rows.get(i)?))).map(|(o, focus)| {
+            let key = o.key.clone();
+            let usage = if o.usage.is_empty() { "Uses none of your plan." } else { o.usage.as_str() };
+            let sw = ui::switch(&t, gpui::ElementId::from(format!("setup-opt-{key}")), o.on, false)
+                .track_focus(focus)
+                .role(Role::Switch)
+                .aria_label(o.label.clone())
+                .aria_description(format!("{} {} {usage}", o.does, o.sends))
+                .aria_toggled(if o.on { Toggled::True } else { Toggled::False })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.flip(&key, cx)));
             div()
-                .p(px(14.))
-                .rounded(px(ui::R_CARD))
-                .border_1()
-                .border_color(t.line)
-                .bg(t.panel)
+                .min_w_0()
                 .flex()
-                .items_start()
+                .when(narrow, |d| d.w_full().gap(px(14.)))
+                .when(!narrow, |d| d.flex_1().flex_col().gap(px(10.)))
+                .child(sw)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            ui::wrap(o.label.clone())
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink),
+                        )
+                        .child(
+                            ui::wrap(format!("{} {}", o.does, o.sends))
+                                .text_size(px(12.5))
+                                .line_height(relative(1.45))
+                                .text_color(t.ink2),
+                        )
+                        .child(ui::wrap(usage.to_string()).text_size(px(12.)).text_color(t.dim)),
+                )
+        });
+        let rows = div()
+            .flex()
+            .when(narrow, |d| d.flex_col().gap(px(14.)))
+            .when(!narrow, |d| d.items_start().gap(px(28.)))
+            .children(cols)
+            .when(!narrow, |d| d.children((on_page.len()..4).map(|_| div().flex_1())));
+        strip.body = Some(div().flex().flex_col().gap(px(12.)).child(rows).children(err).into_any_element());
+        let last = s.opt + 1 >= pages;
+        strip.hint = Some(format!("{} of {pages}", s.opt + 1));
+        if ch.any() && last {
+            let none =
+                side_btn(&t, "setup-opt-none", "Turn all off").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(c) = this.setup.as_mut().filter(|s| !s.saving).and_then(|s| s.choices.as_mut()) {
+                        c.all_off();
+                        cx.notify();
+                    }
+                }));
+            strip.buttons.push(none.into_any_element());
+        }
+        if s.opt > 0 {
+            let back = side_btn(&t, "setup-opt-back", "Back").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if let Some(s) = this.setup.as_mut().filter(|s| !s.saving) {
+                    s.opt = s.opt.saturating_sub(1);
+                    s.turn(Page::Options);
+                    cx.notify();
+                }
+            }));
+            strip.buttons.push(back.into_any_element());
+        }
+        let label = match (last, ch.any()) {
+            (false, _) => "Next",
+            (true, true) => "Save and continue",
+            (true, false) => "Leave them all off",
+        };
+        let next = main_btn(&t, "setup-opt-save", label)
+            .when(s.saving, |b| b.opacity(0.6))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.next_options(cx)));
+        strip.buttons.push(next.into_any_element());
+        strip
+    }
+
+    fn setup_account(&self, c: &Ctx, _s: &Setup) -> Strip {
+        let t = c.t;
+        let row = |agent: Agent, name: &'static str| {
+            let found = Self::account_here(c.app, agent);
+            let waiting = found.as_ref().is_some_and(|(a, _)| c.app.sign_in_waiting(&a.id));
+            let (said, act): (&str, Option<&'static str>) = match found.as_ref().map(|f| &f.1) {
+                Some(State::SignedIn) => ("Signed in", None),
+                _ if waiting => ("Finish in the window that opened", None),
+                Some(State::NotInstalled) => ("Not on this computer", Some("How to install")),
+                Some(State::SignedOut) => ("Not signed in", Some("Sign in")),
+                Some(_) => ("Not known yet", Some("Open accounts")),
+                None => ("Not found yet", Some("Open accounts")),
+            };
+            let on = matches!(found, Some((_, State::SignedIn)));
+            let id = if agent == Agent::Claude { "setup-claude" } else { "setup-codex" };
+            let button = act.map(|label| {
+                ui::line_btn(&t, id, 32.)
+                    .px(px(14.))
+                    .role(Role::Button)
+                    .aria_label(format!("{label}, {name}"))
+                    .child(label)
+                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.setup_sign_in(agent, cx)))
+            });
+            div()
+                .min_h(px(52.))
+                .flex()
+                .items_center()
                 .gap(px(12.))
-                .child(div().flex_none().pt(px(1.)).child(ui::icon(ic, 15., t.accent)))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            ui::wrap(title.to_string())
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.ink),
-                        )
-                        .child(ui::wrap(body).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.dim))
-                        .children(action.map(|a| div().mt(px(6.)).flex().child(a))),
+                        .gap(px(2.))
+                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(name))
+                        .child(ui::wrap(said).text_size(px(12.5)).text_color(if on { t.warm } else { t.ink2 })),
                 )
+                .when(on, |d| d.child(badge(t.warm, "check")))
+                .children(button)
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .child(row(Agent::Claude, "Claude"))
+            .child(div().h(px(1.)).bg(t.line))
+            .child(row(Agent::Codex, "Codex"));
+        let signed = [Agent::Claude, Agent::Codex]
+            .iter()
+            .any(|a| matches!(Self::account_here(c.app, *a), Some((_, State::SignedIn))));
+        Strip {
+            title: "Sign in to your accounts".into(),
+            sub: "Chats on this computer use your own Claude or Codex account. One is enough.".into(),
+            body: Some(body.into_any_element()),
+            buttons: vec![self.to(c, "setup-acct-next", if signed { "Continue" } else { "Later" }, Page::Phone, true)],
+            ..Default::default()
+        }
+    }
+
+    /// An account's button: its sign-in, how to install its program, or the Accounts window for anything else.
+    fn setup_sign_in(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        let app = self.app.read(cx);
+        match (Self::account_here(app, agent), Self::here_name(app)) {
+            (Some((_, State::NotInstalled)), _) => crate::state::open_link(cx, agent.install_url()),
+            (Some((a, State::SignedOut)), Some(here)) => {
+                let how = (agent == Agent::Codex).then_some("chatgpt");
+                self.app.update(cx, |s, cx| s.start_sign_in(here, &a, how, cx));
+            }
+            _ => crate::accounts::open(None, cx),
+        }
+        cx.notify();
+    }
+
+    fn setup_phone(&self, c: &Ctx, s: &Setup) -> Strip {
+        let t = c.t;
+        let done = s.phone.is_some();
+        let body = match &s.phone {
+            Some(name) => done_line(&t, format!("{name} is connected.")),
+            None => ui::wrap(hostsetup::find_tip(s.os))
+                .text_size(px(13.))
+                .line_height(relative(1.5))
+                .text_color(t.ink2)
+                .into_any_element(),
+        };
+        let add = side_btn(&t, "setup-phone-add", if done { "Add another" } else { "Add a phone" })
+            .on_click(|_: &ClickEvent, _, cx| crate::settings::open_at(crate::settings::Section::Devices, cx));
+        Strip {
+            title: "Add your phone".into(),
+            sub: "See your chats and answer them from the Switchboard app on your phone.".into(),
+            body: Some(body),
+            buttons: vec![
+                add.into_any_element(),
+                self.to(c, "setup-phone-next", if done { "Continue" } else { "Later" }, Page::Computers, true),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn setup_computers(&self, c: &Ctx) -> Strip {
+        let t = c.t;
+        let mine = Self::here_name(c.app);
+        let others: Vec<String> = c
+            .app
+            .snap
+            .machines
+            .iter()
+            .filter(|m| mine.is_some() && Some(&m.name) != mine.as_ref())
+            .map(|m| m.label.clone())
+            .collect();
+        let done = !others.is_empty();
+        let body = if done {
+            let are = if others.len() == 1 { "is" } else { "are" };
+            done_line(&t, format!("{} {are} connected.", hostsetup::and_list(&others)))
+        } else {
+            ui::wrap("You get a code to type on the other computer. Nothing changes there until you do.")
+                .text_size(px(13.))
+                .line_height(relative(1.5))
+                .text_color(t.ink2)
+                .into_any_element()
+        };
+        let add = side_btn(&t, "setup-add", if done { "Add another" } else { "Add a computer" })
+            .on_click(|_: &ClickEvent, _, cx| crate::files::open_pair(cx));
+        Strip {
+            title: "Add your other computers".into(),
+            sub: "Chats can run on any computer you add, and you see all of them here.".into(),
+            body: Some(body),
+            buttons: vec![
+                add.into_any_element(),
+                self.to(c, "setup-computers-next", if done { "Continue" } else { "Later" }, Page::Chat, true),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn setup_chat(&self, c: &Ctx) -> Strip {
+        let t = c.t;
+        let done = !c.app.snap.sessions().is_empty();
+        let new = side_btn(&t, "setup-chat-new", "New chat")
+            .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| this.open_new(None, window, cx)));
+        Strip {
+            title: if done { "Your chats are here" } else { "Start your first chat" }.into(),
+            sub: "Pick a folder and say what you want done. The chat shows up on the board.".into(),
+            buttons: vec![
+                new.into_any_element(),
+                self.to(c, "setup-chat-next", if done { "Continue" } else { "Later" }, Page::Done, true),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn setup_done(&self, c: &Ctx, s: &Setup) -> Strip {
+        let t = c.t;
+        let this = s.os.this_one();
+        let far = Self::elsewhere(c.app, s).is_some();
+        let (awake, btn) = hostsetup::awake_tip(s.os, s.laptop());
+        let col = |title: &str, body: String, action: Option<AnyElement>| {
+            div()
+                .flex_1()
+                .min_w(px(220.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(4.))
+                .child(point(&t, title, body))
+                .children(action.map(|a| div().mt(px(6.)).child(a)))
         };
         let open = btn.map(|(label, url)| {
-            ui::line_btn(&t, "setup-energy", 28.)
-                .px(px(12.))
-                .child(ui::icon("gear", 13., t.dim))
-                .child(label)
+            named(ui::line_btn(&t, "setup-energy", 30.).px(px(12.)), label)
                 .on_click(move |_: &ClickEvent, _, cx| crate::state::open_link(cx, url))
                 .into_any_element()
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .child(title_block(
-                &t,
-                "check",
-                t.warm,
-                format!("{} is your Switchboard server", capital(this)),
-                "The app is connected to it at localhost:8130.".into(),
-            ))
-            .child(section("moon", "Keep it awake", awake, open))
-            .child(section("remote", "Your phone and other computers", hostsetup::find_tip(s.os), None))
-            .child(footer(
-                &t,
-                Some(
-                    ui::line_btn(&t, "setup-add", 32.)
-                        .px(px(14.))
-                        .text_size(px(13.))
-                        .child(ui::icon("plus", 13., t.dim))
-                        .child("Add a computer")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.setup = None;
-                            cx.notify();
-                            if !cfg!(feature = "shots") {
-                                crate::files::open_pair(cx);
-                            }
-                        }))
-                        .into_any_element(),
-                ),
-                ui::primary_btn(&t, "setup-done", 32.)
-                    .px(px(18.))
-                    .child("Done")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)))
+        let cols = div().flex().flex_wrap().items_start().gap(px(28.));
+        // What this computer has to do as the server, when it is the server.
+        let cols = cols.when(!far, |d| {
+            let login =
+                (!s.again).then(|| col("Starting at login", hostsetup::login_tip(s.os, s.install.by_hand), None));
+            d.child(col("Keep it awake", awake, open)).children(login)
+        });
+        let said = s.choices.as_ref().map(|ch| ch.summary());
+        let said = said.or_else(|| s.choices_err.clone());
+        let cols = cols.children(said.map(|said| {
+            let back = named(ui::line_btn(&t, "setup-opt-again", 30.).px(px(12.)), "Back to these settings")
+                .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)))
+                .into_any_element();
+            col("Optional settings", said, Some(back))
+        }));
+        Strip {
+            title: if far || s.again {
+                "You're set up".into()
+            } else {
+                format!("{} is your Switchboard server", capital(this))
+            },
+            sub: "You can go through setup again from Settings, Server.".into(),
+            wide: true,
+            body: Some(cols.into_any_element()),
+            buttons: vec![
+                main_btn(&t, "setup-done", "Open the board")
+                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)))
                     .into_any_element(),
-            ))
-            .into_any_element()
+            ],
+            ..Default::default()
+        }
     }
 
-    /// `shots` states for the sheet: SB_SHOT=setup=<intro|checking|checks|laptop|laptopyes|blocked|confirm|nohub|
-    /// running|failed|done|donelaptop>.
+    /// `shots` states for setup: SB_SHOT=setup=<again|intro|checking|checks|laptop|laptopyes|blocked|confirm|nohub|
+    /// running|failed|options|options2|options3|account|phone|computers|chat|done|donelaptop>.
     pub fn shot_setup(&mut self, what: &str, cx: &mut Context<Self>) {
         self.find_shot = true;
         let run = self.find.start();
         self.find.finish(run, None);
-        let mut s = Setup::new();
+        let mut s = Setup::new(cx);
         s.shot = true;
         s.kit_looked = true;
         s.kit = Some(Kit { root: PathBuf::from("/Applications/Switchboard.app/Contents/Resources/server-kit") });
@@ -920,6 +1456,60 @@ impl BoardView {
             "failed" => {
                 good(&mut s);
                 s.page = Page::Failed;
+            }
+            "again" => (s.again, s.page) = (true, Page::Again),
+            "account" => s.page = Page::Account,
+            "phone" => s.page = Page::Phone,
+            "computers" => s.page = Page::Computers,
+            "chat" => s.page = Page::Chat,
+            "options" | "options2" | "options3" => {
+                good(&mut s);
+                let row = |key: &str, label: &str, does: &str, sends: &str, usage: &str| sb_core::api::ApiSetupOption {
+                    key: key.into(),
+                    label: label.into(),
+                    does: does.into(),
+                    sends: sends.into(),
+                    usage: usage.into(),
+                    ..Default::default()
+                };
+                let options = vec![
+                    row(
+                        "ai_chat_names",
+                        "Name new chats",
+                        "Names a new chat from its first message.",
+                        "That message goes to Claude.",
+                        "Uses your Claude plan.",
+                    ),
+                    row(
+                        "ai_auto_machine",
+                        "Let Claude pick for Auto",
+                        "Picks a computer for tasks you send to Auto.",
+                        "The task and the folder you picked go to Claude, with what it can choose from: each \
+                         computer's name, system, processor, graphics card, total and free memory, tools, connected \
+                         phones, repo folders, how many chats are working on it, and what you wrote that it can do.",
+                        "Uses your Claude plan.",
+                    ),
+                    row(
+                        "setup_subagent_rule",
+                        "Subagent model rule",
+                        "Tells Claude which model to give its subagents: Haiku for single lookups, Sonnet for search and \
+                         reading, and the default model for design and code.",
+                        "Adds a short rule to ~/.claude/CLAUDE.md on each computer.",
+                        "",
+                    ),
+                    row(
+                        "setup_explore_agent",
+                        "Explore agent on Sonnet",
+                        "Runs the Explore agent on Sonnet, and only lets it read.",
+                        "Writes ~/.claude/agents/Explore.md on each computer. If you wrote your own, it's left alone.",
+                        "",
+                    ),
+                ];
+                s.show_choices(
+                    Choices::new(sb_core::api::ApiSetupOptions { options, ..Default::default() }, false),
+                    cx,
+                );
+                s.opt = what.strip_prefix("options").and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n - 1);
             }
             "done" | "donelaptop" => {
                 good(&mut s);
@@ -972,74 +1562,6 @@ fn capital(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-/// Four short bars over the sheet: where in the setup this is.
-fn progress(t: &Theme, page: Page) -> AnyElement {
-    let at = match page {
-        Page::Intro => 0,
-        Page::Checks => 1,
-        Page::Confirm | Page::Running | Page::Failed => 2,
-        Page::Done => 3,
-    };
-    let names = ["About", "Checks", "Set up", "Done"];
-    div()
-        .pr(px(34.))
-        .flex()
-        .gap(px(6.))
-        .children(names.iter().enumerate().map(|(i, n)| {
-            let on = i <= at;
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(div().h(px(3.)).rounded_full().bg(if on { t.accent } else { t.track }))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(if i == at { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                        .text_color(if i == at { t.ink2 } else { t.faint })
-                        .child(n.to_string()),
-                )
-        }))
-        .into_any_element()
-}
-
-/// An icon tile with the page's title and the line under it.
-fn title_block(t: &Theme, ic: &str, color: Hsla, title: String, sub: String) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .child(
-            div()
-                .flex_none()
-                .size(px(44.))
-                .rounded(px(ui::R_CARD + 2.))
-                .bg(color.alpha(if t.dark { 0.16 } else { 0.1 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(ui::icon(ic, 22., color)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .child(
-                    ui::wrap(title)
-                        .text_size(px(16.))
-                        .line_height(relative(1.3))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(t.ink),
-                )
-                .child(ui::wrap(sub).text_size(px(12.5)).line_height(relative(1.4)).text_color(t.dim)),
-        )
-        .into_any_element()
-}
-
 /// A filled round mark: done (check), a warning, or failed (x).
 fn badge(color: Hsla, ic: &str) -> AnyElement {
     div()
@@ -1054,17 +1576,170 @@ fn badge(color: Hsla, ic: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// The sheet's buttons: one on the left, the main one on the right.
-fn footer(t: &Theme, left: Option<AnyElement>, right: AnyElement) -> AnyElement {
-    let _ = t;
+/// A bold line and what it means.
+fn point(t: &Theme, title: &str, body: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
-        .mt(px(2.))
+        .min_w_0()
         .flex()
-        .flex_wrap()
+        .flex_col()
+        .gap(px(2.))
+        .child(ui::wrap(title.to_string()).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
+        .child(ui::wrap(body).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
+}
+
+/// Something that's done, with a mark.
+fn done_line(t: &Theme, text: String) -> AnyElement {
+    div()
+        .flex()
         .items_center()
-        .justify_end()
-        .gap(px(8.))
-        .children(left)
-        .child(right)
+        .gap(px(10.))
+        .child(badge(t.warm, "check"))
+        .child(ui::wrap(text).text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.ink))
         .into_any_element()
+}
+
+fn card(t: &Theme) -> gpui::Div {
+    div().rounded(px(ui::R_CARD)).border_1().border_color(t.line).bg(t.panel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::Main;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use sb_core::api::{ApiSetupOption, ApiSetupOptions};
+
+    /// The board with a stopped chat selected, and setup opened again in front of it.
+    fn in_setup(cx: &mut TestAppContext) -> (Entity<BoardView>, String, &mut VisualTestContext) {
+        let raw = include_str!("../../sb-core/tests/fixtures/api_sessions.json");
+        let snap = sb_core::model::normalize(&serde_json::from_str(raw).unwrap(), 0.);
+        let key = snap.sessions().into_iter().find(|s| !s.alive).expect("a stopped chat").key.clone();
+        let app = cx.update(|cx| {
+            crate::view::bind_keys(cx);
+            crate::state::init_for_test(cx)
+        });
+        app.update(cx, |a, _| (a.snap, a.live) = (snap, true));
+        let (v, cx) = cx.add_window_view(|window, cx| BoardView::new(None, window, cx));
+        v.update(cx, |v, cx| {
+            v.select(Some(key.clone()), cx);
+            v.open_setup_again(cx);
+        });
+        cx.run_until_parked();
+        (v, key, cx)
+    }
+
+    fn go(v: &Entity<BoardView>, page: Page, cx: &mut VisualTestContext) {
+        v.update(cx, |v, cx| v.setup_page(page, cx));
+        cx.run_until_parked();
+    }
+
+    /// The page of switches, with one of them flipped.
+    fn picked(v: &Entity<BoardView>, cx: &mut VisualTestContext) {
+        v.update(cx, |v, cx| {
+            let options = vec![ApiSetupOption { key: "ai_chat_names".into(), ..Default::default() }];
+            let c = Choices::new(ApiSetupOptions { options, ..Default::default() }, false);
+            v.setup.as_mut().unwrap().show_choices(c, cx);
+            v.flip("ai_chat_names", cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn page(v: &Entity<BoardView>, cx: &mut VisualTestContext) -> Option<Page> {
+        v.read_with(cx, |v, _| v.setup.as_ref().map(|s| s.page))
+    }
+
+    #[gpui::test]
+    fn no_key_in_setup_reaches_the_chat_behind_it(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        go(&v, Page::Phone, cx);
+        cx.simulate_keystrokes("shift-enter alt-enter f r c");
+        v.read_with(cx, |v, _| assert!(v.tabs.is_empty() && v.float.is_none()));
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(page(&v, cx), Some(Page::Phone));
+        // A click on the picture gives the keyboard to the window itself: Enter is still the page's.
+        v.update_in(cx, |v, window, cx| window.focus(&v.focus, cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(page(&v, cx), Some(Page::Computers));
+        v.read_with(cx, |v, _| assert!(v.tabs.is_empty()));
+        // A sheet over setup gives the keyboard back to the page.
+        v.update_in(cx, |v, window, cx| {
+            v.open_palette(window, cx);
+            v.close_overlay(window, cx);
+            assert!(v.setup.as_ref().unwrap().focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn picked_switches_are_not_lost_without_a_question(cx: &mut TestAppContext) {
+        let (v, key, cx) = in_setup(cx);
+        picked(&v, cx);
+        cx.simulate_keystrokes("escape");
+        v.read_with(cx, |v, _| assert!(v.setup.is_some() && v.confirm.is_some()));
+        cx.simulate_keystrokes("escape");
+        v.read_with(cx, |v, _| assert!(v.setup.is_some() && v.confirm.is_none()));
+        // A terminal waits in the tab row, and shows once setup may close.
+        v.update(cx, |v, cx| v.open_terminal(key, false, cx));
+        cx.run_until_parked();
+        v.read_with(cx, |v, _| {
+            assert!(v.setup.is_some() && v.confirm.is_some());
+            assert_eq!((v.tabs.len(), v.tab), (1, 0));
+        });
+        cx.simulate_keystrokes("enter");
+        v.read_with(cx, |v, _| {
+            assert!(v.setup.is_none() && v.confirm.is_none());
+            assert_eq!(v.tab, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn closing_calls_off_a_save_that_has_not_left(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        picked(&v, cx);
+        let ticket = v.update(cx, |v, cx| {
+            v.setup.as_mut().unwrap().base = "http://127.0.0.1:9".into(); // nobody answers there
+            v.save_options(cx);
+            let ticket = v.setup.as_ref().unwrap().ticket.clone();
+            v.close_setup(cx);
+            let (_, c) = v.confirm.as_ref().unwrap();
+            assert!(c.body.contains("may have been saved") && c.ok == "Close", "it could have left by now");
+            v.confirm_ok(cx);
+            assert!(v.setup.is_none());
+            ticket
+        });
+        assert!(!ticket.take(), "closing was first, so the save can't leave");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn quitting_says_that_switches_are_not_saved(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        assert!(!v.update_in(cx, |v, window, cx| v.ask_before_quit(window, cx)), "nothing to lose");
+        picked(&v, cx);
+        assert!(v.update_in(cx, |v, window, cx| v.ask_before_quit(window, cx)));
+        cx.simulate_keystrokes("escape");
+        v.read_with(cx, |v, _| assert!(v.setup_unsaved() && v.confirm.is_none()));
+    }
+
+    #[gpui::test]
+    fn this_computers_light_goes_out_with_its_server(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        go(&v, Page::Phone, cx);
+        let here = |v: &Entity<BoardView>, cx: &mut VisualTestContext| {
+            v.read_with(cx, |v, cx| v.setup_scene(v.app.read(cx), v.setup.as_ref().unwrap()).0.here)
+        };
+        v.update(cx, |v, cx| v.app.update(cx, |a, _| (a.live, a.error) = (true, None)));
+        assert_eq!(here(&v, cx), sb_scene::Link::On);
+        v.update(cx, |v, cx| v.app.update(cx, |a, _| a.error = Some("no answer".into())));
+        assert_eq!(here(&v, cx), sb_scene::Link::Failed);
+    }
+
+    #[gpui::test]
+    fn history_closes_setup_or_asks_first(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        picked(&v, cx);
+        cx.simulate_keystrokes("secondary-b");
+        v.read_with(cx, |v, _| assert!(v.setup.is_some() && v.confirm.is_some() && v.main == Main::Board));
+        cx.simulate_keystrokes("enter");
+        v.read_with(cx, |v, _| assert!(v.setup.is_none() && v.main == Main::History));
+    }
 }

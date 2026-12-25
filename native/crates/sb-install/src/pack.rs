@@ -152,8 +152,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sb-install-pack-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::testdir::path(&format!("sb-install-pack-{tag}"));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

@@ -26,8 +26,9 @@ On the computer, run:
 python3 ~/.claude/switchboard/sb.py account add Personal --codex
 ```
 
-That makes a folder for the account, `~/.codex-personal`, and Codex uses it as its `CODEX_HOME`. Your own
-`~/.codex` is never used or changed. Then sign in with Codex's own login:
+That makes a folder for the account, `~/.codex-personal`, and Codex uses it as its `CODEX_HOME`. Switchboard
+never changes your own `~/.codex`, and doesn't read the chats in it unless you turn on
+[Show chats from your own Codex](history.md#codex-chats). Then sign in with Codex's own login:
 
 ```
 CODEX_HOME=~/.codex-personal codex login
@@ -45,7 +46,8 @@ python3 ~/.claude/switchboard/sb.py account key work
 ```
 
 The key goes into the computer's keychain and nowhere else. Switchboard hands it to Codex as
-`OPENAI_API_KEY` when a chat on that account starts.
+`OPENAI_API_KEY` when a chat on that account starts. On Linux the key is in the Secret Service, so the
+computer needs a desktop sign-in and `secret-tool`.
 
 Switchboard never reads your sign-in. The account's config keeps it in a file inside the account folder, so two
 accounts never share one, and Switchboard doesn't open that file. To see whether an account is signed in it runs
@@ -98,9 +100,21 @@ account's busy chats are stopped. A stopped chat can be resumed.
 
 ## Stop and resume
 
-Stop ends Codex in that chat. The chat stays on the board and resumes with `codex resume`, in the same folder and
-with the same options. Codex chats aren't stopped on their own when idle, even once their cache is cold. Leaving the terminal leaves the chat
+Stop ends Codex in that chat, and says so only once Codex has really ended. Hiding a chat stops it first. If
+Switchboard can't confirm that it stopped, the chat stays on the board and you're told. A hidden
+chat comes back when you use it again.
+
+A stopped chat stays on the board and resumes with `codex resume`, in the same folder and with the same options. Codex
+chats aren't stopped on their own when idle, even once their cache is cold. Leaving the terminal leaves the chat
 running.
+
+Typing `/new` in a chat starts a second one in the same terminal. Both stay on the board, and the first shows as
+stopped and can be resumed.
+
+A chat you started in your own terminal shows as stopped once Codex isn't running there any more, also after a
+restart or a crash, and you can resume it from Switchboard. If you open a chat that ran in Switchboard in your own
+terminal, it shows as running there, and Switchboard won't resume it until you close it. When tmux doesn't answer, the list keeps what it last
+knew, and starting, stopping and removing an account wait until it does.
 
 ## Limitations
 
@@ -111,4 +125,9 @@ running.
   chats.
 - Codex reads `AGENTS.md`, not `CLAUDE.md`. To give Codex chats your Claude instructions, memory and skills, turn on
   [Shared context](shared-context.md).
-- A chat shows on the board once Codex has started it, which is usually after the first message.
+- A chat with no message yet shows as "New Codex chat". You can open, rename and stop it, and changing its settings
+  or copying it works after the first message.
+- If a chat's title ends in **(status not followed)**, Switchboard can't tell which program is the chat's Codex. The
+  chat works, and you can open and stop it, but the board doesn't show when it's working or needs you. This happens
+  when `codex` is a script of your own that stays running. End the script with `exec` and the real command, then start
+  the chat again. The first message can also clear it.

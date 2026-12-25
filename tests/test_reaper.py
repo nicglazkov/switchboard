@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import features, fleet, server  # noqa: E402
+from tests.helpers import hub_says, settled, until  # noqa: E402
 from tests.test_server import MACH  # noqa: E402
 
 NOW = 2_000_000_000.0
@@ -58,6 +59,11 @@ class Machine:
         return {'ok': True}
 
 
+def hub(opened=(), up=3600):
+    """The answer of a hub that has run for an hour."""
+    return features.Open(opened, up)
+
+
 class CleanupTest(unittest.TestCase):
     def make(self, cfg=None, opened=()):
         self.m, self.pushes = Machine(), []
@@ -68,7 +74,7 @@ class CleanupTest(unittest.TestCase):
         app = server.App(fleet.Fleet(MACH, self.m, clock=lambda: self.now[0]), state_dir=self.state, web_dir=self.state,
                          clock=lambda: self.now[0], cfg_dir=self.cfg, pusher=lambda *a: self.pushes.append(a[:3]))
         app._refresh_soon = lambda *a, **k: None
-        app.feat.reaper.opened = lambda: set(opened)
+        hub_says(app.feat.reaper, opened)
         self.app = app
         return app
 
@@ -272,20 +278,147 @@ class CleanupTest(unittest.TestCase):
         app = self.make()
         self.m.sessions['desk'] = [bg(1, 'idle', 99), bg(2, 'idle', 99)]
         app.fleet.poll()
-        r, said = app.feat.reaper, [{('desk', sid(1)[:8])}]
+        r, said = app.feat.reaper, [hub({('desk', sid(1)[:8])})]
         r.opened = lambda: said[0]
-        again = lambda: setattr(r, '_open', (0, r._open[1]))  # the 10 s between two questions have passed
+        again = lambda: setattr(r, '_open', (features.NEVER, r._open[1]))  # the 10 s between two questions have passed
         self.assertEqual([d['sid'] for d in r.decisions()], [sid(2)])
         said[0] = None
         again()
         self.assertEqual([d['sid'] for d in r.decisions()], [sid(2)], 'no answer: what it said last still counts')
         r._open_at -= features.OPEN_TRUST + 1
         again()
-        self.assertEqual(len(r.decisions()), 2, 'but not for ever')
-        said[0] = set()
+        self.assertEqual(r.decisions(), [], 'after that any chat may be open, so none is offered')
+        said[0] = hub()
+        settled(r)
         again()
         self.assertEqual(len(r.decisions()), 2)
         self.assertIsNone(features.hub_open_known('http://127.0.0.1:9/internal/open', timeout=0.5))
+
+    def test_a_chat_list_does_not_wait_again_for_a_hub_that_did_not_answer(self):
+        # On Windows a port nobody listens on takes 1.5 s to say so, and a hub that hangs does everywhere.
+        app = self.make()
+        self.m.sessions['desk'] = [bg(1, 'idle', 99)]
+        app.fleet.poll()
+        r, asked, go = app.feat.reaper, [], threading.Event()
+        self.addCleanup(go.set)
+        r.opened = lambda: asked.append(1)
+        later = lambda: setattr(r, '_open', (r._open[0] - 11, r._open[1]))  # the 10 s between two questions have passed
+        self.assertEqual(app.sessions()['cleanup']['note'], features.OPEN_UNKNOWN)
+        r.opened = lambda: asked.append(1) or go.wait(20) and hub()
+        later()
+        got = []
+        t = threading.Thread(target=lambda: got.extend(app.sessions()['cleanup'].get('note') for _ in range(3)), daemon=True)
+        t.start(); t.join(10)
+        self.assertEqual((got, len(asked)), ([features.OPEN_UNKNOWN] * 3, 2), 'three lists at once, and one question beside them')
+        go.set()
+        until(lambda: not r._asking)
+        self.assertIn('note', app.sessions()['cleanup'], 'the hub is back, and the apps may not be')
+        settled(r)
+        later()
+        app.sessions()
+        until(lambda: not r._asking)
+        self.assertNotIn('note', app.sessions()['cleanup'])
+        # What was asked beside a list never replaces a newer answer: that one decides about a stop.
+        r._heard(r._open[0], None)
+        was = r._open
+        r._open = (0, {('desk', 'x')})
+        r._ask(1, was)
+        self.assertEqual(r._open, (0, {('desk', 'x')}))
+
+    def test_after_a_restart_of_the_hub_the_card_waits_for_the_apps(self):
+        app = self.make()
+        self.m.sessions['desk'] = [bg(1, 'idle', 99), bg(2, 'idle', 99)]
+        app.fleet.poll()
+        r, wall, said = app.feat.reaper, [NOW], [hub(up=3)]
+        r.mono, r.opened, r.has_hub = (lambda: wall[0]), (lambda: said[0]), (lambda: True)
+
+        def offered(more, opened=(), up=3600):
+            wall[0] += more
+            said[0] = hub(opened, up)
+            card = app.get('/api/cleanup')
+            return sorted(d['sid'] for d in card['items']), 'note' in card
+        self.assertEqual(offered(0, up=3), ([], True), 'the server and the hub just started: nobody knows yet')
+        one = {('desk', sid(1)[:8])}
+        self.assertEqual(offered(31, one, up=34), ([sid(2)], False))
+        self.assertEqual(offered(11, up=2), ([sid(2)], False), 'restarted: what was open before still counts')
+        self.assertEqual(offered(11, one, up=13), ([sid(2)], False), 'the app is back')
+        self.assertEqual(offered(31, up=44), ([sid(2)], False), 'one answer that leaves it out')
+        self.assertEqual(offered(31, up=75), ([sid(1), sid(2)], False), 'closed for real')
+
+    def test_the_apps_hear_of_a_late_answer_that_changes_the_list(self):
+        app = self.make()
+        self.m.sessions['desk'] = [bg(1, 'idle', 99)]
+        app.fleet.poll()
+        r, wall, said, later = app.feat.reaper, [NOW], [None], []
+        r.mono, r.opened, r.has_hub, r.spawn = (lambda: wall[0]), (lambda: said[0]), (lambda: True), later.append
+        app.sessions()
+
+        def late():
+            wall[0] += 11
+            app.sessions()
+            v = app.version
+            later.pop()()
+            return app.version - v
+        self.assertEqual(late(), 0, 'still silent: nothing to tell')
+        said[0] = hub()
+        settled(r)
+        self.assertEqual(late(), 1, 'the hub is back: the card has chats to offer again')
+        r._heard(wall[0], None)
+        r._open_at -= 1  # silent the last time, and what it said before still counts
+        self.assertEqual(late(), 0, 'the same answer as before')
+
+        def none(fn):
+            raise RuntimeError("can't start new thread")
+        said[0], r.spawn = None, none
+        r._heard(wall[0], None)
+        r._open_at -= 1
+        wall[0] += 11
+        app.sessions()
+        self.assertFalse(r._asking, 'the next list asks')
+
+    def test_with_the_hub_down_the_card_says_it_cannot_tell_and_offers_no_chat(self):
+        app = self.make()
+        self.m.sessions['desk'] = [bg(1, 'idle', 99), bg(2, 'busy', 30)]
+        self.m.mem['desk'] = {'orphans': [{'pid': 501, 'mb': 410, 'age_h': 30.0}]}
+        app.fleet.poll()
+        r, said = app.feat.reaper, [hub({('desk', sid(1)[:8])})]
+        r.opened = lambda: said[0]
+        r.run()
+        self.assertNotIn('note', app.get('/api/cleanup'))
+        seen, pushes = (self.state / 'cleanup_seen.json').read_text(), len(self.pushes)
+        said[0] = None
+        r._open, r._open_at = (0, r._open[1]), r._open_at - 360  # it has not answered for six minutes
+        card = app.get('/api/cleanup')
+        self.assertEqual([(d.get('sid'), d.get('pid')) for d in card['items']], [(None, 501)], 'only the leftover process')
+        self.assertEqual(card['note'], features.OPEN_UNKNOWN)
+        snap = app.sessions()
+        self.assertEqual(snap['cleanup']['note'], features.OPEN_UNKNOWN)
+        self.assertFalse([s for s in snap['machines'][0]['sessions'] if s.get('cleanup')])
+        got = app.post('/api/cleanup', {'action': 'stop', 'items': [{'machine': 'desk', 'sid': sid(n)} for n in (1, 2)], 'when': 'now'})
+        self.assertEqual((got['stopped'], len(got['skipped'])), ([], 2), 'a click on a card from before stops none either')
+        self.assertEqual(self.calls('stop'), [])
+        r.run()
+        self.assertEqual((self.state / 'cleanup_seen.json').read_text(), seen, 'nothing is forgotten and told again')
+        said[0] = hub()
+        settled(r)
+        r._open = (0, r._open[1])
+        self.assertEqual(len(app.get('/api/cleanup')['items']), 3, 'the hub is back')
+        self.assertNotIn('note', app.get('/api/cleanup'))
+        self.assertEqual(len(self.pushes), pushes)
+
+    def test_a_server_without_a_hub_still_suggests_and_tells(self):
+        for has_hub, offered in ((False, [sid(1)]), (True, [])):  # none by choice (--no-hub), and one that is down
+            with self.subTest(has_hub=has_hub):
+                app = self.make()
+                self.m.sessions['desk'] = [bg(1, 'idle', 99)]
+                app.fleet.poll()
+                r = app.feat.reaper
+                r.opened, r.has_hub = lambda: None, lambda: has_hub
+                r.run()
+                card = app.get('/api/cleanup')
+                self.assertEqual([d['sid'] for d in card['items']], offered)
+                self.assertEqual('note' in card, has_hub)
+                self.assertEqual(len(self.pushes), len(offered))
 
     def test_an_app_gone_for_a_month_is_dropped_from_the_tabs_file(self):
         app = self.make()
@@ -465,6 +598,18 @@ class AutoStopTest(unittest.TestCase):
         app.guard.held = lambda machine, s: s == sid(1)
         self.assertEqual(self.look(app), [sid(2)])
         self.assertEqual(self.look(app), [sid(2)])
+
+    def test_a_hub_that_just_started_stops_nothing(self):
+        for up in (2, None):  # None: an older hub, which does not say when it started
+            app = self.auto()
+            t0, r = self.now[0], app.feat.reaper
+            r.opened = lambda: hub(up=None if up is None else up + self.now[0] - t0)
+            r.mono, r.has_hub, r._since, r._heard_at = (lambda: self.now[0]), (lambda: True), None, features.NEVER
+            self.m.sessions['desk'] = [cold(1, 99)]
+            self.assertEqual(self.look(app, 0), [], up)
+            self.assertEqual(self.look(app, 20), [], up)
+            self.assertEqual(self.look(app, 45), [sid(1)], 'and then it does')
+            self.m.calls.clear()
 
     def test_off_or_an_older_helper_or_a_silent_hub_stops_nothing(self):
         for kw in ({'prefs': {'auto_stop_h': 0}}, {'features': ('busy',)}, {'cfg': {'enabled': False}}):
@@ -905,6 +1050,26 @@ class StopRulesTest(unittest.TestCase):
         self.assertEqual((row['status'], row['stop_note']['kind'], row['stop_note']['text'], row['needs'], row['activity']),
                          ('stopped', 'asked', 'Which of the two?', 'Which of the two?', 'parked'))
         self.assertNotIn('stop_note', self.row(app, 2), 'a chat that asked nothing gets no note made up for it')
+
+    def test_a_question_asked_today_still_needs_you_after_its_chat_stopped(self):
+        app = self.new()
+        self.m.sessions['desk'] = [cold(1, 3, status='waiting', needs='Which of the two?', ctx=300_000)]
+        self.assertEqual(self.look(app), [sid(1)])
+        row, line = self.row(app, 1), lambda: ((app.get('/api/summary')['note'] or {}).get('kind'), app.fleet.summary()['cold'])
+        self.assertEqual((row['status'], row['activity'], row['needs']), ('stopped', 'needs', 'Which of the two?'))
+        self.assertEqual(line(), ('need', 0))
+        self.assertEqual(app.sessions()['summary']['note']['sid'], sid(1))
+        # one Claude started, stopped at a prompt, is still shown; a question that ended its reply is not the person's
+        key = f'desk/{sid(1)}'
+        app.feat.started.mark(key, 'claude')
+        self.assertEqual((self.row(app, 1)['started_by'], line()), ('claude', ('need', 0)))
+        note = app.feat.reaper.notes()[key]
+        app.feat.reaper.note_put(key, {k: v for k, v in note.items() if k != 'prompt'})
+        self.assertEqual(app.sessions()['machines'][0]['sessions'], [])
+        app.feat.reaper.note_put(key, note)
+        self.now[0] += 22 * H  # a day after it asked
+        app.fleet.poll()
+        self.assertEqual(line()[0] == 'need', False)
 
     def test_a_note_goes_when_its_chat_is_brought_back_or_moved(self):
         for n, (kind, job) in enumerate([('resume', {'plan': {'req': {'verb': 'resume', 'sid': sid(1)}}}),

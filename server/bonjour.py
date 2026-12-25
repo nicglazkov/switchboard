@@ -64,6 +64,23 @@ def _lan_ip():
         s.close()
 
 
+def _end_with_us(child):
+    """Windows ends a program without telling it, so stop() never runs there. The child goes into a job that ends what is
+    in it when its last handle closes, and ours closes when this program ends, however it does."""
+    import ctypes, struct
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.CreateJobObjectW.restype = wintypes.HANDLE
+    k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    limits = ctypes.create_string_buffer(144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112)
+    struct.pack_into('<I', limits, 16, 0x2000)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, KILL_ON_JOB_CLOSE
+    job = k.CreateJobObjectW(None, None)
+    if not (job and k.SetInformationJobObject(job, 9, limits, len(limits)) and k.AssignProcessToJobObject(job, int(child._handle))):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def announce(port, cfg, log, which=shutil.which, popen=subprocess.Popen, zeroconf=_zeroconf):
     """Starts announcing and returns how ('zeroconf', 'dns-sd', 'avahi'), or None when nothing on this machine can."""
     url = _url(port, cfg)
@@ -90,6 +107,11 @@ def announce(port, cfg, log, which=shutil.which, popen=subprocess.Popen, zerocon
             # it announces for as long as it runs, and nothing ends it when the server ends: stop() does
             child = popen([exe] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
             _running.append(('child', child))
+            if os.name == 'nt':
+                try:
+                    _end_with_us(child)
+                except Exception as e:
+                    log(f'bonjour: {tool} may stay when the server is ended ({e})')
             log(f'bonjour: announcing {url} ({tool})')
             return 'dns-sd' if tool == 'dns-sd' else 'avahi'
         except OSError as e:

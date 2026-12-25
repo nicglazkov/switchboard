@@ -111,6 +111,9 @@ struct AddFlow {
     how: How,
     /// The Key step: (machines, account id, account name). Replace key goes to every computer the account is on.
     key_for: Option<KeyFor>,
+    /// The Key step's field (masked). Each opening has its own, so however the step closes, the pasted key goes with
+    /// it and can never be saved to the next account.
+    key: Option<Entity<InputState>>,
     /// Replace key on a row: the Key step on its own.
     replace: bool,
 }
@@ -128,8 +131,6 @@ pub struct AccountsView {
     remove: Option<(String, bool)>,
     name: Entity<InputState>,
     tie: Entity<InputState>,
-    /// The Key step's field: masked, and emptied once the key is sent.
-    key: Entity<InputState>,
     tying: bool,
     /// Some account knows what it spent this week: the table has a This week column.
     spend: bool,
@@ -143,13 +144,7 @@ impl AccountsView {
         let app = crate::state::app(cx);
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Work"));
         let tie = cx.new(|cx| InputState::new(window, cx).placeholder("/Users/you/work"));
-        let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste the key"));
         let subs = vec![
-            cx.subscribe(&key, |_, _, ev: &InputEvent, cx| {
-                if let InputEvent::Change = ev {
-                    cx.notify();
-                }
-            }),
             cx.observe(&app, |_, _, cx| cx.notify()),
             cx.subscribe(&name, |_, _, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
@@ -166,7 +161,6 @@ impl AccountsView {
             remove: None,
             name,
             tie,
-            key,
             tying: false,
             spend: false,
             scroll: ScrollHandle::new(),
@@ -177,12 +171,16 @@ impl AccountsView {
 
     fn focus(&mut self, focus: Option<String>, show: Option<Show>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = focus {
+            // sent here for another account than the one whose key is asked for: that step closes, key and all
+            if self.add.as_ref().and_then(|f| f.key_for.as_ref()).is_some_and(|k| k.1 != id) {
+                self.add = None;
+            }
             self.select(Some(id), cx);
         }
         match show {
             Some(Show::Key(id)) => {
                 if let Some(a) = self.app.read(cx).accounts().into_iter().find(|a| a.id == id) {
-                    self.ask_key(&a, cx);
+                    self.ask_key(&a, window, cx);
                 }
             }
             Some(Show::Add(step, agent)) => {
@@ -262,6 +260,7 @@ impl AccountsView {
             machine,
             how: How::Plan,
             key_for: None,
+            key: None,
             replace: false,
         });
         self.app.update(cx, |s, _| {
@@ -274,7 +273,7 @@ impl AccountsView {
         cx.notify();
     }
 
-    fn add_account(&mut self, cx: &mut Context<Self>) {
+    fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let machines = self.add_machines(cx);
         if let Some(f) = self.add.as_mut()
             && !machines.iter().any(|m| m.0 == f.machine)
@@ -308,6 +307,7 @@ impl AccountsView {
             _ => None,
         };
         let me = cx.entity().downgrade();
+        let window = window.window_handle();
         let app = self.app.downgrade();
         self.app.update(cx, |s, cx| {
             s.account_op(body, cx, move |res, cx| {
@@ -322,12 +322,16 @@ impl AccountsView {
                 let id = row.id.clone();
                 if how == How::Key {
                     let (m, name) = (vec![(machine.clone(), String::new())], a.name.clone());
-                    let _ = me.update(cx, |v, cx| {
-                        if let Some(f) = v.add.as_mut() {
-                            f.step = Step::Key;
-                            f.key_for = Some((m, id.clone(), name));
-                        }
-                        v.select(Some(id), cx);
+                    let _ = window.update(cx, |_, window, cx| {
+                        me.update(cx, |v, cx| {
+                            let key = key_field(window, cx);
+                            if let Some(f) = v.add.as_mut() {
+                                f.step = Step::Key;
+                                f.key_for = Some((m, id.clone(), name));
+                                f.key = Some(key);
+                            }
+                            v.select(Some(id), cx);
+                        })
                     });
                     return;
                 }
@@ -344,7 +348,7 @@ impl AccountsView {
 
     /// Replace key: the Key step for an account that runs on an API key. The key goes to every computer the
     /// account is on (each keeps its own copy in its keychain), and the step says which.
-    fn ask_key(&mut self, a: &Account, cx: &mut Context<Self>) {
+    fn ask_key(&mut self, a: &Account, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.machine_for(a, cx) else { return };
         // (the computers that can take it now: online ones; an offline one gets it when Replace key runs again)
         let snap = &self.app.read(cx).snap;
@@ -361,29 +365,29 @@ impl AccountsView {
             machine: m.clone(),
             how: How::Key,
             key_for: Some((if on.is_empty() { vec![(m, String::new())] } else { on }, a.id.clone(), a.name.clone())),
+            key: Some(key_field(window, cx)),
             replace: true,
         });
         cx.notify();
     }
 
     /// Sends the pasted key (op key) to each computer the account is on: it goes into each one's keychain, and the
-    /// field is emptied once every one has saved it.
-    fn save_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// step closes, with its field, once every one has saved it.
+    fn save_key(&mut self, cx: &mut Context<Self>) {
         if self.app.read(cx).acct_busy > 0 {
             return;
         }
         let Some((machines, account, _)) = self.add.as_ref().and_then(|f| f.key_for.clone()) else { return };
-        let key = self.key.read(cx).value().trim().to_string();
+        let Some(field) = self.add.as_ref().and_then(|f| f.key.as_ref()) else { return };
+        let (step, key) = (field.entity_id(), field.read(cx).value().trim().to_string());
         if key.is_empty() || machines.is_empty() {
             return;
         }
         let left = std::rc::Rc::new(std::cell::Cell::new(machines.len()));
         let failed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let window = window.window_handle();
         for (machine, _) in machines {
             let body = serde_json::json!({"op": "key", "machine": machine, "account": account, "key": key});
             let me = cx.entity().downgrade();
-            let field = self.key.downgrade();
             let (left, failed) = (left.clone(), failed.clone());
             self.app.update(cx, |s, cx| {
                 s.account_op(body, cx, move |res, cx| {
@@ -394,17 +398,24 @@ impl AccountsView {
                     if left.get() > 0 || failed.get() {
                         return;
                     }
-                    // Emptied once it is saved; after a failure it stays, so trying again needs no second paste.
-                    let _ = window.update(cx, |_, window, cx| {
-                        let _ = field.update(cx, |k, cx| k.set_value("", window, cx));
-                    });
+                    // After a failure the key stays, so trying again needs no second paste. A step opened since
+                    // for another account is left alone.
                     let _ = me.update(cx, |v, cx| {
-                        v.add = None;
+                        if v.add.as_ref().and_then(|f| f.key.as_ref()).is_some_and(|k| k.entity_id() == step) {
+                            v.add = None;
+                        }
                         cx.notify();
                     });
                 })
             });
         }
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.add = None;
+        self.remove = None;
+        self.app.update(cx, |s, _| s.acct_err = None);
+        cx.notify();
     }
 
     /// The machine an account's sign-in, sign-out and changes go to: the first online one that has it.
@@ -418,8 +429,20 @@ impl AccountsView {
     }
 }
 
+/// A field to paste an API key into: masked, empty.
+fn key_field(window: &mut Window, cx: &mut Context<AccountsView>) -> Entity<InputState> {
+    let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste the key"));
+    cx.subscribe(&key, |_, _, ev: &InputEvent, cx| {
+        if let InputEvent::Change = ev {
+            cx.notify();
+        }
+    })
+    .detach();
+    key
+}
+
 /// A stand-in account for one just added, until the list has it.
-fn blank(id: &str) -> Account {
+pub(crate) fn blank(id: &str) -> Account {
     Account {
         id: id.to_string(),
         name: id.to_string(),
@@ -718,9 +741,9 @@ impl AccountsView {
                             ui::line_btn(t, SharedString::from(format!("acct-act-{}", a.id)), 28.)
                                 .text_size(px(12.5))
                                 .child(label)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
-                                    this.row_action(&acct, cx);
+                                    this.row_action(&acct, window, cx);
                                 }))
                         })),
                 )
@@ -795,10 +818,10 @@ impl AccountsView {
         row.into_any_element()
     }
 
-    fn row_action(&mut self, a: &Account, cx: &mut Context<Self>) {
+    fn row_action(&mut self, a: &Account, window: &mut Window, cx: &mut Context<Self>) {
         match a.state {
             State::NotInstalled => cx.open_url(a.agent.install_url()),
-            State::NoKey | State::KeyRejected => self.ask_key(a, cx),
+            State::NoKey | State::KeyRejected => self.ask_key(a, window, cx),
             // (start_sign_in leaves a try that is still waiting alone: no second tab)
             State::SignedOut => {
                 if let Some(m) = self.machine_for(a, cx) {
@@ -1140,7 +1163,7 @@ impl AccountsView {
                 ui::line_btn(t, "ins-signin", 30.)
                     .px(px(12.))
                     .child("Sign in")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.row_action(&acct, cx))),
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.row_action(&acct, window, cx))),
             );
         }
         foot = foot.child(ui::spacer());
@@ -1223,7 +1246,7 @@ impl AccountsView {
                     .child(ui::icon_btn(t, SharedString::from(format!("untie-{i}")), "close", 10.).on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             // Only the computers that have it, each with its own folders.
-                            this.set_folders(&acct, acct.untie_ops(&gone), cx);
+                            this.app.update(cx, |s, cx| s.untie_folder(&acct, &gone, cx));
                         }),
                     )),
             );
@@ -1257,7 +1280,7 @@ impl AccountsView {
                             }
                             let Some(m) = this.machine_for(&acct, cx) else { return };
                             this.tying = false;
-                            this.set_folders(&acct, vec![acct.tie_op(&m, &f)], cx);
+                            this.app.update(cx, |s, cx| s.tie_folder(&acct, &m, &f, cx));
                         },
                     ))),
             );
@@ -1270,15 +1293,6 @@ impl AccountsView {
             )));
         }
         s
-    }
-
-    /// Sends each computer its own tied folders (op set): a folder is a path on one computer, so one computer's
-    /// list never goes to another.
-    fn set_folders(&mut self, a: &Account, ops: Vec<(String, Vec<String>)>, cx: &mut Context<Self>) {
-        for (m, folders) in ops {
-            let body = serde_json::json!({"op": "set", "machine": m, "account": a.id, "folders": folders});
-            self.app.update(cx, |s, cx| s.account_op(body, cx, |_, _| {}));
-        }
     }
 }
 
@@ -1670,12 +1684,14 @@ impl AccountsView {
                             .when(!can, |d| d.opacity(0.5).cursor_default())
                             .when(busy, |d| d.child(ui::spinner("add-spin", 12., t.on_accent)))
                             .child(if f.how == How::Key { "Add" } else { "Add and sign in" })
-                            .when(can, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_account(cx)))),
+                            .when(can, |d| {
+                                d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_account(window, cx)))
+                            }),
                     );
             }
             Step::Key => {
                 let (on, _, name) = f.key_for.clone().unwrap_or_default();
-                let typed = !self.key.read(cx).value().trim().is_empty();
+                let typed = f.key.as_ref().is_some_and(|k| !k.read(cx).value().trim().is_empty());
                 let busy = self.app.read(cx).acct_busy > 0;
                 let labels: Vec<String> = on.iter().map(|m| m.1.clone()).filter(|l| !l.is_empty()).collect();
                 let where_to = match labels.as_slice() {
@@ -1701,7 +1717,7 @@ impl AccountsView {
                             .flex()
                             .items_center()
                             .text_size(px(13.5))
-                            .child(gpui_base::Input::new(&self.key)),
+                            .children(f.key.as_ref().map(gpui_base::Input::new)),
                     );
                 if let Some(e) = self.app.read(cx).acct_err.clone() {
                     body = body.child(ui::wrap(e).text_size(px(12.5)).text_color(t.bad));
@@ -1712,9 +1728,7 @@ impl AccountsView {
                         .when(!can, |d| d.opacity(0.5).cursor_default())
                         .when(busy, |d| d.child(ui::spinner("key-spin", 12., t.on_accent)))
                         .child("Save key")
-                        .when(can, |d| {
-                            d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_key(window, cx)))
-                        }),
+                        .when(can, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_key(cx)))),
                 );
             }
             Step::SignIn => {
@@ -1957,12 +1971,78 @@ fn field_lbl(t: &Theme, text: &'static str) -> gpui::Div {
 }
 
 fn cancel_btn(t: &Theme, cx: &Context<AccountsView>) -> gpui::Stateful<gpui::Div> {
-    ui::line_btn(t, "acct-cancel", 30.).px(px(12.)).child("Cancel").on_click(cx.listener(
-        |this, _: &ClickEvent, _, cx| {
-            this.add = None;
-            this.remove = None;
-            this.app.update(cx, |s, _| s.acct_err = None);
-            cx.notify();
-        },
-    ))
+    ui::line_btn(t, "acct-cancel", 30.)
+        .px(px(12.))
+        .child("Cancel")
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use sb_core::accounts::OnMachine;
+
+    fn account(id: &str) -> Account {
+        let on = OnMachine { machine: "studio".into(), label: "Studio".into(), state: State::NoKey, folders: vec![] };
+        Account { machines: vec![on], api_key: true, state: State::NoKey, ..blank(id) }
+    }
+
+    fn typed(v: &AccountsView, cx: &App) -> Option<String> {
+        v.add.as_ref().and_then(|f| f.key.as_ref()).map(|k| k.read(cx).value().to_string())
+    }
+
+    fn paste(v: &AccountsView, text: &str, window: &mut Window, cx: &mut Context<AccountsView>) {
+        let field = v.add.as_ref().and_then(|f| f.key.clone()).expect("the key step is open");
+        field.update(cx, |k, cx| k.set_value(text.to_string(), window, cx));
+    }
+
+    #[gpui::test]
+    fn a_key_pasted_for_one_account_never_shows_for_another(cx: &mut TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        let w = cx.add_window(AccountsView::new);
+        w.update(cx, |v, window, cx| {
+            v.ask_key(&account("work"), window, cx);
+            paste(v, "pasted for work", window, cx);
+            v.cancel(cx);
+            assert_eq!(typed(v, cx), None);
+            v.ask_key(&account("personal"), window, cx);
+            assert_eq!(typed(v, cx).as_deref(), Some(""));
+
+            // straight to another account, with no Cancel between
+            paste(v, "pasted for personal", window, cx);
+            v.ask_key(&account("work"), window, cx);
+            assert_eq!(typed(v, cx).as_deref(), Some(""));
+
+            // the window is asked to show another account
+            paste(v, "pasted for work", window, cx);
+            v.focus(Some("work".into()), None, window, cx);
+            assert_eq!(typed(v, cx).as_deref(), Some("pasted for work"), "the same account: it stays");
+            v.focus(Some("personal".into()), None, window, cx);
+            assert_eq!(typed(v, cx), None);
+
+            // Add account starts over
+            v.ask_key(&account("work"), window, cx);
+            paste(v, "pasted for work", window, cx);
+            v.start_add(window, cx);
+            assert_eq!(typed(v, cx), None);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_key_that_was_not_saved_stays_for_another_try(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(AccountsView::new);
+        w.update(cx, |v, window, cx| {
+            v.ask_key(&account("work"), window, cx);
+            paste(v, "pasted for work", window, cx);
+            v.save_key(cx);
+        })
+        .unwrap();
+        // there is no server in a test, so the save fails
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |s, _| s.acct_err.is_some() && s.acct_busy == 0));
+        w.update(cx, |v, _, cx| assert_eq!(typed(v, cx).as_deref(), Some("pasted for work"))).unwrap();
+    }
 }

@@ -1,9 +1,10 @@
 """Compact long chats at: one value, kept on the server (server/options.py compact_at), sent with every poll and
 written by each helper as CLAUDE_CODE_AUTO_COMPACT_WINDOW. A value the user set themselves is never touched, and an
 older helper or an older server means 300k, as before the value existed."""
-import json, os, sys, tempfile, threading, unittest
+import json, os, shutil, sys, tempfile, threading, time, traceback, unittest
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest import mock
 from tests.helpers import fresh_sb, sb_options
 from tests.test_week_history import MACH
 
@@ -266,6 +267,167 @@ class HelperWriteTest(HelperBase):
         self.assertEqual(self.apply(at=500_000), {'setup_compact_window': 'added'})
         self.assertEqual(json.loads(self.settings.read_text()), {'env': {'KEEP': '1', KEY: '500000'}, 'model': 'sonnet'})
 
+    def test_settings_that_are_busy_for_a_moment_are_read_again(self):
+        self.put({'model': 'opus'})
+        real, left = Path.read_text, [3]
+
+        def read(p, *a, **kw):  # Windows, while another program replaces the file
+            if p.name == 'settings.json' and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, 'Permission denied')
+            return real(p, *a, **kw)
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(Path, 'read_text', read):
+            self.assertEqual(self.sb.cfg_read(self.settings), {'model': 'opus'})
+            left[0] = 10 ** 9
+            t = time.monotonic()
+            self.assertRaises(PermissionError, self.sb.cfg_read, self.settings)
+            self.assertLess(time.monotonic() - t, 10)
+            with mock.patch.object(self.sb, 'IS_WIN', False):  # elsewhere it says something about the file: no waiting
+                left[0] = 1
+                self.assertRaises(PermissionError, self.sb.cfg_read, self.settings)
+
+    def refuse(self, name, fn, times):
+        """Windows, where fn (os.stat, shutil.copy2) is refused for the file `name` the first `times` times."""
+        real, left = fn, [times]
+
+        def run(p, *a, **kw):
+            if os.path.basename(str(p)) == name and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, 'The process cannot access the file', None, 32, None)
+            return real(p, *a, **kw)
+        for m in (mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(shutil if fn is shutil.copy2 else os, fn.__name__, run)):
+            m.start()
+            self.addCleanup(m.stop)
+        return left
+
+    def test_settings_that_cannot_be_looked_at_are_never_taken_for_none(self):
+        self.put({'model': 'opus', 'env': {'KEEP': '1'}})
+        was = self.settings.read_text()
+        left = self.refuse('settings.json', os.stat, 3)
+        self.assertEqual(self.sb.cfg_read(self.settings)['model'], 'opus')
+        left[0] = 10 ** 9  # and when it stays that way, also at the write
+        self.assertRaises(PermissionError, self.sb.cfg_read, self.settings)
+        self.assertRaises(PermissionError, self.sb.cfg_write, self.settings, {})
+        self.assertRaises(PermissionError, self.sb.apply_setup, self.cdir, ON, compact='500000')
+        self.assertRaises(PermissionError, self.sb._setup_have, self.cdir)
+        self.assertIsNone(self.sb.compact_state(self.cdir), 'nothing is claimed about it')
+        left[0] = 0
+        self.assertEqual(self.settings.read_text(), was)
+        self.assertEqual([p.name for p in self.cdir.iterdir() if '.tmp' in p.name], [])
+        self.assertEqual(self.sb.cfg_read(self.cdir / 'none.json'), {})
+        self.assertEqual(self.sb.cfg_read(self.settings / 'none.json'), {})  # a file where a folder would be: none either
+
+    def test_every_other_step_says_so_too_and_leaves_the_file(self):
+        sb, cj = self.sb, self.cdir / '.claude.json'
+        self.put({'statusLine': {'type': 'command', 'command': 'python3 /x/sb.py statusline'}, 'apiKeyHelper': 'python3 /x/sb.py key-helper a'})
+        cj.write_text(json.dumps({'mcpServers': {'switchboard': {'command': 'python3'}}}))
+        steps = ((sb._heal_statusline_at, self.settings, self.settings), (sb.drop_endpoint_settings, self.cdir, self.settings), (sb.uninstall_mcp_at, cj, cj))
+        there = Path.exists
+        for step, arg, f in steps:
+            with self.subTest(step.__name__):
+                was, real = f.read_text(), os.stat
+
+                def stat(p, *a, **kw):
+                    if os.path.basename(str(p)) == f.name:
+                        raise PermissionError(13, 'Permission denied')
+                    return real(p, *a, **kw)
+                # (a newer Python's exists() answers no to such a file)
+                with mock.patch.object(os, 'stat', stat), mock.patch.object(Path, 'exists', lambda p: p.name != f.name and there(p)):
+                    self.assertRaises(PermissionError, step, arg)
+                self.assertEqual(f.read_text(), was)
+                self.assertTrue(step(arg), 'and once it can be looked at, it is done')
+
+    def test_a_file_that_cannot_be_looked_at_at_the_write_is_not_written(self):
+        self.put({'model': 'opus'})
+        was, s = self.settings.read_text(), self.sb.cfg_read(self.settings)
+        real, n = os.stat, []
+
+        def stat(p, *a, **kw):  # only the last look, right before the file is replaced
+            if os.path.basename(str(p)) == 'settings.json':
+                n.append(1)
+                if len(n) > 1:
+                    raise PermissionError(13, 'Permission denied')
+            return real(p, *a, **kw)
+        with mock.patch.object(os, 'stat', stat):
+            self.assertRaises(PermissionError, self.sb.cfg_write, self.settings, dict(s, more=1))
+        self.assertEqual(self.settings.read_text(), was)
+
+    def test_a_copy_waits_for_a_busy_file_and_keeps_the_first_of_a_second(self):
+        self.put({'model': 'opus'})
+        was = self.settings.read_text()
+        self.refuse('settings.json', shutil.copy2, 3)
+        when = mock.Mock(wraps=self.sb._dt)
+        when.datetime.now.return_value = self.sb._dt.datetime(2026, 12, 25, 9, 0)
+        with mock.patch.object(self.sb, '_dt', when):
+            self.sb._backup(self.settings)
+            self.put({'model': 'ours'})
+            self.sb._backup(self.settings)
+        self.assertEqual([p.read_text() for p in self.cdir.glob('settings.json.bak-sb-*')], [was])
+
+    def test_what_is_set_up_is_read_again_while_the_file_is_busy(self):
+        self.put({'env': {KEY: self.sb.COMPACT_WINDOW}})
+        real, left = Path.read_text, [0]
+
+        def read(p, *a, **kw):
+            if p.name == 'settings.json' and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, 'Permission denied')
+            return real(p, *a, **kw)
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(Path, 'read_text', read):
+            for ask in (lambda: self.sb._setup_have(self.cdir)['setup_compact_window'], lambda: self.sb.compact_state(self.cdir)['set']):
+                left[0] = 3
+                self.assertTrue(ask())
+                self.assertEqual(left, [0])
+
+    def test_the_record_of_what_was_set_up_is_read_again_while_it_is_busy(self):
+        self.put({'model': 'opus'})
+        self.sb.apply_setup(self.cdir, ON, compact='200000')
+        rec = self.cdir / 'switchboard' / 'setup.json'
+        real, left, was = Path.read_text, [3], (self.settings.read_text(), json.loads(rec.read_text()))
+
+        def read(p, *a, **kw):
+            if p == rec and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, 'Permission denied')
+            return real(p, *a, **kw)
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(Path, 'read_text', read):
+            self.assertEqual(self.sb.apply_setup(self.cdir, ON, compact='200000'), {})
+        self.assertEqual(left, [0])
+        with mock.patch.object(Path, 'read_text', mock.Mock(side_effect=PermissionError(13, 'Permission denied'))):
+            self.assertRaises(PermissionError, self.sb.apply_setup, self.cdir, {}, compact='300000')
+        self.assertEqual((self.settings.read_text(), json.loads(rec.read_text())), was, 'a record that never opens is not an empty one')
+
+    def test_a_record_that_cannot_be_looked_at_is_not_a_first_install(self):
+        rec = self.cdir / 'switchboard' / 'setup.json'
+        self.sb._jput(rec, {'added': {'setup_compact_window': True}})
+        was, real = rec.read_text(), os.stat
+
+        def stat(p, *a, **kw):
+            if str(p) == str(rec):
+                raise PermissionError(13, 'Permission denied')
+            return real(p, *a, **kw)
+        with mock.patch.object(os, 'stat', stat):
+            self.assertRaises(PermissionError, self.sb._install_settings, self.cdir, {}, {}, rec.parent)
+            self.assertRaises(PermissionError, self.sb.uninstall_folder, self.cdir)
+        self.assertEqual(rec.read_text(), was)
+
+    def test_texts_the_user_edits_wait_too(self):
+        cm, ex = self.cdir / 'CLAUDE.md', self.cdir / 'agents' / 'Explore.md'
+        ex.parent.mkdir()
+        cm.write_text('my own rules\n'); ex.write_text('my own agent\n')
+        real, left = Path.read_bytes, {'CLAUDE.md': 3, 'Explore.md': 3}
+
+        def read(p):
+            if left.get(p.name):
+                left[p.name] -= 1
+                raise PermissionError(13, 'Permission denied')
+            return real(p)
+        opts = {'setup_subagent_rule': True, 'setup_explore_agent': True}
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(Path, 'read_bytes', read):
+            self.sb.apply_setup(self.cdir, opts)
+        self.assertEqual((left, ex.read_text()), ({'CLAUDE.md': 0, 'Explore.md': 0}, 'my own agent\n'))
+        self.assertTrue(cm.read_text().startswith('my own rules\n') and 'Subagent models' in cm.read_text())
+
     def test_many_writers_at_once_leave_one_whole_file(self):
         self.put({'env': {'KEEP': '1'}, 'model': 'opus'})
         errors = []
@@ -276,10 +438,10 @@ class HelperWriteTest(HelperBase):
                     self.sb.apply_setup(self.cdir, ON, compact=str(at))
             except Exception as e:  # CfgChanged after its retries is a refusal, not damage
                 if not isinstance(e, self.sb.CfgChanged):
-                    errors.append(repr(e))
+                    errors.append(traceback.format_exc())
         ts = [threading.Thread(target=run, args=(at,)) for at in (150_000, 200_000, 300_000, 500_000)]
         [t.start() for t in ts]; [t.join() for t in ts]
-        self.assertEqual(errors, [])
+        self.assertEqual(errors, [], '\n'.join(errors))
         s = json.loads(self.settings.read_text())  # whole, and nothing else lost
         self.assertEqual((s['model'], s['env']['KEEP']), ('opus', '1'))
         self.assertIn(s['env'].get(KEY), ('150000', '200000', '300000', '500000'))

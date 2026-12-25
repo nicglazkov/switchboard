@@ -110,6 +110,11 @@ class PastedContentTest(unittest.TestCase):
         self.assertIn('[... middle of the pasted text left out ...]', c['body'])
         self.assertLess(len(c['body']), self.sb.PASTE_KEEP + 300)
 
+    def test_a_message_that_starts_with_markup_is_kept(self):
+        said = '<div class="x"> is off center, always keep it 12px from the edge'
+        c = self.condense(said)
+        self.assertEqual((c['user_messages'], c['directives']), ([said], [said]))
+
     def test_harness_records_are_still_dropped(self):
         noise = ['<system-reminder>be careful</system-reminder>', '<task-notification>\n<task-id>b1</task-id>',
                  '<command-name>/model</command-name>', '<local-command-stdout>Set model to opus</local-command-stdout>',

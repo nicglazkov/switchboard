@@ -60,23 +60,27 @@ const DRAFT_KEEP_S: f64 = 7. * 86400.;
 
 impl Draft {
     pub fn load(path: &std::path::Path, now: f64) -> Option<Draft> {
-        let d: Draft = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let d: Draft = serde_json::from_slice(&crate::save::read(path)?).ok()?;
         (!d.msg.trim().is_empty() && now - d.saved < DRAFT_KEEP_S).then_some(d)
     }
 
-    /// Writes it, or removes the file when there is no message to keep.
+    /// Writes it, or removes the file when there is no message to keep. In the background (save.rs), so typing never
+    /// waits for the disk.
     pub fn save(&self, path: &std::path::Path) {
-        let r = if self.msg.trim().is_empty() {
-            match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            }
+        let bytes = if self.msg.trim().is_empty() {
+            None
         } else {
-            sb_core::cache::save_json(path, self)
+            match serde_json::to_vec_pretty(self) {
+                Ok(b) => Some(b),
+                Err(e) => return log::warn!("could not keep the New session draft: {e}"),
+            }
         };
-        if let Err(e) = r {
-            log::warn!("could not keep the New session draft: {e}");
-        }
+        crate::save::save(crate::save::Write {
+            path: path.to_path_buf(),
+            bytes,
+            bak: sb_core::durable::Bak::None,
+            force: false,
+        });
     }
 }
 
@@ -422,11 +426,8 @@ impl NewSheet {
 
     fn save_preset(&mut self, cx: &mut Context<Self>) {
         let name = self.preset.read(cx).value().trim().to_string();
-        let ok = !name.is_empty()
-            && name.chars().count() <= 64
-            && name.chars().all(|c| c.is_alphanumeric() || " .,:'+#()-_".contains(c));
-        if !ok {
-            self.app.update(cx, |s, cx| s.toast("Name it with letters, digits and spaces (up to 64).", None, true, cx));
+        if let Some(why) = names::name_wrong(&name) {
+            self.app.update(cx, |s, cx| s.toast(why, None, true, cx));
             return;
         }
         let mut list: Vec<ApiSetup> = self.prefs.as_ref().map(|p| p.presets.clone()).unwrap_or_default();
@@ -612,7 +613,8 @@ impl NewSheet {
             let res =
                 cx.background_executor().spawn(async move { core.route(&m2, &f2, true, chrome, cm.as_deref()) }).await;
             let _ = this.update(cx, |s, cx| {
-                if s.prev_seq != seq || !s.is_auto() {
+                // kept also while another computer is picked, for when Auto is picked again
+                if s.prev_seq != seq {
                     return;
                 }
                 s.prev_q = Some(q);
@@ -1193,7 +1195,7 @@ impl NewSheet {
         let quiet_codex = codex.is_some() && req.prompt.is_empty();
         let label = self.label(cx);
         let name = self.name(cx);
-        // What was typed is on disk before it is sent (the last keys may still be waiting to be written): if the
+        // What was typed is saved before it is sent (the last keys may still be waiting for their pause): if the
         // sheet is closed and the start then fails, the message is there next time.
         self.keep_draft(cx);
         if let Some(p) = &self.draft_path {
@@ -2972,7 +2974,7 @@ mod tests {
 
     #[test]
     fn a_draft_comes_back_until_it_starts_or_a_week_passes() {
-        let dir = std::env::temp_dir().join(format!("sb-draft-{}", std::process::id()));
+        let dir = crate::testdir::path("sb-draft");
         let p = dir.join("new-draft.json");
         let d = Draft {
             msg: "Fix the build 🚀 日本語".into(),
@@ -2983,15 +2985,46 @@ mod tests {
         d.save(&p);
         assert_eq!(Draft::load(&p, 1000. + 3600.).as_ref(), Some(&d));
         assert_eq!(Draft::load(&p, 1000. + DRAFT_KEEP_S + 1.), None);
+        let on_disk = || crate::save::wait(Duration::from_secs(20));
+        on_disk();
+        assert!(p.exists());
         // nothing typed: nothing kept
         Draft { msg: "  ".into(), ..d.clone() }.save(&p);
+        assert_eq!(Draft::load(&p, 1000.), None);
+        on_disk();
         assert!(!p.exists());
         // Cancel: what was typed is not offered again
         d.save(&p);
         Draft::default().save(&p);
+        on_disk();
         assert!(!p.exists());
         assert_eq!(thousands(52340), "52,340");
         assert_eq!(thousands(999), "999");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn autos_answer_counts_while_another_computer_is_picked(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
+        cx.run_until_parked();
+        w.update(cx, |s, _, cx| {
+            s.set_machine("laptop".into(), cx);
+            (s.prev, s.prev_q, s.prev_want) = (None, None, None);
+            s.pick_auto(cx);
+            assert!(s.prev_want.is_some(), "asked");
+            s.set_machine("laptop".into(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |s, _, cx| s.pick_auto(cx)).unwrap();
+        cx.run_until_parked();
+        // there is no server in a test, so what Auto says is that it can't be asked
+        w.update(cx, |s, _, _| assert!(matches!(s.prev, Some(Preview::Off(_))))).unwrap();
     }
 }

@@ -5,6 +5,7 @@ limits mistaken for it. Every API call here goes to a stand-in (a stub, or a loc
 import io, json, os, socket, subprocess, sys, time, unittest, urllib.error, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 from tests.test_accounts import AccountsBase, Machines, MACH, T0
 from tests.test_rpc import NOW
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
@@ -273,6 +274,24 @@ class StatusAndUsageTest(SilkBase):
         self.assertEqual(self.sb.account_status('personal', NOW, fresh=True)['signed_in'], False)
         self.sb.endpoint_get = lambda *a, **k: (0, None)  # cannot be reached: unknown, the last answer stands
         self.assertEqual(self.sb.account_status('personal', NOW, fresh=True)['signed_in'], False)
+
+    def test_only_a_refused_key_counts_as_refused(self):
+        self.add_silk()
+        for code in (400, 402, 404, 429, 500, 503):  # an answer, and none of them says the key is bad
+            self.save_key()
+            self.sb.endpoint_get = lambda *a, **k: (code, None)
+            self.assertIsNone(self.sb.account_status('personal', NOW, fresh=True), code)
+        for code in (401, 403):
+            self.save_key()
+            self.sb.endpoint_get = lambda *a, **k: (code, None)
+            self.assertIs(self.sb.account_status('personal', NOW, fresh=True)['signed_in'], False, code)
+
+    def test_a_key_the_keychain_would_not_give_is_not_a_refused_one(self):
+        self.add_silk()
+        self.save_key()
+        self.sb._KEY_CACHE.clear()
+        with mock.patch.object(self.keys, 'get', side_effect=OSError('locked')):
+            self.assertIsNone(self.sb.account_status('personal', NOW, fresh=True))
 
     def test_balance_mapping(self):
         r = self.sb.balance_report(DOC_BALANCE, NOW)

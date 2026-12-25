@@ -1,9 +1,11 @@
 """Who may talk to the server: the address a request really came from, not the Host it claims.
 
 A client on the open internet can send `Host: localhost` and `X-Switchboard: 1`. Its own address it cannot choose."""
-import contextlib, io, json, sys, threading, unittest, urllib.error, urllib.request
+import contextlib, io, json, socket, sys, threading, unittest, urllib.error, urllib.request
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest import mock
+from tests.helpers import hub_says, server_main
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, server  # noqa: E402
@@ -53,6 +55,81 @@ class PeerRuleTest(unittest.TestCase):
         self.assertFalse(config(peers='any').peer_ok('8.8.8.8'), 'a list, like the other keys')
 
 
+class BindTest(unittest.TestCase):
+    """What server.json may say about where to listen (#291)."""
+
+    def read(self, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return config(**kw), out.getvalue()
+
+    def test_what_works_today_is_read_as_before_and_says_nothing(self):
+        for bind, want in ((['0.0.0.0'], ['0.0.0.0']), (['10.0.0.5', '100.64.0.5'], ['10.0.0.5', '100.64.0.5']),
+                           (['127.0.0.1'], ['127.0.0.1']), ([], ['0.0.0.0']), (None, ['0.0.0.0'])):
+            c, said = self.read(bind=bind)
+            self.assertEqual((c.bind, said), (want, ''))
+        self.assertEqual(self.read(bind=['localhost'])[0].bind, ['127.0.0.1'])
+
+    def test_one_address_written_as_text_is_that_address(self):
+        for bind in ('10.0.0.5', '100.64.0.5', '0.0.0.0', '::1'):
+            self.assertEqual(self.read(bind=bind)[0].bind, [bind])
+        c = self.read(hosts='Tower', origins='http://tower:8130', allow='tailscale', peers='203.0.113.0/24')[0]
+        self.assertEqual((c.origins, c.allow, 'tower' in c.hosts, '1' in c.hosts), (['http://tower:8130'], {'tailscale'}, True, False))
+        self.assertTrue(c.peer_ok('203.0.113.9'))
+        self.assertFalse(c.peer_ok('198.51.100.7'))
+
+    def test_a_wrong_value_never_opens_more(self):
+        for bind in ('0', 'all', '', ' ', ['0'], ['10.1'], ['10.0.0.5:8130'], ['10.0.0.0/24'], [''], [5], 5, 0, True, False, {'a': 1}):
+            with self.assertRaises(server.BadConfig, msg=repr(bind)) as e:
+                self.read(bind=bind)
+            self.assertIn('bind', str(e.exception))
+        with self.assertRaises(server.BadConfig) as e:
+            self.read(bind='studio-lan')
+        self.assertIn('studio-lan', str(e.exception))
+        c, said = self.read(bind=['10.0.0.5', '0', 5])  # the good one is served, and only that one
+        self.assertEqual(c.bind, ['10.0.0.5'])
+        self.assertIn('5, "0"', said)
+        for allow in (5, False, {'a': 1}, 'everything'):
+            c, said = self.read(allow=allow)
+            self.assertEqual(c.allow, set(), allow)
+            self.assertIn('allow', said)
+        c, said = self.read(peers=['10.0.0.5', 'my office'])
+        self.assertIn('my office', said)
+
+    def test_keys_only_does_not_care(self):
+        self.assertEqual(self.read(bind='all', keys='only')[0].bind, ['127.0.0.1'])
+
+    def test_the_server_does_not_start_on_a_bad_bind(self):
+        d = Path(mkdtemp())
+        write(d / 'cfg' / 'server.json', {'bind': '0'})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+            server_main(server, d / 'cfg', d / 'state', mock.Mock(side_effect=AssertionError('started')))
+        self.assertEqual(e.exception.code, 1)
+        self.assertIn('"0"', out.getvalue())
+
+    def test_ipv6_is_answered(self):
+        self.assertEqual(self.read(bind=['::1', '[fd7a:115c:a1e0::5]', '::ffff:10.0.0.5'])[0].bind,
+                         ['::1', 'fd7a:115c:a1e0::5', '10.0.0.5'])
+        if not socket.has_ipv6:
+            self.skipTest('no IPv6 here')
+        app = server.App(fleet.Fleet([{'name': 'studio', 'label': 'Studio', 'target': 'me@x', 'os': 'mac'}], Quiet()),
+                         state_dir=Path(mkdtemp()), web_dir=Path(server.__file__).resolve().parent / 'web', server_cfg=self.read(bind=['::1'])[0])
+        for host in ('::1', '::'):
+            try:
+                httpd = server.make_server(host, 0, app)
+            except OSError as e:
+                self.skipTest(f'no IPv6 here: {e}')
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            port = httpd.server_address[1]
+            with urllib.request.urlopen(f'http://[::1]:{port}/api/sessions', timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            # "::" is every IPv6 address and no IPv4 one. (Not tried on 127.0.0.1: another program can have that port there.)
+            self.assertEqual(httpd.socket.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY), 1)
+
+
 class Quiet:
     def __call__(self, target, req, timeout):
         return {'ok': True, 'sessions': [], 'replaced': []}
@@ -66,6 +143,7 @@ class PeerHttpTest(unittest.TestCase):
         app = server.App(fleet.Fleet([{'name': 'studio', 'label': 'Studio', 'target': 'me@x', 'os': 'mac'}], Quiet()),
                          state_dir=state, web_dir=Path(server.__file__).resolve().parent / 'web')
         app.server_cfg = server_cfg
+        hub_says(app.feat.reaper)  # not the hub that may run on this computer
 
         class From(server.make_handler(app)):
             def setup(self):
@@ -168,10 +246,24 @@ class PeerHttpTest(unittest.TestCase):
         for h in ({'X-Forwarded-For': '203.0.113.9'}, {'Tailscale-Funnel-Request': '?1'}):
             self.assertEqual(self.req('/api/sessions', extra=h)[0], 200, h)
 
-    def test_the_header_only_counts_from_this_computer(self):
-        # from a LAN address a forwarding header changes nothing: the socket address already says who it is
-        self.serve('10.0.0.7')
-        self.assertEqual(self.req('/api/sessions', extra={'X-Forwarded-For': '203.0.113.9'})[0], 200)
+    def test_a_proxy_on_the_servers_own_address_or_elsewhere_at_home_is_checked_too(self):
+        cfg = config(bind=['10.0.0.5'], hosts=['10.0.0.5'])
+        for peer in ('10.0.0.5', '10.0.0.7', '100.64.0.5', '::ffff:10.0.0.5', 'fd7a:115c:a1e0::5'):
+            self.serve(peer, cfg)
+            with contextlib.redirect_stdout(io.StringIO()):
+                for h in ({'X-Forwarded-For': '203.0.113.9'}, {'X-Forwarded-For': '10.0.0.7, 203.0.113.9'},
+                          {'Forwarded': 'for=203.0.113.9'}, {'Tailscale-Funnel-Request': '?1'}):
+                    h['Host'] = '10.0.0.5:8130'
+                    for path, body in self.WAYS:
+                        st, b = self.req(path, body, 'application/octet-stream' if isinstance(body, bytes) else 'application/json', h)
+                        self.assertEqual(st, 403, (peer, h, path)); self.assertEqual(json.loads(b), {"ok": False, "error": "forbidden address"}, (peer, h, path))
+            for h in ({}, {'X-Forwarded-For': '10.0.0.20'}, {'X-Forwarded-For': '100.64.0.9'}):  # as before
+                self.assertEqual(self.req('/api/sessions', extra=h)[0], 200, (peer, h))
+
+    def test_any_and_a_named_network_let_a_proxy_elsewhere_through(self):
+        for peers in (['any'], ['203.0.113.0/24']):
+            self.serve('10.0.0.5', config(peers=peers))
+            self.assertEqual(self.req('/api/sessions', extra={'X-Forwarded-For': '203.0.113.9'})[0], 200, peers)
 
     def test_forwarded_for_reads_every_header(self):
         from email.message import Message

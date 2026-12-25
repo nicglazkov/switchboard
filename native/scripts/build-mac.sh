@@ -7,13 +7,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/hosts.sh
+. scripts/remote-dir.sh
 sb_hosts SB_MAC_BUILD_HOST
 H=$SB_MAC_BUILD_HOST
 sb_update_env
 REMOTE=${SB_REMOTE:-src/switchboard-native}  # SB_REMOTE: a separate build dir per worktree
 
-ssh -q $H "mkdir -p $REMOTE"
-rsync -a --delete --exclude target --exclude dist --exclude kit ./ ../branding.toml $H:$REMOTE/
+sb_take_dir "$H" "$REMOTE" SB_REMOTE
+rsync -a --delete --exclude "/$SB_DIR_MARK" --exclude target --exclude dist --exclude kit ./ ../branding.toml $H:$REMOTE/
 # What the app's server kit is made of (scripts/server-kit.sh), in the repository's layout.
 ssh -q $H "mkdir -p $REMOTE/kit/agent $REMOTE/kit/scripts $REMOTE/kit/native/crates/sb-core/src/term"
 rsync -a --delete --exclude __pycache__ ../server $H:$REMOTE/kit/

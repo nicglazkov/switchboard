@@ -24,6 +24,8 @@ ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std
 base64 = "=0.22.1"
 # Picks the adapter the local network search asks out of (discover.rs): std has no IP_MULTICAST_IF.
 socket2 = "=0.6.5"
+# Counts and cuts chat names by the characters people see (names.rs). GPUI already brings this version in.
+unicode-segmentation = "=1.13.3"
 # The terminal's screen as bytes (term/screen.rs): the hub and the desktop app share it.
 alacritty_terminal = { workspace = true, optional = true }
 

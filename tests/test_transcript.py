@@ -209,6 +209,99 @@ class TranscriptTest(RpcBase):
             self.assertLess(turns, 10)
         self.assertEqual(texts, ['first', 'last'])
 
+    def picture(self, tid, size=None, text='Took a picture'):
+        return result('2026-10-01T00:00:05Z', tid, [
+            {'type': 'text', 'text': text},
+            {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'iVBOR' * ((size or self.sb.CHAT_WINDOW * 3) // 5)}}])
+
+    def add(self, p, *rows):
+        with open(p, 'ab') as fh:
+            for r in rows:
+                fh.write(r if isinstance(r, bytes) else json.dumps(r).encode() + b'\n')
+
+    def test_a_picture_never_empties_the_chat(self):
+        p = self.write([assistant(f'2026-10-01T00:00:{i:02d}Z', f'message {i}') for i in range(50)]
+                       + [tool('2026-10-01T00:01:00Z', 'Read', {'file_path': '/w/a.png'}, 'a')])
+        end = self.read()['end']
+        self.add(p, self.picture('a'))
+        r = self.read(after=end)
+        self.assertNotIn('reset', r)
+        self.assertEqual([(i['k'], i['id'], i.get('image'), i.get('out')) for i in r['items']], [('result', 'a', True, 'Took a picture')])
+        self.assertIs(r['working'], True)
+        self.assertEqual(r['end'], p.stat().st_size)
+        self.assertLess(len(json.dumps(r)), 2000, 'the picture itself is not sent')
+        r = self.read()  # the page opened now has the picture's line and what came before it
+        self.assertEqual((len(r['items']), r['items'][0]['text'], r['more'], r['working']), (52, 'message 0', False, True))
+
+    def test_long_lines_in_the_middle(self):
+        p = self.write([assistant('2026-10-01T00:00:01Z', 'first')])
+        end = p.stat().st_size
+        self.add(p, self.picture('a'), assistant('2026-10-01T00:00:06Z', 'between'), self.picture('b'), assistant('2026-10-01T00:00:07Z', 'last'))
+        r = self.read(after=end)
+        self.assertNotIn('reset', r)
+        self.assertEqual([i.get('text') or i['id'] for i in r['items']], ['a', 'between', 'b', 'last'])
+        self.assertEqual(sorted({i['o'] for i in r['items']}), [i['o'] for i in r['items']])
+        r, seen = self.read(), []
+        while True:
+            self.assertTrue(r['items'], 'every page brings something')
+            seen = [i.get('text') or i['id'] for i in r['items']] + seen
+            if not r['more']:
+                break
+            r = self.read(before=r['start'])
+        self.assertEqual(seen, ['first', 'a', 'between', 'b', 'last'])
+
+    def test_a_long_line_still_being_written_waits(self):
+        p = self.write([user('2026-10-01T00:00:01Z', 'go'), tool('2026-10-01T00:00:02Z', 'Read', {'file_path': '/w/a.png'}, 'a')])
+        whole, line = p.stat().st_size, json.dumps(self.picture('a')).encode() + b'\n'
+        half = len(line) * 2 // 3
+        self.add(p, line[:half])
+        r = self.read()
+        self.assertEqual((r['end'], self.kinds(r), r['working']), (whole, ['user', 'tool'], True))
+        r = self.read(after=whole)
+        self.assertEqual((r['end'], r['items'], r.get('reset')), (whole, [], None))
+        self.assertIsNot(r.get('working'), False)  # nothing new says nothing about the turn: the app keeps what it had
+        self.add(p, line[half:])
+        r = self.read(after=whole)
+        self.assertEqual((self.kinds(r), r['items'][0]['image'], r['end']), (['result'], True, p.stat().st_size))
+        # an app that was given the middle of a line by an older helper starts over
+        self.assertTrue(self.read(after=whole + 100)['reset'])
+
+    def test_older_messages_come_past_a_stretch_with_none(self):
+        noise = [{'type': 'file-history-snapshot', 'data': 'n' * 5000}] * (self.sb.CHAT_WINDOW * 3 // 5000)
+        self.write([assistant('2026-10-01T00:00:01Z', 'first')] + noise + [assistant('2026-10-01T00:00:02Z', 'last')])
+        r = self.read()
+        self.assertEqual([i['text'] for i in r['items']], ['last'])
+        self.assertEqual([i['text'] for i in self.read(before=r['start'])['items']], ['first'])
+
+    def test_long_text_keeps_its_start_and_end(self):
+        for ch in ('x', '\\', '"', '\n', '\u00e9', '\U0001f600', 'a\\"\U0001f600'):
+            for ascii_only in (True, False):
+                with self.subTest(ch=ch, ascii_only=ascii_only):
+                    for shift in range(3):  # wherever the cut falls: never half an escape or half a character
+                        d = result('2026-10-01T00:00:05Z', 'a', 'S' * (shift + 1) + ch * self.sb.CHAT_WINDOW + 'END')
+                        p = self.write([assistant('2026-10-01T00:00:01Z', 'first')])
+                        self.add(p, json.dumps(d, ensure_ascii=ascii_only).encode() + b'\n')
+                        r = self.read()
+                        it = r['items'][-1]
+                        self.assertEqual((it['k'], it['clipped']), ('result', True))
+                        self.assertTrue(it['out'].startswith('S' * (shift + 1) + ch))
+                        self.assertTrue(it['out'].endswith('END') or ch == '\\')  # nothing but backslashes: only the start
+                        it['out'].encode()  # no half of a pair
+
+    def test_memory_stays_bounded(self):
+        import tracemalloc
+        p = self.write([assistant('2026-10-01T00:00:01Z', 'first')])
+        end = p.stat().st_size
+        self.add(p, self.picture('a', size=40 << 20))
+        tracemalloc.start()
+        try:
+            r = self.read(after=end)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(self.kinds(r), ['result'])
+        self.assertLess(peak, 8 << 20)
+
     def test_working_is_said_while_a_turn_is_open(self):
         self.write([user('2026-10-01T00:00:01Z', 'go'), tool('2026-10-01T00:00:02Z', 'Bash', {'command': 'sleep 9'}, 'a')])
         self.assertTrue(self.read()['working'])

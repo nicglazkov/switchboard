@@ -17,6 +17,7 @@ native/
   crates/sb-core/       models, rules, HTTP client, snapshot cache. No UI.
   crates/sb-desktop/    the GPUI app. Binary and window title: Switchboard
   crates/sb-install/    the installer and uninstaller
+  crates/sb-scene/      the moving picture in setup, drawn with wgpu, and still pictures of it
   crates/sb-hub/        terminals and linked computers, next to the server
   crates/sb-node/       links a computer to the hub with one outgoing WebSocket
   crates/sb-link/       device keys, pairing and the tunnel

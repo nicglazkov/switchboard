@@ -10,6 +10,7 @@ class LeanStartTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.sb = fresh_sb(self.tmp)
+        self.sb.IS_WIN = False  # Windows never starts over, which has its own check below
         self.copy = Path(self.tmp) / 'agent' / 'sb.py'  # a copy: the real folder gets no bytecode from a test
         self.copy.parent.mkdir()
         shutil.copy(ROOT / 'agent' / 'sb.py', self.copy)

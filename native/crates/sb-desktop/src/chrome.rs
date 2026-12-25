@@ -1049,6 +1049,9 @@ impl BoardView {
                 |this, _: &ClickEvent, _, cx| {
                     this.add_open = !(this.add_open && this.add_terms);
                     this.add_terms = true;
+                    if this.add_open {
+                        crate::state::find_shells(cx);
+                    }
                     this.plan_open = false;
                     cx.notify();
                 },
@@ -1358,7 +1361,7 @@ impl BoardView {
         };
         let terms: Vec<AnyElement> = if self.add_terms {
             let profiles = crate::state::profiles();
-            let def = sb_core::term::shells::pick_default(profiles, c.app.settings.term_profile.as_deref())
+            let def = sb_core::term::shells::pick_default(&profiles, c.app.settings.term_profile.as_deref())
                 .map(|p| p.id.clone());
             let mut list: Vec<_> = profiles.iter().collect();
             list.sort_by_key(|p| def.as_deref() != Some(p.id.as_str()));
@@ -1484,8 +1487,8 @@ pub fn live_color(t: &Theme, l: &sb_core::live::Live) -> gpui::Hsla {
         K::Run => t.run,
         K::Warm if l.urgent => t.cold,
         K::Warm => t.warm,
-        K::Cold | K::Asked if l.expensive.is_some() => t.cold,
-        K::Cold | K::Asked => crate::theme::mix(t.run, t.faint, 0.6),
+        K::Cold if l.expensive.is_some() => t.cold,
+        K::Cold => crate::theme::mix(t.run, t.faint, 0.6),
         K::Wait | K::Held => t.need,
         K::Stall => t.stall,
         K::Parked | K::Idle => t.faint,

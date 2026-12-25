@@ -72,7 +72,7 @@ class StartJobTest(JobBase):
 
     def test_start_rejects_bad_input(self):
         for req in [{'verb': 'start', 'folder': '../x'}, {'verb': 'start', 'folder': 'nope'},
-                    {'verb': 'start', 'folder': 'proj', 'model': 'gpt'}, {'verb': 'start', 'folder': 'proj', 'name': 'a;b'}]:
+                    {'verb': 'start', 'folder': 'proj', 'model': 'gpt'}, {'verb': 'start', 'folder': 'proj', 'name': 'a\nb'}]:
             self.assertFalse(self.sb.rpc(req, NOW, agents=[])['ok'], req)
         self.assertEqual(self.triggered, [])
 
@@ -88,6 +88,46 @@ class StartJobTest(JobBase):
         self.assertEqual(r['state'], 'error')
         self.assertIn('Workspace not trusted', r['error'])
         self.assertNotIn('\x1b', r['error'])
+
+    def test_a_failed_job_says_whether_claude_can_have_started(self):
+        def slow(argv, cwd, env):
+            raise TimeoutError('no answer in time')
+
+        dead, boom = (lambda bg: 'dead'), mock.Mock(side_effect=self.sb.RpcError('It could not be ended.'))
+        for name, kw, end, unstarted in (
+                ('refused at once', {'runner': self.runner(rc=1, out='bad flag')}, None, True),
+                ('no answer', {'runner': slow}, None, False),
+                ('said yes, but named no chat', {'runner': self.runner(rc=0, out='hm')}, None, False),
+                ('never came up', {'live': dead}, None, False),
+                ('stuck, and not ended', {'live': dead}, boom, False)):
+            with self.subTest(name), mock.patch.object(self.sb, 'end_bg', end or (lambda bg: None)):
+                jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
+                self.drain(**kw)
+                r = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 6, agents=[])
+                self.assertEqual((r['state'], r.get('unstarted') is True), ('error', unstarted), r)
+        # a second try that is refused says nothing about the first one, which had started a chat
+        tries = [(0, '  claude stop 3022c163  x'), (1, 'bad flag')]
+        with mock.patch.object(self.sb, 'end_bg', lambda bg: None):
+            jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
+            self.drain(runner=lambda *a: tries.pop(0), live=dead)
+        r = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 6, agents=[])
+        self.assertEqual((r['state'], tries, r.get('unstarted') is True), ('error', [], False), r)
+
+    def test_a_job_that_never_ran_says_that_claude_never_started(self):
+        q = self.sb.paths_q()['queue']
+        late = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
+        self.sb._jput(q / f'{late}.json', dict(self.sb._jget(q / f'{late}.json'), created=NOW - 86400))
+        other = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
+        self.sb._jput(q / f'{other}.json', dict(self.sb._jget(q / f'{other}.json'), account='gone'))
+        (q / 'bbbbbbbbbbbb.json').write_text('{"verb": "sta')
+        (q / 'cccccccccccc.claimed').write_text('{}')  # left by a launcher that died before it said that it ran
+        self.drain()
+        with mock.patch.object(self.sb, 'IS_WIN', True):
+            unpicked = self.job({'verb': 'start', 'folder': 'proj'})
+            got = [self.sb.rpc({'verb': 'job', 'id': unpicked}, NOW + 700, agents=[])]
+        got += [self.sb.rpc({'verb': 'job', 'id': i}, NOW + 6, agents=[]) for i in (late, other, 'bbbbbbbbbbbb', 'cccccccccccc')]
+        self.assertEqual([(r['state'], r.get('unstarted')) for r in got], [('error', True)] * 5, got)
+        self.assertEqual(self.launched, [])
 
     def test_unpicked_job_times_out_readably(self):
         with mock.patch.object(self.sb, 'IS_WIN', True):
@@ -349,18 +389,30 @@ class CliTest(JobBase):
 class WinTaskUserTest(JobBase):
     def test_task_user_comes_from_whoami_not_userdomain(self):
         # Over SSH USERDOMAIN is WORKGROUP, which schtasks cannot map to an account.
+        self.assertIn('<UserId>desktop-01gmhu4\\live</UserId>', self.made_by(b'desktop-01gmhu4\\live\r\n'))
+
+    def test_the_task_is_for_the_persons_sid(self):
+        # whoami prints a name in the console's own letters: José comes back wrong, or not as text at all
+        xml = self.made_by(b'"pc\\jos\x82","S-1-5-21-1-2-3-1001"\r\n')
+        self.assertIn('<UserId>S-1-5-21-1-2-3-1001</UserId>', xml)
+
+    def test_a_task_an_administrator_made_says_what_to_do(self):
+        with self.assertRaisesRegex(RuntimeError, 'made as administrator before, run this once'):
+            self.made_by(b'x', made=1)
+
+    def made_by(self, who, made=0):
         seen = {}
         class R:
-            def __init__(self, out=''): self.returncode, self.stdout, self.stderr = 0, out, ''
+            def __init__(self, out='', rc=0): self.returncode, self.stdout, self.stderr = rc, out, ''
         def fake_run(args, **kw):
             if args[0] == 'whoami':
-                return R('desktop-01gmhu4\\live\r\n')
+                return R(who.decode() if kw.get('text') else who)
             seen['xml'] = Path(args[args.index('/xml') + 1]).read_text(encoding='utf-16')
-            return R()
+            return R(rc=made)
         with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(self.sb.subprocess, 'run', fake_run), \
              mock.patch.dict(os.environ, {'USERDOMAIN': 'WORKGROUP', 'USERNAME': 'live'}):
             self.sb.install_launcher(self.tmp, str(self.tmp / 'sb.py'))
-        self.assertIn('<UserId>desktop-01gmhu4\\live</UserId>', seen['xml'])
+        return seen['xml']
 
 
 class LauncherHealTest(JobBase):
@@ -559,7 +611,7 @@ class StoppedBackgroundTest(JobBase):
                         NOW, agents=[running])
         self.assertTrue(r['ok'], r)
         with mock.patch.object(self.sb, 'claude_agents', lambda: [running]), \
-                mock.patch.object(self.sb, 'run_claude_cmd', lambda *a, **k: (0, '')):
+                mock.patch.object(self.sb, 'run_claude_cmd', lambda *a, **k: 'stopped aaaaaaaa'):
             self.drain()
         a = self.launched[0]['argv']
         self.assertEqual(a[a.index('--resume') + 1:], [SID_A, 'Computer use is on. Carry on.'])
@@ -567,13 +619,32 @@ class StoppedBackgroundTest(JobBase):
         self.sb.carry_set(SID_A, 'From the tool.', NOW)
         self.assertTrue(self.sb.rpc({'verb': 'resume', 'sid': SID_A, 'relaunch': True}, NOW + 60, agents=[running])['ok'])
         with mock.patch.object(self.sb, 'claude_agents', lambda: [running]), \
-                mock.patch.object(self.sb, 'run_claude_cmd', lambda *a, **k: (0, '')):
+                mock.patch.object(self.sb, 'run_claude_cmd', lambda *a, **k: 'stopped aaaaaaaa'):
             self.drain()
         a = self.launched[-1]['argv']
         self.assertEqual(a[a.index('--resume') + 1:], [SID_A, 'From the tool.'])
         for bad in (5, 'x' * 30_000):
             self.assertFalse(self.sb.rpc({'verb': 'resume', 'sid': SID_A, 'relaunch': True, 'prompt': bad}, NOW,
                                          agents=[running])['ok'])
+
+    def test_the_chat_hears_of_computer_use_only_as_it_is(self):
+        self.transcript(SID_A, str(self.root / 'proj'), NOW - 60)
+        idle = dict(self.STOPPED, state='blocked', status='idle')
+        for kw, on, want in (({'computer': True}, True, 'Computer use is on in this chat now'),
+                             ({'computer': True}, False, 'Computer use is not on'),  # its settings could not be written
+                             ({'computer': False}, False, 'Computer use is not on'), ({'model': 'opus'}, False, 'Computer use is not on'),
+                             ({'model': 'opus'}, True, 'Computer use is on in this chat now')):
+            with self.subTest(kw=kw, on=on):
+                with mock.patch.object(self.sb.time, 'time', lambda: NOW):
+                    self.sb.mcp_tool('computer_use', {'next': 'open the page'}, call=lambda *a: {'ok': True, 'job': 's-1'}, me='desk', sid=SID_A)
+                with mock.patch.object(self.sb, 'computer_use_on', lambda cwd, cj=None: on), mock.patch.object(self.sb, 'set_computer_use', lambda *a: True), \
+                        mock.patch.object(self.sb, 'claude_agents', lambda: [idle]), mock.patch.object(self.sb, 'run_claude_cmd', lambda *a, **k: 'stopped aaaaaaaa'):
+                    r = self.sb.rpc(dict({'verb': 'resume', 'sid': SID_A, 'relaunch': True, 'message': True, 'prompt': 'First.\n\nSecond.',
+                                          'carry_at': 6}, **kw), NOW, agents=[idle])
+                    self.assertTrue(r['ok'], r)
+                    self.drain()
+                said = self.launched[-1]['argv'][-1]
+                self.assertRegex(said, r'(?s)^First\.\s+\[switchboard\] ' + want + r'.*open the page\s+Second\.$')
 
     def test_a_copy_never_marks_its_source_as_replaced_by_itself(self):
         self.transcript(SID_A, str(self.root / 'proj'), NOW - 60)
@@ -623,8 +694,8 @@ class WakeTest(RpcBase):
 
 class MacQueuedJobTest(JobBase):
     def test_mac_job_fails_fast_when_no_launcher_came_up(self):
+        jid = self.job({'verb': 'start', 'folder': 'proj'})
         with mock.patch.object(self.sb, 'IS_WIN', False):
-            jid = self.job({'verb': 'start', 'folder': 'proj'})
             self.assertEqual(self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 20, agents=[])['state'], 'queued')
             r = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 90, agents=[])
         self.assertEqual(r['state'], 'error')

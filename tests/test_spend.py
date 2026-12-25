@@ -405,7 +405,7 @@ class TopTest(ServerBase):
             self.assertTrue(first.wait(5))
             f._spend_got('laptop', answer([(SID_C, 201)]), self.clock[0])
             a.join()
-        kept = json.loads(f.spend_file.read_text())
+        kept = json.loads(f.spend_mem.path.read_text())
         self.assertEqual({k: v['total'] for k, v in kept.items()}, {k: v['total'] for k, v in f.spend.items()})
         self.assertEqual(sorted(kept), ['laptop', 'studio'])
 

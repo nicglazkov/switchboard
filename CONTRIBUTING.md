@@ -9,8 +9,8 @@ approach before you spend time on it.
   helper that runs on each computer.
 - `native/` is a Rust workspace: `sb-core` (models, rules, the HTTP client; no UI), `sb-desktop` (the app, built
   with [GPUI](https://www.gpui.rs)), `sb-hub` (terminals and linked computers), `sb-node` (links a computer to
-  the hub), `sb-link` (device keys and pairing), `sb-mobile` (the same for the phone apps) and `sb-install` (the
-  installer).
+  the hub), `sb-link` (device keys and pairing), `sb-mobile` (the same for the phone apps), `sb-install` (the
+  installer) and `sb-scene` (the moving picture in setup).
 - [How the pieces fit](https://nicglazkov.github.io/switchboard/architecture/) (`docs/architecture.md`) explains how
   the pieces talk to each other.
 

@@ -4,7 +4,7 @@ description: The library keeps the skills and MCP servers you built in one place
 
 # Library
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+<p class="sb-meta">Last validated: Dec 24, 2026</p>
 
 The library lets a chat on any of your computers use the tools you built on one of them. A tool is a Claude Code
 plugin: a skill, an MCP (Model Context Protocol) server that connects Claude to something else, or both in one
@@ -32,6 +32,9 @@ A computer gets a tool in one of two ways: a chat that uses the tool starts ther
 that computer. When you publish a new version, every computer that has the tool gets it. A computer that is
 offline catches up when it's back, and a chat that is already running keeps the version it started with.
 
+An older version leaves a computer a few minutes after the last chat that uses it ends. The same goes for a tool
+you took off that computer while a chat was using it.
+
 A chat gets a tool in one of three ways:
 
 - The tool is on for every new chat. Every new chat on every computer starts with it.
@@ -56,12 +59,36 @@ Open **Settings** and select **Library**. You can add a tool in three ways.
 
 | Button | What to do |
 |---|---|
-| **Import...** | Pick a computer, then a skill or an MCP server it already has, and select **Add**. A skill brings its whole folder. An MCP server keeps its command, but the values in its settings stay behind, and each one becomes a key to set on every computer |
+| **Import...** | Pick a computer, then a skill or an MCP server it already has, and select **Add**. A skill brings its folder. An MCP server keeps its command and brings the code in its folder, but the values in its settings stay behind, and each one becomes a key to set on every computer. See [What an import brings along](#what-an-import-brings-along) |
 | **New tool...** | Type a **Name** and **What it should do**, pick a computer under **Build it on**, and select **Start building**. A chat on that computer builds the tool, tests it and publishes it. You can follow that chat on the board |
 | **Add to library** | Select it on a computer's page under **Computers**, next to one of its **MCP servers** |
 
 A tool's name is 1 to 40 lowercase letters, digits and dashes. Importing or publishing under a name that already
 exists adds a new version of that tool. A chat can also build a tool and publish it to the library itself.
+
+### What an import brings along
+
+When files would leave the computer with an MCP server, the first **Add** copies nothing. It shows the list of files
+and what was left out. Select **Add** again within 15 minutes to go ahead. A skill does this only when something in
+its folder was left out.
+
+These stay on the computer:
+
+- Files that may hold a key: `.env` files, private keys, known credential files such as `credentials.json`, and any
+  file with something in it that reads like a key. This goes for skills and published tools too.
+- Anything in an MCP server's folder that isn't code or its settings, such as notes, documents and databases.
+- Links to other files, version control folders and virtual environments.
+
+From `Desktop`, `Documents`, `Downloads` and other folders that hold a bit of everything, only the program itself is
+copied.
+
+Some MCP servers can't be imported. The message says which of these it is:
+
+- One of its arguments has a key in it. Move the key into an env variable, then import it again.
+- It takes a folder, or a file, that isn't part of its own code. Set that server up on each computer instead.
+- A file it needs may hold a key.
+
+The check knows common kinds of keys, not all of them, so read the list before you add.
 
 ### Decide which chats get it
 

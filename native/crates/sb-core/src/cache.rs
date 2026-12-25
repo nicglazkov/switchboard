@@ -179,8 +179,7 @@ mod tests {
 
     #[test]
     fn a_settings_file_of_zeros_is_not_saved_over_with_the_default() {
-        let dir = std::env::temp_dir().join(format!("sb-cache-zeros-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::testdir::path("sb-cache-zeros");
         let p = dir.join("some.json");
         save_json(&p, &vec![1, 2, 3]).unwrap();
         assert_eq!(load_json::<Vec<u32>>(&p), [1, 2, 3]);

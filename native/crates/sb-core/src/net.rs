@@ -1097,6 +1097,38 @@ impl Client {
         self.get_json("/api/prefs")
     }
 
+    /// GET /api/setup/options from the server the app is on.
+    pub fn options(&self) -> Result<crate::api::ApiSetupOptions, CoreError> {
+        self.get_json("/api/setup/options")
+    }
+
+    /// The one-time question about the optional settings: keep them on, or turn them off. The first answer counts.
+    pub fn answer_options(&self, keep: bool) -> Result<(), CoreError> {
+        let body = serde_json::json!({"answer": if keep { "keep" } else { "off" }});
+        self.with_base(|base| self.post_json(base, "/api/setup/options/answer", &body).map(|_| ()))
+    }
+
+    /// The note about new optional settings was read.
+    pub fn seen_options(&self) -> Result<(), CoreError> {
+        self.with_base(|base| self.post_json(base, "/api/setup/options", &serde_json::json!({})).map(|_| ()))
+    }
+
+    /// GET /api/setup/options from the server at `base` and no other: setup asks the one it just installed.
+    pub fn setup_options(&self, base: &str) -> Result<crate::api::ApiSetupOptions, CoreError> {
+        let raw = self.get_bytes(base, "/api/setup/options")?;
+        serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+    }
+
+    /// POST /api/setup/options {"<key>": true|false, ...} to the server at `base`: all of them are saved, or none.
+    pub fn save_setup_options(
+        &self,
+        base: &str,
+        body: &serde_json::Value,
+    ) -> Result<crate::api::ApiSetupOptions, CoreError> {
+        let raw = self.post_json(base, "/api/setup/options", body)?;
+        serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+    }
+
     /// GET /api/models: the models the machines' Claude Code takes (an older server answers 404).
     pub fn models(&self) -> Result<crate::api::ApiModels, CoreError> {
         self.get_json::<crate::api::ApiModels>("/api/models")
@@ -1190,8 +1222,16 @@ impl Client {
 
     /// GET /api/keys/devices: the devices paired with the home computer.
     pub fn keys_devices(&self) -> Result<Vec<crate::keys::Device>, CoreError> {
+        self.keys_devices_and_removing().map(|(devices, _)| devices)
+    }
+
+    /// ... and the names of the computers that were removed and that the home computer's hub has not forgotten
+    /// yet (none from a server that does not say).
+    pub fn keys_devices_and_removing(&self) -> Result<(Vec<crate::keys::Device>, Vec<String>), CoreError> {
         let v: serde_json::Value = self.get_json("/api/keys/devices")?;
-        crate::keys::read_devices(&v).ok_or_else(|| CoreError::Bad("Unexpected reply: no list of devices".into()))
+        let devices = crate::keys::read_devices(&v)
+            .ok_or_else(|| CoreError::Bad("Unexpected reply: no list of devices".into()))?;
+        Ok((devices, crate::keys::read_removing(&v)))
     }
 
     /// POST /api/keys/devices {"remove": id}: turns one device's key off.

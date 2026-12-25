@@ -362,7 +362,22 @@ impl SettingsView {
         page.child(self.server_status(t, info, &addr, now))
             .child(self.server_updates(t, info, now, cx))
             .child(self.server_care(t, info, &addr, now, cx))
+            .child(Self::setup_again(t))
             .into_any_element()
+    }
+
+    /// Setup, from its optional settings on, in the board window.
+    fn setup_again(t: &Theme) -> AnyElement {
+        let run = ui::line_btn(t, "srv-setup", 30.)
+            .px(px(12.))
+            .role(gpui::Role::Button)
+            .aria_label("Run setup again")
+            .child("Run setup again")
+            .on_click(|_: &ClickEvent, _, cx| crate::state::open_setup_in_board(cx));
+        let note = "Go through the optional settings, your accounts, your phone and your other computers. What's \
+                    already set up stays as it is.";
+        let row = Self::crow(t, "Run setup again", Some(note.into()), Some(run.into_any_element()));
+        Self::group(t, "Setup", None, vec![row])
     }
 
     /// A strip across the top: an icon in a tinted circle, a title and a line under it.

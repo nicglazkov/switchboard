@@ -82,6 +82,7 @@ class PrefsTest(unittest.TestCase):
         self.assertTrue(got['ok'])
         saved = json.loads(self.prefs.read_text())
         self.assertEqual((saved['summary_model'], saved['ai_ask_cards']), ('sonnet', True))
+        self.assertIs(saved.get('opt_in_answered'), True, 'the user turned it on, so there is nothing to ask')
         self.assertIn(options.MIGRATION, saved['migrations'], 'so the next start does not take it for an old install')
         app, said = self.app()
         self.assertEqual(app.options(), dict({k: False for k in options.KEYS}, ai_ask_cards=True))
@@ -106,7 +107,7 @@ class PrefsTest(unittest.TestCase):
         saved = json.loads(self.prefs.read_text())
         self.assertEqual((saved['from_a_newer_server'], saved['summary_model']), ({'a': 1}, 'sonnet'))
 
-    def test_a_first_start_still_migrates_as_before(self):
+    def test_a_prefs_file_that_is_gone_turns_no_opt_in_on(self):
         app, said = self.app()
         self.assertIn('a new server', said)
         write(self.cfg / 'fleet.json', {'machines': MACH})
@@ -114,8 +115,8 @@ class PrefsTest(unittest.TestCase):
         for bak in self.state.glob('prefs.json.bak'):
             bak.unlink()
         app, said = self.app()
-        self.assertIn('every opt-in setting stays on', said)
-        self.assertEqual(app.options(), {k: k not in options.OFF_KEYS for k in options.KEYS})
+        self.assertNotIn('every opt-in setting stays on', said)
+        self.assertEqual(app.options(), {k: False for k in options.KEYS})
 
 
 class OtherAppStoresTest(unittest.TestCase):
@@ -535,6 +536,7 @@ class UpdateStateTest(unittest.TestCase):
         state = Path(mkdtemp())
         with mock.patch.object(serverctl, 'why_not', lambda *a: None), mock.patch.object(serverctl, 'detach', lambda *a, **k: None), \
                 mock.patch.object(serverctl, 'version', lambda: ('0.8.1', '')), \
+                mock.patch.object(serverctl, 'update_keys', lambda: ['K' * 43 + '=']), \
                 mock.patch.object(serverctl.releases_mod, 'repo', lambda: 'owner/name'), Order() as seen:
             serverctl.start_update(state, '0.8.2', 'a' * 64)
         self.assertEqual(seen[:2], ['fsync', 'replace'])

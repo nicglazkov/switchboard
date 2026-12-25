@@ -110,6 +110,17 @@ class CompactJobTest(CompactBase):
         marks = self.sb._jget(self.sb.paths()['state'] / 'replaced.json')
         self.assertEqual(marks[SID_2]['how'], 'fresh')     # the newest chat steps aside; the older ones stay as they are
 
+    def test_the_old_chat_stays_when_the_new_one_could_not_be_checked(self):
+        self.chat(SID_1, 'Always use tabs.', NOW - 9000, 'Parser')
+        self.chat(SID_2, 'Add the tests.', NOW - 100, 'Parser tests')
+        pieces = [dict(self.sb.thread_piece(x)) for x in (SID_1, SID_2)]
+        self.sb.run_claude_opus = lambda text, prompt, **kw: '## Goal\nThe whole thread.'
+        jid = self.job({'verb': 'compact', 'sid': SID_2, 'pieces': pieces})
+        self.drain(live=lambda bg: 'unknown')
+        r = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 6, agents=[])
+        self.assertNotIn(SID_2, self.sb._jdict(self.sb.paths()['state'] / 'replaced.json'))
+        self.assertEqual((r['state'], r.get('sid'), r.get('unchecked')), ('done', None, True))
+
     def test_a_failed_summary_still_keeps_every_rule(self):
         self.chat(SID_1, 'Always use tabs.', NOW - 9000, 'Parser')
         self.chat(SID_2, 'Never push to main.', NOW - 100, 'Parser tests')

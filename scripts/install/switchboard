@@ -39,11 +39,18 @@ unit() { [ "$1" = server ] && echo switchboard || echo "switchboard-$1"; }
 label() { echo "com.switchboard.$1"; }
 
 # Runs one part in place of this shell, for plain mode. Kept in step with the units install-server.sh writes.
+# Each gets a session of its own: what stops the command that started it, as Ctrl-C stops an install, isn't for the part.
+# And the usual INT and TERM, which that command may ignore: `stop` ends it with TERM.
+APART='import os, signal, sys
+try: os.setsid()
+except OSError: pass
+for s in (signal.SIGINT, signal.SIGTERM): signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])'
 run_part() {
   case "$1" in
-    server) exec nohup "$PY" -u "$APP/server/server.py" ;;
-    hub) exec nohup "$HOME/.local/bin/switchboard-hub" ;;
-    downloads) exec nohup "$PY" "$APP/server/downloads.py" --port "$DL_PORT" --directory "$SHARE/downloads" ;;
+    server) exec nohup "$PY" -c "$APART" "$PY" -u "$APP/server/server.py" ;;
+    hub) exec nohup "$PY" -c "$APART" "$HOME/.local/bin/switchboard-hub" ;;
+    downloads) exec nohup "$PY" -c "$APART" "$PY" "$APP/server/downloads.py" --port "$DL_PORT" --directory "$SHARE/downloads" ;;
   esac
 }
 has_part() { [ "$1" != hub ] || [ -x "$HOME/.local/bin/switchboard-hub" ]; }
@@ -99,12 +106,38 @@ load_agent() {  # $1 = uid, $2 = label, $3 = plist
   return 1
 }
 
-start() {
+# Starts the LaunchAgents that don't run. A part just stopped looks like one that runs until it is gone, and launchd
+# gives it 20 seconds before it kills it, so each one that isn't gone is looked at again for a little longer than that.
+# Apple doesn't promise what `launchctl print` writes: a part it doesn't clearly call running by then is started too.
+start_missing() {  # $1 = uid
+  local left="$PARTS" looks="${SWITCHBOARD_SETTLE:-25}" i p f next said rc
+  for i in $(seq 0 "$looks"); do
+    [ "$i" = 0 ] || sleep "${SWITCHBOARD_RETRY_SLEEP:-1}"
+    next=""
+    for p in $left; do
+      f="$HOME/Library/LaunchAgents/$(label "$p").plist"
+      [ -f "$f" ] || continue
+      said=$(launchctl print "gui/$1/$(label "$p")" 2>/dev/null); rc=$?
+      if [ "$rc" != 113 ]; then  # 113: launchd has no such service
+        if [ "$i" -lt "$looks" ]; then next="$next $p"; continue; fi
+        if printf '%s\n' "$said" | grep '^[[:space:]]*state = running$' >/dev/null; then continue; fi
+      fi
+      launchctl bootout "gui/$1/$(label "$p")" 2>/dev/null
+      load_agent "$1" "$(label "$p")" "$f"
+    done
+    left="$next"
+    [ -n "$left" ] || return 0
+  done
+}
+
+start() {  # --missing: start only the parts that don't run (selfupdate.py, after an installer that failed)
+  local verb=restart; [ "${1:-}" = --missing ] && verb=start
   case "$(mode)" in
     systemd) for p in $PARTS; do
-               [ -f "$HOME/.config/systemd/user/$(unit "$p").service" ] && systemctl --user restart "$(unit "$p")"
+               [ -f "$HOME/.config/systemd/user/$(unit "$p").service" ] && systemctl --user "$verb" "$(unit "$p")"
              done ;;
     launchd) local uid; uid=$(id -u)
+             [ "$verb" = restart ] || { start_missing "$uid"; return; }
              for p in $PARTS; do
                local f="$HOME/Library/LaunchAgents/$(label "$p").plist"
                [ -f "$f" ] || continue
@@ -113,11 +146,20 @@ start() {
              done ;;
     plain)   mkdir -p "$RUN" "$LOGS"
              [ -f "$SHARE/env" ] && . "$SHARE/env"
-             for p in $PARTS; do
-               has_part "$p" || continue
-               if plain_pid "$p" >/dev/null; then continue; fi
-               ( cd "$APP" && run_part "$p" >>"$LOGS/$p.log" 2>&1 ) &
-               echo $! >"$RUN/$p.pid"
+             # (with --missing, one told to stop may still be on its way out: looked at again, as in start_missing)
+             local i looks=0 left="$PARTS" next; [ "$verb" = restart ] || looks="${SWITCHBOARD_SETTLE:-25}"
+             for i in $(seq 0 "$looks"); do
+               [ "$i" = 0 ] || sleep "${SWITCHBOARD_RETRY_SLEEP:-1}"
+               next=""
+               for p in $left; do
+                 has_part "$p" || continue
+                 if plain_pid "$p" >/dev/null; then next="$next $p"; continue; fi
+                 # (it notes its pid itself, in case this command ends first)
+                 ( cd "$APP" && sh -c 'echo $PPID' >"$RUN/$p.pid" && run_part "$p" >>"$LOGS/$p.log" 2>&1 ) &
+                 echo $! >"$RUN/$p.pid"
+               done
+               left="$next"
+               [ -n "$left" ] || break
              done ;;
   esac
 }
@@ -126,14 +168,15 @@ stop() {
   case "$(mode)" in
     systemd) for p in $PARTS; do systemctl --user stop "$(unit "$p")" 2>/dev/null; done ;;
     launchd) for p in $PARTS; do launchctl bootout "gui/$(id -u)/$(label "$p")" 2>/dev/null; done ;;
-    plain)   for p in $PARTS; do
-               local pid; pid=$(plain_pid "$p") || { rm -f "$RUN/$p.pid"; continue; }
-               kill "$pid" 2>/dev/null
-               for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-               kill -9 "$pid" 2>/dev/null
-               rm -f "$RUN/$p.pid"
-             done ;;
+    plain)   for p in $PARTS; do plain_stop "$p"; done ;;
   esac
+}
+plain_stop() {
+  local pid; pid=$(plain_pid "$1") || { rm -f "$RUN/$1.pid"; return 0; }
+  kill "$pid" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  kill -9 "$pid" 2>/dev/null
+  rm -f "$RUN/$1.pid"
 }
 
 up() {  # $1 = url; prints "running" or "not answering"
@@ -210,7 +253,8 @@ node_cmd() {
 }
 
 tail_logs() {  # $1 = folder, $2 = lines
-  for p in $PARTS; do [ -f "$1/$p.log" ] && { echo "== $p"; tail -n "$2" "$1/$p.log"; }; done
+  # with the end of the last full log (server/logfile.py), for right after a switch
+  for p in $PARTS; do [ -f "$1/$p.log" ] && { echo "== $p"; cat "$1/$p.log.1" "$1/$p.log" 2>/dev/null | tail -n "$2"; }; done
   return 0
 }
 
@@ -311,11 +355,31 @@ REMOVED="" LEFT=""
 removed() { REMOVED="$REMOVED  $*"$'\n'; }
 left() { LEFT="$LEFT  $*"$'\n'; }
 
-# Removes Switchboard from this computer, in this order: the helper's changes to Claude Code, switchboard-node, the
-# server with its hub, downloads and services, and Switchboard's own Python. Settings, history and keys stay unless
-# --purge is given. It says what it removed and what it left.
+# Takes one part out of what starts it, and stops it (kept in step with install-server.sh --uninstall).
+part_gone() {
+  if [ "$OSN" = mac ]; then
+    launchctl bootout "gui/$(id -u)/$(label "$1")" 2>/dev/null
+    rm -f "$HOME/Library/LaunchAgents/$(label "$1").plist"{,.old,.new}  # (.old, .new: left by an install that was killed)
+  elif command -v systemctl >/dev/null; then
+    # (its file goes before it is stopped: stopping it may be the end of this command too)
+    systemctl --user disable "$(unit "$1")" >/dev/null 2>&1
+    rm -f "$HOME/.config/systemd/user/$(unit "$1").service"{,.old,.new}
+    systemctl --user daemon-reload >/dev/null 2>&1
+    systemctl --user stop "$(unit "$1")" >/dev/null 2>&1
+  fi
+  plain_stop "$1"
+}
+# On Linux, stopping a service stops all it started: true when this command runs under the given one.
+under() { [ "$OSN" = linux ] && grep -q "/$1\.service" "${SWITCHBOARD_CGROUP:-/proc/self/cgroup}" 2>/dev/null; }
+
+# Removes Switchboard from this computer. It can be run in a terminal that Switchboard itself opened, where stopping
+# the hub or the node ends this command too, so those two go last, after the list is printed:
+#   the helper's changes to Claude Code; the server and the downloads; what is outside the programs
+#   (server/leftovers.py, the list the installer uses too); the programs; the list; the hub; switchboard-node.
+# Settings, history and keys stay unless --purge is given. Run again after it was stopped halfway, it does the rest.
 uninstall() {
-  local purge=0 yes=0 a out="" d app sb="$HOME/.claude/switchboard/sb.py" had_keys=0
+  local purge=0 yes=0 keys=0 a out="" d sb="$HOME/.claude/switchboard/sb.py" had_keys=0 node=0 swept=0 stuck=0 how what tool="" f chats=""
+  local args=() nodeargs=()
   for a in "$@"; do
     case "$a" in
       --purge) purge=1 ;;
@@ -323,78 +387,89 @@ uninstall() {
       *) echo "usage: switchboard uninstall [--purge] [--yes]" >&2; return 2 ;;
     esac
   done
-  if [ "$yes" = 0 ] && [ -t 0 ]; then
+  if [ -x "$BIN/switchboard-node" ]; then node=1
+  elif [ -e "$BIN/switchboard-node" ]; then left "$(tilde "$BIN/switchboard-node")  could not be run to remove itself. Delete this file."; fi
+  # The list, where a run that was stopped halfway finds it again (the server's own folder goes before the end).
+  for f in "$APP/server/leftovers.py" "$SHARE/uninstall/leftovers.py"; do [ -f "$f" ] && { tool="$f"; break; }; done
+  # Codex chats that still run: sb.py is what holds each of them, and its hooks. No answer is not "none".
+  [ -z "$tool" ] || [ -z "$PY" ] || chats=$("$PY" "$tool" chats --os "$OSN" 2>/dev/null)
+  if [ -z "$chats" ]; then chats=0; [ ! -e "$HOME/.claude/switchboard/codex/tmux.sock" ] || chats="?"; fi
+  # (an older switchboard-node: systemd ends all that a service started; #341)
+  if [ "$chats" != 0 ] && [ "$OSN" = linux ] && [ "$node" = 1 ]; then
+    echo "Codex chats started from Switchboard may still be running here. An older switchboard-node can end them when it is removed."
+  fi
+  if [ "$yes" = 1 ]; then keys=1
+  elif [ -t 0 ]; then
     if [ "$purge" = 1 ]; then printf 'Remove Switchboard from this computer, with its settings, history and keys? [y/N] '
     else printf 'Remove Switchboard from this computer? Settings and history are kept. [y/N] '; fi
     read -r a || a=""
     case "$a" in y|Y|yes|Yes) ;; *) echo "Nothing was removed."; return 1 ;; esac
+    if [ "$purge" = 1 ] && [ -n "$tool" ] && [ -n "$PY" ]; then
+      out=$("$PY" "$tool" keys --os "$OSN" 2>/dev/null)
+      if [ -n "$out" ]; then
+        echo "These saved keys are here too:"
+        printf '%s\n' "$out" | sed 's/^/  /'
+        printf 'Remove them as well? You will need to enter or make them again. [y/N] '
+        read -r a || a=""
+        case "$a" in y|Y|yes|Yes) keys=1 ;; esac
+      fi
+      out=""
+    fi
+  fi
+  trap '' HUP
+  if [ -n "$tool" ] && [ "$tool" != "$SHARE/uninstall/leftovers.py" ]; then
+    mkdir -p "$SHARE/uninstall" && cp "$tool" "$SHARE/uninstall/leftovers.py" && tool="$SHARE/uninstall/leftovers.py"
   fi
 
   # 1. the helper: Claude Code's hooks, status line and tools go back to how they were
   if [ -f "$sb" ]; then
     if [ -n "$PY" ] && out=$("$PY" "$sb" uninstall 2>&1); then
-      rm -f "$sb"
+      [ "$chats" != 0 ] || rm -f "$sb"
       removed "the helper: its hooks, status line and tools are out of Claude Code ($(tilde "$HOME/.claude"))"
     else
-      left "$(tilde "$sb")  the helper, which could not take itself out of Claude Code${out:+: $out}"
+      left "$(tilde "$sb")  the helper, which could not take itself out of Claude Code${out:+: $out}. Its hooks may still be in Claude Code. To try again, run: \"${PY:-python3}\" \"$sb\" uninstall"
+      stuck=1
     fi
   fi
 
-  # (this computer's key and its list of paired devices: the node leaves them, unless --purge is given)
+  # 2. the server and its downloads
   { [ -f "$CFG/device.key" ] || [ -f "$SHARE/paired.json" ]; } && had_keys=1
-  # 2. switchboard-node, which links this computer to a server
-  if [ -x "$BIN/switchboard-node" ]; then
-    if out=$("$BIN/switchboard-node" uninstall $([ "$purge" = 1 ] && echo --purge) 2>&1); then
-      rm -f "$BIN/switchboard-node"
-      removed "switchboard-node, which linked this computer to a server"
-      [ -z "$out" ] || REMOVED="$REMOVED$(printf '%s\n' "$out" | sed 's/^/    /')"$'\n'
-    else
-      left "$(tilde "$BIN/switchboard-node")  it could not remove itself. Run: switchboard-node uninstall"
-      [ -z "$out" ] || LEFT="$LEFT$(printf '%s\n' "$out" | sed 's/^/    /')"$'\n'
-    fi
+  for a in server downloads; do part_gone "$a"; done
+  if [ -d "$APP" ] || [ -f "$BIN/switchboard-hub" ]; then removed "the server, its hub, its downloads and what started them"; fi
+
+  # 3. settings, history, logs, copies, keys, and what stays whatever is asked for
+  args=(sweep --os "$OSN")
+  [ "$purge" = 0 ] || args+=(--purge)
+  [ "$keys" = 0 ] || args+=(--keys)
+  [ "$node" = 0 ] || args+=(--node)
+  [ "$stuck" = 0 ] || args+=(--helper-stays)
+  if [ -n "$tool" ] && [ -n "$PY" ]; then
+    while IFS=$'\t' read -r how what; do
+      case "$how" in removed) removed "$what" ;; left) left "$what" ;; ok) swept=1 ;; esac
+    done <<EOF
+$("$PY" "$tool" "${args[@]}" 2>/dev/null)
+EOF
+  fi
+  if [ "$swept" = 0 ]; then
+    for d in "$CFG|settings and keys" "$SHARE|history and logs" "$HOME/.claude/switchboard|the helper's own files"; do
+      [ ! -e "${d%%|*}" ] || left "$(tilde "${d%%|*}")  ${d#*|}, which may still be there"
+    done
+    left "Not every place could be checked (the list needs Python and the server's own files). Install Switchboard again and run this again."
   fi
 
-  # 3. the server, the hub, the downloads and what starts them (kept in step with install-server.sh --uninstall),
-  #    and Switchboard's own Python, which nothing uses once the helper and the server are gone
-  stop >/dev/null 2>&1
-  if [ "$OSN" = mac ]; then
-    for p in $PARTS; do
-      launchctl bootout "gui/$(id -u)/$(label "$p")" 2>/dev/null
-      rm -f "$HOME/Library/LaunchAgents/$(label "$p").plist"
-    done
-  elif command -v systemctl >/dev/null; then
-    for p in $PARTS; do
-      systemctl --user disable --now "$(unit "$p")" >/dev/null 2>&1
-      rm -f "$HOME/.config/systemd/user/$(unit "$p").service"
-    done
-    systemctl --user daemon-reload >/dev/null 2>&1
-  fi
-  [ -d "$APP" ] && removed "the server, its hub, its downloads and what started them"
+  # 4. the programs, and Switchboard's own Python, which nothing uses once the helper and the server are gone
   if [ -d "$SHARE/python" ]; then
-    if [ -f "$sb" ]; then left "$(tilde "$SHARE/python")  Switchboard's own Python, which the helper still uses"
+    if [ -f "$sb" ] && [ "$stuck" = 0 ]; then
+      left "$(tilde "$SHARE/python")  Switchboard's own Python, which running Codex chats use. When they have ended, delete this folder."
+    elif [ -f "$sb" ]; then left "$(tilde "$SHARE/python")  Switchboard's own Python, which the helper still uses"
     else removed "Switchboard's own Python"; fi
   fi
-  for d in app app.old app.new downloads run update env; do rm -rf "${SHARE:?}/$d"; done
-  [ -f "$sb" ] || rm -rf "${SHARE:?}/python" "${SHARE:?}/python.old"
-  rm -f "$BIN/switchboard-hub" "$BIN/switchboard-hub.old"
-
-  # 4. the app has no uninstaller on a Mac or on Linux: it is said, not removed
-  # (SWITCHBOARD_APPLICATIONS: where apps for every user are, for a test on a computer that has the app)
-  for app in "${SWITCHBOARD_APPLICATIONS:-/Applications}/Switchboard.app" "$HOME/Applications/Switchboard.app"; do
-    [ -d "$app" ] && left "$(tilde "$app")  the app. Quit it and move it to the Trash."
-  done
-
-  # 5. settings, history and keys
-  for d in "$CFG|settings and keys" "$SHARE|history and logs" "$HOME/Library/Logs/Switchboard|logs" "$HOME/.claude/switchboard|the helper's own files"; do
-    [ -e "${d%%|*}" ] || continue
-    # (a helper that is still in Claude Code keeps its own folder and the Python it runs with)
-    if [ -f "$sb" ]; then case "${d%%|*}" in "$SHARE"|"$HOME/.claude/switchboard") left "$(tilde "${d%%|*}")  ${d#*|}"; continue ;; esac; fi
-    if [ "$purge" = 1 ] && rm -rf "${d%%|*}"; then removed "$(tilde "${d%%|*}")  ${d#*|}"
-    else left "$(tilde "${d%%|*}")  ${d#*|}"; fi
-  done
-  rm -f "$BIN/switchboard"
+  for d in app app.old app.new downloads downloads.new downloads.old update env env.new no-service install.lock; do rm -rf "${SHARE:?}/$d"; done
+  # (what an update that was killed can leave)
+  rm -rf "${SHARE:?}/app.gone" "${SHARE:?}"/app.bad* "${SHARE:?}"/python.bad* "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
   removed "the switchboard command"
 
+  # 5. the list, while there is still a terminal to print it in
   echo "Switchboard is removed from this computer."
   echo "Removed:"
   printf '%s' "$REMOVED"
@@ -402,17 +477,61 @@ uninstall() {
     echo "Left on this computer:"
     printf '%s' "$LEFT"
     [ "$purge" = 1 ] || echo "Settings, history and keys are kept in case you install it again. Delete those folders if you do not want them."
-  else
-    echo "Nothing of Switchboard is left on this computer."
   fi
+  echo "Your other computers each have their own copy. Run this on them too."
+  if [ "$node" = 1 ]; then
+    [ "$purge" = 0 ] || nodeargs=(--purge)
+    echo "Last, switchboard-node, which links this computer to a server. A terminal inside Switchboard closes here."
+  fi
+
+  # 6. the hub, then the node; the other way round when this runs under the hub
+  if under switchboard-hub; then uninstall_node; uninstall_last; uninstall_hub
+  else uninstall_hub; uninstall_last; uninstall_node; fi
+  if [ "$purge" = 1 ]; then
+    # (the node's own files: an older one leaves some, and one that still ran makes its locks again)
+    [ "$node" = 2 ] || rm -f "$CFG"/{node,roster,blocked}.json{,.bak,.bad-*} "$CFG"/device.key{,.bak,.bad-*} "$CFG"/{keys,node}.lock \
+      "$SHARE"/{paired,roster-state}.json{,.bak,.bad-*}
+    rmdir "$SHARE" "$CFG" 2>/dev/null
+    for d in "$SHARE" "$CFG"; do
+      if [ -e "$d" ] && ! printf '%s' "$LEFT" | grep -qF "  $(tilde "$d")"; then
+        echo "Still here: $(tilde "$d") ($(ls -A "$d" 2>/dev/null | tr '\n' ' '))"; swept=0
+      fi
+    done
+  fi
+  if [ -z "$LEFT" ] && [ "$swept" = 1 ] && [ "$node" != 2 ]; then echo "Nothing of Switchboard is left on this computer."; fi
   if [ "$purge" = 1 ] && [ "$had_keys" = 1 ] && [ ! -f "$CFG/device.key" ] && [ ! -f "$SHARE/paired.json" ]; then
     echo "This computer's key and its list of paired devices are removed: every device that was paired with this computer will need to pair again."
   fi
-  echo "Your other computers each have their own copy. Run this on them too."
+}
+uninstall_hub() {
+  rm -f "$BIN/switchboard-hub" "$BIN/switchboard-hub.old"
+  part_gone hub
+  rm -rf "${SHARE:?}/run"
+}
+uninstall_last() {  # what a second run would need: only the steps that cannot fail are left now
+  [ -f "$sb" ] || rm -rf "${SHARE:?}/python" "${SHARE:?}/python.old" "${SHARE:?}/python.new"
+  rm -rf "${SHARE:?}/uninstall"
+  if [ "$purge" = 1 ]; then  # (what the hub wrote while the rest was being removed; the node takes its own files)
+    for d in "${SHARE:?}"/* "${SHARE:?}"/.[!.]*; do
+      case "${d##*/}" in python|paired.json*|roster-state.json*) ;; home-backup) rmdir "$d" 2>/dev/null ;; *) rm -rf "$d" ;; esac
+    done
+  fi
+  [ "$purge" = 0 ] || rmdir "$SHARE" "$CFG" 2>/dev/null
+  # (this script; the desktop app was once saved under this name on Linux)
+  [ "$(head -c 2 "$BIN/switchboard" 2>/dev/null | tr -d '\0')" != '#!' ] || rm -f "$BIN/switchboard"
+}
+uninstall_node() {  # (it prints each thing as it goes, and stops its service last)
+  [ "$node" = 1 ] || return 0
+  if "$BIN/switchboard-node" uninstall ${nodeargs[@]+"${nodeargs[@]}"} 2>&1 | sed 's/^/  /'; [ "${PIPESTATUS[0]}" = 0 ]; then
+    rm -f "$BIN/switchboard-node"
+  else
+    node=2
+    echo "  $(tilde "$BIN/switchboard-node") could not remove itself. Run: switchboard-node uninstall"
+  fi
 }
 
 case "${1:-status}" in
-  start) start; sleep 2; status ;;
+  start) start "${2:-}"; sleep 2; status ;;
   stop) stop; echo "Stopped." ;;
   restart) stop; start; sleep 2; status ;;
   status) status ;;

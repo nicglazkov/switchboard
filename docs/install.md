@@ -95,14 +95,14 @@ You can also install from two other places:
 
 - From the desktop app. On a Mac, or on Linux with the app from the `.tar.gz`, open the app. When it finds no
   home computer on the network, choose **Run the server on this computer**. The app installs from the copy it
-  carries, as you, and then connects to `http://localhost:8130`. It skips first-run setup, so add your other
-  computers afterwards.
+  carries, as you, and then connects to `http://localhost:8130`. Then it shows the optional settings, all off. It
+  skips the rest of first-run setup, so add your other computers afterwards.
 - From a copy of the repository. Clone it and run `scripts/install/install-server.sh`. Without a ready-made
   hub, the installer builds one with [Rust](https://rustup.rs), or installs without it when Rust is missing.
 
 ### Answer setup's questions
 
-First-run setup starts when the installer is done. It asks three things:
+First-run setup starts when the installer is done. It asks four things:
 
 1. The home computer's address, which the app and your other computers use to reach it. Setup lists the
    addresses it found: the computer's address on your network, its Tailscale name when Tailscale is running, and
@@ -110,12 +110,21 @@ First-run setup starts when the installer is done. It asks three things:
 2. Your computers. Add each computer where you use Claude Code, with a one-time code or over ssh. See
    [Add your computers](machines.md).
 3. Each computer's Claude folder, the folder where new chats start. Setup lets you browse the computer's folders.
+4. The optional settings. They're all off, and pressing ++enter++ leaves them off. Type `c` to go through them one
+   at a time. Each one says what it does, what it sends or changes, and whether it uses your Claude plan. `b` goes
+   back a step. Nothing is saved until the end, so if you quit halfway, they stay as they were. The last lines say
+   what's on and where to change it.
+
+When an update brings a new optional setting, it starts off. The next `switchboard setup` mentions it once, or the
+installer does if you run the update in a terminal.
 
 To run setup again later, run:
 
 ```sh
 switchboard setup
 ```
+
+It changes the address and keeps your other settings. If keys only is on, it stays on.
 
 ### Open the app
 
@@ -143,7 +152,8 @@ The installer changes nothing outside your own account. It sets up:
 | The `switchboard` command | `~/.local/bin` | See [Commands](commands.md) |
 
 The server, the downloads and the hub each run as a service that starts when you log in: a LaunchAgent on a Mac,
-a systemd user service on Linux.
+a systemd user service on Linux. Your other computers and phones need the server, so setup doesn't ask about this. It
+says so before it does it. To turn it off, install again with `--no-service`.
 
 The figure doesn't draw a second use of the hub: the app also connects to port 8132 when you open a chat's
 terminal.
@@ -156,17 +166,43 @@ Flags for the installer go at the end of the line, after the `--kit` address.
 |---|---|
 | `--hub-binary PATH` | Uses this `switchboard-hub` in place of a ready-made or built one |
 | `--node-dir DIR` | Takes the `switchboard-node` builds for other systems from this folder, to hand to computers you add |
-| `--no-hub` | Installs without the hub: no terminals and no adding a computer with a code |
-| `--no-service` | Sets up no services, and starts plain background processes |
+| `--no-hub` | Installs without the hub: no terminals and no adding a computer with a code. Removes one that's already installed |
+| `--no-service` | Doesn't start the server when you log in, and removes what an earlier install set up for that. Updates keep it that way |
+| `--service` | Starts the server at login again, after `--no-service` |
 | `--no-start` | Installs, and starts nothing |
 | `--no-setup` | Skips first-run setup |
 | `--no-link` | Doesn't link the home computer to its own server |
 | `--keys` | Turns device keys on. See [With device keys](#with-device-keys) |
+| `--set SETTING=on` | Turns an optional setting on, or off with `=off`. Repeat it for more. See [Optional settings without questions](#optional-settings) |
 | `--yes`, `-y` | Asks nothing, and skips first-run setup |
 | `--plain` | Prints plain lines with no colors or spinner |
 | `--uninstall` | Removes the home computer's software. See [Uninstall](#uninstalling) |
 
 `get-server.sh` itself takes `--kit URL|FILE` and `--sha256 HEX`. Every other flag goes to the installer.
+
+### Optional settings without questions {#optional-settings}
+
+An install that asks nothing leaves every optional setting off, and an update leaves them as they are. To turn some
+on as you install, add `--set` for each one:
+
+```sh
+scripts/install/install-server.sh --yes --set ai_chat_names=on --set notifications=on
+```
+
+| Name | Setting |
+|---|---|
+| `ai_ask_cards` | Summarize waiting chats |
+| `ai_chat_names` | Name new chats |
+| `ai_auto_machine` | Let Claude pick for Auto |
+| `ai_stop_check` | Check before putting a chat to sleep |
+| `setup_subagent_rule` | Subagent model rule |
+| `setup_explore_agent` | Explore agent on Sonnet |
+| `setup_compact_window` | Compact long chats at a set size |
+| `setup_shared_context` | Share context between Claude and Codex |
+| `notifications` | Phone notifications, all kinds |
+
+`switchboard setup --options` lists the names on your version, and which are on. A name it doesn't know changes
+nothing, and the install still finishes. [Settings](settings.md#ai-and-your-claude-setup) says what each one does.
 
 ### Host your own kit {#host-your-own-kit}
 
@@ -229,12 +265,32 @@ switchboard uninstall
 ```
 
 It takes the helper out of Claude Code, removes `switchboard-node`, the home computer's software and
-Switchboard's own Python, and then lists what it removed and what it left. It asks before it starts.
+Switchboard's own Python, and then lists what it removed and what it left. It asks before it starts. You can run
+it in a terminal inside Switchboard: the parts that keep that terminal open go last, after the list. If it was
+stopped halfway, run it again.
 
 | Flag | What it does |
 |---|---|
-| `--purge` | Also deletes your settings, history and logs, and this computer's device key and list of paired devices. Without it they are kept, so you don't have to pair again after you reinstall |
-| `--yes`, `-y` | Skips the questions |
+| `--purge` | Also deletes your settings, history and logs, this computer's device key and list of paired devices, the app's settings and caches, and the dated copies Switchboard made of Claude Code's own files. Without it they are kept, so you don't have to pair again after you reinstall |
+| `--yes`, `-y` | Skips the questions. With `--purge`, that includes the one about saved keys |
+
+With `--purge` it asks a second time before it removes saved keys: account and tool keys in the computer's own key
+store, the ssh key a home computer uses, and the line in `~/.ssh/authorized_keys` that lets a home computer in.
+
+Some things always stay, and the list names each one that's there:
+
+- The folders of accounts you added (`~/.claude-<name>`, `~/.codex-<name>`), because they hold chats and sign-ins.
+- Backups of the home computer (`home-backup`), with `--purge` too. Delete the folder yourself if you don't want them.
+- A copy of `CLAUDE.md` with lines that aren't in your current one.
+- Files in `~/.config/switchboard` that Switchboard didn't make.
+- The app on a Mac and on Linux.
+- Codex chats that are still running, with the helper's folder and Switchboard's own Python, which they use. Delete
+  those two folders when the chats have ended. On Linux, removing an older `switchboard-node` can end the chats that were
+  started from Switchboard, and `switchboard uninstall` says so before it asks.
+- Settings of the computer: a firewall rule on Windows, and services that keep running after you log out on Linux.
+- The host keys in `~/.ssh/known_hosts` of computers you added over ssh.
+- Anything it couldn't check, with the reason: a folder it can't read or that is a link, a key store that doesn't
+  answer, or Codex chats when `tmux` can't say whether any still run.
 
 To remove only the home computer's software, run the install line with `--uninstall` at the end:
 
@@ -246,13 +302,11 @@ From a copy of the repository, `scripts/install/install-server.sh --uninstall` d
 `powershell -ExecutionPolicy Bypass -File scripts\install\install-server.ps1 -Uninstall`.
 
 This stops and removes the three services, the server, the downloads, the hub and the `switchboard` command. It
-keeps your settings, history and logs:
+keeps your settings and history, leaves the helper in Claude Code, and lists everything that's still there, from
+the same list as `switchboard uninstall`. On Windows it also removes `%LOCALAPPDATA%\Switchboard`, logs included.
 
-- On macOS and Linux, delete `~/.config/switchboard` and `~/.local/share/switchboard` if you don't want them,
-  and `~/Library/Logs/Switchboard` on a Mac.
-- On Windows, the uninstall removes `%LOCALAPPDATA%\Switchboard`, logs included. It keeps
-  `%USERPROFILE%\.config\switchboard` and `%USERPROFILE%\.local\share\switchboard`. A firewall rule you added
-  stays until you remove it.
+On Windows, a second server run from its own folder (`SWITCHBOARD_BASE`) only removes that folder's own files. The
+logon tasks, helper, app and settings of the other one stay.
 
 A helper on the home computer that is linked to this same home computer is removed with it. A helper that is
 linked to another home computer is left alone, and the uninstall says so.
@@ -386,10 +440,11 @@ computers.
 |---|---|
 | `-HubBinary PATH` | Uses this `switchboard-hub.exe` in place of the one in `native\dist` |
 | `-NodeDir DIR` | Takes the `switchboard-node` builds for the downloads from this folder first |
-| `-NoHub` | Skips the hub: no terminals, and computers are added over ssh |
+| `-NoHub` | Skips the hub: no terminals, and computers are added over ssh. Removes one that's already installed |
 | `-NoLink` | Doesn't link this PC to its own server |
 | `-Keys` | Turns keys on at the end and prints a code for the next computer |
 | `-NoStart` | Installs, and starts nothing |
 | `-NoSetup` | Skips first-run setup |
-| `-NoTasks` | Registers no logon tasks, so nothing starts when you sign in |
+| `-NoTasks` | Registers no logon tasks and removes this install's own, so the server doesn't start when you sign in. Use it for updates too |
+| `-Set "SETTING=on"` | Turns optional settings on or off. Put commas between more than one |
 | `-Uninstall` | Removes the home computer's software. Settings and history are kept |

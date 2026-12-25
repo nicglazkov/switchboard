@@ -45,10 +45,14 @@ only** in the app, and in the tables on this page. Settings calls the home compu
 | Setting | Group | Default | Applies to |
 |---|---|---|---|
 | **When a chat needs you** | **On this Mac**, or **On this computer** | On | This computer only |
-| **Held messages** | **On your iPhone** | On | Every iPhone |
-| **Finished tasks** | **On your iPhone** | On | Every iPhone |
-| **Chats not in use** | **On your iPhone** | On | Every iPhone |
-| **Hard limit** | **On your iPhone** | On | Every iPhone |
+| **Held messages** | **On your iPhone** | Off on a new home computer | Every iPhone |
+| **Finished tasks** | **On your iPhone** | Off on a new home computer | Every iPhone |
+| **Chats not in use** | **On your iPhone** | Off on a new home computer | Every iPhone |
+| **Hard limit** | **On your iPhone** | Off on a new home computer | Every iPhone |
+
+Setup asks about phone notifications, with one answer for all four kinds. Home computers from before setup asked keep
+what they had, which was on unless you turned it off. The desktop switch starts off if you set up the home computer
+from the app and leave it off there.
 
 The iPhone switches do nothing until the home computer has a push key. Until then the page says **iPhone
 notifications aren't set up**. See [Notifications](features/notifications.md).
@@ -160,17 +164,23 @@ details. **Start fresh** and **Continue** keep that choice.
 
 ## AI and your Claude setup
 
-Everything here is off on a newly installed home computer until you turn it on.
+Everything here is off on a newly installed home computer until you turn it on. Setup goes through these too, and
+you can run it again with `switchboard setup`.
+
+An earlier version turned most of these on by mistake. If your home computer may have been set up then, the desktop app
+asks once if you want to keep them on. Nothing changes until you answer, and closing the question isn't an answer. It
+waits under **Notices** at the bottom of the window. When an update adds a setting here, the app says so once.
 
 | Setting | Group | What it does when on |
 |---|---|---|
-| **Summarize waiting chats** | **Sends chat text to Claude** | Uses your Claude plan to sum up what a waiting chat is asking. Its last message goes to Claude. When off, the card shows the chat's own words |
+| **Summarize waiting chats** | **Sends chat text to Claude** | Uses your Claude plan to sum up what a waiting chat is asking. Its last message, the command it's waiting to run and what it says it needs go to Claude. When off, the card shows the chat's own words |
 | **Name new chats** | **Sends chat text to Claude** | Uses your Claude plan to name a new chat from its first message. When off, a new chat is named from its first few words |
-| **Let Claude pick for Auto** | **Sends chat text to Claude** | Uses your Claude plan to pick a computer for tasks sent to Auto. The task and each computer's tools, free memory and repository names go to Claude. When off, Auto goes by rules |
-| **Check before putting a chat to sleep** | **Sends chat text to Claude** | Uses your Claude plan to let a small model check before Switchboard puts a chat to sleep: whether the leftover command that keeps it up is in use, and whether a chat with a scheduled task needs you. Command lines, the last lines of their output and the chat's last messages go to Claude, at most once a day for each chat. When off, such chats are left running |
+| **Let Claude pick for Auto** | **Sends chat text to Claude** | Uses your Claude plan to pick a computer for tasks sent to Auto. The task and the folder you picked go to Claude, with what it can choose from: each computer's name, system, processor, graphics card, total and free memory, tools, connected phones, repository folders, how many chats are working on it, and what you wrote that it can do. When off, Auto goes by rules |
+| **Check before putting a chat to sleep** | **Sends chat text to Claude** | Uses your Claude plan to let a small model check before Switchboard puts a chat to sleep: whether the leftover command that keeps it up is in use, and whether a chat with a scheduled task needs you. At most once a day for each chat, this goes to Claude. For a leftover command: how long the chat has been idle, and each running program's number, command line, running time, processor use and open ports, with the names and last lines of the output files. For a scheduled task: its text, schedule and past runs, when the chat started, the chat's last messages and its recent tool errors. When off, such chats are left running |
 | **Subagent model rule** | **Changes to each computer's Claude setup** | Adds a short rule to `~/.claude/CLAUDE.md` on each computer: Haiku for single lookups, Sonnet for search and reading, the default model for design and code |
 | **Explore agent on Sonnet** | **Changes to each computer's Claude setup** | Writes `~/.claude/agents/Explore.md` on each computer, so the Explore agent runs on Sonnet and only reads. Your own `Explore.md` is left alone |
 | **Share context between Claude and Codex** | **Changes to each computer's Claude setup** | A Codex chat starts with your Claude Code instructions, memory and skills for its folder, and a Claude Code chat with your Codex ones. Nothing is copied or changed. See [Shared context](features/shared-context.md) |
+| **Show chats from your own Codex** | **Changes to each computer's Claude setup** | Lists the Codex chats you started outside Switchboard, in `~/.codex`, in History. Switchboard only reads them. See [History](features/history.md#codex-chats) |
 
 Turning a setup change off removes only what Switchboard added. Where long chats are compacted is also a change
 to each computer's Claude Code settings. See [Context window](#context-window).

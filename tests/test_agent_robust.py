@@ -169,6 +169,44 @@ class AgentsUnknownTest(RpcBase):
         self.assertTrue(self.rpc({'verb': 'busy', 'sid': SID_A})['ok'])
 
 
+class StuckClaimListTest(RpcBase):
+    def test_a_list_with_several_claims_stuck_answers_in_time_and_writes_over_nothing(self):
+        for sid in (SID_A, SID_B):
+            p = Path(self.transcript(sid, str(self.root / 'proj'), NOW - 60))
+            p.write_text(p.read_text().replace('first thing I asked', f'asked in {sid}'))
+            os.utime(p, (NOW - 60, NOW - 60))
+        agents = [{'sessionId': s, 'kind': 'background', 'status': 'idle', 'state': 'done', 'id': s[:8]} for s in (SID_A, SID_B)]
+        state = self.sb.paths()['state']
+        state.mkdir(parents=True, exist_ok=True)
+        files = {'names_pending.json': {'gone': 'A name'}, 'names.json': {}, 'dismissed.json': {SID_A: {'at': 1}},
+                 self.sb.SCHED_FILE: {'other': {'made': 1}}}
+        for name, d in files.items():
+            (state / name).write_text(json.dumps(d))
+            (state / f'{name}.lock').write_text(json.dumps({'pid': os.getppid(), 'ts': time.time() + 60}))
+        # The server gives a list 15 seconds. What it waits is counted, not timed: a slow computer needs seconds for the rest.
+        left, slept, enter, sleep = [], [], self.sb.held.__enter__, time.sleep
+
+        def entered(h):
+            left.append((h.lock.name, self.sb._hook_wait))
+            return enter(h)
+        with unittest.mock.patch.object(self.sb.held, '__enter__', entered), \
+                unittest.mock.patch.object(time, 'sleep', lambda s: (slept.append(s), sleep(s))):
+            r = self.sb.rpc({'verb': 'list'}, NOW, agents=agents)
+        self.assertLessEqual({f'{n}.lock' for n in files if n != 'names_pending.json'}, {n for n, _ in left})  # (names.json's covers it)
+        self.assertFalse([n for n, s in left if s is None], 'each claim is waited for on the time all of them share')
+        self.assertLessEqual(sum(slept), self.sb.LIST_LOCK_WAIT + 0.1)
+        self.assertLessEqual(self.sb.LIST_LOCK_WAIT, 3)
+        self.assertIn(SID_B, [s['sid'] for s in r['sessions']])
+        self.assertEqual({n: json.loads((state / n).read_text()) for n in files}, files)
+        self.assertIsNone(self.sb._hook_wait)
+        for name in files:
+            (state / f'{name}.lock').unlink()
+        self.sb.rpc({'verb': 'list'}, NOW, agents=agents)  # the next list does what this one left
+        self.assertEqual(json.loads((state / 'names_pending.json').read_text()), {})
+        self.assertNotIsInstance(json.loads((state / 'dismissed.json').read_text())[SID_A], dict)
+        self.assertEqual({Path(k).stem for k in json.loads((state / self.sb.SCHED_FILE).read_text())}, {'other', SID_B})
+
+
 class ClaimTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -237,13 +275,76 @@ class ClaimTest(unittest.TestCase):
         self.assertEqual(len(json.loads(f.read_text())), 120)
         self.assertFalse(f.with_name('replaced.json.lock').exists())
 
-    def test_a_claim_nobody_frees_never_hangs_a_writer(self):
+    def test_a_change_waits_for_a_slow_one_before_it(self):
+        # Going ahead after a second, without the claim, wrote over the slow writer's change.
+        f, inside = self.sb.paths()['state'] / 'x.json', threading.Event()
+
+        def slow(d):
+            inside.set()
+            time.sleep(1.5)
+            return dict(d, a=1)
+        t = threading.Thread(target=self.sb.locked_update, args=(f, slow))
+        t.start()
+        self.assertTrue(inside.wait(10))
+        self.sb.locked_update(f, lambda d: dict(d, b=2))
+        t.join()
+        self.assertEqual(json.loads(f.read_text()), {'a': 1, 'b': 2})
+
+    def test_a_claim_that_is_too_old_is_taken_over_by_a_waiting_change(self):
+        f = self.sb.paths()['state'] / 'x.json'
+        lock = f.with_name('x.json.lock')
+        lock.write_text(json.dumps({'pid': os.getppid(), 'ts': time.time() - self.sb.UPDATE_LOCK_TTL + 1.5}))
+        self.sb.locked_update(f, lambda d: self.assertEqual(json.loads(lock.read_text())['pid'], os.getpid()) or {'a': 1})
+        self.assertEqual(json.loads(f.read_text()), {'a': 1})
+
+    def test_a_folder_that_takes_no_claim_is_not_waited_for(self):
+        t0 = time.monotonic()
+        with self.sb.held(self.tmp / 'nowhere' / 'x.json') as h:
+            self.assertFalse(h.got)
+        self.assertLess(time.monotonic() - t0, self.sb.UPDATE_LOCK_TTL)
+
+    def test_a_waiter_that_was_paused_looks_again_before_it_goes_ahead(self):
+        p, take, looks = self.tmp / 'x.json', self.sb.lock_take, []
+
+        def paused(lock, *a):
+            looks.append(1)
+            if len(looks) > 1:
+                return take(lock, *a)
+            time.sleep(1.2)  # it saw the claim held, and was paused while the holder finished
+            return False
+        with unittest.mock.patch.object(self.sb, 'lock_take', paused), self.sb.held(p) as h:
+            self.assertTrue(h.got)
+
+    @unittest.skipIf(os.name == 'nt', 'needs a file size limit')
+    def test_a_full_disk_leaves_no_claim_and_no_long_wait(self):
+        import resource
+        f = self.sb.paths()['state'] / 'x.json'
+        f.parent.mkdir(parents=True, exist_ok=True)
+        lock = f.with_name('x.json.lock')
+        was = resource.getrlimit(resource.RLIMIT_FSIZE)
+        for stale in (False, True):
+            if stale:
+                lock.write_text(json.dumps({'pid': self.dead_pid(), 'ts': 1000}))
+            t0 = time.monotonic()
+            resource.setrlimit(resource.RLIMIT_FSIZE, (0, was[1]))  # a file can be made, and nothing written in it
+            try:
+                with self.assertRaises(OSError):
+                    self.sb.locked_update(f, lambda d: {'a': 1})
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, was)
+            self.assertLess(time.monotonic() - t0, 5, stale)
+            self.assertEqual([p.name for p in f.parent.iterdir() if '.lock' in p.name], [], stale)
+
+    def test_a_claim_nobody_frees_never_hangs_a_hook(self):
+        self.sb.hook_lock_wait(1)
         f = self.sb.paths()['state'] / 'replaced.json'
         f.with_name('replaced.json.lock').write_text(json.dumps({'pid': os.getppid(), 'ts': time.time()}))
         t0 = time.time()
         self.sb.mark_replaced('s', 'fresh', 1000)
-        self.assertLess(time.time() - t0, 3)
-        self.assertIn('s', json.loads(f.read_text()))
+        self.sb.mark_replaced('s2', 'fresh', 1000)  # the second is for the whole hook, not for each file
+        self.assertEqual(self.sb._hook_wait, 0)
+        self.assertLess(time.time() - t0, self.sb.UPDATE_LOCK_TTL - 2)
+        self.assertEqual(set(json.loads(f.read_text())), {'s', 's2'})
 
 
 class HandoffClaimTest(unittest.TestCase):
@@ -400,6 +501,71 @@ class TidyTest(RpcBase):
         self.assertIsNone(self.sb.prune_state(NOW + 60))
         self.assertTrue(f.exists())
         self.assertEqual(self.sb.prune_state(NOW + 3700), 1)
+
+    def test_attached_files_go_after_a_week_with_no_new_upload(self):
+        import base64
+        up = lambda now: self.sb.rpc_upload({'id': '0' * 32, 'name': 'scan.pdf', 'offset': 0, 'size': 1, 'last': True,
+                                             'data': base64.b64encode(b'x').decode()}, now)
+        f = Path(up(NOW)['path'])
+        part = self.put(self.sb.uploads_root(), '.part-' + '1' * 32, NOW)
+        self.os.utime(f.parent, (NOW, NOW))
+        self.sb.rpc({'verb': 'list'}, NOW + 6 * 86400, agents=[])
+        self.assertTrue(f.exists())
+        self.assertFalse(part.exists(), 'an upload that never finished')
+        self.sb.rpc({'verb': 'list'}, NOW + 7 * 86400 + 3600, agents=[])
+        self.assertFalse(f.parent.exists())
+
+    def notes(self, at):
+        return [self.put(self.sb.paths_q()['seeds'], n, at) for n in
+                ('a' * 12 + '.md', 'b' * 12 + '.used.md', 'b' * 12 + '.msg.md', 'c' * 12 + '.note.used.md')]
+
+    def test_notes_for_a_new_chat_go_after_a_week_used_or_not(self):
+        from unittest import mock
+        notes = self.notes(NOW)
+        with mock.patch.object(self.sb, 'claude_procs', return_value={}):
+            self.assertEqual(self.sb.prune_state(NOW + 6 * 86400), 0)
+            self.assertEqual(self.sb.prune_state(NOW + 7 * 86400 + 60), 4)
+        self.assertEqual([f.name for f in notes if f.exists()], [])
+
+    def test_a_note_a_chat_still_waits_for_stays(self):
+        from unittest import mock
+        notes, later = self.notes(NOW), NOW + 8 * 86400
+        job = self.put(self.queue, 'd' * 12 + '.json', later)
+        job.write_text(json.dumps({'id': 'd' * 12, 'launch': {'prompt': f'[switchboard:{"a" * 12}] go on'}}))
+        procs = {77: {'name': 'claude', 'ppid': 1}}
+        with mock.patch.object(self.sb, 'claude_procs', return_value=procs), \
+                mock.patch.object(self.sb, '_cmdlines', return_value={77: ['claude', f'[switchboard:{"b" * 12}] go on']}):
+            self.assertEqual(self.sb.prune_seeds(later), 1)
+        self.assertEqual([f.exists() for f in notes], [True, True, True, False])
+        with mock.patch.object(self.sb, 'claude_procs', side_effect=OSError):  # nobody can tell: they stay
+            self.assertEqual(self.sb.prune_seeds(later), 0)
+        with mock.patch.object(self.sb, 'claude_procs', return_value={}):
+            job.unlink()
+            self.assertEqual(self.sb.prune_seeds(later), 3)
+
+    def test_a_note_used_late_keeps_its_week_from_then(self):
+        import time
+        f = self.put(self.sb.paths_q()['seeds'], 'a' * 12 + '.md', time.time() - 30 * 86400)
+        text, used = self.sb.seed_take('a' * 12)
+        self.assertEqual((text, f.exists()), ('{}', False))
+        self.sb.prune_seeds(time.time())
+        self.assertTrue(used.exists())
+
+    def test_what_nothing_else_removes_goes_by_its_age(self):
+        day = 86400
+        (self.state / 'stopnotes').mkdir()
+        (self.sb.SB_HOME / 'tmp').mkdir()
+        old = [self.put(self.state / 'stopnotes', f'{self.NEW}.json', NOW - 61 * day),
+               self.put(self.sb.paths()['pending'], '4242.json', NOW - 2 * day),
+               self.put(self.sb.SB_HOME / 'tmp', 'prompt-1-ab.txt', NOW - 2 * day),
+               self.put(self.handoffs, f'thread-{self.GONE}.md', self.long_ago),
+               self.put(self.handoffs, f'thread-{self.GONE}.cost.json', self.long_ago)]
+        keep = [self.put(self.state / 'stopnotes', f'{self.OLD}.json', NOW - 59 * day),
+                self.put(self.sb.paths()['pending'], '4243.json', NOW - 600),
+                self.put(self.sb.SB_HOME / 'tmp', 'prompt-2-ab.txt', NOW - 600),
+                self.put(self.handoffs, f'thread-{self.NEW}.md', self.long_ago)]
+        self.assertEqual(self.sb.prune_state(NOW), len(old))
+        self.assertEqual([f.name for f in old if f.exists()] + [f.name for f in keep if not f.exists()], [])
 
 
 

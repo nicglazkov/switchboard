@@ -206,6 +206,31 @@ class CustomApiTest(AccountsBase):
         m = self.sb.account_get('work')['endpoint']['models']
         self.assertEqual((m['default'], m['small_fast']), ('small-1', 'big-1'))
 
+    def refresh_with(self, ids, now=NOW, **models):
+        self.LIST = {'data': [{'id': i} for i in ids]}
+        self.add(**models)
+        self.sb.rpc_accounts('account_key', {'account': 'work', 'key': KEY}, NOW, None)
+        return self.sb.endpoint_models_refresh('work', now=now)
+
+    def test_a_pick_past_the_picker_limit_stays_and_is_shown(self):
+        notes = self.refresh_with([f'model-{chr(97 + i // 26)}{chr(97 + i % 26)}' for i in range(60)], default='model-bx')
+        a = self.sb.account_get('work')
+        self.assertEqual((notes, a['endpoint']['models']['default']), ([], 'model-bx'))
+        env = json.loads((self.work_home() / 'settings.json').read_text())['env']
+        self.assertEqual(env['ANTHROPIC_MODEL'], 'model-bx')
+        for shown in ([p['model'] for p in a['endpoint']['picker']], [m['id'] for m in self.sb.account_wire(a, NOW)['models']]):
+            self.assertEqual((len(shown), shown[0], shown[-1]), (self.sb.ENDPOINT_PICKER_MAX, 'model-aa', 'model-bx'))
+        self.assertTrue(self.sb.model_ok('model-ca', 'work'))  # offered, though the picker has no room for it
+
+    def test_the_version_counts_before_the_date(self):
+        old, new = 'deepseek-v4-flash-0915', 'deepseek-v4.1-flash-1214'
+        self.assertEqual(self.sb.endpoint_newer(old, [old, new]), new)
+        self.assertIsNone(self.sb.endpoint_newer(new, [old, new]))
+        self.assertEqual(self.sb.endpoint_closest('deepseek-v3-flash-0101', [old, new]), new)
+        self.assertEqual(self.sb.endpoint_newer(old, [old, 'deepseek-v4-flash-1001']), 'deepseek-v4-flash-1001')
+        self.assertIsNone(self.sb.endpoint_newer('gpt-5.1-2025-01-02', ['gpt-5-2025-12-14']))
+        self.assertEqual(self.sb.endpoint_newer('gpt-5-2025-08-07', ['gpt-5-2025-12-01']), 'gpt-5-2025-12-01')
+
     def test_no_balance_is_not_an_error(self):
         self.add()
         self.sb.rpc_accounts('account_key', {'account': 'work', 'key': KEY}, NOW, None)
@@ -245,7 +270,7 @@ class ServerFixesTest(unittest.TestCase):
 
     def test_continue_and_dispatch_name_the_default_account(self):
         sent = []
-        self.app._submit = lambda kind, machine, plan, title: sent.append(plan) or {'ok': True, 'job': 'j1'}
+        self.app._submit = lambda kind, machine, plan, title, jid=None: sent.append(plan) or {'ok': True, 'job': 'j1'}
         self.app.post('/api/dispatch', {'from': {'machine': 'desk', 'sid': SID_A}, 'machine': 'desk', 'task': 'x',
                                         'account': 'default'})
         self.assertEqual(sent[-1]['req']['account'], 'default')

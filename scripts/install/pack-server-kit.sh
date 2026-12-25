@@ -69,10 +69,23 @@ if [ "$BINARIES" = 1 ] && command -v codesign >/dev/null 2>&1; then
 fi
 BASE="${BASE%/}"
 
+# The public half of the update key goes in the kit (server/update.pub): a server checks each update's signature with
+# it before it installs it (server/selfupdate.py). It comes from SB_UPDATE_PUBKEY, as it does for the apps.
+if [ -f "$REPO/native/scripts/hosts.sh" ]; then . "$REPO/native/scripts/hosts.sh"; sb_host_opt SB_UPDATE_PUBKEY || true; fi
+PUBKEY="${SB_UPDATE_PUBKEY:-}"
+if [ -z "$PUBKEY" ]; then
+  echo "pack-server-kit.sh: SB_UPDATE_PUBKEY is not set, so servers from this kit can't be updated from the app" >&2
+elif ! [[ "$PUBKEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+  echo "pack-server-kit.sh: SB_UPDATE_PUBKEY is not a key as update-key.sh prints it" >&2; exit 1
+fi
+
 [ -f "$REPO/server/server.py" ] && [ -f "$REPO/agent/sb.py" ] || { echo "pack-server-kit.sh: run this in a copy of the repository" >&2; exit 1; }
 VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$REPO/native/Cargo.toml" 2>/dev/null | head -n 1)
 COMMIT=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)
 STAMP=$(git -C "$REPO" log -1 --format=%ct 2>/dev/null || date +%s)
+# What these files are, so a server can tell when its files are not all this version's (serverctl.py).
+CODE=$(python3 -B "$REPO/server/serverctl.py" codeprint "$REPO")
+[ -n "$CODE" ] || { echo "pack-server-kit.sh: the server's files could not be read" >&2; exit 1; }
 mkdir -p "$OUT"
 KIT="$OUT/switchboard-server-kit.tar.gz"
 
@@ -100,10 +113,11 @@ if [ "$VENDOR" = 1 ]; then
 fi
 
 # Python's tarfile makes the same archive on macOS and Linux: sorted names, one time stamp, no owners.
-python3 - "$REPO" "$KIT" "${VERSION:-unknown}${COMMIT:+ ($COMMIT)}" "$STAMP" "$BINARIES" "$SOURCES" "$WHEELS" "$PYDIR" <<'PY'
+python3 - "$REPO" "$KIT" "${VERSION:-unknown}${COMMIT:+ ($COMMIT)}" "$STAMP" "$BINARIES" "$SOURCES" "$WHEELS" "$PYDIR" "$CODE" "$PUBKEY" <<'PY'
 import glob, gzip, io, os, subprocess, sys, tarfile, zipfile
 repo, out, version, stamp = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 binaries, sources, wheels, pydir = sys.argv[5] == '1', sys.argv[6] == '1', sys.argv[7], sys.argv[8]
+code, pubkey = sys.argv[9], sys.argv[10]
 top = 'switchboard-server-kit'
 skip_dirs = {'__pycache__', '.pytest_cache'}
 files = []
@@ -138,13 +152,15 @@ def add(tar, name, data, mode):
 
 raw = io.BytesIO()
 with tarfile.open(fileobj=raw, mode='w', format=tarfile.PAX_FORMAT) as tar:
-    add(tar, 'VERSION', (version + '\n').encode(), 0o644)
+    add(tar, 'VERSION', f'{version}\ncode {code}\n'.encode(), 0o644)
     for f in files:
         rel = os.path.relpath(f, repo)
         with open(f, 'rb') as fh:
             data = fh.read()
         mode = 0o755 if os.access(f, os.X_OK) or rel.startswith('native/dist/') and not rel.endswith('.exe') else 0o644
         add(tar, rel, data, mode)
+    if pubkey:
+        add(tar, 'server/update.pub', (pubkey + '\n').encode(), 0o644)
     pythons = []
     for n in sorted(os.listdir(pydir)) if pydir else []:  # as fetch-python.sh left them: archives, SHA256SUMS, VERSION
         with open(os.path.join(pydir, n), 'rb') as fh:

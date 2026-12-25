@@ -48,6 +48,8 @@ class Base(unittest.TestCase):
         put(c / 'member.key.old', 'M' * 32)
         put(c / 'blocked.json', '{}')
         put(c / 'home-move.json', '{}')
+        put(c / 'home-other.json', '{}')
+        put(c / 'home-change.lock', '')
         put(c / 'home-stepdown.json', '{}')
         put(c / 'fleet.json.bad-20261122-101010', 'zeros')
         put(s / 'paired.json', '{"v": 1, "devices": []}')
@@ -326,6 +328,27 @@ class RefuseTest(Base):
         got = {k: v for k, v in tree(s2).items() if not k.startswith('.home-before')}
         self.assertEqual(got, want)
         self.assertEqual((s2 / '.home-before' / 'threads.json').read_text(), '{"old": true}')
+
+    def test_two_swaps_at_once_lose_nothing(self):
+        out, r, c2, s2 = self.packed()
+        want = {k: v for k, v in self.archive_files(out).items() if not k.endswith('server.json')}
+        args = ['--config', str(c2), '--state', str(s2)]
+        for n in range(15):
+            homestate.stage(c2, s2, out)
+            both = [subprocess.Popen([sys.executable, homestate.__file__, 'swap', *args], stdout=subprocess.PIPE)
+                    for _ in range(2)]
+            said = [json.loads(p.communicate(timeout=60)[0]) for p in both]
+            self.assertEqual(sorted((a['ok'], a.get('kind')) for a in said), [(False, 'nothing'), (True, None)], n)
+            here = {f'{k}/{name}': body for k, d in (('config', c2), ('state', s2)) for name, body in tree(d).items()}
+            self.assertEqual({k: here.get(k) for k in want}, want, n)
+
+    def test_a_swap_that_lost_a_file_does_not_say_ok(self):
+        out, r, c2, s2 = self.packed()
+        homestate.stage(c2, s2, out)
+        (s2 / '.home-staging' / 's' / 'threads.json').unlink()
+        with self.assertRaises(homestate.Refused) as e:
+            homestate.swap(c2, s2)
+        self.assertEqual(e.exception.kind, 'damaged')
 
     def archive_files(self, out):
         with tarfile.open(out) as t:

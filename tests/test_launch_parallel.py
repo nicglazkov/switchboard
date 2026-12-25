@@ -70,12 +70,15 @@ class ParallelLaunchTest(JobBase):
         self.assertEqual((self.state(fresh)['state'], self.state(new)['state']), ('done', 'done'))
 
     def test_no_more_summaries_at_once_than_the_limit(self):
-        at_once, most, guard = [0], [0], threading.Lock()
+        at_once, most, guard, two = [0], [0], threading.Lock(), threading.Event()
 
         def make(tp, sid):
             with guard:
                 at_once[0] += 1
                 most[0] = max(most[0], at_once[0])
+                if at_once[0] == 2:
+                    two.set()
+            two.wait(WAIT)
             time.sleep(0.1)
             with guard:
                 at_once[0] -= 1

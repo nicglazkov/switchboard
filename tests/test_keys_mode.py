@@ -1,10 +1,11 @@
 """Turning keys on and off (server/keys.py's own command, POST /api/keys/mode), a code that is only a link when the
 home has no relay, what Settings says about the downloads with keys only, and the real server started with a port
 and folders of its own (SWITCHBOARD_PORT, SWITCHBOARD_CONFIG_DIR, SWITCHBOARD_STATE_DIR)."""
-import contextlib, io, json, os, re, signal, socket, subprocess, sys, time, unittest, urllib.error, urllib.request
+import contextlib, io, json, os, re, shlex, signal, subprocess, sys, time, unittest, urllib.error, urllib.request
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
+from tests.helpers import free_port
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'server'))
@@ -12,12 +13,6 @@ import keys, nodes, server, serverctl  # noqa: E402
 from tests.test_keys import DAY, NOW, FakeControl, app_for, quiet, write  # noqa: E402
 
 SERVER_JSON = {'bind': ['0.0.0.0'], 'hosts': ['studio'], 'origins': ['http://studio:8130'], 'mine': 'kept as it is'}
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
 
 
 def cfg_dir(**kw):
@@ -101,6 +96,9 @@ class CommandTest(unittest.TestCase):
         self.cfg = cfg_dir()
         self.srv = Readiness(BLOCKED)
         self.addCleanup(self.srv.close)
+        p = mock.patch.object(keys, 'WINDOWS', False)  # what a PC says instead has a test of its own below
+        p.start()
+        self.addCleanup(p.stop)
 
     def run_cmd(self, *args, server=None):
         out = io.StringIO()
@@ -340,7 +338,8 @@ class ModeRouteTest(unittest.TestCase):
     def test_a_server_started_by_hand_says_so_once_and_names_what_to_run(self):
         said, extra = self.refused('checkout', {'keys': 'off'})
         script = Path(server.__file__).resolve().parent / 'keys.py'
-        command = f"python3 {script} off --config {self.d / 'cfg'}"
+        run = f'python3 {shlex.quote(str(script))}'
+        command = f"{run} off --config {shlex.quote(str(self.d / 'cfg'))}"
         self.assertEqual(extra, {'command': command})
         # one message: what happened, why, and what to do, ending with the command the app shows apart
         self.assertEqual(said, 'Nothing was changed. This server was started by hand from a copy of the code, so it cannot '
@@ -349,7 +348,7 @@ class ModeRouteTest(unittest.TestCase):
         self.assertNotIn('git pull', said)  # the words about updating are Settings > Server's
         said, extra = self.refused('checkout', {'keys': 'only', 'force': True})
         self.assertIn(' To switch to keys only, run this on the home computer, ', said)
-        self.assertTrue(extra['command'].startswith(f'python3 {script} only'))
+        self.assertTrue(extra['command'].startswith(f'{run} only'))
 
     def test_on_windows_the_refusal_names_the_powershell_command(self):
         said, extra = self.refused('windows', {'keys': 'off'})
@@ -379,7 +378,7 @@ class ModeRouteTest(unittest.TestCase):
         # the usual settings folder needs no naming; a path with a space is quoted
         text, command = keys.by_hand('checkout', 'both', Path.home() / '.config' / 'switchboard' / 'server.json',
                                      Path('/srv/my sb/server'))
-        self.assertEqual(command, "python3 '/srv/my sb/server/keys.py' on")
+        self.assertEqual(command, f"python3 '{Path('/srv/my sb/server/keys.py')}' on")
 
     def test_turning_keys_on_needs_the_node_on_this_computer(self):
         keys.set_mode(self.d / 'cfg' / 'server.json', 'off')
@@ -478,6 +477,7 @@ class ShutdownTest(unittest.TestCase):
         cfg, _ = quiet(server.ServerConfig, cfg_dir(keys='both'), Path(mkdtemp()))
         app = app_for(cfg, clock=lambda: now[0])
         path = app.state_dir / 'direct_seen.json'
+        app.direct.spawn = lambda fn: fn()  # (written on a thread of its own: here at once)
         app.seen_from('10.0.0.7', 'SwitchboardApp/1')
         now[0] += 30
         app.seen_from('10.0.0.7', 'SwitchboardApp/1')
@@ -519,6 +519,23 @@ class AnnouncementTest(unittest.TestCase):
         self.assertIsNotNone(child.poll(), 'the server stopped, and so did the announcement')
         self.assertIn('bonjour: no longer announcing', said)
         self.assertEqual(self.bonjour.stop(), 0, 'and a second stop has nothing to do')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows ends a program without telling it')
+    def test_on_windows_it_ends_with_a_server_that_is_killed(self):
+        code = ('import bonjour, subprocess, sys, time\nfrom unittest import mock\n'
+                'run = lambda args, **kw: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], **kw)\n'
+                'bonjour.announce(8130, mock.Mock(origins=[]), print, which=lambda t: t, popen=run, zeroconf=lambda: (None, None))\n'
+                'print(bonjour._running[0][1].pid, flush=True)\ntime.sleep(600)')
+        p = subprocess.Popen([sys.executable, '-c', code], cwd=ROOT / 'server', stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close)
+        lines = [p.stdout.readline(), p.stdout.readline()]
+        p.kill()
+        p.wait()
+        time.sleep(2)
+        pid = lines[1].strip()
+        self.assertTrue(pid.isdigit(), lines)
+        left = subprocess.run(['tasklist', '/FI', f'PID eq {pid}', '/NH'], capture_output=True, text=True).stdout
+        self.assertNotIn(f' {pid} ', left)
 
     def test_a_child_that_ignores_being_asked_is_killed(self):
         class Stubborn:

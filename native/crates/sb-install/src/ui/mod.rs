@@ -6,8 +6,9 @@ mod screens;
 mod theme;
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use gpui::{
@@ -90,12 +91,33 @@ pub struct Installer {
     pub uninstall_only: bool,
     pub rows: Vec<Row>,
     pub stuck: bool,
+    /// The window was closed while it worked: it goes as soon as the work is done or undone.
+    pub closing: bool,
     pub notes: Vec<String>,
     pub open_after: bool,
     pub eject_after: bool,
     force_tx: Option<mpsc::Sender<bool>>,
     /// The theme from SB_THEME (screenshots); otherwise it follows the system.
     pub theme_override: Option<bool>,
+}
+
+/// The work that is going on, if any: what asks it to stop, and its thread.
+type Work = (Arc<AtomicBool>, JoinHandle<()>);
+static WORK: Mutex<Option<Work>> = Mutex::new(None);
+
+/// Asks the work to stop. False when there is nothing to wait for: also when it crashed, and will never say it's done.
+fn ask_to_stop(work: Option<&Work>) -> bool {
+    let Some((stop, thread)) = work else { return false };
+    stop.store(true, Ordering::Relaxed);
+    !thread.is_finished()
+}
+
+/// Whether the window closes by itself after work the user didn't want to wait for. Not when there is something to read.
+fn closes_after(res: &Result<Outcome, String>) -> bool {
+    match res {
+        Ok(out) => out.notes.is_empty(),
+        Err(e) => e == crate::swap::STOPPED,
+    }
 }
 
 /// The platform the window is using, so whatever happens it gets its cleanup once the window is gone.
@@ -119,7 +141,17 @@ pub fn run(args: Args) {
     let uninstall = args.uninstall;
     gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {
         assets::load_fonts(cx);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // However this ends (the Dock, signing out), the program waits here for the work, so a swap isn't cut in two.
+        // (Windows gives a program only a few seconds when the user signs out.)
+        cx.on_app_quit(|_| {
+            let work = WORK.lock().ok().and_then(|mut w| w.take());
+            if let Some((stop, thread)) = work {
+                stop.store(true, Ordering::Relaxed);
+                let _ = thread.join();
+            }
+            async {}
+        })
+        .detach();
         cx.bind_keys([KeyBinding::new(if MAC { "cmd-q" } else { "ctrl-q" }, Quit, None)]);
         let name = crate::brand::NAME;
         cx.set_menus(vec![Menu::new(format!("Install {name}")).items([MenuItem::action("Quit", Quit)])]);
@@ -140,7 +172,18 @@ pub fn run(args: Args) {
             ..Default::default()
         };
         let args = Arc::new(args);
-        match cx.open_window(opts, move |window, cx| cx.new(|cx| Installer::new(&args, window, cx))) {
+        let made = cx.open_window(opts, move |window, cx| {
+            let view = cx.new(|cx| Installer::new(&args, window, cx));
+            let (close, quit) = (view.clone(), view.clone());
+            window.on_window_should_close(cx, move |_, cx| close.update(cx, |v, cx| v.may_close(cx)));
+            cx.on_action(move |_: &Quit, cx| {
+                if quit.update(cx, |v, cx| v.may_close(cx)) {
+                    cx.quit();
+                }
+            });
+            view
+        });
+        match made {
             Ok(_) => {
                 cx.on_window_closed(|cx, _| cx.quit()).detach();
             }
@@ -186,6 +229,7 @@ impl Installer {
             uninstall_only: args.uninstall,
             rows: vec![],
             stuck: false,
+            closing: false,
             notes: vec![],
             open_after: false,
             // On by default: the disk image isn't needed once the app is installed.
@@ -248,7 +292,7 @@ impl Installer {
             rows.into_iter().map(|task| Row { task, state: RowState::Waiting, detail: String::new() }).collect();
         self.uninstalling = false;
         let (p, choices) = (self.p.clone(), self.choices);
-        self.spawn(cx, move |ask, ev| flow::install(p.as_ref(), &setup, choices, ask, ev));
+        self.spawn(cx, move |stop, ask, ev| flow::install(p.as_ref(), &setup, choices, stop, ask, ev));
     }
 
     pub fn uninstall_plan(&self) -> Option<uninstall::Plan> {
@@ -295,29 +339,46 @@ impl Installer {
             rows.into_iter().map(|task| Row { task, state: RowState::Waiting, detail: String::new() }).collect();
         self.uninstalling = true;
         let p = self.p.clone();
-        self.spawn(cx, move |ask, ev| flow::uninstall(p.as_ref(), &plan, ask, ev));
+        self.spawn(cx, move |stop, ask, ev| flow::uninstall(p.as_ref(), &plan, stop, ask, ev));
     }
 
     /// Runs a flow on a worker thread and feeds its events to the screen.
     fn spawn(
         &mut self,
         cx: &mut Context<Self>,
-        work: impl FnOnce(&mut dyn FnMut() -> bool, &mut dyn FnMut(Event)) -> Result<Outcome, String> + Send + 'static,
+        work: impl FnOnce(flow::Stop, &mut dyn FnMut() -> bool, &mut dyn FnMut(Event)) -> Result<Outcome, String>
+        + Send
+        + 'static,
     ) {
         let (tx, rx) = mpsc::channel::<Msg>();
         let (force_tx, force_rx) = mpsc::channel::<bool>();
         self.force_tx = Some(force_tx);
         self.stuck = false;
         self.notes.clear();
-        std::thread::spawn(move || {
+        self.closing = false;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_too = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let stop = || stop_too.load(Ordering::Relaxed);
             let ev_tx = tx.clone();
             let mut ev = move |e: Event| {
                 let _ = ev_tx.send(Msg::Event(e));
             };
-            let mut ask = move || force_rx.recv().unwrap_or(false);
-            let res = work(&mut ask, &mut ev);
+            let mut ask = || {
+                loop {
+                    match force_rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(yes) => return yes,
+                        Err(mpsc::RecvTimeoutError::Timeout) if !stop() => {}
+                        Err(_) => return false,
+                    }
+                }
+            };
+            let res = work(&stop, &mut ask, &mut ev);
             let _ = tx.send(Msg::Finished(res));
         });
+        if let Ok(mut w) = WORK.lock() {
+            *w = Some((stop, thread));
+        }
         self.go(Screen::Working, cx);
         cx.spawn(async move |this, cx| {
             loop {
@@ -363,7 +424,23 @@ impl Installer {
         cx.notify();
     }
 
+    /// Whether the window can go now. While it works it can't: the work is asked to stop, and the window goes after.
+    fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.screen != Screen::Working {
+            return true;
+        }
+        if !WORK.lock().is_ok_and(|w| ask_to_stop(w.as_ref())) {
+            return true;
+        }
+        self.closing = true;
+        cx.notify();
+        false
+    }
+
     fn on_finished(&mut self, res: Result<Outcome, String>, cx: &mut Context<Self>) {
+        if self.closing && closes_after(&res) {
+            return cx.quit();
+        }
         self.force_tx = None;
         self.stuck = false;
         match res {
@@ -478,6 +555,7 @@ impl Installer {
             uninstall_only: false,
             rows: vec![],
             stuck: false,
+            closing: false,
             notes: vec![],
             open_after: false,
             eject_after: false,
@@ -633,5 +711,32 @@ impl Installer {
     pub fn sample_plan(&self) -> Option<uninstall::Plan> {
         let (_, app, _) = self.installed.as_ref()?;
         Some(uninstall::plan(&self.p.layout(app), self.remove_data, |_| true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_waits_for_work_but_not_for_work_that_crashed() {
+        assert!(!ask_to_stop(None));
+        let (go, wait) = mpsc::channel::<()>();
+        let work = (Arc::new(AtomicBool::new(false)), std::thread::spawn(move || wait.recv().unwrap()));
+        assert!(ask_to_stop(Some(&work)));
+        assert!(work.0.load(Ordering::Relaxed), "it was asked to stop");
+        drop(go); // and now it crashes
+        while !work.1.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(!ask_to_stop(Some(&work)));
+    }
+
+    #[test]
+    fn a_closed_window_stays_only_to_say_something() {
+        assert!(closes_after(&Ok(Outcome::default())));
+        assert!(closes_after(&Err(crate::swap::STOPPED.into())));
+        assert!(!closes_after(&Ok(Outcome { notes: vec!["The old copy couldn't be removed.".into()] })));
+        assert!(!closes_after(&Err("Couldn't copy the app (disk full). Nothing was changed.".into())));
     }
 }

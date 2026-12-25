@@ -10,11 +10,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const HANG: Duration = Duration::from_secs(8);
 /// At most one sample per this long: a long freeze is captured once.
 const EVERY: Duration = Duration::from_secs(600);
+/// The watchdog looks once a second: this long since its last look says it was paused itself.
+const PAUSED: Duration = Duration::from_secs(4);
 /// Samples kept in the log folder.
 const KEEP: usize = 5;
 
 static BEAT: AtomicU64 = AtomicU64::new(0);
 
+/// Milliseconds since the first call, from the clock that never jumps when the time of day is set. On macOS and Linux
+/// it stands still while the computer sleeps.
+fn up_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// The time of day, for file names.
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -31,66 +41,76 @@ pub enum Step {
     Back,
 }
 
-/// The watchdog's memory between looks.
+/// The watchdog's memory between looks. Every time here is in milliseconds of one clock (`up_ms`): two clocks that
+/// disagree about a sleep once made a healthy app look stuck for as long as the computer slept (#251).
 #[derive(Default)]
 pub struct Watch {
+    last_look: Option<u64>,
+    /// When the watchdog itself last came back from a pause (the computer slept): no silence counts from before it.
+    woke: u64,
+    /// The beat that was already too old at the last look: it takes two looks to call the main thread stuck.
+    doubt: Option<u64>,
     stuck_since_beat: Option<u64>,
-    last_sample: Option<Instant>,
+    last_sample: Option<u64>,
 }
 
 impl Watch {
-    /// One look: the last beat `beat_age` ago (beat stamp `beat`), at `now`. `slept`: the watchdog itself was paused
-    /// (the computer slept), so a stale beat says nothing.
-    pub fn look(&mut self, beat: u64, beat_age: Duration, slept: bool, now: Instant) -> Step {
-        if slept {
+    /// One look at `now`, when the last beat was at `beat`.
+    pub fn look(&mut self, beat: u64, now: u64) -> Step {
+        let paused = self.last_look.is_some_and(|t| now.saturating_sub(t) > PAUSED.as_millis() as u64);
+        self.last_look = Some(now);
+        if paused {
+            self.woke = now;
+            self.doubt = None;
             self.stuck_since_beat = None;
             return Step::Nothing;
         }
-        match self.stuck_since_beat {
-            Some(b) if beat != b => {
-                self.stuck_since_beat = None;
-                Step::Back
+        if let Some(b) = self.stuck_since_beat {
+            if beat == b {
+                return Step::Nothing;
             }
-            Some(_) => Step::Nothing,
-            None if beat_age >= HANG => {
-                self.stuck_since_beat = Some(beat);
-                let sample = self.last_sample.is_none_or(|t| now.duration_since(t) >= EVERY);
-                if sample {
-                    self.last_sample = Some(now);
-                }
-                Step::Stuck { sample }
-            }
-            None => Step::Nothing,
+            self.stuck_since_beat = None;
+            return Step::Back;
         }
+        if now.saturating_sub(beat.max(self.woke)) < HANG.as_millis() as u64 {
+            self.doubt = None;
+            return Step::Nothing;
+        }
+        if self.doubt != Some(beat) {
+            self.doubt = Some(beat);
+            return Step::Nothing;
+        }
+        self.stuck_since_beat = Some(beat);
+        let sample = self.last_sample.is_none_or(|t| now.saturating_sub(t) >= EVERY.as_millis() as u64);
+        if sample {
+            self.last_sample = Some(now);
+        }
+        Step::Stuck { sample }
     }
 }
 
 /// Starts the beat on the main thread and the watchdog beside it.
 pub fn start(cx: &mut gpui::App) {
-    BEAT.store(now_ms(), Ordering::Relaxed);
+    BEAT.store(up_ms(), Ordering::Relaxed);
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            BEAT.store(now_ms(), Ordering::Relaxed);
+            BEAT.store(up_ms(), Ordering::Relaxed);
         }
     })
     .detach();
     let spawned = std::thread::Builder::new().name("sb-hang".into()).spawn(|| {
         let mut w = Watch::default();
-        let mut last = Instant::now();
         let mut stuck_at = 0u64;
         loop {
             std::thread::sleep(Duration::from_secs(1));
-            let now = Instant::now();
-            let slept = now.duration_since(last) > Duration::from_secs(4);
-            last = now;
             let beat = BEAT.load(Ordering::Relaxed);
-            let age = Duration::from_millis(now_ms().saturating_sub(beat));
-            match w.look(beat, age, slept, now) {
+            let now = up_ms();
+            match w.look(beat, now) {
                 Step::Nothing => {}
                 Step::Stuck { sample } => {
                     stuck_at = beat;
-                    log::warn!("main thread stuck for {}s", age.as_secs());
+                    log::warn!("main thread stuck for {}s", now.saturating_sub(beat.max(w.woke)) / 1000);
                     if sample {
                         capture("hang");
                     }
@@ -175,26 +195,47 @@ fn civil(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
 
+    /// Looks once a second from `from` to `to` (in seconds) at a beat that stays at `beat`: what it did, and when.
+    fn looks(w: &mut Watch, beat: u64, from: u64, to: u64) -> Vec<(u64, Step)> {
+        (from..=to).map(|s| (s, w.look(beat * 1000, s * 1000))).filter(|(_, step)| *step != Step::Nothing).collect()
+    }
+
     #[test]
     fn a_stall_past_the_limit_samples_once_and_logs_when_it_ends() {
         let mut w = Watch::default();
-        let t0 = Instant::now();
-        assert_eq!(w.look(1, Duration::from_secs(2), false, t0), Step::Nothing);
-        assert_eq!(w.look(1, HANG, false, t0), Step::Stuck { sample: true });
-        assert_eq!(w.look(1, HANG + Duration::from_secs(5), false, t0), Step::Nothing, "one stall, one capture");
-        assert!(w.look(2, Duration::ZERO, false, t0) == Step::Back);
-        // Another stall a minute later is logged but not sampled again.
-        let t1 = t0 + Duration::from_secs(60);
-        assert_eq!(w.look(2, HANG, false, t1), Step::Stuck { sample: false });
-        assert!(w.look(3, Duration::ZERO, false, t1) == Step::Back);
-        let t2 = t0 + EVERY;
-        assert_eq!(w.look(3, HANG, false, t2), Step::Stuck { sample: true });
+        assert_eq!(looks(&mut w, 1, 1, 8), []);
+        // too old at 9 s, and still at the look after it; one stall, one capture
+        assert_eq!(looks(&mut w, 1, 9, 30), [(10, Step::Stuck { sample: true })]);
+        assert_eq!(looks(&mut w, 31, 31, 38), [(31, Step::Back)]);
+        // Another stall soon after is logged but not sampled again.
+        assert_eq!(looks(&mut w, 31, 39, 50), [(40, Step::Stuck { sample: false })]);
+        for s in 51..=700 {
+            assert_eq!(w.look(s * 1000, s * 1000), if s == 51 { Step::Back } else { Step::Nothing });
+        }
+        assert_eq!(looks(&mut w, 700, 701, 720), [(709, Step::Stuck { sample: true })]);
+    }
+
+    #[test]
+    fn a_beat_that_comes_between_the_two_looks_is_no_stall() {
+        let mut w = Watch::default();
+        assert_eq!(looks(&mut w, 1, 1, 9), []);
+        assert_eq!(looks(&mut w, 10, 10, 17), []);
     }
 
     #[test]
     fn a_stale_beat_after_the_computer_slept_is_not_a_hang() {
+        // A clock that counts the sleep (Windows): the watchdog looks first, and the main thread needs a few seconds.
         let mut w = Watch::default();
-        assert_eq!(w.look(1, Duration::from_secs(3600), true, Instant::now()), Step::Nothing);
+        assert_eq!(looks(&mut w, 5, 1, 5), []);
+        assert_eq!(looks(&mut w, 5, 3605, 3611), []);
+        assert_eq!(looks(&mut w, 3612, 3612, 3619), []);
+        // One that stops during the sleep (macOS, Linux): nothing jumps.
+        let mut w = Watch::default();
+        assert_eq!(looks(&mut w, 5, 1, 7), []);
+        // Stuck since it woke: still found, counted from the wake.
+        let mut w = Watch::default();
+        assert_eq!(looks(&mut w, 5, 1, 5), []);
+        assert_eq!(looks(&mut w, 5, 3605, 3620), [(3614, Step::Stuck { sample: true })]);
     }
 
     #[test]

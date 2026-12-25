@@ -124,8 +124,13 @@ A code works once, for 10 minutes.
 The installer adds the home computer itself, so its own chats show on the board. If they don't, run
 `switchboard link` there.
 
-Setup's last question is each computer's Claude folder, the folder where new chats start. Press ++enter++ to take
+Setup then asks for each computer's Claude folder, the folder where new chats start. Press ++enter++ to take
 the home folder, or type a number to open a folder first.
+
+### Leave the optional settings off, or pick some
+
+Setup ends with the optional settings. They're all off, and ++enter++ leaves them off. Type `c` if you want to go
+through them. You can change them later in **Settings**.
 
 ### Get the app
 

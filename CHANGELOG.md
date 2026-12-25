@@ -3,6 +3,53 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.24 (2026-12-25)
+
+### Added
+
+- Setup has a new look. A picture of lighthouses shows your computers and accounts as you set them up.
+- Setup asks about each optional setting, says what it sends or changes and whether it uses your plan, and they all start off.
+- You can run setup again from Settings > Server.
+- Your iPhone can tell you when a chat asks something, or finishes after five minutes of work or more. Each has a switch. If you already get notifications, both are on after the update.
+- Server: a Windows home computer can send notifications to your iPhone.
+- Claude can send a task to a computer that's off and have it start when that computer is back on.
+- History shows a summary of a Codex chat on the desktop, like it does for Claude chats. Codex chats you started outside Switchboard are only listed if you turn that on in Settings.
+- Chat names can be in any language, with emoji and punctuation. The iPhone app doesn't take these yet.
+
+### Changed
+
+- Server: computer names in the bind setting of server.json no longer work, except localhost. If yours has one, replace it with the computer's address before you update. The server can also listen on IPv6 now.
+- Server: update the home computer first and then your other computers, so a task or a busy computer isn't reported wrong.
+- Server: if you set up your home computer from inside the Mac or Linux app, Update server fails this one time. Run the install line from the docs, under Updates, on it once.
+- A question stays in Needs you until you answer it, dismiss it or a day passes, even after the chat goes cold.
+- Some earlier versions turned on optional settings by mistake. The desktop app asks you once if you want to keep them on.
+- Server: it checks that an update was signed by us before it installs it.
+- Linux: the desktop app is now named switchboard-app, so it no longer replaces the server's switchboard command.
+
+### Fixed
+
+- If your plan is reset early, Switchboard shows the new usage, and the budget and hard limit follow it.
+- Server: an update that fails or gets interrupted leaves you with one whole version running, the old one if the new one wasn't finished, and only one update can run at a time.
+- Linux: from this version on, your chats keep running when the link program restarts, updates or is uninstalled. Restarting it before you install this version can still end them, and so does going back.
+- A computer you remove stays removed, even if the hub was down, and so does a computer or phone you removed after the backup you restore. After a restore, check your list of paired computers.
+- Running chats stay on the list and aren't stopped by mistake, even when their computer is slow, their agents are still working or your app loses its connection for a moment.
+- A task Claude sent to another computer starts only once, keeps its schedule, and isn't called done when it ended with a question.
+- Changes and messages for a busy chat add up to one relaunch and survive a server restart. If a move fails, you're told that your message wasn't sent.
+- Codex chats stay on the board before their first message, after /new and when you reopen one in your own terminal. Hiding one stops it first.
+- Linux: Codex chats on an API key start now.
+- A terminal no longer freezes during a large paste, and tells you if the connection cut a paste off. Pastes wait while a chat reconnects, and closing a terminal that's running something asks first.
+- Held messages reach the new chat whole, answer cards that take a while show up, and a model you picked from a long list stays picked.
+- Turning off a setting, updating or uninstalling no longer removes your own text in CLAUDE.md, your hooks or your status line, and running setup again keeps your other server settings.
+- A settings file that's busy for a moment is never taken for an empty one, so your folders, tools, names and hooks stay.
+- Importing a tool to the Library shows which files go along and leaves keys out, and a downloaded project can't pull your private files or another project's memory into a chat.
+- A pasted API key is forgotten when you cancel, Sign in works again after you close its tab, and notification text no longer shows to other users of the home computer.
+- Uninstalling lists everything it leaves and why, and the Library drops old versions of tools that no chat uses.
+- The app does less work when nothing changes, saves without stalling, looks for updates again soon after a check fails, and History reads a chat again after an error.
+- Windows: no more black windows while setting up a server, a slow WSL doesn't freeze the app, and editing keys work in PowerShell and Command Prompt.
+- Windows: installing works when your user folder has a space, an apostrophe or an accent, and uninstalling works from the app's own folder.
+- Windows: a computer that only uses keys takes over properly after an update. This starts with the update after this one, so for this one sign out and back in.
+- macOS and Linux: a Mac home computer can be reached away from home again, and Linux finds leftover Claude processes and stops warning about MCP servers that work.
+
 ## 0.9.23 (2026-12-24)
 
 ### Added
