@@ -10,9 +10,8 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{self, TermMode};
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, Font, FontFallbacks, FontFeatures, FontId, FontStyle, FontWeight, Hsla,
-    Path, PathBuilder, Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun, Window, bounds, fill, outline,
-    point, px, size,
+    App, BorderStyle, Bounds, ContentMask, Font, FontFallbacks, FontId, FontStyle, FontWeight, Hsla, Path, PathBuilder,
+    Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun, Window, bounds, fill, outline, point, px, size,
 };
 
 use super::colors::Palette;
@@ -37,9 +36,7 @@ pub fn font() -> Font {
     Font {
         family: family.into(),
         // Every ligature off: a terminal pins one glyph to each cell.
-        features: FontFeatures(std::sync::Arc::new(
-            ["calt", "liga", "clig", "dlig", "rlig"].iter().map(|t| (t.to_string(), 0)).collect(),
-        )),
+        features: crate::ui::no_ligatures(),
         fallbacks: Some(FontFallbacks::from_fonts(fallbacks)),
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,

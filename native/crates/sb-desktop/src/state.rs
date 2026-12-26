@@ -251,6 +251,11 @@ fn tag_chat(tag: &str, jobs: &[Job], known: impl Fn(&str) -> bool) -> Option<Str
     known(&key).then_some(key)
 }
 
+/// What `busy` calls a change to the queue: the item's id, or the chat's key for one that isn't in it yet.
+pub fn later_busy(id: &str) -> String {
+    format!("later:{id}")
+}
+
 /// A refresh that left before a change made here showed has the old value of what changed.
 fn overtaken(edits_then: u64, edits_now: u64) -> bool {
     edits_then != edits_now
@@ -848,6 +853,12 @@ pub struct AppState {
     /// The questions of that kind that are open: their buttons stay dead for a moment after that changed.
     pub start_quiet: crate::ui::Quiet<Vec<String>>,
     pub start_shut: HashSet<String>,
+    /// The chats at a limit and what waits for them: the same for the button on their card.
+    pub limit_quiet: crate::ui::Quiet<Vec<String>>,
+    /// The items of the queue whose last change the server took.
+    pub later_took: HashSet<String>,
+    /// What chats ask themselves, and the answers given here (requests.rs).
+    pub requests: crate::requests::Requests,
     /// Chats whose Start fresh was clicked in their own terminal: that tab opens the new chat when it is ready.
     pub fresh_here: HashSet<String>,
     /// Chats opened again while the stop from closing their tab was still on its way: the stop is called off once
@@ -936,6 +947,9 @@ pub struct AppState {
     /// v2: threads by chat key, for History and "This continues...".
     pub threads: HashMap<String, ThreadView>,
     needs: Option<HashSet<String>>,
+    /// The server's alerts, as told on this computer (alerts.rs), and whether questions were among them last time.
+    alerts: crate::alerts::Alerts,
+    asks_from: bool,
     /// The waiting spell each chat was last notified for (when it last did something): a chat that flickers out of
     /// "needs you" and back, or is held again with nothing new, is not notified twice.
     notified: HashMap<String, i64>,
@@ -946,6 +960,9 @@ pub struct AppState {
     /// Bumped by each change made here that the snapshot shows at once (a rename, Keep running, the budget): a
     /// refresh that was already on its way has the old value, so it is read again instead.
     edits: u64,
+    /// Tests: what was asked of the queue.
+    #[cfg(test)]
+    pub(crate) later_sent: Vec<serde_json::Value>,
     seq: u64,
     settings_path: Option<PathBuf>,
     typed: crate::typed::Typed,
@@ -1125,6 +1142,9 @@ impl AppState {
                 start_all: HashSet::new(),
                 start_quiet: Default::default(),
                 start_shut: HashSet::new(),
+                limit_quiet: Default::default(),
+                later_took: HashSet::new(),
+                requests: Default::default(),
                 fresh_here: HashSet::new(),
                 stop_off: HashSet::new(),
                 close_stop: HashSet::new(),
@@ -1173,10 +1193,14 @@ impl AppState {
                 threads: HashMap::new(),
                 needs: None,
                 notified: HashMap::new(),
+                alerts: Default::default(),
+                asks_from: false,
                 inflight: false,
                 trying: None,
                 again: false,
                 edits: 0,
+                #[cfg(test)]
+                later_sent: Vec::new(),
                 seq: 0,
                 typed: crate::typed::Typed::load(settings_path.as_deref().map(crate::typed::path), AppState::now()),
                 typed_wait: gpui::Task::ready(()),
@@ -1396,6 +1420,8 @@ impl AppState {
                 self.snap = snap;
                 self.settle_sign_ins();
                 self.settle_starts();
+                self.settle_limits();
+                self.settle_requests(cx);
                 self.apply_stars(now);
                 self.groups_server = self.snap.groups.clone();
                 self.apply_groups(now);
@@ -1433,6 +1459,7 @@ impl AppState {
                 if same && hidden == self.hidden.len() && !settled {
                     return;
                 }
+                self.notify_alerts(cx);
                 self.notify_needs(cx);
             }
             Err(e) => {
@@ -2070,6 +2097,49 @@ impl AppState {
 
     // ---------- notifications ----------
 
+    /// Posts what the server says is news (#158), once for each alert, and takes it back when it leaves the list: it was
+    /// answered or dismissed, here or on any other device.
+    fn notify_alerts(&mut self, cx: &mut Context<Self>) {
+        // With its switch for questions off, the server leaves them out. That switch is about the phones: this computer has its
+        // own, so the app then goes on seeing questions for itself.
+        let asks = self.prefs.as_ref().is_some_and(|p| p.notify.iter().any(|n| n.key == "ask" && n.on));
+        let from = self.snap.alerts.is_some() && asks;
+        // A change of who decides hands over what was told, so nothing is told twice and nothing is left out.
+        let mut own = None;
+        if from != self.asks_from {
+            own = self.needs.take().filter(|_| from);
+            if !from {
+                self.needs = Some(self.alerts.heard());
+            }
+        }
+        self.asks_from = from;
+        let Some(list) = &self.snap.alerts else { return };
+        let now = Self::now();
+        let waits = self.snap.sessions().iter().filter(|s| s.needs_you(now)).map(|s| s.key.clone()).collect();
+        let step = self.alerts.step(list, from, own, &waits);
+        for tag in &step.gone {
+            cx.dismiss_system_notification(tag);
+        }
+        if !self.notify_on() || cx.active_window().is_some() {
+            return;
+        }
+        for a in &step.new {
+            if self.is_hidden(&a.key()) {
+                continue;
+            }
+            self.alerts.posted(a);
+            cx.show_system_notification(SystemNotification {
+                tag: a.key().into(),
+                title: a.title.clone().into(),
+                body: format!("{}: {}", a.on, a.text).into(),
+                actions: vec![],
+            });
+        }
+    }
+
+    /// The app's own way: for an older server, while the home computer is away, and while the server leaves questions out.
+    /// Else it only watches for held messages, which are never among the server's alerts.
+    ///
     /// Posts a notification when a chat starts needing you, and takes it back when it stops. Never on the first
     /// load (that would replay everything), never while a Switchboard window is in front, and once per waiting
     /// spell: a chat that drops out of "needs you" for a poll and comes back has nothing new to say.
@@ -2081,6 +2151,7 @@ impl AppState {
             .into_iter()
             // Parked chats (waiting more than a day) neither count nor notify.
             .filter(|s| !s.stale && !self.is_hidden(&s.key) && s.needs_you(now))
+            .filter(|s| !self.asks_from || s.lamp(now) == sb_core::Lamp::Held)
             .map(|s| s.key.clone())
             .collect();
         let spell = |s: &sb_core::Session| s.active.round() as i64;
@@ -3895,6 +3966,47 @@ impl AppState {
         );
     }
 
+    /// Notes which chats stand at a limit, so that a button that has just come up takes no press.
+    pub fn settle_limits(&mut self) {
+        let of = |s: &sb_core::Session| format!("{} {}", s.key, self.snap.later_of(s).map_or("", |i| i.id.as_str()));
+        let mut now: Vec<String> = self.snap.sessions().into_iter().filter(|s| s.at_limit.is_some()).map(of).collect();
+        now.sort();
+        self.limit_quiet.see(now);
+    }
+
+    /// Changes what waits to start (sb_core::later). One press at a time for each item.
+    pub fn later_op(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
+        let word = |k: &str| body[k].as_str().unwrap_or_default().to_string();
+        let new = word("op") == "continue";
+        let busy = later_busy(&if new { format!("{}:{}", word("machine"), word("sid")) } else { word("id") });
+        if !self.busy.insert(busy.clone()) {
+            return;
+        }
+        #[cfg(test)]
+        self.later_sent.push(body.clone());
+        let id = word("id");
+        self.later_took.remove(&id);
+        cx.notify();
+        self.call(
+            cx,
+            move |core| core.later_op(&body),
+            move |st, res, cx| {
+                st.busy.remove(&busy);
+                match res {
+                    Ok(items) => {
+                        st.snap.later = items;
+                        st.later_took.insert(id);
+                        st.settle_limits();
+                        st.edits += 1;
+                    }
+                    Err(e) => st.toast("Couldn't change that", Some(e.to_string()), true, cx),
+                }
+                st.refresh(cx);
+                cx.notify();
+            },
+        );
+    }
+
     pub fn group_op(&mut self, op: sb_core::groups::Op, cx: &mut Context<Self>) -> String {
         use sb_core::groups::Op;
         let now = Self::now();
@@ -5094,6 +5206,45 @@ mod list_tests {
         app.update(cx, |s, _| {
             assert!(s.acct_err.is_some());
             assert_eq!(s.with_ties(&a).folders_on("studio"), ["/a", "/b"]);
+        });
+    }
+
+    /// A board with one chat that waits, and what the server says is news about it.
+    fn waiting(alerts: serde_json::Value) -> Snapshot {
+        let raw = serde_json::json!({"alerts": alerts, "machines": [{"name": "studio", "label": "Studio", "online": true,
+            "sessions": [{"sid": "a", "title": "One", "kind": "background", "status": "waiting", "activity": "needs",
+                "active": AppState::now() - 60.}]}]});
+        sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), AppState::now())
+    }
+
+    #[gpui::test]
+    fn questions_come_from_the_server_only_while_it_lists_them(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            let mut look = |s: &mut AppState, alerts, asks: Option<bool>| {
+                s.snap = waiting(alerts);
+                s.prefs = asks.map(|on| {
+                    serde_json::from_value(
+                        serde_json::json!({"notify": [{"key": "ask", "label": "Questions", "on": on}]}),
+                    )
+                    .unwrap()
+                });
+                s.notify_alerts(cx);
+                s.notify_needs(cx);
+                (s.asks_from, s.needs.as_ref().map_or(0, |n| n.len()))
+            };
+            let list = serde_json::json!([{"id": "1", "machine": "studio", "sid": "a", "where": "Studio"}]);
+            assert_eq!(look(s, serde_json::Value::Null, Some(true)), (false, 1), "an older server");
+            assert_eq!(look(s, list.clone(), None), (false, 1), "nobody knows yet what the server lists");
+            assert_eq!(
+                look(s, serde_json::json!([]), Some(false)),
+                (false, 1),
+                "the phones' switch for questions is off"
+            );
+            assert_eq!(look(s, list, Some(true)), (true, 0), "the server's list, and no second one beside it");
+            assert_eq!(look(s, serde_json::Value::Null, Some(true)), (false, 1), "the home computer is away");
+            assert_eq!(look(s, serde_json::json!([]), Some(true)), (true, 0), "back, and not listed yet");
+            assert!(s.alerts.heard().contains("studio:a"));
         });
     }
 }

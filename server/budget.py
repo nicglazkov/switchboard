@@ -462,6 +462,14 @@ class Budget:
     def _state(self):
         return _jload(self.state_path, {})
 
+    def stopped_at(self, machine, sid, day):
+        """When the hard limit stopped this chat on that day, or None (carryon.py)."""
+        for e in reversed(_jload(self.events_path, [])):
+            if isinstance(e, dict) and e.get('kind') == 'hard' and e.get('day') == day and isinstance(e.get('at'), (int, float)) \
+                    and any(isinstance(x, dict) and x.get('machine') == machine and x.get('sid') == sid for x in e.get('stopped') or []):
+                return e['at']
+        return None
+
     def _event(self, e):
         e = dict(e, at=self.app.clock())
         with self.lock:

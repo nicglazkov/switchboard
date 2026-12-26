@@ -268,6 +268,15 @@ class GuardEventTest(unittest.TestCase):
         self.assertIsNone(self.run_hook(self.ups('fix the lights')))   # cold + big: pass used here
         self.assertFalse((self.sb.paths()['state'] / 'S1.pass').exists())
 
+    def test_a_message_someone_agreed_to_passes_once(self):
+        self.sb.agreed_put(' carry on ', 'j1', self.now)
+        self.assertIsNotNone(self.run_hook(self.ups('something else')))
+        self.assertIsNone(self.run_hook(self.ups('carry on')))
+        self.assertIsNotNone(self.run_hook(self.ups('carry on')))
+        self.sb.agreed_put('later', 'j2', self.now - self.sb.PENDING_TTL - 1)
+        self.assertIsNotNone(self.run_hook(self.ups('later')))
+        self.assertEqual(list(self.sb.paths()['state'].glob('*.agreed')), [])
+
     def test_notify_falls_back_to_tailscale(self):
         tried = []
         def fake_open(req, timeout):

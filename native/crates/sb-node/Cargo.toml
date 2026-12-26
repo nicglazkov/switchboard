@@ -32,5 +32,15 @@ futures-util = "=0.3.34"
 serde.workspace = true
 serde_json.workspace = true
 
+# An older node that an update left running (older.rs). The version other crates here already build.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tokio = { version = "=1.53.3", features = ["test-util"] }

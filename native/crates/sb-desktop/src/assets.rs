@@ -27,6 +27,7 @@ static ICONS: &[(&str, &[u8])] = icons![
     "bg",
     "bolt",
     "check",
+    "branch",
     "chev",
     "clock",
     "close",

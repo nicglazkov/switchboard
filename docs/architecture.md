@@ -89,8 +89,10 @@ Routes:
   tokens and result. The computer reads the start and the end of each subagent's transcript when asked.
 - `GET /api/folder_check/<m>?folder=`: answers `yes`, `ask` or `no`.
 - `POST /api/machines {op: "roam"}`: turns "Anywhere in home" on or off.
+- `POST /api/machines {op: "claude_answers"}`: whether the questions of that computer's Claude chats may be answered from
+  Switchboard. Off until a person turns it on in Settings. While it's on, the helper keeps a hook in Claude Code's settings there.
 - `POST /api/machines {op: "agy_answers"}`: whether the questions of that computer's Antigravity chats may be answered from
-  Switchboard. `opencode_answers` is the same for its OpenCode chats and `copilot_answers` for its GitHub Copilot chats. Off until someone turns it on. Claude's prompts go by the file `answer.on` only.
+  Switchboard. `opencode_answers` is the same for its OpenCode chats and `copilot_answers` for its GitHub Copilot chats. Off until someone turns it on.
 - `POST /api/privacy_settings {machine}`: opens the Files and Folders pane on that Mac's screen.
 
 ### Optional settings

@@ -71,7 +71,7 @@ pub fn kind_tag(t: &Theme, k: AskKind) -> gpui::Div {
 }
 
 /// A button whose label wraps instead of running out of a narrow card: never wider than its row, at least `h` tall.
-fn btn(t: &Theme, id: impl Into<gpui::ElementId>, primary: bool, on: bool) -> gpui::Stateful<gpui::Div> {
+pub fn btn(t: &Theme, id: impl Into<gpui::ElementId>, primary: bool, on: bool) -> gpui::Stateful<gpui::Div> {
     let b = if primary { ui::primary_btn(t, id, 32.) } else { ui::line_btn(t, id, 32.) };
     b.h_auto().min_h(px(32.)).py(px(5.)).max_w_full().text_size(px(13.)).line_height(relative(1.35)).when(
         on && !primary,
@@ -83,7 +83,7 @@ fn btn(t: &Theme, id: impl Into<gpui::ElementId>, primary: bool, on: bool) -> gp
     )
 }
 
-fn label(text: impl Into<SharedString>) -> gpui::Div {
+pub fn label(text: impl Into<SharedString>) -> gpui::Div {
     ui::wrap(text).flex_shrink(1.)
 }
 
@@ -123,7 +123,7 @@ fn check_row(t: &Theme, id: SharedString, on: bool, text: &str) -> gpui::Statefu
 }
 
 /// A one-line field (the note, "Or type it...").
-fn field(t: &Theme, inp: &Entity<InputState>) -> gpui::Div {
+pub fn field(t: &Theme, inp: &Entity<InputState>) -> gpui::Div {
     div()
         .w_full()
         .min_w_0()
@@ -141,7 +141,7 @@ fn field(t: &Theme, inp: &Entity<InputState>) -> gpui::Div {
         .child(div().flex_1().min_w_0().child(gpui_base::Input::new(inp)))
 }
 
-fn section(t: &Theme) -> gpui::Div {
+pub fn section(t: &Theme) -> gpui::Div {
     div().w_full().min_w_0().pt(px(10.)).border_t_1().border_color(t.line).flex().flex_col().gap(px(6.))
 }
 
@@ -150,7 +150,7 @@ impl BoardView {
     /// window shows no details, so the form is left as it is.
     pub fn ask_inputs(&mut self, key: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = key else { return };
-        let Some(a) = self.app.read(cx).snap.session(&key).and_then(|s| s.ask_now(AppState::now())) else { return };
+        let Some(a) = self.waiting_ask(&key, cx) else { return };
         let sig = sig(&a);
         let win = window.window_handle().window_id();
         if self.ask.as_ref().is_some_and(|f| f.key == key && f.sig == sig && f.win == win) {
@@ -213,13 +213,19 @@ impl BoardView {
         });
     }
 
-    fn ask_event(&mut self, ev: &InputEvent, cx: &mut Context<Self>) {
+    pub fn ask_event(&mut self, ev: &InputEvent, cx: &mut Context<Self>) {
         match ev {
             InputEvent::Focus => self.ask_focus = true,
             InputEvent::Blur => self.ask_focus = false,
             _ => {}
         }
         cx.notify();
+    }
+
+    /// What chat `key` asks to be answered by typing (AppState::ask_of).
+    fn waiting_ask(&self, key: &str, cx: &Context<Self>) -> Option<Ask> {
+        let app = self.app.read(cx);
+        app.ask_of(app.snap.session(key)?, AppState::now())
     }
 
     fn form_mut(&mut self, key: &str) -> Option<&mut AskForm> {
@@ -229,6 +235,11 @@ impl BoardView {
     /// Types `text` into the chat's terminal (its tab opens) with Enter, and notes it under the card. A click while
     /// one is still on its way does nothing, so the reply goes in once.
     pub fn ask_send(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        // (it came to a prompt under the click: what is typed there could say yes to it)
+        let app = self.app.read(cx);
+        if app.snap.session(&key).is_some_and(|s| !matches!(app.stand(s), crate::requests::Stand::Other)) {
+            return;
+        }
         if !start_send(&mut self.ask_sending, &key) {
             return;
         }
@@ -350,7 +361,7 @@ impl BoardView {
     pub fn ask_card(&self, c: &Ctx, s: &Session, offline: bool) -> Option<AnyElement> {
         let t = c.t;
         let now = c.now;
-        let a = s.ask_now(now)?;
+        let a = c.app.ask_of(s, now)?;
         let parked = s.parked(now);
         let form = self.ask.as_ref().filter(|f| f.key == s.key && f.sig == sig(&a));
         let edge = if parked { t.line2 } else { t.need.alpha(0.55) };

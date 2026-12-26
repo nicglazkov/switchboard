@@ -149,6 +149,8 @@ pub struct ChatPage {
     /// What its agent needs from the person (#652), and the line for it under the bar.
     pub foryou: Entity<crate::foryou::ForYou>,
     foryou_line: Entity<crate::foryou::Line>,
+    /// Its tab's line with the branch, code changes and pull request.
+    pub changes: Option<Entity<crate::changes::Line>>,
     _tick: gpui::Task<()>,
     _sub: Subscription,
     _same: Subscription,
@@ -211,6 +213,7 @@ impl ChatPage {
             switch,
             foryou,
             foryou_line,
+            changes: None,
             _tick: tick,
             _sub: sub,
             _same: same,
@@ -1234,6 +1237,9 @@ impl ChatPage {
                 .children((self.typed.len() > crate::typed::MAX).then(|| small(t, TOO_LONG).text_color(t.bad)))
                 .children(line.map(|(l, c)| small(t, l).text_color(c)))
                 .children(crate::foryou::along(&self.foryou, cx).map(|l| small(t, l)))
+                .children(self.session(cx).and_then(|s| {
+                    crate::waiting::limit_card(t, &self.app, self.app.read(cx), s, crate::waiting::At::Page)
+                }))
                 .child(
                     div()
                         .flex()
@@ -1345,7 +1351,7 @@ impl Render for ChatPage {
             // (a sleeping chat's tab draws its own list and line)
             .when(rest.is_none(), |d| {
                 let tight = window.viewport_size().width <= px(crate::foryou::TIGHT);
-                d.child(self.head(&t, tight, cx)).child(self.foryou_line.clone())
+                d.child(self.head(&t, tight, cx)).child(self.foryou_line.clone()).children(self.changes.clone())
             })
             .child(
                 div()

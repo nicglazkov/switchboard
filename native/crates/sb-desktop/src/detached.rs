@@ -106,6 +106,7 @@ impl BoardView {
 
     /// What the popped-out window paints: the selected chat in full, or a short note when nothing is selected.
     pub fn detached_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.request_inputs(self.sel.clone().as_deref(), window, cx);
         self.ask_inputs(self.sel.clone(), window, cx);
         let t = Theme::get(cx);
         let app_e = self.app.clone();

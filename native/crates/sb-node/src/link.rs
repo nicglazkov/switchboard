@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -82,8 +82,23 @@ impl Holding {
     fn take(&mut self) {
         if self.file.is_none() {
             self.file = Held::take(&self.path);
+            LINKED.store(self.file.is_some(), Ordering::SeqCst);
         }
     }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        LINKED.store(false, Ordering::SeqCst);
+    }
+}
+
+static LINKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process has the link to the hub, and the lock that goes with it.
+#[cfg(windows)]
+pub fn linked_here() -> bool {
+    LINKED.load(Ordering::SeqCst)
 }
 
 fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {

@@ -42,6 +42,37 @@ pub struct ApiSessions {
     /// What this server can do that an older one can't.
     #[serde(default, deserialize_with = "lenient_vec")]
     pub features: Vec<String>,
+    /// What waits to start, and what became of it.
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub later: Vec<crate::later::Item>,
+    /// What is news about the chats, newest first (#158). None from an older server, and while the home computer is away.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub alerts: Option<Vec<ApiAlert>>,
+}
+
+/// A chat asks something, or finished a long turn. It leaves the list when that is over or was dismissed on any device.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiAlert {
+    pub id: String,
+    pub machine: String,
+    pub sid: String,
+    /// "ask" or "finished".
+    #[serde(default)]
+    pub kind: String,
+    /// The computer's name for people.
+    #[serde(default, rename = "where")]
+    pub on: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+impl ApiAlert {
+    /// The chat's key.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.machine, self.sid)
+    }
 }
 
 /// The settings an earlier install is asked about, or the ones an update brought: keys of GET /api/setup/options.
@@ -538,6 +569,9 @@ pub struct ApiPrefs {
     /// Whether chats may start other chats on their own (#627). None from a server that does not know the setting.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub chat_starts: Option<bool>,
+    /// Whether every chat that stops at a plan limit carries on by itself (#166). None from an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub continue_at_reset: Option<bool>,
     /// Whether the home computer looks for newer model notes once a day. None from a server that does not know it.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub model_notes_updates: Option<bool>,
@@ -564,6 +598,32 @@ pub struct ApiPrefs {
     /// lists them with their words; a plain `{kind: bool}` (the stored prefs) is read too. Empty from an older server.
     #[serde(default, deserialize_with = "notify_kinds")]
     pub notify: Vec<ApiNotify>,
+    /// No notifications between two times of day (#158). None from an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub quiet_hours: Option<ApiQuiet>,
+    /// Phone notifications without names or words. None from an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub hide_alert_text: Option<bool>,
+}
+
+/// Quiet hours, by the home computer's clock: "22:00" to "07:00". A POST may name any of the three.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiQuiet {
+    pub on: bool,
+    pub from: String,
+    pub to: String,
+}
+
+impl ApiQuiet {
+    /// The times to offer for one end: every full hour, and the one set now (a phone can set any minute). Never the
+    /// other end's, which the server refuses.
+    pub fn times(cur: &str, other: &str) -> Vec<String> {
+        let mut all: Vec<String> = (0..24).map(|h| format!("{h:02}:00")).chain([cur.to_string()]).collect();
+        all.sort();
+        all.dedup();
+        all.retain(|t| t != other);
+        all
+    }
 }
 
 impl ApiPrefs {
@@ -1355,6 +1415,9 @@ pub struct ApiSession {
     /// What it asks, in short: its own questions, and the server's about its sub-chats (see `startask`).
     #[serde(default, deserialize_with = "lenient_vec")]
     pub asks: Vec<crate::startask::ApiQuestion>,
+    /// It waits for something that can't be answered from an app: "terminal", "off", "prompt" or "unshown".
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub asks_why: Option<String>,
     /// A chat started this one (run_on): who sent it. Missing on a person's chat and on older servers.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub sent: Option<ApiSent>,
@@ -1374,6 +1437,12 @@ pub struct ApiSession {
     /// What the agent still needs from the person (#652): how many. Missing: nothing, or an older server.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub todo: Option<crate::todo::Count>,
+    /// It stopped at a plan limit and can carry on once that has reset (#166).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub at_limit: Option<crate::later::AtLimit>,
+    /// Its branch, who else works in the folder, and its pull request (#168), where known.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub git: Option<crate::changes::Git>,
 }
 
 /// One chat, as another chat's row names it.
@@ -2401,7 +2470,10 @@ pub struct ApiMachineRow {
     /// The same for its GitHub Copilot chats.
     #[serde(default)]
     pub copilot_answers: Option<bool>,
-    /// The file answer.on is there: they may be answered whatever the three say.
+    /// The same for its Claude chats.
+    #[serde(default)]
+    pub claude_answers: Option<bool>,
+    /// The file answer.on is there: they may be answered whatever the four say.
     #[serde(default)]
     pub answer_file: bool,
 }

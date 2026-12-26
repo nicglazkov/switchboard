@@ -13,6 +13,9 @@ too. Each try has the same `want`, the id its computer knows the start by (agent
 One launch at a time per computer, in the order of the list. A task a chat sent (`dispatch`) also needs a place under the limits
 in subchats.py: one sent while there is none waits here. It holds up nobody who has a place.
 
+An item with `chat` is a chat that stopped at a plan limit and carries on once that has reset (carryon.py). Its plan is made
+when it starts, from what the chat is then.
+
 States: waiting, starting, then started, failed, unclear or cancelled.
 """
 import json
@@ -22,6 +25,7 @@ import time
 import traceback
 import uuid
 
+import carryon
 import durable
 
 FILE = 'later.json'
@@ -49,7 +53,14 @@ def good(it):
     """Whether a row of the file is an item: one edited by hand never stops the server from starting."""
     return (isinstance(it, dict) and isinstance(it.get('id'), str) and it.get('state') in STATES and isinstance(it.get('machine'), str)
             and isinstance(it.get('plan'), dict) and isinstance(it['plan'].get('req'), dict) and isinstance(it.get('when'), dict)
-            and it['when'].get('kind') in ('on', 'at', 'reset') and (it['when']['kind'] == 'on' or num(it['when'].get('at'))))
+            and it['when'].get('kind') in ('on', 'at', 'reset') and (it['when']['kind'] == 'on' or num(it['when'].get('at')))
+            and (it.get('chat') is None or good_chat(it)))
+
+
+def good_chat(it):
+    c = it['chat']
+    return (isinstance(c, dict) and isinstance(c.get('sid'), str) and num(c.get('hit')) and isinstance(c.get('account'), str)
+            and it['when']['kind'] == 'reset' and num(it.get('created')))
 
 
 class Later:
@@ -58,6 +69,8 @@ class Later:
         self.dispatch = None  # Features hands it over: a task a chat sent follows its item
         self.path = app.state_dir / FILE
         self.lock = threading.RLock()  # never held while a computer is called or a job is submitted
+        self.carry = carryon.CarryOn(app, RESET_SLACK)
+        self.seen = {}  # the stop of each chat that was put here once: the setting never does it a second time, also after a cancel
         self.items, self.owed = [], set()  # owed: what was starting when the server ended, not looked at yet (recover)
         # No copy is kept beside it: a copy is a step behind, and would start again what has started since.
         self.mem = durable.Memory(self.path, self._take, bak=False)
@@ -73,6 +86,7 @@ class Later:
             log('later.json could not be read: it is kept beside it, and the queue starts over')
         rows = d.get('items') if d and isinstance(d.get('items'), list) else []
         self.items = [it for it in rows if good(it)]
+        self.seen = {k: v for k, v in d['seen'].items() if num(v)} if d and isinstance(d.get('seen'), dict) else {}
         self.owed = {it['id'] for it in self.items if it['state'] == 'starting'}
         if len(self.items) < len(rows):
             log(f'later.json: {len(rows) - len(self.items)} rows could not be read and are left out')
@@ -99,22 +113,23 @@ class Later:
         over.sort(key=lambda it: -(it.get('over') or 0))
         gone = {it['id'] for i, it in enumerate(over) if i >= KEEP_MAX or now - (it.get('over') or 0) > KEEP}
         self.items = [it for it in self.items if it['id'] not in gone]
-        self.mem.save({'items': self.items})
+        self.seen = {k: v for k, v in self.seen.items() if now - v < carryon.SEEN_KEEP}
+        self.mem.save({'items': self.items, **({'seen': self.seen} if self.seen else {})})
 
     def _change(self, fn):
         """Run fn under the lock and save, all or nothing."""
         self.need()
         with self.lock:
-            before = json.dumps(self.items)
+            before, seen = json.dumps(self.items), dict(self.seen)
             try:
                 got = fn()
                 self._save()
             except OSError:
-                self.items = json.loads(before)
+                self.items, self.seen = json.loads(before), seen
                 log('could not save later.json: ' + traceback.format_exc(limit=1))
                 raise self.HttpError(500, "Switchboard couldn't save that, so nothing was changed.")
             except Exception:
-                self.items = json.loads(before)
+                self.items, self.seen = json.loads(before), seen
                 raise
         self.app.bump()
         return got
@@ -191,6 +206,8 @@ class Later:
     def _waits(self, it, now, places):
         """What an item waits for, in plain words; None when it can start. places: a function that says them."""
         why = self._due(it, now)
+        if not why and it.get('chat'):
+            return self.carry.waits(it, now, self.items)
         if why or not it.get('dispatch'):
             return why
         p = places()
@@ -202,8 +219,10 @@ class Later:
         """The same without the limits: its rule, and its computer."""
         w = it['when']
         if w['kind'] != 'on' and now < w['at']:
-            return f'Waiting for the {WINDOWS.get(w.get("window"), "plan")} limit to reset.' if w['kind'] == 'reset' \
+            return f'Waiting for the {carryon.limit_name(w)} limit to reset.' if w['kind'] == 'reset' \
                 else 'Waiting for its start time.'
+        if it.get('chat') and self._online(it['machine']) and now < (it.get('after') or 0):
+            return f'{self.app._label(it["machine"])} could not be reached a moment ago. Waiting to try again.'
         if not self._online(it['machine']) or now < (it.get('after') or 0):
             return 'Waiting for a computer Auto can use.' if it['machine'] == 'auto' \
                 else f'Waiting for {self.app._label(it["machine"])} to come online.'
@@ -232,11 +251,90 @@ class Later:
         with self.lock:
             return {'ok': True, 'queued': True, 'later': it['id'], 'item': self.view(self._get(it['id']))}
 
+    # ---- chats that stopped at a plan limit
+    def carry_on(self, body):
+        """POST /api/later {op: 'continue', machine, sid}: this chat carries on by itself once its limit has reset."""
+        name, sid = self.app._machine(body), body.get('sid')
+        now = self.app.clock()
+
+        def put():
+            self.carry.plans = {}
+            old = self._of_chat(name, sid)
+            if old:
+                return old
+            s, _ = self.carry.row(name, sid)
+            if s is None:
+                raise self.HttpError(404, "That chat isn't on the list anymore.")
+            w = self.carry.stop_of(name, s, now)
+            if w is None:
+                raise self.HttpError(409, "This chat isn't stopped at a plan limit that resets.")
+            if self._full():
+                raise self.HttpError(409, f'{MAX_WAITING} chats are waiting already. Cancel one first.')
+            return self._put_chat(name, s, w, 'you', now)
+        lid = self._change(put)['id']
+        self.tick()
+        with self.lock:
+            it = next((x for x in self.items if x['id'] == lid), None)
+            return {'ok': True, 'later': lid, 'item': self.view(it) if it else None, 'items': self.all()}
+
+    def _full(self):
+        return sum(1 for x in self.items if x['state'] == 'waiting') >= MAX_WAITING
+
+    def _of_chat(self, name, sid):  # caller holds lock
+        return next((x for x in self.items if x.get('chat') and x['state'] in LIVE and x['machine'] == name and x['chat']['sid'] == sid), None)
+
+    def _put_chat(self, name, s, w, by, now):  # caller holds lock
+        it = dict(self.carry.item(name, s, w, by, self.app._title(name, s['sid'])), id=self.new_id(), state='waiting', created=now)
+        self.items.append(it)
+        self.seen[f'{name}/{s["sid"]}'] = w['hit']
+        return it
+
+    def _carry_all(self):
+        """The setting continue_at_reset: every chat of the person's own that stopped at a plan limit, once for each stop."""
+        if not self.app.prefs()['continue_at_reset']:
+            return
+        now, who = self.app.clock(), self.app.feat.started.resolve  # never one that Claude or another chat started
+        new = []
+        with self.lock:
+            for name in self.app.fleet.machines:
+                st = self.app.fleet.state.get(name) or {}
+                for s in (st.get('sessions') or []) if st.get('online') else ():
+                    if not isinstance(s, dict) or not s.get('limit_hit') or not isinstance(s.get('sid'), str):
+                        continue
+                    w = self.carry.stop_of(name, s, now)
+                    if w and w['window'] != 'day' and w['at'] > now and self.seen.get(f'{name}/{s["sid"]}') != w['hit'] \
+                            and not self._of_chat(name, s['sid']):
+                        new.append((name, s, w))
+        new = [x for x in new if who(f'{x[0]}/{x[1]["sid"]}', x[1], keep=False) == 'you']
+        if new:
+            self._change(lambda: [self._put_chat(n, s, w, 'auto', now) for n, s, w in new if not self._full() and not self._of_chat(n, s['sid'])])
+
+    def _settle_chats(self, now, lost):  # caller holds lock
+        """Chats that went on some other way leave the queue. True when anything changed."""
+        changed = False
+        for it in [x for x in self.items if x.get('chat') and x['state'] == 'waiting']:
+            r = self.carry.look(it, now)
+            if r == 'gone':
+                self.items.remove(it)
+            elif isinstance(r, dict):
+                it['chat'].update(r)
+                it['plan']['req']['sid'] = it['chat']['sid']
+                self.seen[f'{it["machine"]}/{it["chat"]["sid"]}'] = it['chat']['hit']
+            elif r:
+                it.update(state='failed', over=now, error=r)
+                lost.append(dict(it))
+            changed = changed or bool(r)
+        return changed
+
     # ---- starting it
     def tick(self):
         """Start what is due. Runs after every poll, and right after a change."""
         if not self.ready() or not self.app.jobs_open():
             return  # it waits: what started already isn't known now
+        try:
+            self._carry_all()
+        except Exception:  # what is in the queue already starts all the same
+            log('chats at a limit could not be queued: ' + traceback.format_exc(limit=2))
         with self.lock:
             if not any(it['state'] == 'waiting' for it in self.items):
                 return
@@ -251,17 +349,31 @@ class Later:
         for it in go:
             try:
                 self._tell(it)
-                self.app._submit(it['kind'], it['machine'], it['plan'], it['title'], jid=it['job'], start_id=it['want'])
+                if it.get('chat'):
+                    self._say(it)
+                else:
+                    self.app._submit(it['kind'], it['machine'], it['plan'], it['title'], jid=it['job'], start_id=it['want'])
             except Exception as e:
                 log('a queued chat could not be started: ' + traceback.format_exc(limit=2))
-                self.finished(it['job'], {'state': 'error', 'error': str(e)})
+                unsent = isinstance(e, self.HttpError) and e.code == 502 and not e.maybe_delivered  # its computer never heard of it
+                self.finished(it['job'], {'state': 'error', 'error': str(e), 'unsent': unsent})
         if go or lost:
             self.app.bump()
+
+    def _say(self, it):
+        """The chat of an item gets its message, as if the person had sent it now."""
+        chat = it['chat']
+        r = self.app.message({'machine': it['machine'], 'sid': chat['sid'], 'text': it['plan']['req']['prompt'], 'when': 'idle'}, 'queue', None,
+                             queue={'jid': it['job'], 'start_id': it['want'], 'still': chat['hit'] if it['when']['window'] != 'day' else None})
+        if not r.get('ok'):
+            raise self.HttpError(409, r.get('error') or "This chat can't take a message now.")
 
     def _pick(self, now, places, go, lost):
         """Write down what starts now (go) and what never will (lost)."""
         with self.lock:
-            before = json.dumps(self.items)
+            before, seen = json.dumps(self.items), dict(self.seen)
+            self.carry.plans = {}
+            changed = self._settle_chats(now, lost)
             taken = {it['machine'] for it in self.items if it['state'] == 'starting'}
             for it in self.items:
                 if it['state'] != 'waiting':
@@ -281,12 +393,12 @@ class Later:
                     for k in ('error', 'need', 'after', 'over'):
                         it.pop(k, None)
                     go.append(json.loads(json.dumps(it)))
-            if not go and not lost:
+            if not go and not lost and not changed:
                 return
             try:
                 self._save()
             except OSError:  # not on disk, so nothing is sent: a restart would send it a second time
-                self.items = json.loads(before)
+                self.items, self.seen = json.loads(before), seen
                 go.clear()
                 lost.clear()
                 log('could not save later.json, so nothing was started: ' + traceback.format_exc(limit=1))
@@ -298,7 +410,10 @@ class Later:
             it = next((x for x in self.items if x.get('job') == jid and x['state'] == 'starting'), None)
             if it is None:
                 return False
-            if job.get('state') == 'done':
+            went_on = bool(it.get('chat')) and job.get('state') != 'done' and carryon.WENT_ON in (job.get('error') or '')
+            if went_on:
+                self.items.remove(it)
+            elif job.get('state') == 'done':
                 it.update(state='started', over=now, machine=job.get('machine') or it['machine'],
                           **{k: job[k] for k in ('sid', 'url', 'name', 'bg_id') if job.get(k)})
             elif job.get('unsent'):
@@ -307,7 +422,7 @@ class Later:
                 if not job.get('start_id'):
                     it.pop('want', None)  # its computer called that id off (App._landed)
             else:
-                it.update(state='unclear' if job.get('unclear') else 'failed', over=now, error=job.get('error') or 'Something went wrong.')
+                it.update(state='unclear' if job.get('unclear') or it.get('chat') and job.get('maybe_sent') else 'failed', over=now, error=job.get('error') or 'Something went wrong.')
                 if job.get('need'):
                     it['need'] = job['need']
             try:
@@ -317,7 +432,8 @@ class Later:
             it = dict(it)
         self._tell(it)
         self.app.bump()
-        return it['state'] == 'waiting'
+        # nothing has failed, unless a message of the person's own went along: the queue sends only its own again
+        return (went_on or it['state'] == 'waiting') and len((job.get('plan') or {}).get('said') or ()) < 2
 
     def recover(self):
         """After a restart: what was starting is settled by its job, and is unclear when no job is left to ask."""
@@ -361,6 +477,8 @@ class Later:
                'folder': req.get('folder') or (it['plan'].get('auto') or {}).get('folder') or '',
                'agent': req.get('agent') or 'claude', 'account': req.get('account'), 'created': it['created'],
                'by': 'claude' if it['plan'].get('sent') else it['plan'].get('by') or 'you'}
+        if it.get('chat'):  # a chat there already is. `by` can be "auto": the setting put it here
+            out.update(chat=it['chat']['sid'], name=it['title'])
         if len(prompt) > TEXT_MAX and not whole:
             out['prompt_cut'] = True
         for k in ('error', 'need', 'sid', 'url', 'begun', 'over'):
@@ -372,12 +490,15 @@ class Later:
             out['waiting'] = f'Starting on {out["label"]}.'
         sent = bool(it.get('dispatch'))
         out['can'] = {'waiting': ['cancel', 'move', 'change'], 'starting': [], 'started': ['clear']}.get(it['state'], ['retry', 'clear'])
+        if it.get('chat') and it['state'] == 'waiting':
+            out['can'] = ['cancel', 'move']
         out['fixed'] = ['prompt', 'name'] if sent else []  # a task another chat wrote: only when it starts can be changed
         return out
 
     def all(self):
         """Waiting and starting in the order they start, then what is over, newest first."""
         with self.lock:
+            self.carry.plans = {}
             live = [it for it in self.items if it['state'] in LIVE]
             over = sorted((it for it in self.items if it['state'] not in LIVE), key=lambda it: -(it.get('over') or 0))
             places = self._once()
@@ -385,6 +506,16 @@ class Later:
 
     def decorate(self, snap):
         snap['later'] = self.all()
+        now = self.app.clock()
+        with self.lock:
+            for m in snap['machines']:
+                for s in m.get('sessions') or []:
+                    w = self.carry.stop_of(m['name'], s, now)
+                    it = self._of_chat(m['name'], s.get('sid'))
+                    if not w or (w['at'] <= now and w['window'] != 'day' and not it):
+                        continue
+                    s['at_limit'] = {'window': w['window'], 'limit': carryon.limit_name(w),
+                                     'at': self.carry.lets_go(w, s.get('account') or 'default', now), **({'later': it['id']} if it else {})}
 
     def waiting(self, lid):
         with self.lock:
@@ -399,10 +530,12 @@ class Later:
     # ---- what people do with it
     def post(self, body):
         op, lid = body.get('op'), body.get('id')
+        if op == 'continue':
+            return self.carry_on(body)
         fn = {'cancel': self._cancel, 'change': self._edit, 'move': self._move, 'retry': self._retry, 'clear': self._clear}.get(op) \
             if isinstance(op, str) else None
         if fn is None:
-            raise self.HttpError(400, 'op is cancel, change, move, retry or clear')
+            raise self.HttpError(400, 'op is cancel, change, move, retry, clear or continue')
         it = self._change(lambda: dict(fn(self._get(lid), body)))
         if op in ('cancel', 'retry'):
             self._tell(it)
@@ -427,6 +560,8 @@ class Later:
 
     def _edit(self, it, body):
         self._must_wait(it)
+        if it.get('chat'):
+            raise self.HttpError(400, "This chat carries on at its reset. You can cancel that, or send it a message yourself.")
         req = it['plan']['req']
         for k in ('prompt', 'name'):
             if k not in body:
@@ -460,7 +595,11 @@ class Later:
             raise self.HttpError(409, "It's already in the queue." if it['state'] in LIVE else 'It has started.')
         if it['machine'] != 'auto' and it['machine'] not in self.app.fleet.machines:
             raise self.HttpError(409, 'Its computer was removed from Switchboard.')
-        it['when'] = self._rule(it, body.get('when'))
+        if it.get('chat'):
+            if self._of_chat(it['machine'], it['chat']['sid']):
+                raise self.HttpError(409, 'This chat is in the queue already.')
+        else:
+            it['when'] = self._rule(it, body.get('when'))
         if body.get('trust') is True:  # the person said yes to the folder it was refused for
             it['plan']['req']['trust'] = True
         it['state'] = 'waiting'

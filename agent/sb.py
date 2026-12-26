@@ -108,7 +108,7 @@ def transcript_stats(path, nbytes=TAIL_BYTES):
     out = {'last_prompt': None, 'ctx_tokens': 0, 'last_assistant_ts': None, 'model': None, 'title': None, 'cwd': None, 'branch': None, 'bridge': None,
            'custom_title': None, 'entrypoint': None, 'effort': None, 'speed': None, 'perm': None, 'chrome_used': False,
            'chrome_loaded': None, 'mcp_ts': None, 'ultra': None, 'compacted_ts': None, 'last_ts': None, 'archived_ts': None,
-           'cache_ts': None, 'cache_ttl': None, 'chrome_ver': None, 'signin': None}
+           'cache_ts': None, 'cache_ttl': None, 'chrome_ver': None, 'signin': None, 'hit': None}
     try:
         lines = _read_tail_lines(path, nbytes)
     except OSError:
@@ -134,6 +134,10 @@ def transcript_stats(path, nbytes=TAIL_BYTES):
                 out['last_ts'] = max(out['last_ts'] or 0, t)
                 if out['archived_ts'] and t > out['archived_ts']:
                     out['archived_ts'] = None  # used again after it was archived
+        if d.get('type') in ('user', 'assistant') and not d.get('isSidechain') and not d.get('isMeta'):
+            # a plan limit ended its last turn, and nothing came after (what Claude Code writes itself is nothing)
+            if not _text_of(_msg(d).get('content')).lstrip().startswith(('<command-name>', '<local-command', '<command-message>', 'No response requested.')):
+                out['hit'] = limit_hit(d) if d['type'] == 'assistant' else None
         if d.get('type') == 'attachment' and (d.get('attachment') or {}).get('type') == 'mcp_instructions_delta':
             # Did Claude Code connect Claude in Chrome? A --chrome launch can come up without it (2.1.300 background chats)
             att = d.get('attachment') or {}
@@ -212,6 +216,62 @@ def _text_of(content):
     if not isinstance(content, list):
         return ''
     return '\n'.join(b['text'] for b in content if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str))
+
+
+HIT_RESET_RE = re.compile(r"(?:([\w][\w.\- ]{0,30}?) limit )?resets(?: at)? (?:([A-Z][a-z]{2}) (\d{1,2})(?:,| at)* )?(\d{1,2})(?::(\d\d))?(?: ?([ap]m))?(?![\w:])(?: \(([\w/+-]+)\))?", re.I)
+HIT_NAME_RE = re.compile(r"([\w][\w.\- ]{0,30}?) limit\b", re.I)
+HIT_MONTHS = ('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec')
+
+
+def limit_hit(d):
+    """A record in which Claude Code says that the plan's limit ended the turn, as {at, name, window, reset}, or None.
+    window: 'five', 'week' or 'other' (one model's). reset: when it says the limit resets, None when that can't be read.
+    The words are "You've hit your session limit · resets 3pm (Europe/Paris)", or "... your weekly limit resets Dec 8 at 1pm (...)"."""
+    at = _ts(d['timestamp']) if isinstance(d.get('timestamp'), str) else None
+    if d.get('isApiErrorMessage') is not True or d.get('error') != 'rate_limit' or not at:
+        return None
+    m = d.get('message') if isinstance(d.get('message'), dict) else {}
+    text = ' '.join(_text_of(m.get('content')).split())[:400]
+    r = HIT_RESET_RE.search(text)
+    if 'limit' not in text.lower() or not r or not (r[5] or r[6]):
+        return None  # a moment's "too many requests", which no reset ends
+    n = r if r[1] else HIT_NAME_RE.search(text)
+    name = re.sub(r'^.*\b(?:your|the|hit) ', '', (n[1] if n else '').strip() + ' ', flags=re.I).strip()
+    low = name.lower()
+    window = 'five' if low in ('session', '5-hour', '5 hour') else 'week' if low == 'weekly' else 'other'
+    return {'at': at, 'name': name[:30], 'window': window, 'reset': _hit_reset(r, at)}
+
+
+def _hit_reset(r, at):
+    """The next time after `at` that the clock says what the words say, in the zone they name (else this computer's)."""
+    zone = None
+    if r[7]:
+        try:
+            from zoneinfo import ZoneInfo
+            zone = ZoneInfo(r[7])
+        except Exception:  # Windows has no list of zones. Claude Code names this computer's own, so its clock is the one
+            zone = None
+    hour, minute = int(r[4]), int(r[5] or 0)
+    if r[6]:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if r[6].lower() == 'pm' else 0)
+    try:
+        said = _dt.datetime.fromtimestamp(at, zone)
+        if r[2]:
+            if r[2].lower() not in HIT_MONTHS:
+                return None
+            month = HIT_MONTHS.index(r[2].lower()) + 1
+            t = _dt.datetime(said.year + (month < said.month), month, int(r[3]), hour, minute, tzinfo=zone)
+        else:
+            t = _dt.datetime(said.year, said.month, said.day, hour, minute, tzinfo=zone)
+            if t.timestamp() <= at:
+                day = said.date() + _dt.timedelta(days=1)
+                t = _dt.datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
+        t = t.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return t if at < t < at + 40 * 86400 else None
 
 
 def _is_real_user(d):
@@ -2552,6 +2612,29 @@ def pass_take(sid, now):
         return False
 
 
+def _agreed(prompt):
+    import hashlib
+    return hashlib.sha256(prompt.strip().encode()).hexdigest()[:24]
+
+
+def agreed_put(prompt, jid, now):
+    """A person agreed that this message goes to its chat however cold and big that one is: the guard lets it through, once.
+    By its text, since a chat that is resumed gets its id only then."""
+    (paths()['state'] / f'{_agreed(prompt)}-{jid}.agreed').write_text(str(now), encoding='utf-8')
+
+
+def agreed_take(prompt, now):
+    for p in sorted(paths()['state'].glob(f'{_agreed(prompt)}-*.agreed')):
+        try:
+            at = float(p.read_text(encoding='utf-8') or 0)
+            p.unlink()  # (raises for the one of two that comes second)
+        except (OSError, ValueError):
+            continue
+        if now - at <= PENDING_TTL:
+            return True
+    return False
+
+
 def pending_put(pid, record):
     _jput(paths()['pending'] / f'{pid}.json', record)
 
@@ -2793,7 +2876,7 @@ def remember_identity(req):
             if who.key not in (None, ACP_KEY) and who.key in req['options']:
                 want['options'][who.key] = req['options'][who.key] is True
 
-    answers = {w.answers: req.get(w.answers) is True for w in ACP_AGENTS.values() if w.answers}  # a server that doesn't say so, an older one too, has it off
+    answers = {k: req.get(k) is True for k in [w.answers for w in ACP_AGENTS.values() if w.answers] + [CLAUDE_ANSWERS]}  # a server that doesn't say so, an older one too, has it off
 
     def full(d):  # `part`: nobody chose the others on the server yet, so they stay as they are here
         old = d.get('options') or {}
@@ -3636,7 +3719,7 @@ def _handle_hook(inp, now, claude_pid, spawn=None, notify=None):
         prompt = inp.get('prompt') or ''
         d = guard_decision(prompt, ctx, cold, held, False, now)
         answer = {'event': 'guard_answer', 'machine': machine_name(), 'session_id': sid, 'ts': now}
-        if d['action'] == 'block' and pass_take(sid, now):  # one-time pass from the app's "Send anyway"
+        if d['action'] == 'block' and (pass_take(sid, now) or agreed_take(prompt, now)):  # one-time pass from the app's "Send anyway"
             held_clear(sid)
             pending_discard(claude_pid)
             notify(answer)
@@ -3773,9 +3856,18 @@ GATE_BUSY = "That computer can't read this prompt right now, so nothing was sent
 
 
 def gate_on():
-    """Off unless this computer has the file answer.on in Switchboard's folder. The hook is in Claude Code's settings
-    only while it is on (merge_settings), so turning it on or off takes an `sb.py install` too."""
+    """The file answer.on in Switchboard's folder: every agent's questions on this computer may be answered, whatever Settings says."""
     return (SB_HOME / 'answer.on').is_file()
+
+
+CLAUDE_ANSWERS = 'claude_answers'
+
+
+def claude_gate_on():
+    """Whether the prompts of this computer's Claude chats may be answered: its own switch in Settings, off until a person turns it
+    on there, or answer.on. The hook is in Claude Code's settings only while it is on (gate_hook_sync)."""
+    c = agent_conf()
+    return gate_on() or (not c.get('unread') and c.get(CLAUDE_ANSWERS) is True)
 
 
 def acp_gate_on(who):
@@ -4117,7 +4209,7 @@ def gate_waiting(sid, agents):
 def gate_open(inp, now, agents):
     """Write one prompt down as a request, or None when it is not one Switchboard may answer. agents: a function."""
     sid, tool, ti = inp.get('session_id'), inp.get('tool_name'), inp.get('tool_input')
-    if not gate_on() or os.environ.get('SB_INTERNAL') or inp.get('hook_event_name') != 'PermissionRequest' or inp.get('agent_id') \
+    if not claude_gate_on() or os.environ.get('SB_INTERNAL') or inp.get('hook_event_name') != 'PermissionRequest' or inp.get('agent_id') \
             or inp.get('permission_mode') == 'dontAsk' or not os.environ.get('CLAUDE_JOB_DIR') \
             or not (isinstance(sid, str) and SID_RE.fullmatch(sid)) or not (isinstance(tool, str) and tool) or not isinstance(ti, dict):
         return None
@@ -4312,13 +4404,14 @@ def gate_row(a, opens):
         return {'asks': [gate_short(r) for r in opens]}
     if a.get('status') != 'waiting':
         return {}
-    if a.get('kind') == 'interactive' or not gate_on():
+    if a.get('kind') == 'interactive' or not claude_gate_on():
         return {'asks_why': 'terminal' if a.get('kind') == 'interactive' else 'off'}
     return {'asks_why': 'unshown' if a.get('sessionId') and _jdict(_gate_unshown(a['sessionId'])).get('why') else 'prompt'}
 
 
 GATE_WHY = {'terminal': 'This chat is open in a terminal on that computer. Answer it there.',
-            'off': "Answering from here isn't turned on for that computer. Use the chat's terminal.",
+            'off': "Answering Claude's questions is off for that computer. Use the chat's terminal, or turn it on in the desktop app: "
+                   'Settings, Computers, that computer.',
             'prompt': "This can only be answered in the chat's terminal."}
 GATE_UNSHOWN = "Switchboard couldn't show this question. Answer it in the chat's terminal."
 
@@ -4401,6 +4494,8 @@ def gate_answer(rec, req, now, agents, wait=None):
         if took_p.exists():
             return taken()
         raise RpcError(GATE_BUSY if qid in busy else GATE_GONE)
+    if not acp and not claude_gate_on():  # turned off while it waited
+        raise RpcError(GATE_WHY['off'])
     if not acp and not gate_waiting(rec['sid'], sure_agents(agents())):
         if took_p.exists():
             return taken()
@@ -7451,7 +7546,7 @@ def _unwritten(agents, running, written, now):
     return out
 
 
-META_V = 9  # bump when session_meta gains fields, so cached index entries are read again
+META_V = 10  # bump when session_meta gains fields, so cached index entries are read again
 HANDOFF_REF_LINES = 12  # with no typed first message, only this many lines of the head
 HANDOFF_REF_RE = re.compile(rb'handoffs[/\\]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.md')
 REPLACED_SHOW = 20
@@ -8508,6 +8603,8 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
             'last_ts': c.get('last_ts'), 'archived': c.get('archived_ts'),
             'account': acct, 'agent': AGENT_CLAUDE,  # whose chat it is (Accounts), and the program that runs it
         }
+        if c.get('hit'):
+            s['limit_hit'] = c['hit']  # its last turn ended at a plan limit, and when that resets
         if c.get('branch'):
             s['git'] = {'branch': c['branch']}  # as the chat last said: the list never looks into a chat's folder (#168)
         how = spawned_how(c, r['title'])
@@ -10036,6 +10133,10 @@ def rpc(req, now, agents=None):
             except ValueError:
                 root = root_set = None  # not known right now
             claude_now = claude_version()
+            try:
+                gate_hook_sync(claude_now, now)
+            except Exception:
+                log_once('gate-hook', f'the hook for answers: {traceback.format_exc(limit=2)}')
             return {'ok': True, 'machine': machine_name(), 'os': device['os'], 'device': device, 'root_set': root_set,
                     'roam': None if agent_conf().get('unread') else roam_on(),
                     'answer_file': gate_on(), 'root': root, 'sessions': sessions, 'setup': setup,
@@ -10695,6 +10796,18 @@ def _expire_job(q, jid, msg, now):
     return dict(res, ok=True)
 
 
+WENT_ON = 'This chat went on in the meantime'  # = server/later.py
+
+
+def still_at_limit(tp, still):
+    """A start that waited for a plan's reset: only while the chat stands where it did when the start was asked for."""
+    if still is None:
+        return
+    hit = transcript_stats(tp).get('hit')
+    if not hit or hit['at'] != still:
+        raise RpcError(f'{WENT_ON}, so nothing was sent.')
+
+
 def message_ok(a, cut):
     """A message restarts the chat with it: never while it asks something, and mid-reply only when told to (cut)."""
     if a.get('kind') == 'interactive' and a.get('status') not in (None, 'stopped'):
@@ -10784,6 +10897,10 @@ def rpc_jobs(verb, req, now, get_agents):
                     raise ValueError('The message is empty.')
                 job.update(prompt=prompt.strip(), message=True, cut=req.get('cut') is True)
                 message_ok(a, job['cut'])
+                job['agreed'] = req.get('agreed') is True
+                if isinstance(req.get('still'), (int, float)):
+                    still_at_limit(tp, req['still'])
+                    job['still'] = req['still']
                 prompt, at = job['prompt'], req.get('carry_at')  # computer use was asked for too: how much was said before that
                 if type(at) is int and 0 <= at <= len(prompt):
                     job.update(carried=carry_rec(sid, now), around=[prompt[:at].strip(), prompt[at:].strip()])
@@ -11797,6 +11914,7 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         launch.update({k: c[k] for k in CARRY_KEYS if k in c}, flags=list(carried))
     if job.get('message'):  # looked at again right before: it may have started or asked something since
         message_ok(_agent_for(job['sid'], sure_agents(claude_agents())) or {}, job.get('cut'))
+        still_at_limit(job['transcript'], job.get('still'))
     if job.get('relaunch') and job.get('stop'):  # the running copy ends first, so the chat is never open twice
         try:
             end_bg(job['stop'])
@@ -11867,6 +11985,8 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
             log(f'trust check failed: {traceback.format_exc(limit=2)}')
     if launch.get('prompt'):
         launch['prompt'] = prompt_for_argv(launch['prompt'], now)
+        if job.get('agreed'):
+            agreed_put(launch['prompt'], job['id'], max(now, time.time()))
     dropped, unchecked = [], False
     for attempt in (1, 2):
         t0 = time.monotonic()
@@ -15698,7 +15818,7 @@ AGENT_FEATURES = ('places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rena
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
                   'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'endpoints',
-                   'answer', 'any_name', 'codex_history', 'start_id', 'search', 'changes', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', 'agy_answers', 'agy_asks', 'sign_in_far', 'transcript_find',
+                   'answer', 'any_name', 'codex_history', 'start_id', 'search', 'changes', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', CLAUDE_ANSWERS, 'agy_answers', 'agy_asks', 'sign_in_far', 'transcript_find',
                   *(() if IS_WIN else ('agy_pick', AGENT_OC, AGENT_COP)))  # the server checks before it uses one. (agy_pick: a model for an Antigravity chat)
 
 
@@ -19670,8 +19790,14 @@ def merge_settings(settings, sb_path, python):
         groups = _others_hooks(hooks.get(ev, []))
         groups.append({'hooks': [{'type': 'command', 'command': hook_cmd, 'timeout': timeout}]})
         hooks[ev] = groups
+    return _ask_hook(s, claude_gate_on() and gate_knows(claude_version()), sb_path, python)
+
+
+def _ask_hook(s, on, sb_path, python):
+    """Puts the hook that waits for answers into these settings, or takes it out. Other people's hooks for that event stay."""
+    hooks = s.setdefault('hooks', {})
     groups = _others_hooks(hooks.get('PermissionRequest', []))
-    if gate_on() and gate_knows(claude_version()):  # it costs a process at every prompt, so only where answering is on
+    if on:  # it costs a process at every prompt, so only where answering is on
         ask = {'type': 'command', 'command': _hook_cmd(python, sb_path, 'hook-ask'), 'timeout': GATE_TIMEOUT}  # waits for an answer
         if IS_WIN:
             ask['onFailure'] = 'continue'  # a hook that fails must leave the prompt alone, not say no
@@ -19681,6 +19807,37 @@ def merge_settings(settings, sb_path, python):
     else:
         hooks.pop('PermissionRequest', None)
     return s
+
+
+def gate_hook_sync(version, now):
+    """At each check-in: the hook is in Claude Code's settings, of every account here, exactly while answering is on and this
+    Claude Code (version) is new enough for it. Turned off, what still waits is let go: it stays in its terminal."""
+    if _READ_ONLY or agent_conf().get('unread'):
+        return
+    on = claude_gate_on()
+    if not on:
+        for rec in gate_opens(now):
+            if not acp_known(rec.get('agent')):
+                gate_close(rec, 'off')
+    if on and not version:
+        return  # not known right now: it stays as it is
+    if (claude_dir(ACCOUNT_DEFAULT) / 'switchboard').resolve() != SB_HOME.resolve():
+        return  # only the Claude setup sb.py is installed in (as remember_identity)
+    want = on and gate_knows(version)
+    for _, cdir, _ in account_folders():
+        sp = cdir / 'settings.json'
+        try:
+            cur = cfg_read(sp)
+            if not _has_sb_hooks(cur):
+                continue  # not set up there, or taken out by hand: only an install puts hooks in
+            has = any('hook-ask' in h['command'] for g in cur['hooks'].get('PermissionRequest', []) for h in g.get('hooks', [])
+                      if _sb_hook(h.get('command')))
+            if has is not want:
+                new = _ask_hook(json.loads(json.dumps(cur)), want, installed_sb_path(), hook_python(Path.home()))
+                _backup(sp)
+                cfg_write(sp, new)
+        except Exception:  # (one that changed meanwhile, or can't be read: the next check-in looks again)
+            log_once(f'gate-hook {sp}', f'the hook for answers in {sp}: {traceback.format_exc(limit=2)}')
 
 
 BACKUPS_KEEP = 3
@@ -25014,6 +25171,7 @@ def acp_of(rec):
 ACP_KEY = 'acp_chats'     # the setting. What a server does not send is off (remember_identity)
 ACP_CARDS = 'acp_cards'   # the same, for a server and apps that show these questions. Without it each is told no
 ACP_IDLE_S = 30 * 60
+ACP_LAST_SAVES = 3         # tries to write down what a keeper that ends still has to say (acp_set waits a second in each)
 ACP_TICK_S = 0.2
 ACP_CANCEL_S, ACP_STOP_S = 15, 5  # to stop an answer by itself, when only that is stopped and when the chat is
 ACP_LATE_S = 60           # a message nobody took for this long, with no keeper there, is not sent any more
@@ -25108,14 +25266,21 @@ def acp_need(sid):
 
 
 def acp_set(sid, **fields):
-    """OSError when it could not be written, also because something holds the file for longer than a second."""
+    """What the record says now. OSError when that is not on the disk: the record is gone, or something held the file or its
+    claim for longer than a second. Only what locked_update gives counts: _unopened(p) may be about another thread's look by now."""
     p, end = _acp_file(sid, 'json'), time.monotonic() + 1
     while True:
-        new = locked_update(p, lambda d: dict(d, **fields) if d.get('sid') == sid else None)
-        if new is not None or not _unopened(p):
-            return new
-        if time.monotonic() >= end:
-            raise OSError(f'{p.name} could not be opened, so nothing was changed')
+        why = None
+        try:
+            new = locked_update(p, lambda d: dict(d, **fields) if d.get('sid') == sid else None)
+            if new is not None or _READ_ONLY:
+                return new
+        except PermissionError as e:  # (Windows, for as long as another program has the file)
+            why = e
+        if not os.path.lexists(p):
+            raise why or FileNotFoundError(errno.ENOENT, 'the chat has no record', p.name)
+        if _list_pass or time.monotonic() >= end:  # (a list has 15 s for all chats, and the next one tries again)
+            raise why or OSError(f'{p.name} could not be opened, so nothing was changed')
         time.sleep(0.05)
 
 
@@ -25778,8 +25943,8 @@ def _acp_marked(sid, procs):
 
 
 def _acp_still(sid, items, rec):
-    """After its keeper is gone: say once what of the chat still runs, by name and number. It is somebody's by now, so it is not
-    ended. False when that can't be told yet."""
+    """After its keeper is gone: take it out of the record, and say once what of the chat still runs, by name and number. It is
+    somebody's by now, so it is not ended. False when that can't be told yet."""
     global _acp_unsure
     procs, unsure = _codex_ps(), _acp_unsure or rec.get('unsure')
     if not procs:
@@ -25793,15 +25958,16 @@ def _acp_still(sid, items, rec):
             return False  # it was killed, and what goes with it (the guard of AcpClient) is still at it
     said = [x for x in rec.get('left') or [] if _acp_same(x, procs)]
     marked = _acp_marked(sid, procs)
+    new = [x for x in marked or [] if x[0] not in {y[0] for y in said}]
+    # First, and with the keeper: while this can't be written, nothing is said, or it would be said again each time
+    acp_set(sid, left=said + new, unsure=None, keeper=None, agent=None, gone=None)
+    _acp_unsure = False
     if marked is None:
         items.note("Switchboard couldn't check whether something from this chat still runs.")
-    new = [x for x in marked or [] if x[0] not in {y[0] for y in said}]
     if new:
         names = [f'{_chat_line(_acp_clean(os.path.basename(n or "")), 40) or "a program"} ({p})' for p, _, n in new]
         more = f' and {len(names) - 10} more' if len(names) > 10 else ''
         items.note(("Switchboard couldn't check these, so it left them running: " if unsure else 'Still running from this chat: ') + f'{", ".join(names[:10])}{more}.')
-    acp_set(sid, left=said + new, unsure=None)
-    _acp_unsure = False
     return True
 
 
@@ -25979,8 +26145,7 @@ def _acp_settle(sid, items, every=False):
                 items.note(_acp_unsent(rec, str(d.get('text'))))
             _acp_take(p)
     if rec.get('keeper'):  # it was killed, or it is this one and it is done
-        if _acp_still(sid, items, rec):
-            acp_set(sid, keeper=None, agent=None, gone=None)
+        _acp_still(sid, items, rec)
 
 
 def _acp_let_go(sid, hold):
@@ -26019,7 +26184,7 @@ class AcpKeeper:
         self.items = AcpItems(_acp_file(sid, 'jsonl'), self.who)
         self.c = self.t = self.err = self.late = self.session = None  # late: when a turn that was stopped has to be over
         self.fill = self.turning = self.ending = False
-        self.taken, self.want = set(), {}
+        self.taken, self.want, self.noting = set(), {}, threading.Lock()  # want: what is not in the record yet, for note, noted and save
         self.replied, self.refused = False, None  # whether it said something since it was last refused something, and what that was
         self.told = False  # the chat said in this turn why its questions are told no
         self.off = (self.rec or {}).get('off') or False  # the last turn was refused something, but not by the person. True: answering is off. Else a key of ACP_NO_LINES
@@ -26038,7 +26203,7 @@ class AcpKeeper:
             say = TODO_SAY_OWN if not self.rec.get('say_no') and self.who.todo_free(self.rec['cwd']) else None
             with self.client(self.rec['cwd'], chat=self.sid, say=say, on_update=self.on_update, on_ask=self.on_ask, on_ask_gone=self.on_ask_gone) as c:
                 self.c = c
-                self.want.update(can={k: c.able(k) for k in ('load', 'resume')}, agent=c.p.pid, agent_at=_acp_at(c.p.pid))
+                self.note(can={k: c.able(k) for k in ('load', 'resume')}, agent=c.p.pid, agent_at=_acp_at(c.p.pid))
                 try:
                     self.loop()
                 finally:
@@ -26055,27 +26220,45 @@ class AcpKeeper:
             elif why:
                 self.items.note(why)
             self.not_sent()
-            self.want['status'] = 'idle'
-            self.save()
+            self.note(status='idle')
+            for _ in range(ACP_LAST_SAVES):
+                if self.save():
+                    break
             _acp_settle(self.sid, self.items, every=bool(why) or self.ending)
 
+    def note(self, **new):
+        """For the record, with the next save. Any thread may, also while a save is under way."""
+        with self.noting:
+            self.want.update(new)
+
+    def noted(self, k):
+        with self.noting:
+            return self.want.get(k) or self.rec.get(k)
+
     def save(self):
-        """Into the record. What could not be written is tried again the next time."""
+        """Into the record, by the keeper's own thread only. What could not be written is tried again the next time, and then it is
+        False. A note stays in `want` until it is on the disk, and one that changed meanwhile stays for the next save."""
+        new = {}
         for k in ('title', 'ctx', 'limit'):
             v = getattr(self.items, k)
             if v is not None and v != self.rec.get(k):
-                self.want[k] = v
+                new[k] = v
         if self.runs != self.rec.get('runs'):
-            self.want['runs'] = self.runs
+            new['runs'] = self.runs
         if self.off != (self.rec.get('off') or False):
-            self.want['off'] = self.off
-        if self.want:
+            new['off'] = self.off
+        with self.noting:
+            self.want.update(new)
+            new = dict(self.want)
+        if new:
             try:
-                acp_set(self.sid, **self.want)
-                self.rec.update(self.want)
-                self.want = {}
+                acp_set(self.sid, **new)
             except OSError:
-                pass
+                return False
+            with self.noting:
+                self.rec.update(new)
+                self.want = {k: v for k, v in self.want.items() if k not in new or v != new[k]}
+        return True
 
     def loop(self):
         self.go(self.open)
@@ -26105,7 +26288,8 @@ class AcpKeeper:
                 self.t = self.late = None
                 if self.err:
                     raise self.err
-                self.turning, quiet, self.want['status'] = False, time.monotonic(), 'idle'
+                self.turning, quiet = False, time.monotonic()
+                self.note(status='idle')
                 self.items.trim()
             elif self.broke:  # (its helpers may still work after the turn, so the program goes too)
                 raise AcpGone(self.broke)
@@ -26131,20 +26315,18 @@ class AcpKeeper:
             self.take(p)
             self.items.note(f'{e if isinstance(e, (ValueError, RpcError)) else ACP_AWAY} {_acp_unsent(self.rec, text)}')
             return
-        self.want.update(status='busy', on=p.name)
+        self.note(status='busy', on=p.name)
         self.off = False
-        self.save()
-        if self.want:  # it could not be written down
+        if not self.save():  # it could not be written down
             return
         if self.items.last().get('m') != p.name:
             self.items.put({'k': 'user', 'text': text, 'm': p.name})
         took = self.take(p)
         if took is None:
-            self.want['sent'] = p.name
-            self.save()
-        if took is False or self.want:  # its sender took it back, or nothing could say later that it was sent
+            self.note(sent=p.name)
+        if took is False or took is None and not self.save():  # its sender took it back, or nothing could say later that it was sent
             self.items.note('That message was not sent.')
-            self.want['status'] = 'idle'
+            self.note(status='idle')
             return
         self.turning, self.unsent, self.told, self.replied, self.refused = True, text, False, False, None
         with self.asking:
@@ -26193,7 +26375,7 @@ class AcpKeeper:
             acp_set(self.sid, session=s, **({'tried': False} if self.rec.get('tried') else {}))
         self.session = s
         if c.say_no and c.servers:  # (without our tools it may have been those) not tried again with this chat
-            self.want['say_no'] = True
+            self.note(say_no=True)
         self.seen(say=not (acp_get(self.sid) or {}).get('pick'))  # (a pick is made again before the next message)
         self.who.opened(c)
 
@@ -26236,7 +26418,7 @@ class AcpKeeper:
     def record(self):
         """The earlier chats' record as parts of the first message, or []. Never by what a message says: anyone can type that."""
         jid = self.rec.get('handover')
-        if not isinstance(jid, str) or not HANDOVER_ID_RE.fullmatch(jid) or self.rec.get('used') or self.want.get('used'):
+        if not isinstance(jid, str) or not HANDOVER_ID_RE.fullmatch(jid) or self.noted('used'):
             return []
         p = SB_HOME / 'handovers' / jid / 'chat.md'
         try:
@@ -26261,7 +26443,8 @@ class AcpKeeper:
         if not silent() or self.late or self.ending or self.broke:
             return how
         self.items.end()
-        self.want['used'], out = True, False  # the first message did go through, whatever comes of this one
+        self.note(used=True)  # the first message did go through, whatever comes of this one
+        out = False
         try:
             self.who.ready(self.c, self.session)  # as before each message (turn), and `sending` is still on
             sure = not self.broke and self.who.asks(self.c, self.session)
@@ -26308,7 +26491,7 @@ class AcpKeeper:
             self.sending = False
             return self.not_sent()
         start = time.monotonic()
-        say = bool(self.c.servers) and not self.c.say and not self.rec.get('todo_said') and not self.want.get('todo_said') and self.who.todo_free(self.rec['cwd'])
+        say = bool(self.c.servers) and not self.c.say and not self.noted('todo_said') and self.who.todo_free(self.rec['cwd'])
         try:
             how = self.anyway(self.c.prompt(self.session, text, also=TODO_SAY_ACP if say else None, more=self.record()))
         except AcpError as e:  # the chat itself goes on
@@ -26324,9 +26507,9 @@ class AcpKeeper:
             self.items.note(self.words(ACP_ENDS[how]))
         self.items.put({'k': 'note', 'what': 'turn', 'ms': int((time.monotonic() - start) * 1000)})
         if not self.rec.get('used'):
-            self.want['used'] = True
+            self.note(used=True)
         if say:
-            self.want['todo_said'] = True
+            self.note(todo_said=True)
 
     def own_todo(self, ask):
         """Our user_todo gets a yes for this once by itself: it only changes Switchboard's own list. Claude Code and Codex are told so when
@@ -26778,7 +26961,10 @@ def acp_switch(rec, req, now):
         if text:
             acp_say(sid, text, now)
     except Exception:  # nothing was sent, so nothing changes
-        acp_set(sid, pick=old)
+        try:
+            acp_set(sid, pick=old)
+        except OSError:
+            log('acp: a message was not sent, and its chat could not be put back on the model it had')
         raise
 
 
@@ -26819,15 +27005,21 @@ def acp_stop(rec):
 
 
 def acp_rows(now):
-    """Rows for `list`, in the shape of the others. One that fails is left out, and the others are there."""
+    """Rows for `list`, in the shape of the others. One that fails is left out, and the others are there. It waits for claims and
+    leaves changes to the next list as list_sessions does."""
+    global _hook_wait, _list_pass
     out, hidden = [], _jdict(paths()['state'] / 'dismissed.json')
-    for f in _acp_all():
-        try:
-            row = _acp_row(f.stem, now, hidden)
-        except Exception:
-            row = log_once('acp-row', f'acp: a chat is not listed: {traceback.format_exc(limit=2)}')
-        if row:
-            out.append(row)
+    was, _hook_wait, _list_pass = (_hook_wait, _list_pass), LIST_LOCK_WAIT, True
+    try:
+        for f in _acp_all():
+            try:
+                row = _acp_row(f.stem, now, hidden)
+            except Exception:
+                row = log_once('acp-row', f'acp: a chat is not listed: {traceback.format_exc(limit=2)}')
+            if row:
+                out.append(row)
+    finally:
+        _hook_wait, _list_pass = was
     return out
 
 
@@ -26905,7 +27097,10 @@ def rpc_acp(verb, req, now, rec):
             _acp_post(sid, 'cancel')
         try:
             if isinstance(req.get('lifts'), str):  # what the person said yes to for a chat that another chat started (agy_lifts)
-                acp_set(sid, lifts=req['lifts'])
+                try:
+                    acp_set(sid, lifts=req['lifts'])
+                except OSError:
+                    raise RpcError(ACP_SHUT) from None
             acp_say(sid, text, now)
         except Exception:
             if jid:  # it was not taken, so the same id may come again

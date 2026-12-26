@@ -424,8 +424,10 @@ impl BoardView {
                 )
             })
             // A waiting chat's "Needs you" card, the only place with the full controls (askcard.rs).
+            .children(self.request_card(c, s, offline))
             .children(self.ask_card(c, s, offline))
             .children(crate::startask::start_card(&t, &self.app, c.app, s, crate::startask::At::Details))
+            .children(crate::waiting::limit_card(&t, &self.app, c.app, s, crate::waiting::At::Details))
             .child(
                 ui::wrap(state_sentence(s, &live, now, offline))
                     .mt(px(8.))

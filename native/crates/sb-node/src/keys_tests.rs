@@ -80,6 +80,8 @@ struct FakeHub {
     codes: AtomicU64,
     /// The hub cannot forget a computer: it is restarting, or its disk is full.
     cannot_forget: std::sync::atomic::AtomicBool,
+    /// The hub does not answer yet which computers are linked: it is starting.
+    slow: std::sync::atomic::AtomicBool,
 }
 
 async fn fake_hub() -> (Arc<FakeHub>, SocketAddr) {
@@ -111,7 +113,12 @@ async fn fake_hub() -> (Arc<FakeHub>, SocketAddr) {
         )
         .route(
             "/internal/nodes",
-            get(|State(h): State<Arc<FakeHub>>| async move { Json(json!({"ok": true, "nodes": *h.nodes.lock().unwrap()})) }),
+            get(|State(h): State<Arc<FakeHub>>| async move {
+                while h.slow.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Json(json!({"ok": true, "nodes": *h.nodes.lock().unwrap()}))
+            }),
         )
         .route(
             "/internal/rpc/{machine}",

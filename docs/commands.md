@@ -303,7 +303,7 @@ See [Move or replace the home computer](features/move-or-replace-home.md).
 |---|---|
 | `switchboard-node install` | Copies the program into place, sets it to run when you sign in and starts it. Pair the computer first. Installing a newer version over it doesn't end running chats. When the Linux service has a setting of your own that would end them, it isn't restarted, and the message names the file. |
 | `switchboard-node run` | Keeps the link to the home computer open. This is what runs when you sign in. |
-| `switchboard-node status` | Says which computer this is linked as and to which home computer. |
+| `switchboard-node status` | Says which computer this is linked as and to which home computer, and when another program has the port the app asks it on. |
 | `switchboard-node code`, `devices`, `forget NAME` | The same as `switchboard code`, `switchboard devices` and `switchboard forget`, on any computer that has `switchboard-node`. |
 | `switchboard-node block NAME`, `unblock NAME` | On a paired computer, stops that computer answering one device, such as `example-laptop`, or lets it answer again. It applies to that computer only, until the home computer's list of devices changes. See [When the home computer is away](features/when-home-is-away.md#block-a-device-on-one-computer). |
 | `switchboard-node relay URL` | Sets the relay this computer meets other computers through. `URL` is your relay's address, such as `https://relay.example.com`, or `none`. See [Run your own relay](features/run-your-own-relay.md). |

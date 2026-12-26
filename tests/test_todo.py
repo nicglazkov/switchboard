@@ -1,5 +1,5 @@
 """What a chat still needs from its user (#652): the lists on the server, the agent's tool, the hooks and the check of a reply."""
-import json, os, time, unittest
+import json, os, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
@@ -712,6 +712,30 @@ class Antigravity(ChatBase):
         self.twice(FAKE_ACP_VERSION='1.6.4', FAKE_ACP_BE='no words')
         self.assertEqual([x for _, x in self.opens()], [self.sb.TODO_SAY_OWN, None, None])
         self.assertEqual(self.prompts(), [['hello', self.sb.TODO_SAY_ACP], ['more']])
+
+    def test_a_refusal_that_comes_during_a_slow_save_is_kept(self):
+        """The keeper writes its record while its other thread opens the chat, and what that one adds meanwhile was lost."""
+        put, opens, seen, K = self.sb.acp_set, self.sb.AcpKeeper.open, self.sb.AcpKeeper.seen, self.sb.AcpKeeper
+        writes, refused, slow = threading.Event(), threading.Event(), []
+
+        def save(sid, **new):
+            if 'can' in new and not slow:
+                writes.set()
+                slow.append(refused.wait(20))
+            return put(sid, **new)
+
+        def opening(k):
+            writes.wait(20)
+            return opens(k)
+
+        def look(k, *a, **kw):  # the first thing after it was written down
+            refused.set()
+            return seen(k, *a, **kw)
+        with mock.patch.object(self.sb, 'acp_set', save), mock.patch.object(K, 'open', opening), mock.patch.object(K, 'seen', look):
+            sid = self.twice(FAKE_ACP_VERSION='1.6.4', FAKE_ACP_BE='no words')
+        self.assertEqual(slow, [True])
+        self.assertIs(self.sb.acp_get(sid).get('say_no'), True)
+        self.assertEqual([x for _, x in self.opens()], [self.sb.TODO_SAY_OWN, None, None])
 
     def test_a_rule_of_the_persons_keeps_the_instructions_out(self):
         self.agy('antigravity-cli/settings.json', {'permissions': {'ask': ['mcp(switchboard/user_todo)']}})

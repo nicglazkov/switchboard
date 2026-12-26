@@ -120,6 +120,29 @@ An agent's permission questions are never on this list. Answer those in the chat
 thing is open again with the reason and **Try again**. If something was answered on another device while you were
 typing, your text stays until you remove it.
 
+## See a chat's code changes {#changes}
+
+An open chat in a project with Git history has a line under its header:
+
+- The branch it's on. Hold the pointer over it to see the folder too.
+- How many files changed since the branch began, with lines added and removed.
+- The branch's pull request on GitHub, whether its checks passed and what the review says. Select it to open it in your
+  browser. This uses the GitHub sign-in that's already on the chat's computer, through GitHub's `gh` program.
+- A note when other running chats work in the same folder, because their changes mix.
+
+Select the number of files to read the changes. The files are on the left, new ones too, and the lines of the one you
+picked are beside them. ++up++ and ++down++ go through the files, ++page-up++ and ++page-down++ through the lines, and
+++esc++ goes back to the chat. **Not committed** leaves out what's already in a commit. Above the files is the pull
+request, with a link to each check that failed or is still running.
+
+A very long change shows its first 3,000 lines and says how many are left out. A file that may hold a key or a password
+is listed without its text.
+
+The chat's computer is asked when you open the chat, and again after the agent finishes a turn. The changes you're
+reading stay as they are until you select **Look again**. A chat that isn't in a project has no line.
+
+This is in the desktop app. The phone apps don't have it yet.
+
 ## Find text in a chat
 
 Press ++cmd+f++ on a Mac, or ++ctrl+shift+f++ on Windows and Linux. Plain ++ctrl+f++ goes to the agent there.

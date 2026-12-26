@@ -1211,6 +1211,20 @@ impl Client {
         })
     }
 
+    /// GET /api/later/<id>.
+    pub fn later_item(&self, id: &str) -> Result<crate::later::Item, CoreError> {
+        self.get_json::<crate::later::ApiItem>(&format!("/api/later/{id}")).map(|r| r.item)
+    }
+
+    /// POST /api/later with {op, ...}: the list after the change.
+    pub fn later_op(&self, body: &serde_json::Value) -> Result<Vec<crate::later::Item>, CoreError> {
+        self.with_base(|base| {
+            serde_json::from_slice::<crate::later::ApiDone>(&self.post_json(base, "/api/later", body)?)
+                .map(|d| d.items)
+                .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
     /// POST /api/groups with {op, ...} (groups.rs builds it).
     pub fn groups(&self, body: &serde_json::Value) -> Result<ApiGroupsReply, CoreError> {
         self.with_base(|base| {
@@ -1638,6 +1652,30 @@ impl Client {
         })
     }
 
+    /// GET /api/changes/<machine>/<sid>. `scope`: all (since the branch began) or uncommitted.
+    pub fn changes(&self, machine: &str, sid: &str, scope: &str) -> Result<crate::changes::Changes, CoreError> {
+        self.get_json(&format!("/api/changes/{}/{}?scope={}", enc(machine), enc(sid), enc(scope)))
+    }
+
+    /// GET /api/changes/<machine>/<sid>/file: one changed file, named exactly as the list had it.
+    pub fn change_file(
+        &self,
+        machine: &str,
+        sid: &str,
+        file: &crate::changes::File,
+        scope: &str,
+    ) -> Result<crate::changes::Diff, CoreError> {
+        let old = file.old.as_deref().map(|o| format!("&old={}", enc(o))).unwrap_or_default();
+        let (m, s, p, scope) = (enc(machine), enc(sid), enc(&file.path), enc(scope));
+        self.get_json(&format!("/api/changes/{m}/{s}/file?path={p}{old}&scope={scope}"))
+    }
+
+    /// GET /api/pr/<machine>/<sid>. `fresh`: ask GitHub, not what the server still has from a moment ago.
+    pub fn pull(&self, machine: &str, sid: &str, fresh: bool) -> Result<crate::changes::Pull, CoreError> {
+        let q = if fresh { "?fresh=1" } else { "" };
+        self.get_json(&format!("/api/pr/{}/{}{q}", enc(machine), enc(sid)))
+    }
+
     /// GET /api/asks/<machine>/<sid>
     pub fn requests(&self, machine: &str, sid: &str) -> Result<crate::talk::ApiRequests, CoreError> {
         self.get_json(&format!("/api/asks/{}/{}", enc(machine), enc(sid)))
@@ -1646,6 +1684,24 @@ impl Client {
     /// POST /api/answer. The same answer twice goes in once.
     pub fn answer(&self, machine: &str, sid: &str, id: &str, choice: crate::talk::Choice) -> Result<(), CoreError> {
         let body = serde_json::json!({"machine": machine, "sid": sid, "id": id, "choice": choice.key()});
+        self.with_base(|base| self.post_json(base, "/api/answer", &body).map(|_| ()))
+    }
+
+    /// POST /api/answer with all an answer can hold: a message with a no, or the answers to a question.
+    pub fn answer_request(
+        &self,
+        machine: &str,
+        sid: &str,
+        id: &str,
+        reply: &crate::request::Reply,
+    ) -> Result<(), CoreError> {
+        let mut body = serde_json::json!({"machine": machine, "sid": sid, "id": id, "choice": reply.choice.key()});
+        if let Some(m) = &reply.message {
+            body["message"] = m.as_str().into();
+        }
+        if let Some(a) = &reply.answers {
+            body["answers"] = a.iter().map(|a| serde_json::json!({"pick": a.pick, "text": a.text})).collect();
+        }
         self.with_base(|base| self.post_json(base, "/api/answer", &body).map(|_| ()))
     }
 

@@ -1067,7 +1067,8 @@ class App:
                               'summary_model': prefs['summary_model'], 'auto_stop_h': prefs['auto_stop_h'],
                               'cmd_stop_h': prefs['cmd_stop_h'], 'show_claude_procs': prefs['show_claude_procs'],
                               'show_all_chats': prefs['show_all_chats'], 'antigravity': prefs['antigravity'], 'opencode': prefs['opencode'], 'copilot': prefs['copilot'], 'compact_at': prefs['compact_at'],
-                              'chat_starts': prefs['chat_starts']},
+                              'chat_starts': prefs['chat_starts'], 'continue_at_reset': prefs['continue_at_reset'],
+                              'hide_alert_text': prefs['hide_alert_text']},
                              **options_mod.clean(prefs))
         optional = options_mod.pending(self._prefs_raw())
         if optional:  # a question about the optional settings, or a new one to mention: gone on every device once dealt with
@@ -1277,7 +1278,7 @@ class App:
         if flags_mod.settings_in(flags) and 'settings_flags' not in ((self.fleet.state.get(name) or {}).get('features') or []):
             raise HttpError(409, f'Update Switchboard on {self._label(name)} to set fast mode or an output style from here.')
 
-    def relaunch(self, body, message=None, keys=None):
+    def relaunch(self, body, message=None, keys=None, queue=None):
         """POST /api/relaunch {machine, sid, flags, other, model, effort, when: "idle"|"now"}: the chat restarts with
         exactly these flags and carries on where it left off (claude --bg --resume <sid> <flags>, in the chat's own
         folder; Claude Code gives it a new id). Mid-reply, it waits for Claude to finish ("idle") or goes now ("now",
@@ -1353,7 +1354,11 @@ class App:
         if message:  # message() below: the same restart, with what the user said as its next prompt
             req.update(message=True, prompt=message['text'], cut=when == 'now')
             plan['said'] = [message]
-        r = self._submit('message' if message else 'relaunch', name, plan, self._title(name, sid))
+        if queue:
+            req['agreed'] = True  # the cold chat guard doesn't ask about it once more
+        if queue and queue.get('still') is not None:
+            req['still'] = queue['still']  # its computer sends nothing once the chat went on (still_at_limit)
+        r = self._submit('message' if message else 'relaunch', name, plan, self._title(name, sid), **({k: queue[k] for k in ('jid', 'start_id')} if queue else {}))
         return dict(r, note=note) if note else r
 
     # ---- answering a chat without its terminal (docs/specs/2026-12-24-feature-push/answering.md)
@@ -1393,9 +1398,11 @@ class App:
         finally:
             self._poll_soon(name, 0.3)
 
-    def message(self, body, origin, peer, agreed=None):
+    def message(self, body, origin, peer, agreed=None, queue=None):
         """POST /api/message {machine, sid, text, when?, id?, device?}: the chat is resumed with the text as its next
-        prompt. The same id sent twice is one message. agreed: what the person said yes to for it (subchats.py)."""
+        prompt. The same id sent twice is one message. agreed: what the person said yes to for it (subchats.py).
+        queue: it waited in the queue (later.py): {jid, start_id} of its job, and `still`, the stop its chat must still stand at."""
+        ids = {k: queue[k] for k in ('jid', 'start_id')} if queue else {}
         name, sid = self._answerable(body, asleep_ok=True)
         text, mid, when = body.get('text'), body.get('id'), body.get('when')
         if isinstance(text, str):  # no control characters, which could work as keys: line breaks and tabs stay
@@ -1422,15 +1429,15 @@ class App:
             return self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {}), **(agreed or {})},
                                                   # the same message always goes under the same id there, and is taken once
                                                   'in_turn': True, 'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
-                                                  'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid))
+                                                  'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid), **ids)
         if s.get('agent') == 'codex':  # asleep: it starts with the message as its next prompt
             return self._submit('message', name, {'req': {'verb': 'resume', 'sid': sid, 'relaunch': True, 'prompt': text}, 'wait_idle': True,
-                                                  'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid))
+                                                  'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid), **ids)
         need = self.busy_need(name, sid, when, BUSY_THEN['message'])
         if need:
             return need
         return self.relaunch_edit({'machine': name, 'sid': sid, 'flags': {}, 'when': when or 'idle'},
-                                  {'text': text, 'id': mid, 'by': self._who(body, origin, peer)})
+                                  {'text': text, 'id': mid, 'by': self._who(body, origin, peer)}, queue)
 
     def _sent_before(self, name, sid, mid, text):  # caller holds jobs_lock
         for jid, j in self.jobs.items() if mid else ():
@@ -1499,7 +1506,7 @@ class App:
         # a pinned model stays pinned
         return flags, flags_mod.launch_model(s), now.get('effort')
 
-    def relaunch_edit(self, body, message=None):
+    def relaunch_edit(self, body, message=None, queue=None):
         """POST /api/action {verb: "relaunch", machine, sid, flags: {perm|agent|model|effort|chrome|dirs: [values],
         remove: [keys]}, when?}: the iPhone app sends what changes, not the whole set. The change is applied to what
         the chat was launched with, then it goes through relaunch like everyone else's. Without "when" it waits for the
@@ -1557,7 +1564,7 @@ class App:
             out['no_dirs'] = True
         if 'computer' in keys:  # on or off for its folder; untouched, the folder keeps what it has
             out['computer'] = 'computer' not in remove and vals.get('computer', [''])[0].lower() not in ('', 'off', 'false', '0')
-        return self.relaunch(out, message, keys)
+        return self.relaunch(out, message, keys, queue)
 
     # ---- switching a chat to any model (#628)
     def handover(self, body, origin, peer):
@@ -2277,8 +2284,8 @@ class App:
                 self.fleet.set_root(self._machine(body), body.get('root'))
             elif op == 'roam':  # chats may start anywhere in the machine's home folder, or only in its Claude folder
                 self.fleet.set_roam(self._machine(body), body.get('roam'))
-            elif op in fleet_mod.ANSWERS:  # the questions of its Antigravity or OpenCode chats may be answered from Switchboard
-                name, can = self._machine(body), next(a['can_answer'] for a in fleet_mod.ACP.values() if a['answers'] == op)
+            elif op in fleet_mod.ANSWERS:  # the questions of its chats with one agent may be answered from Switchboard
+                name, can = self._machine(body), fleet_mod.CAN_ANSWER[op]
                 if body.get(op) is True and can not in (self.fleet.state[name].get('features') or []):
                     raise HttpError(409, f'Update Switchboard on {self._label(name)} to turn this on.')
                 self.fleet.set_answers(name, op, body.get(op))
@@ -2405,6 +2412,7 @@ class App:
                      'model_notes_updates': d.get('model_notes_updates') is not False,  # the daily look (notesfeed.py)
                      # chats may start chats of their own (#627). Off while the file is lost: someone may have turned it off
                      'chat_starts': d.get('chat_starts') is not False and not durable.broken(self.state_dir / 'prefs.json'),
+                     'continue_at_reset': d.get('continue_at_reset') is True,  # chats at a plan limit carry on by themselves (carryon.py)
                      'compact_at': options_mod.compact_at(d.get('compact_at'))}, **options_mod.clean(d))
 
     def _tell_helpers(self, raw):
@@ -2550,6 +2558,10 @@ class App:
             if not isinstance(body['chat_starts'], bool):
                 raise HttpError(400, 'chat_starts is true or false')
             d['chat_starts'] = body['chat_starts']
+        if 'continue_at_reset' in body:
+            if not isinstance(body['continue_at_reset'], bool):
+                raise HttpError(400, 'continue_at_reset is true or false')
+            d['continue_at_reset'] = body['continue_at_reset']
         if 'notify' in body:  # {kind: bool} for the kinds given; the others stay as they were
             n = body['notify']
             if not isinstance(n, dict) or any(k not in options_mod.NOTIFY_KEYS + options_mod.NOTIFY_OLD or not isinstance(v, bool) for k, v in n.items()):
@@ -2890,6 +2902,9 @@ class App:
         req = (plan or {}).get('req') or {}
         self.need_jobs()
         with self.jobs_lock:
+            if start_id and kind in ONE_JOB and any(j.get('state') not in ('done', 'error') and self._chat_of(j.get('kind'), j.get('machine'), j.get('plan'))
+                                                    == self._chat_of(kind, machine, plan) for j in self.jobs.values()):
+                raise HttpError(502, 'This chat is doing something else right now.')  # never added to that: the queue waits for it
             for x in (plan or {}).get('said') or ():
                 old = self._sent_before(machine, req.get('sid'), x['id'], x['text'])
                 if old:  # sent twice at the same moment
@@ -3370,6 +3385,7 @@ class App:
         if j.get('live'):
             threading.Thread(target=self._live, args=(jid,), daemon=True).start()
         if self.feat.later.finished(jid, j):
+            self.feat.todo.job_done(jid, j)
             return  # the computer went off again before it got there: it waits for it, and nothing has failed
         self._chrome_carry(j)
         self.feat.job_done(j, jid)
@@ -3408,6 +3424,8 @@ class App:
             if j['kind'] == 'message':  # the title says it, so the text doesn't
                 title = 'Message may not have been sent' if j.get('maybe_sent') else title
                 body = f'{j.get("title") or where}: {j["error"].removeprefix(self._unsent(j, j.get("maybe_sent")))}'
+        if any((x.get('by') or {}).get('app') == 'queue' for x in (j.get('plan') or {}).get('said') or ()):  # it waited for its limit (carryon.py)
+            title = 'Chat carried on' if state == 'done' else 'Chat may not have carried on' if j.get('maybe_sent') else "Chat didn't carry on"
         url = f'/s/{j["machine"]}/{j["sid"]}' if state == 'done' and j.get('sid') and SID_RE.fullmatch(j['sid']) else '/'
         if state == 'error' and ((j.get('plan') or {}).get('req') or {}).get('sid'):
             url = f'/s/{j["machine"]}/{j["plan"]["req"]["sid"]}'

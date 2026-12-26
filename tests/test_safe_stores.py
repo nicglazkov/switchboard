@@ -223,12 +223,12 @@ class FleetConfigTest(unittest.TestCase):
         self.assertEqual([m.get('roam') for m in self.cfg().load()], [False, False], 'and it stays off after a restart')
 
     def test_answering_antigravity_does_not_come_back_from_the_copy(self):
-        self.cfg().save([dict(self.full[0], agy_answers=True, opencode_answers=True, copilot_answers=True), self.full[1]])
-        self.assertEqual([self.cfg().load()[0][k] for k in fleet.ANSWERS], [True] * 3)
+        self.cfg().save([dict(self.full[0], claude_answers=True, agy_answers=True, opencode_answers=True, copilot_answers=True), self.full[1]])
+        self.assertEqual([self.cfg().load()[0][k] for k in fleet.ANSWERS], [True] * 4)
         self.p.write_bytes(ZEROS)
         got, said = quiet(self.cfg().load)
         self.assertEqual(got, self.closed)
-        self.assertIn("questions of Antigravity and OpenCode chats is off", said)
+        self.assertIn("questions of Claude, Antigravity and OpenCode chats is off", said)
 
     def test_a_good_start_keeps_a_copy_even_if_nothing_is_ever_saved_again(self):
         write(self.p, {'machines': self.full})

@@ -4,6 +4,7 @@ code and the text are true. Made-up home folders and stand-ins for systemd and l
 import concurrent.futures, os, shutil, signal, subprocess, sys, time, unittest
 from tests import test_install_server as scripts
 from tests import test_update_killed as killed
+from tests.helpers import free_port
 
 # Starts the installer as a login over ssh or a terminal window does: the first program of a terminal of its own.
 # (A program started in the background may have been told to ignore Ctrl-C, and a script can't change that.)
@@ -201,7 +202,8 @@ class StoppedInstallTest(scripts.Installs):
         (home / '.config/switchboard/node.json').write_text('{}')  # linked already
         for n in names:
             (run / n).write_text('down\n')
-        ports = {f'SWITCHBOARD_{p}': str(self.port) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
+        # (of its own: two installs that look at one port at the same moment take each other for a program that has it, on a Mac)
+        ports = {f'SWITCHBOARD_{p}': str(free_port()) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
         env = dict(self.env, HOME=str(home), FAKE_OS=system, FAKE_MODE=mode, FAKE_RUN=str(run), FAKE_UNITS=str(units),
                    STOP_BY='ONE', STOP_MORE='100000', SWITCHBOARD_INSTALL_CHECK_URL=(self.tmp / 'answer').as_uri(),
                    SWITCHBOARD_INSTALL_WAIT='2', SWITCHBOARD_SETTLE='12', SWITCHBOARD_RETRY_SLEEP='0', **ports)
@@ -222,6 +224,7 @@ class StoppedInstallTest(scripts.Installs):
                    '--yes', '--no-setup', '--plain', '--hub-binary', str(self.fake / f'hub-{NEW}'))
         try:
             code, out = runs(*install, STOP_AT=str(at))
+            self.assertTrue((run / 'step').exists(), f'it ended before its first step: {code}: {out[-600:]}')
             steps = int((run / 'step').read_text())
             if not at:
                 return steps, [] if code == 0 else [out]

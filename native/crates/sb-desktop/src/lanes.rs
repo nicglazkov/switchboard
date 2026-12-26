@@ -435,6 +435,7 @@ impl BoardView {
                     }))
                     .into_any_element()
             }))
+            .child(self.waiting.clone())
             .child(self.foryou.clone())
             .children(self.view_switch(c))
             .into_any_element()
@@ -961,7 +962,12 @@ impl BoardView {
         let key = s.key.clone();
         let needs = col == Column::Need;
         // A waiting chat: its kind's tag on the state line, then Claude's summary (two lines) and one button.
-        let ask = if col == Column::Need && job.is_none() { s.ask_now(now) } else { None };
+        let ask = if col == Column::Need && job.is_none() { c.app.ask_of(s, now) } else { None };
+        let request = if col == Column::Need && job.is_none() {
+            self.request_quick(c, s, on && !self.sub_list_shows())
+        } else {
+            None
+        };
         // The one live mapping (sb_core::live): the pill, the cost badge, and the words for warm, cold and quiet.
         let live = c.app.live_of(s, now, None);
         let stale = live.stale.is_some();
@@ -970,7 +976,7 @@ impl BoardView {
         } else {
             match col {
                 Column::Need if s.held => ("Message on hold".into(), t.need),
-                Column::Need if ask.is_some() || s.starts_only => {
+                Column::Need if ask.is_some() || request.is_some() || s.starts_only => {
                     (format!("Waiting {}", fmt::mins((now - s.waits_since()).max(60.) as u64)), t.need)
                 }
                 Column::Need => match s.wait_line(now, Some(sb_core::model::NEEDS_CARD)) {
@@ -1168,6 +1174,9 @@ impl BoardView {
             .when_some(s.check_line().map(check_text), |d, line| {
                 d.child(ui::line(line).text_size(px(12.)).text_color(t.dim))
             })
+            .when_some(crate::waiting::on_row(c.app, s), |d, w| {
+                d.child(div().flex().child(ui::state_pill(&t, w, t.dim)))
+            })
             .child(
                 // One line: the state, the size when there is room, and the flags button at the right edge.
                 div()
@@ -1197,7 +1206,7 @@ impl BoardView {
                     .child(div().flex_none().child(self.flags_btn(c, s))),
             )
             .when_some(cost_below, |d, e| d.child(div().flex().child(crate::chrome::cost_badge(&t, &e, stale))))
-            .when_some(quick, |d, q| d.child(div().mt(px(2.)).child(q)))
+            .when_some(quick.or(request), |d, q| d.child(div().mt(px(2.)).child(q)))
             // What the server asks about a chat this one wants to start. It shows once: in the details while they're open.
             // (the list of sub-chats takes their place, and has no buttons for it)
             .when(needs, |d| {
@@ -1299,6 +1308,7 @@ impl BoardView {
             .when(check.is_some(), |d| d.child(ui::state_pill(&t, "check", t.accent).flex_none()))
             // Started by Claude, while all chats show: the same quiet tag as on a card. The row is one 26 px line.
             .when(self.marks_claude(c, s), |d| d.child(ui::tag(&t, CLAUDE_TAG)))
+            .children(crate::waiting::row_mark(&t, c.app, s))
             .children(self.list_chip(c, s, false))
             .child(div().flex_none().text_size(px(12.)).text_color(t.faint).child(age))
             .into_any_element()

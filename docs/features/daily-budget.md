@@ -80,6 +80,26 @@ computers that runs Switchboard itself.
 **Undo** turns the limit back on. New messages are blocked again, but Switchboard doesn't stop any more
 background chats that day.
 
+## Continue a chat at the reset
+
+A chat that stopped at your plan's limit, or at your own hard limit, can carry on by itself later. In the desktop app:
+
+1. Click the chat. Its details say **Stopped at a limit**, and when that limit resets.
+2. Select **Continue at the reset**.
+
+The chat then carries on once, on the same account, after the reset. The details say what it waits for, and **Cancel**
+takes it back. If you send the chat a message yourself before that, it doesn't carry on a second time.
+
+- Your budget still counts. When today's budget is used up, the chat waits until tomorrow and says so.
+- When many chats wait, a few carry on at a time.
+- Its computer has to be on. If it's off at the reset, the chat waits for it.
+- A chat that is open in a terminal can't be continued this way. Close it there first.
+
+To do this for every chat of yours, open **Settings**, then **Budget**, and turn on **Continue every chat at the
+reset**. It's off unless you turn it on. Chats that another chat started aren't included.
+
+At a plan's own limit this works for Claude Code chats. Other agents are only covered at your hard limit.
+
 ## Turn off the budget
 
 In **Settings**, under **Budget**:

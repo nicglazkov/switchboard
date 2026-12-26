@@ -46,6 +46,34 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.35",
+        &[
+            Added(&[
+                "Answer a Claude chat's permission, question or plan on a card in the desktop app. First turn on \"Answer Claude's questions\" for its computer in Settings. The card was tested with made-up chats only.",
+                "Once \"Answer Claude's questions\" is on, anyone who can open your Switchboard can answer too. That computer needs Claude Code 2.1.358 or newer. Not yet tried on a Mac or Windows.",
+                "When a Claude chat stops at a plan limit, select Continue at the reset in its details. It goes on once the limit resets. Your budget still counts. Never tried at a real limit.",
+                "To have every Claude chat you started go on by itself, turn on Continue every chat at the reset in Settings, Budget. Tested with made-up chats only.",
+                "Open the list of what starts later from the top of the board. Tasks for a computer that's off are there too. You can cancel, reorder or retry them. Tested with made-up tasks only.",
+                "An open chat in a project shows its branch, how much code changed, and its pull request with checks and review. Tested with made-up chats only.",
+                "Select the number of changed files on an open chat to read its code changes, file by file. A file that may hold a key shows no text. Tested with made-up chats only.",
+                "The desktop app can tell you when a chat finishes after five minutes or more. It does while Finished chats is on for iPhones in Settings. No real notification was posted yet.",
+                "Set quiet hours in the desktop app, under Settings, Notifications. iPhones get no notifications then, and while Questions is on for iPhones, questions wait on your computers too. Not yet tried in a running app.",
+                "Hide text is in the desktop app's Settings too. It keeps chat and computer names out of iPhone notifications. Notifications on your computers still show them. Not yet tried in a running app.",
+                "iPhone: in app 1.17, answer a chat's permission, question or plan on a card that shows exactly what's asked, for computers where answering is on. Not yet tried on a phone.",
+                "iPhone: in app 1.17, set quiet hours in Settings, or turn on Hide text to keep chat and computer names out of notifications. Not yet tried on a phone.",
+            ]),
+            Changed(&[
+                "Server: update the home computer first and then your other computers. Answering Claude's questions and continuing at the reset need this version on both.",
+                "While Questions is on for iPhones, a question reaches the desktop app after 10 seconds, leaves once you've answered on any device, and waits until quiet hours end. No real notification was posted yet.",
+            ]),
+            Fixed(&[
+                "iPhone: in app 1.17, an alert goes away once you've answered the chat or dismissed the alert on another device. Not yet tried on a phone.",
+                "Windows: an older link program that an update left running is stopped about two minutes after this update, unless something still runs through it or it holds the computer's key. Tried with stand-ins only.",
+                "Antigravity, OpenCode and Copilot chats no longer forget something about themselves when it comes up while the chat is being saved. Tested with made-up chats only.",
+            ]),
+        ],
+    ),
+    (
         "0.9.34",
         &[
             Added(&[

@@ -360,9 +360,10 @@ impl Agent {
             Agent::Copilot => "https://github.com/github/copilot-cli",
         }
     }
-    /// For one of `ACP`: the setting of a computer that lets its questions be answered from Switchboard.
+    /// For Claude and `ACP`: the setting of a computer that lets its questions be answered from Switchboard.
     pub fn answers(self) -> &'static str {
         match self {
+            Agent::Claude => "claude_answers",
             Agent::OpenCode => "opencode_answers",
             Agent::Copilot => "copilot_answers",
             _ => "agy_answers",
@@ -1298,7 +1299,7 @@ fn windows_of(
     }
 }
 
-fn thousands(n: i64) -> String {
+pub fn thousands(n: i64) -> String {
     let d = n.abs().to_string();
     let mut out = String::new();
     for (i, c) in d.chars().enumerate() {

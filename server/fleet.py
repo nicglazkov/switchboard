@@ -122,7 +122,7 @@ def clean_machine(m):
         out['root'] = m['root']
     if isinstance(m.get('roam'), bool):  # may chats start anywhere in home, or only in the Claude folder. Missing: nobody chose it on this server
         out['roam'] = m['roam']
-    for k in ANSWERS:  # the questions of its Antigravity or OpenCode chats may be answered from Switchboard. Missing: off
+    for k in ANSWERS:  # the questions of its chats with that agent may be answered from Switchboard. Missing: off
         if m.get(k) is True:
             out[k] = True
     return out
@@ -237,7 +237,7 @@ class FleetConfig:
                 return rows
             log('fleet.json could not be read: its last good copy is in use, and the damaged file is kept beside it. '
                 'Computers with "Anywhere in home" set here are kept to their Claude folder until you turn it on again in Settings. '
-                'Answering the questions of Antigravity and OpenCode chats is off on every computer until you turn it on again there. '
+                'Answering the questions of Claude, Antigravity and OpenCode chats is off on every computer until you turn it on again there. '
                 'Changes made to the file by hand since that copy are not in use: set them again in Settings.')
             try:
                 self.save(rows)  # written down, so a restart does not turn it back on
@@ -1518,7 +1518,9 @@ ACP = {AGY: {'name': 'Antigravity', 'cmd': 'agy', 'page': 'https://antigravity.g
        COPILOT: {'name': 'GitHub Copilot', 'cmd': 'copilot', 'page': 'https://docs.github.com/copilot/how-tos/copilot-cli', 'update': 'copilot update',
                  'feature': 'copilot_model', 'need': COPILOT, 'answers': 'copilot_answers', 'can_answer': COPILOT}}
 NOT_WINDOWS = (OPENCODE, COPILOT)  # their chats run on macOS and Linux for now
-ANSWERS = tuple(a['answers'] for a in ACP.values())
+# The switch for answering each agent's questions from Switchboard, and what the computer's helper has to know for it
+CAN_ANSWER = {'claude_answers': 'claude_answers', **{a['answers']: a['can_answer'] for a in ACP.values()}}
+ANSWERS = tuple(CAN_ANSWER)
 AGENTS_ARE = 'agent is claude, codex, antigravity, opencode or copilot'
 OPTIONS_PART = 'options_part'  # a helper that leaves the opt-in settings a poll doesn't name as they are
 AGY_FAR = "Windows doesn't let Antigravity use a sign-in over SSH. Link that computer with the Switchboard node first."  # = talk.rs NO_SIGN_IN

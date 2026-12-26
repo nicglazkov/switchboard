@@ -187,6 +187,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", Prev, Some("ForYou > Input")),
         KeyBinding::new("tab", FocusNext, Some("ForYou > Input")),
         KeyBinding::new("shift-tab", FocusPrev, Some("ForYou > Input")),
+        KeyBinding::new("tab", FocusNext, Some("WaitList")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("WaitList")),
+        KeyBinding::new("down", FocusNext, Some("WaitList")),
+        KeyBinding::new("up", FocusPrev, Some("WaitList")),
+        KeyBinding::new("enter", gpui::NoAction, Some("WaitList")),
+        KeyBinding::new("tab", FocusNext, Some("WaitList > Input")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("WaitList > Input")),
         KeyBinding::new("tab", FocusNext, fl),
         KeyBinding::new("shift-tab", FocusPrev, fl),
         KeyBinding::new("enter", gpui::NoAction, fl),
@@ -221,6 +228,7 @@ pub fn bind_keys(cx: &mut App) {
     // Last, so the terminal's own keys win over the board's.
     crate::term::bind_keys(cx);
     crate::find::bind_keys(cx);
+    crate::changes_view::bind_keys(cx);
     // Once the key or the menu row is done with its window: the board window may have a question first.
     cx.on_action(|_: &Quit, cx: &mut App| cx.defer(request_quit));
     cx.on_action(|_: &Settings, cx: &mut App| crate::settings::open(cx));
@@ -543,8 +551,11 @@ pub struct BoardView {
     pub(crate) flags_hint: Option<f64>,
     /// The details sheet's "Needs you" card: its picks and text fields (askcard.rs), and whether one is typing.
     pub ask: Option<crate::askcard::AskForm>,
+    /// The same for a request answered without the terminal (requests.rs).
+    pub request: Option<crate::requests::RequestForm>,
     /// What every chat needs from the person (#652).
     pub foryou: Entity<crate::foryou::ForYou>,
+    pub waiting: Entity<crate::waiting::Waiting>,
     pub ask_focus: bool,
     /// Chats whose reply from the card is on its way into their terminal: Send waits for it.
     pub ask_sending: std::collections::HashSet<String>,
@@ -953,6 +964,8 @@ impl BoardView {
         foryou.update(cx, |f, _| f.set(Some(crate::foryou::Scope::All), None));
         // (while its list is open, the board's letters are off)
         subs.push(cx.observe(&foryou, |_, _, cx| cx.notify()));
+        let waiting = cx.new(|cx| crate::waiting::Waiting::new(app.clone(), cx));
+        subs.push(cx.observe(&waiting, |_, _, cx| cx.notify()));
         subs.push(cx.subscribe(&foryou, |v: &mut BoardView, _, ev: &crate::foryou::SendAsleep, cx| {
             v.send_asleep(ev.0.clone(), cx)
         }));
@@ -1044,8 +1057,10 @@ impl BoardView {
             close_hint: None,
             flags_hint: None,
             ask: None,
+            request: None,
             ask_focus: false,
             foryou,
+            waiting,
             ask_sending: Default::default(),
             chrome_pending: None,
             hint: None,
@@ -2377,7 +2392,10 @@ impl BoardView {
             naming: self.ask_focus || self.group_edit.is_some() || self.chat_edit.is_some(),
             field_focus: self.field_focus,
             // The flags drawer and the empty board's address field (firstrun.rs).
-            drawer: self.flags.is_some() || self.type_open || self.foryou.read(cx).is_open(),
+            drawer: self.flags.is_some()
+                || self.type_open
+                || self.foryou.read(cx).is_open()
+                || self.waiting.read(cx).is_open(),
             asking: self.setup.is_some() || app.trust_ask.is_some() || app.busy_ask.is_some(),
             float: self.float.is_some(),
             machines: !app.snap.machines.is_empty(),
@@ -2535,6 +2553,14 @@ impl BoardView {
                     let list = tb.map_or_else(|| self.foryou.clone(), |tb| tb.read(cx).for_you(cx));
                     list.update(cx, |l, cx| l.open_soon(cx));
                 }
+                // waiting: what starts later.
+                "waiting" => self.waiting.update(cx, |w, cx| w.show(window, cx)),
+                // changes: the shown chat's code changes.
+                "changes" => {
+                    if let Some(tb) = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)).cloned() {
+                        tb.update(cx, |tb, cx| tb.view_changes(cx));
+                    }
+                }
                 "fold" => self.toggle_fold(arg, cx),
                 "groupmenu" => self.group_menu = Some((arg.to_string(), gpui::point(px(360.), px(ui::header() - 6.)))),
                 // rename=<i>: tab i with its name field open; rename=<machine/sid>: that chat's, where it would open.
@@ -2689,6 +2715,13 @@ impl BoardView {
                         it.next().unwrap_or_default().to_string(),
                     );
                     cx.defer(move |cx| crate::settings::open_machine_at(name, (what == "pick").then_some(path), cx));
+                }
+                // settings=answers/<name>: that page at the switch for answering Claude's questions.
+                "settings" if arg.starts_with("answers/") => {
+                    let name = arg["answers/".len()..].to_string();
+                    cx.defer(move |cx| {
+                        crate::settings::open_answers(name, sb_core::accounts::Agent::Claude, cx);
+                    });
                 }
                 "settings" => {
                     let sec = match arg {
@@ -3344,6 +3377,7 @@ impl Render for BoardView {
             _ if self.detached.is_none() => self.sel.clone(),
             _ => None,
         };
+        self.request_inputs(ask_key.as_deref(), window, cx);
         self.ask_inputs(ask_key, window, cx);
         // A tab drag that ended anywhere (dropped, or let go outside the window) leaves no gap marked.
         if (self.tab_drop.is_some() || self.drop_group.is_some() || self.group_drop.is_some()) && !cx.has_active_drag()

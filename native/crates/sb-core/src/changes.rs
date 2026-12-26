@@ -1,0 +1,488 @@
+//! A chat's code changes, its branch and its pull request (#168), as server/changes.py gives them, and the words the
+//! apps share for them. Branch names, file names, titles and code come from the project: they are only ever shown as
+//! plain text, and the only links are GitHub's own https ones.
+
+use serde::{Deserialize, Serialize};
+
+use crate::accounts::thousands;
+use crate::api::{lenient_opt, lenient_vec};
+
+/// What a computer's `features` has when its helper can read code changes.
+pub const FEATURE: &str = "changes";
+
+/// `git` on a chat's row: what is known without asking its computer again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Git {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub branch: Option<String>,
+    /// How many other running chats work in the same folder.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub shared: Option<u32>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub pr: Option<RowPr>,
+}
+
+/// The pull request on a row: as `Pr`, with one word for its checks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RowPr {
+    pub number: u64,
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub review: String,
+    #[serde(default)]
+    pub conflicts: bool,
+    #[serde(default)]
+    pub checks: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Pr {
+    pub number: u64,
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    /// open | merged | closed
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub draft: bool,
+    /// approved | changes | needed | none
+    #[serde(default)]
+    pub review: String,
+    #[serde(default)]
+    pub conflicts: bool,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub checks: Checks,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Checks {
+    /// failed | running | passed | none | unknown
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub passed: u32,
+    #[serde(default)]
+    pub failed: u32,
+    #[serde(default)]
+    pub running: u32,
+    #[serde(default)]
+    pub skipped: u32,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub items: Vec<Check>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Check {
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub url: Option<String>,
+}
+
+/// How something on a pull request stands, for its color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Busy,
+    Bad,
+    Plain,
+}
+
+impl RowPr {
+    /// GitHub's own address, or nothing to open.
+    pub fn link(&self) -> Option<&str> {
+        github(&self.url)
+    }
+
+    /// What to say about it, the most pressing first: "Checks failed", "Needs review". Never empty.
+    pub fn words(&self) -> Vec<(&'static str, Tone)> {
+        match self.state.as_str() {
+            "merged" => return vec![("Merged", Tone::Good)],
+            "closed" => return vec![("Closed", Tone::Plain)],
+            _ => {}
+        }
+        let checks = match self.checks.as_str() {
+            "failed" => Some(("Checks failed", Tone::Bad)),
+            "running" => Some(("Checks running", Tone::Busy)),
+            "passed" => Some(("Checks passed", Tone::Good)),
+            _ => None,
+        };
+        let review = match self.review.as_str() {
+            "changes" => Some(("Changes requested", Tone::Bad)),
+            "needed" => Some(("Needs review", Tone::Plain)),
+            "approved" => Some(("Approved", Tone::Good)),
+            _ => None,
+        };
+        let conflicts = self.conflicts.then_some(("Has conflicts", Tone::Bad));
+        let draft = self.draft.then_some(("Draft", Tone::Plain));
+        let mut out: Vec<_> = [conflicts, checks, review, draft].into_iter().flatten().collect();
+        out.sort_by_key(|(_, t)| *t != Tone::Bad);
+        if out.is_empty() {
+            out.push(("Open", Tone::Plain));
+        }
+        out
+    }
+}
+
+impl From<&Pr> for RowPr {
+    fn from(p: &Pr) -> RowPr {
+        RowPr {
+            number: p.number,
+            url: p.url.clone(),
+            title: p.title.clone(),
+            state: p.state.clone(),
+            draft: p.draft,
+            review: p.review.clone(),
+            conflicts: p.conflicts,
+            checks: p.checks.state.clone(),
+        }
+    }
+}
+
+/// Only GitHub's own pages are opened from here.
+pub fn github(url: &str) -> Option<&str> {
+    url.starts_with("https://github.com/").then_some(url)
+}
+
+/// GET /api/changes/<machine>/<sid>
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Changes {
+    #[serde(default)]
+    pub repo: bool,
+    /// Without a repository: none | gone | home | no_git | privacy | broken, and `text` in words.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub why: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub text: Option<String>,
+    /// The folder, as it's shown.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub shown: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub branch: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub head: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub base: Option<String>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub files: Vec<File>,
+    #[serde(default)]
+    pub count: u32,
+    /// Some files are missing from `files`, and `count` may be too low.
+    #[serde(default)]
+    pub more: bool,
+    #[serde(default)]
+    pub add: u64,
+    #[serde(default)]
+    pub del: u64,
+    #[serde(default)]
+    pub uncommitted: u32,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub notes: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub shared: Vec<Other>,
+}
+
+/// Another running chat in the same folder. A hidden one has no name here.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Other {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sid: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct File {
+    pub path: String,
+    /// new | changed | deleted | renamed | conflict
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub old: Option<String>,
+    /// None: not counted.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub add: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub del: Option<u64>,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub project: bool,
+    #[serde(default)]
+    pub uncommitted: bool,
+}
+
+impl Changes {
+    /// "3 files", "300+ files", "No changes".
+    pub fn files_word(&self) -> String {
+        match (self.count, self.more) {
+            (0, false) => "No changes".into(),
+            (1, false) => "1 file".into(),
+            (n, more) => format!("{}{} files", thousands(n as i64), if more { "+" } else { "" }),
+        }
+    }
+
+    /// The numbers are only part of the story.
+    pub fn short(&self) -> bool {
+        self.more || self.notes.iter().any(|n| n == "counts_skipped" || n == "new_skipped")
+    }
+}
+
+/// GET /api/changes/<machine>/<sid>/file
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Diff {
+    pub path: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub state: Option<String>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub patch: Vec<Row>,
+    /// Lines that are left out at the end.
+    #[serde(default)]
+    pub left: u64,
+    /// The file was too big to read to its end, so there may be more than `left`.
+    #[serde(default)]
+    pub more: bool,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default)]
+    pub secret: bool,
+    /// Its permissions before and after ("100644", "100755").
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub mode: Option<(String, String)>,
+    /// The line break at its end came or went.
+    #[serde(default)]
+    pub eof: bool,
+}
+
+/// a (added), d (deleted), c (the same) or gap, then the line's number before and after (0: none), then its text.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Row(pub String, pub u32, pub u32, pub String);
+
+impl Diff {
+    /// What to say instead of lines, or None when there are lines.
+    pub fn instead(&self) -> Option<&'static str> {
+        if self.secret {
+            return Some("This file may hold a key or a password, so its text isn't shown.");
+        }
+        if self.binary {
+            return Some("This isn't a text file, so there are no lines to show.");
+        }
+        if !self.patch.is_empty() {
+            return None;
+        }
+        Some(match (self.state.as_deref(), self.mode_word()) {
+            _ if self.left > 0 || self.more => "This change is too big to show here.",
+            (_, Some(w)) => w,
+            _ if self.eof => EOF,
+            (Some("renamed"), _) => "Only its name changed.",
+            (Some("new"), _) => "This is a new, empty file.",
+            (Some("deleted"), _) => "This was an empty file.",
+            _ => "There's nothing to show for this file.",
+        })
+    }
+
+    fn mode_word(&self) -> Option<&'static str> {
+        match self.mode.as_ref().map(|(a, b)| (a.ends_with("755"), b.ends_with("755")))? {
+            (false, true) => Some("It can be run as a program now."),
+            (true, false) => Some("It can't be run as a program any more."),
+            _ => Some("The kind of file changed."),
+        }
+    }
+
+    /// What to say under the lines.
+    pub fn after(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.patch.is_empty() {
+            return out;
+        }
+        match (self.left, self.more) {
+            (0, false) => {}
+            (0, true) => out.push("The file goes on. The rest isn't shown here.".into()),
+            (1, false) => out.push("1 more line isn't shown here.".into()),
+            (n, more) => {
+                let least = if more { "At least " } else { "" };
+                out.push(format!("{least}{} more lines aren't shown here.", thousands(n as i64)))
+            }
+        }
+        out.extend(self.mode_word().map(str::to_string));
+        out.extend(self.eof.then(|| EOF.to_string()));
+        out
+    }
+}
+
+const EOF: &str = "The line break at the end of the file changed.";
+
+/// A line of code as it's drawn: tabs as spaces, and nothing that could move or hide the text around it.
+pub fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut col = 0;
+    for c in text.chars() {
+        match c {
+            '\t' => {
+                let n = 4 - col % 4;
+                out.extend(std::iter::repeat_n(' ', n));
+                col += n;
+                continue;
+            }
+            '\r' => continue,
+            // (the marks that turn text around can make code read as something else)
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' => out.push('\u{fffd}'),
+            c if c.is_control() => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+        col += 1;
+    }
+    out
+}
+
+/// "Another chat works in this folder", for the ones that do. None: only this chat.
+pub fn shared_word(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("Another chat is in this folder".into()),
+        n => Some(format!("{n} other chats are in this folder")),
+    }
+}
+
+/// The same with their names, where they have any.
+pub fn shared_names(others: &[Other]) -> Option<String> {
+    let names: Vec<_> = others.iter().filter_map(|o| o.title.as_deref()).filter(|t| !t.trim().is_empty()).collect();
+    let hidden = others.len() - names.len();
+    let list = match (names.as_slice(), hidden) {
+        ([], 0) => return None,
+        ([], n) => return shared_word(n),
+        (l, 0) => l.join(", "),
+        (l, 1) => format!("{}, and a hidden chat", l.join(", ")),
+        (l, n) => format!("{}, and {n} hidden chats", l.join(", ")),
+    };
+    Some(format!("Also working in this folder: {list}. They can change the same files."))
+}
+
+/// GET /api/pr/<machine>/<sid>
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Pull {
+    #[serde(default)]
+    pub repo: bool,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub branch: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub github: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub from: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub head: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sent: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub account: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub confirm: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub gh: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub error: Option<String>,
+    /// yes | no | behind
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub pushed: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub pr: Option<Pr>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pr(v: serde_json::Value) -> Vec<&'static str> {
+        let mut o = json!({"number": 4, "url": "https://github.com/ada/shop/pull/4", "state": "open"});
+        o.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+        let p: RowPr = serde_json::from_value(o).unwrap();
+        p.words().into_iter().map(|w| w.0).collect()
+    }
+
+    #[test]
+    fn a_pull_request_says_what_is_wrong_first() {
+        assert_eq!(pr(json!({"checks": "passed", "review": "approved"})), ["Checks passed", "Approved"]);
+        assert_eq!(pr(json!({"checks": "passed", "review": "changes"})), ["Changes requested", "Checks passed"]);
+        assert_eq!(pr(json!({"checks": "failed", "conflicts": true})), ["Has conflicts", "Checks failed"]);
+        assert_eq!(pr(json!({"checks": "none", "review": "none", "draft": true})), ["Draft"]);
+        assert_eq!(pr(json!({"checks": "unknown"})), ["Open"]);
+        assert_eq!(pr(json!({"state": "merged", "checks": "failed"})), ["Merged"]);
+        assert_eq!(pr(json!({"state": "closed", "review": "changes"})), ["Closed"]);
+    }
+
+    #[test]
+    fn a_file_says_why_it_has_no_lines_and_what_is_missing() {
+        let d = |v: serde_json::Value| {
+            let mut o = json!({"ok": true, "path": "a", "patch": []});
+            o.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            serde_json::from_value::<Diff>(o).unwrap()
+        };
+        assert!(d(json!({"secret": true})).instead().unwrap().contains("password"));
+        assert_eq!(d(json!({"state": "renamed", "old": "b"})).instead(), Some("Only its name changed."));
+        assert_eq!(d(json!({"mode": ["100644", "100755"]})).instead(), Some("It can be run as a program now."));
+        assert_eq!(d(json!({"left": 9})).instead(), Some("This change is too big to show here."));
+        let long = d(json!({"patch": [["a", 0, 1, "x"], ["gap", 0, 0, ""], ["odd"]], "left": 6300, "eof": true}));
+        assert_eq!((long.patch.len(), long.instead()), (2, None));
+        assert_eq!(long.after(), ["6,300 more lines aren't shown here.", EOF]);
+        assert!(d(json!({"patch": [["a", 0, 1, "x"]]})).after().is_empty());
+    }
+
+    #[test]
+    fn code_is_drawn_as_it_reads() {
+        assert_eq!(plain("\tif x:\r"), "    if x:");
+        assert_eq!(plain("ab\tc"), "ab  c");
+        assert_eq!(plain("ok \u{202e}evil\u{1b}[0m"), "ok \u{fffd}evil\u{fffd}[0m");
+        assert_eq!(plain("caf\u{e9} \u{65e5}\u{672c}"), "caf\u{e9} \u{65e5}\u{672c}");
+    }
+
+    #[test]
+    fn only_githubs_own_pages_open() {
+        assert!(github("https://github.com/ada/shop/pull/4").is_some());
+        for bad in ["http://github.com/a", "https://github.com.example.com/a", "file:///etc", "javascript:x", ""] {
+            assert!(github(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_servers_answers_are_read_and_odd_fields_are_left_out() {
+        let c: Changes = serde_json::from_value(json!({"ok": true, "repo": true, "branch": "fix/cart", "count": 2,
+            "add": 12, "del": 3, "files": [{"path": "a.py", "state": "changed", "add": 12, "del": 3},
+                {"path": "b.png", "state": "new", "binary": true}, {"no": "path"}],
+            "shared": [{"sid": "b1", "title": "Icons", "status": "idle"}, {"hidden": true}]}))
+        .unwrap();
+        assert_eq!((c.files.len(), c.files[1].add, c.files_word()), (2, None, "2 files".into()));
+        assert_eq!(
+            shared_names(&c.shared).unwrap(),
+            "Also working in this folder: Icons, and a hidden chat. They can change the same files."
+        );
+        let none: Changes =
+            serde_json::from_value(json!({"ok": true, "repo": false, "why": "none", "text": "x"})).unwrap();
+        assert!(!none.repo && none.files_word() == "No changes");
+        assert_eq!(Changes { count: 300, more: true, ..Default::default() }.files_word(), "300+ files");
+        let g: Git = serde_json::from_value(json!({"branch": "main", "shared": "x", "pr": {"number": "x"}})).unwrap();
+        assert_eq!(g, Git { branch: Some("main".into()), ..Default::default() });
+    }
+}

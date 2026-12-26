@@ -122,6 +122,20 @@ The lines about your plan have no button. The details are under the **Week** met
 the window and in **Settings**, under **Budget**. When none applies, the line says "Nothing needs you right
 now."
 
+### Work that starts later
+
+When something waits to start, a button such as **3 waiting** shows at the right of the top line. It opens a list of
+tasks for a computer that's off and of chats that carry on at a reset. Each one says what it waits for.
+
+- **Cancel** takes it off, so it never starts.
+- **Change** opens its text. A task that another chat wrote can't be changed.
+- **Move up** starts it before the one above it.
+- **Clear** removes one that is over.
+
+The button says **2 to check** when something needs a look. Either it didn't start, or Switchboard can't tell whether it
+did. Switchboard never starts that one again by itself. **Retry** does, and warns you first when the work may be running
+already. When a task only needs a yes for its folder, the button is **Allow this folder**.
+
 ### A computer's row
 
 The label at the left of a row shows:

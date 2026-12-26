@@ -37,6 +37,7 @@ mod keys;
 mod lanes;
 mod link;
 mod logsize;
+mod older;
 mod own;
 mod uninstall;
 mod unit;
@@ -495,9 +496,18 @@ impl Own {
         Some(Own { started: std::env::current_exe().ok()?, installed: install_path() })
     }
 
+    /// Whether it started as the installed program, and not from a copy somewhere else.
+    fn is_installed_one(&self) -> bool {
+        self.started.as_os_str().eq_ignore_ascii_case(&self.installed)
+    }
+
     /// True when this process is one an update moved aside. A moved-aside file that can be deleted is a leftover
     /// from a node that has already gone; one that cannot be is a program still running, this one.
     pub fn superseded(&self) -> bool {
+        // (whatever its file was renamed to: an update done by hand doesn't use the ".old" names)
+        if self.is_installed_one() && older::renamed(&self.started) {
+            return true;
+        }
         let Some(dir) = self.installed.parent() else { return false };
         let names: Vec<String> = std::fs::read_dir(dir)
             .into_iter()
@@ -932,6 +942,16 @@ async fn run(path: &Path, every: Duration, slow: Slow, keys: Option<std::sync::A
     }
     // keys look after themselves beside the link, and do nothing at all until they are turned on (keys.rs)
     let watching = keys.clone().map(|k| tokio::spawn(k.supervise(every)));
+    // An older one that misses that is stopped by this one (older.rs).
+    #[cfg(windows)]
+    let older = own.as_ref().filter(|o| o.is_installed_one()).map(|o| {
+        let (at, k) = (o.installed.clone(), keys.clone());
+        let works = move || match &k {
+            Some(k) => !k.held_elsewhere() && (link::linked_here() || k.key_is_ours()),
+            None => link::linked_here(),
+        };
+        tokio::spawn(older::watch(at, works))
+    });
     let replaced = async {
         match &keys {
             Some(k) => k.replaced().await,
@@ -945,6 +965,10 @@ async fn run(path: &Path, every: Duration, slow: Slow, keys: Option<std::sync::A
             0
         }
     };
+    #[cfg(windows)]
+    if let Some(o) = older {
+        o.abort();
+    }
     if let (Some(w), Some(k)) = (watching, keys) {
         w.abort();
         k.shutdown().await;

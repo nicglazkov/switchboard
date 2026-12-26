@@ -114,6 +114,9 @@ fn view<T: EventListener>(term: &Term<T>) -> Range<i64> {
 impl TermTab {
     /// The shortcut, or the menu's Find.
     pub fn find_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewing.is_some() {
+            return; // (the chat it would look through is behind the code changes)
+        }
         let home = self.focus.clone();
         self.asleep_to_read(cx);
         self.find.update(cx, |b, cx| {

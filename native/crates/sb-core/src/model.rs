@@ -355,6 +355,12 @@ pub struct Session {
     /// What the server asks about the chats this one wants to start or write to, the oldest first.
     #[serde(default)]
     pub starts: Vec<crate::startask::StartAsk>,
+    /// What a Claude chat asks itself and can be told from here, in short, the oldest first (request.rs).
+    #[serde(default)]
+    pub requests: Vec<crate::talk::ApiRequest>,
+    /// Why what it waits for can't be answered from here ("off", "terminal", "prompt", "unshown").
+    #[serde(default)]
+    pub asks_why: Option<String>,
     /// That is all it waits for: the chat itself asked nothing, and may be working.
     #[serde(default)]
     pub starts_only: bool,
@@ -371,6 +377,12 @@ pub struct Session {
     /// What its agent still needs from the person (#652). None: nothing.
     #[serde(default)]
     pub todo: Option<crate::todo::Count>,
+    /// It stopped at a plan limit and can carry on once that has reset. Its time is on the server's clock.
+    #[serde(default)]
+    pub at_limit: Option<crate::later::AtLimit>,
+    /// Its branch and pull request, as far as the server knows them already (#168).
+    #[serde(default)]
+    pub git: Option<crate::changes::Git>,
 }
 
 /// A note the server keeps about a chat (`stop_note`, `check`). `at` is on this computer's clock, 0 when not known.
@@ -1467,9 +1479,15 @@ pub struct Snapshot {
     /// Something to bring up about the optional settings.
     #[serde(default)]
     pub optional: Option<crate::api::ApiOptional>,
+    /// What is news about the chats. None: this app has to see it for itself.
+    #[serde(default)]
+    pub alerts: Option<Vec<crate::api::ApiAlert>>,
     /// What the server can do that an older one can't.
     #[serde(default)]
     pub features: Vec<String>,
+    /// What waits to start, and what became of it.
+    #[serde(default)]
+    pub later: Vec<crate::later::Item>,
 }
 
 fn root_label(root: &str) -> String {
@@ -1749,6 +1767,11 @@ pub fn session_at(
         queued: s.queued.unwrap_or(0),
         needs,
         starts,
+        requests: match s.agent.as_deref() {
+            None | Some("" | "claude") => s.asks.iter().filter_map(crate::request::short).collect(),
+            _ => Vec::new(),
+        },
+        asks_why: s.asks_why.clone(),
         starts_only,
         suggested_reply: text_field(s.suggested_reply.as_deref(), 200),
         ask: s.ask.as_ref().map(|a| crate::ask::Ask::from_api(a, s.needs.as_deref())),
@@ -1772,6 +1795,8 @@ pub fn session_at(
         stop_note: Note::from_api(s.stop_note.as_ref(), local, 300),
         check: Note::from_api(s.check.as_ref(), local, 300),
         todo: s.todo.clone().filter(|t| t.any()),
+        at_limit: s.at_limit.clone(),
+        git: s.git.clone(),
     }
 }
 
@@ -1894,7 +1919,9 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
         addresses: s.addresses.as_ref().map(|a| a.list.clone()).unwrap_or_default(),
         origins: raw.origins == Some(true),
         away: raw.away.clone(),
+        alerts: raw.alerts.clone(),
         optional: raw.optional.clone().filter(|o| !o.ask.is_empty() || !o.new.is_empty()),
+        later: raw.later.iter().filter(|i| !i.id.is_empty()).cloned().collect(),
     }
 }
 
@@ -1915,7 +1942,17 @@ impl Snapshot {
             origins: false,
             away: None,
             optional: None,
+            later: Vec::new(),
+            alerts: None,
         }
+    }
+    /// A time of the server's on this computer's clock.
+    pub fn local(&self, at: f64) -> f64 {
+        at + self.server_now.filter(|n| *n > 0.0).map_or(0.0, |n| (self.fetched_at - n).round())
+    }
+    /// What waits in the queue for this chat.
+    pub fn later_of(&self, s: &Session) -> Option<&crate::later::Item> {
+        self.later.iter().find(|i| i.live() && i.machine == s.machine && i.chat.as_deref() == Some(s.sid.as_str()))
     }
     /// The group a chat is in, by its thread (its own sid when it has none), from `groups`.
     pub fn group_of(&self, s: &Session) -> Option<&crate::groups::Group> {

@@ -968,6 +968,12 @@ impl Shared {
         inside(&self.lock).is_some()
     }
 
+    /// Whether this process has the key for good: nobody waits to take it back (`prove`).
+    #[cfg(windows)]
+    pub fn key_is_ours(&self) -> bool {
+        self.has_key() && inside(&self.next).is_none()
+    }
+
     /// Gives the key to the helper an update put in this one's place. `superseded` says whether this process's
     /// program was replaced.
     pub fn hand_over_when(&self, superseded: impl Fn() -> bool + Send + Sync + 'static) {
@@ -1117,6 +1123,7 @@ impl Shared {
         if let Some(rt) = self.runtime() {
             if rt.print == print {
                 self.upkeep(&rt, cfg.as_ref());
+                self.start_control().await; // (its port can have been taken when this one started)
                 return self.prove(&rt).await;
             }
             if role != Role::Off {

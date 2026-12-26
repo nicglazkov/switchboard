@@ -29,12 +29,13 @@ Apple's push service. See [Privacy and security](../privacy.md).
 
 ### On your computer
 
-The desktop app posts three system notifications.
+The desktop app posts four system notifications.
 
 | Notification | When it fires |
 |---|---|
 | A chat needs you | A chat starts waiting for you: Claude asked a question or wants a permission, or a message you typed is held. It shows the chat's name, what it's waiting for and its computer |
 | **A task Claude sent is waiting** | A task that one of your chats sent to another computer is waiting at a prompt that only you can answer |
+| A chat finished | A chat finished working after five minutes or more, and **Finished chats** is on for iPhones. It goes away when you look at the chat on any device |
 | A task finished | Something you started from the app, such as **Start fresh**, a new chat or **Resume**, finished or failed while you weren't watching it |
 
 None of them shows while a Switchboard window is in front, because the board already shows the same thing. You
@@ -44,7 +45,7 @@ the chat stops waiting. The chat notifies again once it has gone back to work an
 You don't get a notification when the app starts or when a chat goes cold. A chat that has waited for more than
 a day is parked and stays silent.
 
-Click a notification to open the board at that chat.
+Click a notification to open the board at that chat. When the chat asks for a permission, its card is there.
 
 ### Inside the app
 
@@ -66,8 +67,9 @@ The home computer sends five kinds, to every iPhone that is signed in to it, eve
 
 A notification that can't be delivered within a day is dropped.
 
-When you answer a question or dismiss its alert on one device, the home computer clears it everywhere. iPhones need
-an app update before their notifications clear this way.
+When you answer a question or dismiss its alert on one device, the home computer clears it everywhere. An
+iPhone needs an app version that knows this. If you closed the app by swiping it away, its old notifications go when
+you next open it.
 
 ## Use notifications
 
@@ -92,21 +94,21 @@ Open **Settings** and select **Notifications**.
 
 | Switch | Group | Default | Applies to |
 |---|---|---|---|
-| **When a chat needs you** | **On this Mac** (**On this computer** on Windows and Linux) | On | This computer only. It covers all three desktop notifications |
+| **When a chat needs you** | **On this Mac** (**On this computer** on Windows and Linux) | On | This computer only. It covers all four desktop notifications |
 | **Questions** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Finished chats** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Held messages** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Finished tasks** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Hard limit** | **On your iPhone** | Off on a new home computer | Every iPhone |
 
-Two more settings apply to every iPhone. The home computer supports them now, and the apps don't show them yet.
+Two more settings apply to every iPhone. They're in **Settings**, **Notifications** in the desktop app and
+in the iPhone app.
 
 - **Quiet hours** stop phone notifications between two times of day, in the home computer's time zone. A question
   that is still waiting when they end is sent then. Nothing else is sent later, but you'll see it in the app.
 - **Hide text** leaves chat names and words out of phone notifications, so the lock screen only says that a chat
   needs you. The home computer can't tell if a phone is locked, so the text is left out when it's unlocked too.
-  It also covers what the home computer sends to a Live Activity. The chat and computer that the iPhone app itself
-  puts in a Live Activity when it starts still show.
+  It also covers Live Activities that start after you turn it on.
 
 You can also turn the desktop switch off from the command palette. Press ++cmd+k++ (++ctrl+k++ on Windows and
 Linux) and select **Turn off needs-you notifications**.
@@ -117,6 +119,8 @@ Notices inside the app can't be turned off.
 
 - Desktop notifications come only while the desktop app is open, because the app posts them itself.
 - One switch covers all desktop notifications. You can't turn off one kind and keep the others.
+- While **Questions** is on for iPhones, the home computer decides what is news for the desktop app too. Then a question comes after
+  10 seconds, goes away when you answer it on any device, and waits until quiet hours are over.
 
 ## Troubleshooting
 

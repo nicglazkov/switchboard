@@ -173,7 +173,8 @@ starts only once.
 If the server or the connection stops right as the task starts, Switchboard asks the computer whether the task got
 there. When it can't find out, it says so to the chat that sent the task and doesn't send it again.
 
-The apps don't list waiting tasks yet, so you can't cancel one there. Ask the chat that sent it to stop it.
+The desktop app lists waiting tasks. See [Work that starts later](../board.md#work-that-starts-later). The phone apps
+and the web app don't yet.
 
 ## Chats a chat starts next to it
 

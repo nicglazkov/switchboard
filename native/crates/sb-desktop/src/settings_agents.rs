@@ -147,7 +147,8 @@ fn agy_answers_row(agent: Agent, m: &ApiMachineRow, chats: bool) -> Option<(bool
     }
     let what = format!(
         "When {} chat on {} asks for permission, you can answer in the desktop app, also from another \
-         computer. Anyone who can open this Switchboard can answer too. Phones can't answer yet.",
+         computer. From iPhone app 1.17 on, you can answer on an iPhone too. Anyone who can open this Switchboard can \
+         answer too.",
         agent.a_name(),
         m.label
     );
@@ -159,6 +160,42 @@ fn agy_answers_row(agent: Agent, m: &ApiMachineRow, chats: bool) -> Option<(bool
     Some((on, format!("{what} {now}")))
 }
 
+/// Claude Code's first version whose prompts can be answered without its terminal (agent/sb.py GATE_CLAUDE).
+const CLAUDE_ANSWERS_FROM: &str = "2.1.358";
+
+/// The same for Claude's prompts. What it changes there is more than for the others, so it says all of it.
+fn claude_answers_row(m: &ApiMachineRow) -> Option<(bool, String)> {
+    let on = m.claude_answers?;
+    let has = m.versions.as_ref().and_then(|v| v.claude.as_deref());
+    if !m.has("claude_answers") || !(on || m.answer_file || has.is_some()) {
+        return None;
+    }
+    let at = &m.label;
+    let mut says = format!(
+        "When a Claude chat on {at} asks for permission, has a question or shows a plan, you can answer without its \
+         terminal. Anyone who can open this Switchboard can answer too. Each question starts a small program on {at}, \
+         which runs until it's answered."
+    );
+    let nums = |v: &str| v.split('.').map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>();
+    if let Some(old) = has.filter(|v| nums(v) < nums(CLAUDE_ANSWERS_FROM)) {
+        says += &format!(
+            " This needs Claude Code {CLAUDE_ANSWERS_FROM} or newer. {at} has {old}, so it does nothing until you \
+             update that."
+        );
+    }
+    if let Some(os) = match m.os.as_deref() {
+        Some("mac") => Some("a Mac"),
+        Some("windows") => Some("Windows"),
+        _ => None,
+    } {
+        says += &format!(" It hasn't been tried on {os} yet.");
+    }
+    if m.answer_file {
+        says += " It's on because of the file answer.on in Switchboard's folder there.";
+    }
+    Some((on, says))
+}
+
 impl SettingsView {
     /// Nothing when the server says nothing of agents there: the page is as it was.
     pub(super) fn agents_group(&self, t: &Theme, machine: &str, cx: &Context<Self>) -> Option<AnyElement> {
@@ -166,7 +203,9 @@ impl SettingsView {
         let m = app.snap.machine(machine)?;
         let row = |a| Some(self.agent_el(t, m, a, agent_row(m, a)?, cx));
         let own = |a| [self.agy_switch(t, m, a, cx), row(a), self.agy_answers(t, m, a, cx)];
-        let rows = [row(Agent::Claude), row(Agent::Codex)].into_iter().chain(Agent::ACP.into_iter().flat_map(own));
+        let rows = [row(Agent::Claude), self.agy_answers(t, m, Agent::Claude, cx), row(Agent::Codex)]
+            .into_iter()
+            .chain(Agent::ACP.into_iter().flat_map(own));
         let mut rows: Vec<AnyElement> = rows.flatten().collect();
         if !rows.is_empty() && app.snap.machines.len() > 1 {
             let on = machine.to_string();
@@ -244,7 +283,10 @@ impl SettingsView {
     /// Answering that agent's questions from Switchboard: one switch for each computer, off until it's turned on here.
     fn agy_answers(&self, t: &Theme, m: &sb_core::Machine, agent: Agent, cx: &Context<Self>) -> Option<AnyElement> {
         let row = self.row_of(&m.name)?;
-        let (on, says) = agy_answers_row(agent, &row, self.app.read(cx).acp_chats(agent) == Some(true))?;
+        let (on, says) = match agent {
+            Agent::Claude => claude_answers_row(&row)?,
+            _ => agy_answers_row(agent, &row, self.app.read(cx).acp_chats(agent) == Some(true))?,
+        };
         let name = m.name.clone();
         let key = agent.answers();
         let ctl = if row.answer_file {
@@ -256,7 +298,8 @@ impl SettingsView {
                 }))
                 .into_any_element()
         };
-        let row = Self::crow(t, format!("Answer {}'s questions", agent.name()), Some(says), Some(ctl));
+        let who = if agent == Agent::Claude { "Claude" } else { agent.name() }; // (the card for a prompt names this row)
+        let row = Self::crow(t, format!("Answer {who}'s questions"), Some(says), Some(ctl));
         // The chat's "Open Settings" leads to this row: it is brought into sight once it has been laid out.
         let place = (self.answers_reveal == Some(agent)).then(|| {
             let (me, scroll) = (cx.entity().downgrade(), self.scroll.clone());
@@ -493,6 +536,35 @@ mod tests {
         let file =
             agy_answers_row(AGY, &of(serde_json::json!({"agy_answers": false, "answer_file": true})), true).unwrap();
         assert!(file.1.contains("answer.on") && !file.1.contains("When this is off"), "{}", file.1);
+    }
+
+    #[test]
+    fn answering_claude_says_all_it_changes() {
+        let of = |v: serde_json::Value| -> Option<(bool, String)> {
+            let mut m = serde_json::json!({"name": "studio", "label": "Studio", "features": ["claude_answers"], "os": "linux",
+                "claude_answers": false, "versions": {"claude": "2.1.358"}});
+            m.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            claude_answers_row(&serde_json::from_value(m).unwrap())
+        };
+        let (on, says) = of(serde_json::json!({})).unwrap();
+        assert!(
+            !on && says.contains("Anyone who can open this Switchboard") && says.contains("small program on Studio")
+        );
+        assert!(!says.contains("tried") && !says.contains("newer"), "{says}");
+        assert!(of(serde_json::json!({"os": "mac"})).unwrap().1.contains("hasn't been tried on a Mac yet"));
+        assert!(of(serde_json::json!({"os": "windows"})).unwrap().1.contains("hasn't been tried on Windows yet"));
+        for (v, old) in [("2.1.357", true), ("2.1.1000", false), ("2.2", false), ("1.9.999", true)] {
+            let (_, says) = of(serde_json::json!({"versions": {"claude": v}})).unwrap();
+            assert_eq!(says.contains(&format!("Studio has {v}, so it does nothing")), old, "{says}");
+        }
+        assert!(of(serde_json::json!({"features": []})).is_none(), "an older helper");
+        assert!(of(serde_json::json!({"claude_answers": null})).is_none(), "an older server");
+        assert!(of(serde_json::json!({"versions": {}})).is_none(), "no Claude Code there");
+        assert!(
+            of(serde_json::json!({"versions": {}, "claude_answers": true})).unwrap().0,
+            "one that is on never hides"
+        );
+        assert!(of(serde_json::json!({"answer_file": true})).unwrap().1.contains("answer.on"));
     }
 
     #[gpui::test]

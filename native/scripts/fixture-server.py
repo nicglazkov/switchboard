@@ -157,6 +157,10 @@ SEED_GROUPS = [
 GROUPS.path.parent.mkdir(parents=True, exist_ok=True)
 GROUPS.path.write_text(json.dumps(SEED_GROUPS if os.environ.get('SB_FIXTURE_GROUPS') else []))
 
+# SB_FIXTURE_CHANGES=pr,shared: code changes and a pull request on every chat (the words are in fixtures/code_changes.py).
+sys.path.insert(0, str(ROOT / 'native/scripts/fixtures'))
+import code_changes  # noqa: E402
+CHANGES = code_changes.Changes(os.environ['SB_FIXTURE_CHANGES']) if os.environ.get('SB_FIXTURE_CHANGES') else None
 FIX = json.loads((ROOT / 'native/scripts/fixtures/fixture.json').read_text())
 START = time.time()
 # SB_FIXTURE_AUTOSTOP=off: Stop idle chats set to Never, so every idle chat shows on the cleanup card. On (the
@@ -165,12 +169,15 @@ START = time.time()
 PREFS = {'chrome_machine': None, 'last': None, 'presets': [], 'summary_model': 'opus',
          'auto_stop_h': 0 if os.environ.get('SB_FIXTURE_AUTOSTOP') == 'off' else 6,
          'cmd_stop_h': 24, 'show_claude_procs': False, 'model_notes_updates': True,
+         'quiet_hours': {'on': True, 'from': '22:00', 'to': '07:00'}, 'hide_alert_text': False,
          'appearance': {'theme': 'system', 'term': {'scheme': 'converge-dark', 'size': None, 'size_phone': None,
                                                     'cursor': 'block', 'blink': True}}}
 VERSION = {'version': '0.1.0', 'build': 'fixture'}
 # The opt-in switches, worded by the server's own options.py. SB_FIXTURE_OPTIONS=on starts them all on (an install
 # that had them before); SB_FIXTURE_PUSH=1 has iPhone notifications set up.
 OPTIONS = {k: os.environ.get('SB_FIXTURE_OPTIONS') == 'on' for k in options_mod.KEYS}
+if os.environ.get('SB_FIXTURE_LATER'):
+    PREFS['continue_at_reset'] = False
 PUSH_READY = bool(os.environ.get('SB_FIXTURE_PUSH'))
 
 # SB_FIXTURE_COMPACT: Settings > Context window. Words separated by commas:
@@ -319,6 +326,67 @@ def sent_tasks(d):
     d['origins'] = True
 
 
+# SB_FIXTURE_LATER=1: work that starts later, in every state (server/later.py writes the real list), and chats that
+# stopped at a plan limit: one that waits for the reset, two that don't yet. Continue, Cancel, Clear, Retry and Move work.
+LATER_MODE = bool(os.environ.get('SB_FIXTURE_LATER'))
+LATER_CAN = {'waiting': ['cancel', 'move', 'change'], 'starting': [], 'started': ['clear']}
+LATER = []
+LATER_AT = {}
+
+
+def later_item(n, state, machine, name, **more):
+    it = {'id': f'l-{n:012x}', 'state': state, 'machine': machine, 'label': machine.capitalize(), 'when': 'on', 'name': name,
+          'prompt': None, 'folder': None, 'by': 'you', 'chat': None, 'sid': None, 'error': None, 'need': None,
+          'waiting': None, 'can': LATER_CAN.get(state, ['retry', 'clear']), 'fixed': []}
+    return dict(it, **more)
+
+
+def later_wait(it):
+    return dict(it, state='waiting', error=None, need=None, can=LATER_CAN['waiting'], waiting='Waiting for the weekly limit to reset.'
+                if it['chat'] else f'Waiting for {it["label"]} to come online.')
+
+
+def later_chats(d):
+    rows = {s.get('title'): s for s in d['machines'][0]['sessions'] if s.get('kind') == 'interactive'}
+    if not LATER_AT:
+        LATER_AT.update({'Tax summary': ('week', 'weekly', d['now'] + 26 * 3600), 'Garden planner': ('week', 'weekly', d['now'] + 26 * 3600),
+                         'Fix login bug': ('day', 'daily', d['now'] + 5 * 3600)})
+        LATER.extend([
+            later_wait(later_item(1, 'waiting', 'studio', 'Garden planner', chat=rows['Garden planner']['sid'], can=['cancel', 'move'])),
+            later_item(2, 'waiting', 'tower', 'Check the Windows build of the tile cache', folder='~/code/maps', by='claude',
+                       waiting='Waiting for Tower to come online.'),
+            later_item(3, 'waiting', 'laptop', 'Sort the course notes by week', folder='~/Documents/course-notes',
+                       prompt='Sort the course notes by week, and list what is missing.', waiting='Waiting for Laptop to come online.'),
+            later_item(4, 'unclear', 'tower', 'Run the maps API test suite', folder='~/code/maps', by='claude',
+                       error="Tower went offline while this was starting. Switchboard can't tell whether it started."),
+            later_item(5, 'failed', 'laptop', 'Try the new parser', folder='~/code/parser', need='trust',
+                       error='Claude has not worked in ~/code/parser on this machine yet.'),
+            later_item(6, 'started', 'studio', 'Write the release notes', folder='~/code/site', sid=rows['Tax summary']['sid'])])
+    for title, (window, limit, at) in LATER_AT.items():
+        if title in rows:
+            # asleep: a chat that is open in a terminal is not offered it
+            rows[title].update(kind='background', status='stopped', at_limit={'window': window, 'limit': limit, 'at': at})
+    d['later'] = LATER
+
+
+def later_post(b):
+    it = next((i for i in LATER if i['id'] == b.get('id')), None)
+    op = b.get('op')
+    if op == 'continue':
+        title = next(s.get('title') for m in FIX['machines'] for s in m['sessions'] if s['sid'] == b.get('sid'))
+        LATER.insert(0, later_wait(later_item(100 + len(LATER), 'waiting', b['machine'], title, chat=b['sid'])))
+    elif it and op == 'retry':
+        LATER[LATER.index(it)] = later_wait(it)
+    elif it and op == 'change':
+        it['prompt'] = b.get('prompt') or it['prompt']
+    elif it and op in ('cancel', 'clear'):
+        LATER.remove(it)
+    elif it and op == 'move':
+        LATER.remove(it)
+        LATER.insert(next((n for n, i in enumerate(LATER) if i['id'] == b.get('before')), len(LATER)), it)
+    return {'ok': True, 'items': LATER}
+
+
 # SB_FIXTURE_SUBS=1,3,9: sub-chats under the first chats that can have them (working first, then the others), that many
 # each, of all three agents and in every state; some with long names, some on another computer. 0 leaves one without.
 # "9d": nine that are all done. "20a": twenty that all ask.
@@ -399,6 +467,48 @@ def start_asks(d):
             s.update(asks=asks, activity='needs', needs=asks[0]['hint'])
 
 
+# SB_FIXTURE_REQUESTS=1: Claude chats that stand at a prompt, as a computer with answering on lists them: a short command, a
+# change, a command with characters that don't show, a question with two parts, a plan, and one where answering is off.
+# =unsure or =refused: what an answer gets back. The requests are made by the helper's own gate_card.
+REQUESTS = os.environ.get('SB_FIXTURE_REQUESTS')
+REQUESTS_DONE = {}
+REQUEST_CHATS = [
+    ('Fix the contact form', 'Bash', {'command': 'npm test -- contact-form', 'description': 'Run the form tests'}),
+    ('Update the prices page', 'Edit', {'file_path': 'site/prices.html', 'old_string': '<td>Basic</td>\n<td>8</td>',
+                                        'new_string': '<td>Basic</td>\n<td>9</td>', 'replace_all': False}),
+    ('Clean up the build folder', 'Bash', {'command': 'rm -r build\u200b/old', 'description': 'Remove old builds'}),
+    ('Plan the photo page', 'AskUserQuestion', {'questions': [
+        {'question': 'How should the photos be sorted?', 'header': 'Order', 'multiSelect': False, 'options': [
+            {'label': 'Newest first', 'description': 'The way most galleries do it'},
+            {'label': 'By album', 'description': 'Keeps trips together'}]},
+        {'question': 'What should a photo show?', 'header': 'Details', 'multiSelect': True, 'options': [
+            {'label': 'Date', 'description': ''}, {'label': 'Place', 'description': ''}]}]}),
+    ('Move the blog', 'ExitPlanMode', {'plan': '# Move the blog\n\n1. Copy the posts into content/blog\n2. Redirect the old addresses\n'
+                                               '3. Check every link\n\nThe old blog stays until the links are checked.'}),
+    ('Sort the invoices', None, None),
+]
+
+
+def request_chats(d):
+    """The rows, and every request in full by its chat."""
+    now, full = d['now'], {}
+    rows = [(m, s) for m in d['machines'] if m['name'] == 'studio' for s in m['sessions']]
+    for n, ((title, tool, inp), (m, s)) in enumerate(zip(REQUEST_CHATS, rows)):
+        s.update(title=title, kind='background', bg_id=f'req{n}', status='waiting', activity='needs', state='blocked', held=False,
+                 stale=False, active=now - 240 - 60 * n, mtime=now - 240 - 60 * n, needs='Permission to run a command')
+        s.pop('ask', None)
+        if not tool:
+            s['asks_why'] = 'off'
+            continue
+        rec = dict(sb.gate_card(tool, inp), id=f'q-{n:032x}', tool=tool, asked=now - 240, expires=now + 80000, agent='claude')
+        if rec['id'] in REQUESTS_DONE:
+            s.update(status='busy', activity='working', state='working')
+            s.pop('needs')
+            continue
+        s['asks'], full[s['sid']] = [sb.gate_short(rec)], rec
+    return full
+
+
 def shifted():
     """The fixture as if it were fetched now: every timestamp moves by the time since the fixture was taken."""
     d = copy.deepcopy(FIX)
@@ -418,6 +528,8 @@ def shifted():
     sm['limits_updated'] = d['now'] - LIMITS_AGE
     if SENT:
         sent_tasks(d)
+    if LATER_MODE:
+        later_chats(d)
     if BOARD:
         board_chats(d)
     if SUBS:
@@ -445,6 +557,10 @@ def shifted():
     for m in d['machines']:
         m['features'] = ['files', 'upload', 'flags', 'summary', 'rename', 'browse', 'mcp', 'settings_flags', 'fork',
                          'computer_use'] + (['places'] if PLACES and m['name'] in ROAM else []) + (['handover', 'codex', 'sub_chats'] + (['agy_model'] if AGY else []) if HANDOVER else [])
+        if CHANGES:
+            m['features'].append('changes')
+            for s in m['sessions']:
+                s['git'] = CHANGES.row()
         if PLACES and m['name'] == 'studio' and len(m['sessions']) > 2:
             m['sessions'][1]['folder'], m['sessions'][2]['folder'] = '~/Documents/site', ICLOUD + '/Notes'
         alive = [s for s in m['sessions'] if s.get('status') == 'idle']
@@ -473,6 +589,10 @@ def shifted():
     d['cleanup'] = {'items': items}
     if ASKS:
         asks(d)
+    if REQUESTS:
+        request_chats(d)
+        for m in d['machines']:
+            m['features'] = m['features'] + ['answer', 'claude_answers']
     if BUDGET_MODE:
         d['budget'] = budget()
     if LIB_MODE == 'auto':
@@ -1094,6 +1214,11 @@ def machines():
                     'auto': caps_view(m)['on'], 'can': caps_view(m)['can']})
         if PLACES and name in ROAM:
             out[-1]['roam'] = ROAM[name]
+        if REQUESTS:
+            out[-1]['features'] += ['answer', 'claude_answers']
+            out[-1]['claude_answers'] = EDITS.setdefault('answers', {}).get(name, False)
+            if name == 'studio':
+                out[-1]['versions']['claude'] = '2.1.358'
     return {'ok': True, 'machines': out, 'max': 12}
 
 
@@ -1105,6 +1230,8 @@ def machines_post(body):
         EDITS['roots'][name] = body.get('root')
     elif op == 'roam':
         ROAM[name] = bool(body.get('roam'))
+    elif op == 'claude_answers':
+        EDITS.setdefault('answers', {})[name] = body.get(op) is True
     elif op == 'order':
         EDITS['order'] = body.get('names')
     elif op == 'caps':
@@ -1637,10 +1764,15 @@ class H(BaseHTTPRequestHandler):
             return self._json(d)
         if ASLEEP and (p == '/api/job/server/s-asleep' or p.startswith('/api/transcript/') and p.endswith(ASLEEP_SID)):
             return self._json(asleep_get(p))
+        if REQUESTS and p.startswith('/api/asks/'):
+            rec = request_chats(copy.deepcopy(FIX)).get(p.rsplit('/', 1)[-1])
+            return self._json({'ok': True, 'asks': [rec] if rec else [], 'can': bool(rec), 'why': None, 'says': None, 'past': []})
         if ACP and p.startswith(('/api/transcript/', '/api/asks/')):
             return self._json(agy_get(p))
         if ACP and p.startswith('/api/job/'):
             return self._json(AGY_JOBS.get(p.rsplit('/', 1)[-1]) or {'ok': True, 'state': 'done'})
+        if CHANGES and p.startswith(('/api/changes/', '/api/pr/')):
+            return self._json(CHANGES.get(p, q))
         if p == '/api/accounts':
             return self._json(accounts_view())
         if p == '/api/usage' and (q.get('account') or [''])[0] not in ('', 'default'):
@@ -1771,6 +1903,12 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         p = urlsplit(self.path).path
+        if p == '/api/answer' and REQUESTS:
+            if REQUESTS in ('unsure', 'refused'):
+                return self._json({'ok': False, 'error': 'That was already answered from iPhone. Nothing was changed.'},
+                                  502 if REQUESTS == 'unsure' else 400)
+            REQUESTS_DONE[body.get('id')] = body
+            return self._json({'ok': True})
         if p == '/api/answer' and STARTS and str(body.get('id')).startswith('q-'):
             if START_DONE.setdefault(body['id'], body.get('answers')) != body.get('answers'):
                 return self._json({'ok': False, 'error': 'This was answered already.'}, 409)
@@ -1778,6 +1916,8 @@ class H(BaseHTTPRequestHandler):
         if ACP and (p in ('/api/message', '/api/answer', '/api/interrupt') or p == '/api/new' and body.get('agent') in ('antigravity', 'opencode', 'copilot')):
             said = agy_post(p, body)
             return self._json(said, 200 if said['ok'] else 409)
+        if CHANGES and p == '/api/pr':
+            return self._json(*CHANGES.post(body))
         if ASLEEP and p == '/api/wake':
             return self._json(*asleep_wake(body))
         if ASLEEP and p == '/api/action' and body.get('sid') == ASLEEP_SID:
@@ -1789,6 +1929,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(accounts_post(body))
             except HttpError as e:
                 return self._json({'ok': False, 'error': e.msg}, e.code)
+        if LATER_MODE and p == '/api/later':
+            return self._json(later_post(body))
         if p == '/api/upload':
             # Where the file lands on its machine, in that machine's own path style (a Windows one gets C:\...).
             q = parse_qs(urlsplit(self.path).query)
@@ -1816,6 +1958,8 @@ class H(BaseHTTPRequestHandler):
                     OPTIONS[k] = v is True
                 elif k == 'notify' and isinstance(v, dict):
                     PREFS['notify'] = dict(PREFS.get('notify') or {}, **{a: b is not False for a, b in v.items()})
+                elif k == 'quiet_hours' and isinstance(v, dict):
+                    PREFS[k] = dict(PREFS[k], **v)
                 else:
                     PREFS[k] = v
             return self._json(dict(PREFS, ok=True))

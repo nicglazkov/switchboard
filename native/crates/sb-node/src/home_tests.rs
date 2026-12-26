@@ -1631,6 +1631,38 @@ async fn backup_and_removal(t: &Three) -> (PathBuf, String, Arc<Roster>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_asked_for_before_a_restored_home_has_signed_does_not_put_off_its_look_for_the_old_one() {
+    let (_fake, hub) = fake_hub().await;
+    let server = fake_server("hello from home").await;
+    let (hd, nd, at) = (scratch("home"), scratch("new"), free_port().await);
+    linked(&hd, "homebox");
+    keys_on(&hd);
+    let (old, _) = able(&hd, hub, server, at).await;
+    old.tick().await;
+    old.publish_now().await;
+    let backup = old.home_backup(None).await.unwrap();
+    let (file, code) = (PathBuf::from(backup["file"].as_str().unwrap()), backup["code"].as_str().unwrap());
+
+    // restored on another computer, which knows where the old one is, while the hub there is still starting
+    std::fs::write(nd.join("home-other.json"), json!({"v": 1, "addrs": [at]}).to_string()).unwrap();
+    let (slow, hub) = fake_hub().await;
+    slow.slow.store(true, Ordering::SeqCst);
+    let (new, _) = able(&nd, hub, server, free_port().await).await;
+    new.home_restore(&file, code).await.unwrap();
+    looking("it is home", &[&new], || is_home(&new)).await;
+    new.pair_new().await.unwrap();
+    assert!(new.roster().is_none_or(|r| r.body.restore.is_none()), "its own list is not signed yet");
+    assert!(is_home(&old), "the list from the backup says nothing new");
+
+    // (the look after this one is ten minutes later)
+    slow.slow.store(false, Ordering::SeqCst);
+    looking("the old one steps back", &[&new, &old], || is_home(&new) && !is_home(&old)).await;
+    for k in [&new, &old] {
+        k.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_same_backup_restored_once_more_takes_the_removal_again() {
     let t = three().await;
     let (file, code, removal) = backup_and_removal(&t).await;
@@ -1648,6 +1680,10 @@ async fn the_same_backup_restored_once_more_takes_the_removal_again() {
             by.is_ok_and(|c| claim(&new).is_some_and(|n| n.same_home(&c)))
         };
         looking("the laptop holds its list, and showed it the ones before", &[&new, &t.laptop], || {
+            // (not the list that came with the backup, which the laptop's claim is equal to at first)
+            if new.roster().is_none_or(|r| r.body.restore.is_none()) {
+                return false;
+            }
             let v = std::fs::read(&t.laptop.places.roster).unwrap_or_default();
             let v: Value = serde_json::from_slice(&v).unwrap_or_default();
             claim(&new) == claim(&t.laptop) && v["before"].as_array().is_none_or(|l| l.iter().all(told))

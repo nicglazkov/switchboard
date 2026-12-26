@@ -2124,15 +2124,22 @@ impl Shared {
 
     /// Looks for a home computer that replaced this one, unless that was done less than `fresh` ago. True when one
     /// of this home's computers answered.
+    ///
+    /// The other one is shown the list held here. As long as that is not signed with the claim of now (right after a
+    /// restore it is the one from the backup), it says nothing new there, so such a look doesn't count: the next one
+    /// is made in full.
     pub(super) async fn look_around(self: &Arc<Shared>, rt: &Arc<Runtime>, fresh: Duration) -> bool {
         let Some(home) = &rt.home else { return true };
         let mut looked = home.looked.lock().await;
         if looked.is_some_and(|t| t.elapsed() < fresh) {
             return true;
         }
+        let signed = home.held.get().is_some_and(|l| l.stamp().claim() == self.claim_now(rt));
         let (heard, ()) = tokio::join!(self.ask_witnesses(rt), self.ask_other_homes(rt));
-        *looked = Some(Instant::now());
-        heard
+        if signed {
+            *looked = Some(Instant::now());
+        }
+        heard && signed
     }
 
     /// Whether the computer that was home before this one may still come back as home: it has not been here with its

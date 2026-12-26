@@ -328,6 +328,20 @@ class AnswerTest(AnswerBase):
         r = self.rpc('asks')
         self.assertEqual((r['can'], r['why']), (False, 'off'))
 
+    def test_the_switch_in_settings_turns_it_on_for_claude_alone(self):
+        (self.sb.SB_HOME / 'answer.on').unlink()
+        self.sb.remember_identity({'claude_answers': True})
+        self.assertEqual((self.sb.claude_gate_on(), self.sb.agy_gate_on()), (True, False))
+        box, qid = self.ask()
+        self.assertEqual(self.rpc('asks')['asks'][0]['id'], qid)
+        self.sb.remember_identity({})  # a server that doesn't say so has it off
+        self.assertFalse(self.sb.claude_gate_on())
+        self.assertIn('is off for that computer', self.answer(qid, 'allow')['error'])
+        self.sb.gate_hook_sync('2.1.358', NOW)
+        self.threads[-1].join(5)
+        self.assertFalse(self.threads[-1].is_alive(), 'the hook let go')
+        self.assertFalse(box.get('out'), 'and decided nothing')
+
     def test_a_long_command_can_only_be_refused(self):
         box, qid = self.ask(ti={'description': 'tidy', 'command': 'x' * 30_000 + '; rm -rf ~'})
         a = self.rpc('asks')['asks'][0]
@@ -693,6 +707,64 @@ class HookInstallTest(RpcBase):
                 {'type': 'command', 'command': '[ ! -f /h/sb.py ] || exec python3 /h/sb.py hook-ask', 'timeout': self.sb.GATE_TIMEOUT}]}])
             self.on.unlink()  # turned off: the next install takes ours out, and only ours
             self.assertEqual(merge(s)['hooks']['PermissionRequest'], [mine])
+
+    def folders(self, *settings):
+        """The default account's Claude folder and a second one, each with these settings."""
+        self.sb.SB_HOME, out = self.cdir / 'switchboard', []  # as it is installed
+        for n, s in enumerate(settings):
+            d = self.cdir if not n else self.tmp / f'account{n}'
+            d.mkdir(parents=True, exist_ok=True)
+            (d / 'settings.json').write_text(json.dumps(s))
+            out.append((f'a{n}', d, d / '.claude.json'))
+        fold = mock.patch.object(self.sb, 'account_folders', lambda: out)
+        fold.start()
+        self.addCleanup(fold.stop)
+        return lambda n: json.loads((out[n][1] / 'settings.json').read_text())
+
+    def switch(self, on, version='2.1.358'):
+        self.sb.remember_identity({'claude_answers': on})
+        self.sb.gate_hook_sync(version, NOW)
+
+    def test_the_switch_in_settings_puts_the_hook_in_and_takes_only_ours_out(self):
+        self.on.unlink()
+        mine = {'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': 'my-own'}]}
+        with mock.patch.object(self.sb, 'claude_version', lambda: '2.1.358'):
+            ours = self.sb.merge_settings({'model': 'opus', 'hooks': {'PermissionRequest': [mine]}}, '/h/sb.py', 'python3')
+        plain = self.sb.merge_settings({}, '/h/sb.py', 'python3')
+        get = self.folders(ours, plain, {'model': 'opus'})
+        mocked = mock.patch.object(self.sb, 'cfg_write', side_effect=self.sb.cfg_write)
+        with mocked as wrote:
+            self.switch(False)
+            wrote.assert_not_called()
+            self.switch(True)
+            for n in (0, 1):
+                self.assertIn('hook-ask', json.dumps(get(n)['hooks']['PermissionRequest']))
+            self.assertEqual(get(0)['hooks']['PermissionRequest'][0], mine)
+            self.assertEqual(get(2), {'model': 'opus'}, 'Switchboard is not set up in that folder')
+            self.assertEqual(wrote.call_count, 2)
+            self.switch(True)
+            self.assertEqual(wrote.call_count, 2, 'nothing changed, nothing is written')
+            self.switch(True, None)
+            self.assertEqual(wrote.call_count, 2, 'a version that is not known right now changes nothing')
+            self.switch(False)
+        self.assertEqual((get(0), get(1)), (ours, plain))
+
+    def test_an_older_claude_code_gets_no_hook_until_it_is_updated(self):
+        self.on.unlink()
+        get = self.folders(self.sb.merge_settings({}, '/h/sb.py', 'python3'))
+        self.switch(True, '2.1.357')
+        self.assertNotIn('PermissionRequest', get(0)['hooks'])
+        self.switch(True)
+        self.assertIn('PermissionRequest', get(0)['hooks'])
+
+    def test_settings_that_cannot_be_read_stay_as_they_are(self):
+        get = self.folders(self.sb.merge_settings({}, '/h/sb.py', 'python3'))
+        p = self.cdir / 'settings.json'
+        p.write_text('{"hooks": ')
+        self.switch(True)
+        self.assertEqual(p.read_text(), '{"hooks": ')
+        with self.assertRaises(ValueError):
+            get(0)
 
     def test_uninstall_takes_it_out(self):
         with mock.patch.object(self.sb, 'claude_version', lambda: '2.1.358'):

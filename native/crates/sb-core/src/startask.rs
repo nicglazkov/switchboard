@@ -25,6 +25,21 @@ pub struct ApiQuestion {
     pub hint: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub about: Option<ApiAbout>,
+    // The chat's own question, in its short form (request.rs).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub line: Option<String>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub choices: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub more: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub cut: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub hidden: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

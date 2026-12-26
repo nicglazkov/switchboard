@@ -826,6 +826,7 @@ impl TermTab {
             cx.emit(super::TermEvent::Changed);
         }
 
+        self.show_changes(None, cx);
         let t = Theme::get(cx);
         let w = f32::from(window.viewport_size().width);
         let wide = w >= 1100.;
@@ -848,6 +849,7 @@ impl TermTab {
             // (above the page, so the card doesn't cover it)
             .children(self.question(&t, cx))
             .child(self.foryou_line.clone())
+            .child(self.changes.clone())
             .child(
                 div()
                     .id("asleep-body")

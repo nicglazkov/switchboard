@@ -154,8 +154,9 @@ and the chat says so. To turn it on:
 1. Open **Settings** in the desktop app, then **Computers**, and pick the computer the chats run on.
 2. Turn on **Answer Antigravity's questions**, **Answer OpenCode's questions** or **Answer GitHub Copilot's questions**.
 
-Then a question waits in the chat, and you can answer it in the desktop app on any of your computers. Anyone who can open your
-Switchboard can answer too. Unless it takes keys only, that's everyone on your home network. Phones can't answer yet.
+Then a question waits in the chat, and you can answer it in the desktop app on any of your computers. From iPhone app 1.17 on,
+you can answer on an iPhone too. Anyone who can open your Switchboard can answer too. Unless it takes keys only, that's everyone
+on your home network.
 
 From 0.9.31 on, Switchboard puts an Antigravity chat in the mode that asks before every message, even if you picked Auto in
 Antigravity. If Antigravity doesn't confirm that, the message isn't sent. If it leaves that mode during an answer, the chat is

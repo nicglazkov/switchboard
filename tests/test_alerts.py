@@ -403,6 +403,7 @@ class SettingsTest(Base):
         self.assertEqual([x[1:3] for x in told], [('Switchboard', 'A chat needs your answer.'), ('Switchboard', 'A task finished or failed.')])
         self.assertEqual(told[0][3], f'/s/-/{SID_A}', 'Apple can read the link, and it names the computer')
         self.assertEqual(self.app.post('/api/alerts', {'machine': '-', 'sid': SID_A})['dismissed'], 1, 'a swipe on that push')
+        self.assertIs(self.app.sessions()['prefs']['hide_alert_text'], True, 'an app hears it with every list')
 
     def test_hidden_text_in_a_live_activity(self):
         jobs = [{'kind': 'continue', 'machine': 'desk', 'sid': SID_A, 'state': 'done'},

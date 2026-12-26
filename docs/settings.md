@@ -48,6 +48,8 @@ only** in the app, and in the tables on this page. Settings calls the home compu
 | **Held messages** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Finished tasks** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Hard limit** | **On your iPhone** | Off on a new home computer | Every iPhone |
+| **Quiet hours** | **On your iPhone** | Off, 22:00 to 07:00 | Every iPhone. Questions on your computers wait too, while **Questions** is on |
+| **Hide text** | **On your iPhone** | Off | Every iPhone |
 
 Setup asks about phone notifications, with one answer for all of them. Home computers from before setup asked keep
 what they had, which was on unless you turned it off. The desktop switch starts off if you set up the home computer
@@ -134,6 +136,7 @@ See [Terminals](terminals.md#look).
 | **Hard limit** | On or off | Off | Blocks new messages and stops background chats that are working when a limit is reached. Open a stopped chat to start it again |
 | **Daily limit**, under **Hard limit** | A percent of the week for each day | 20% | The share of the week that triggers the hard limit |
 | **5-hour limit**, under **Hard limit** | A percent of the 5-hour window | Off | The share of the 5-hour window that triggers the hard limit |
+| **Continue every chat at the reset** | On or off | Off | A chat of yours that stops at a plan limit carries on by itself after the reset. See [Continue a chat at the reset](features/daily-budget.md#continue-a-chat-at-the-reset) |
 
 The minus and plus buttons move to whole numbers. When the hard limit has been reached, the page says so and
 offers **Lift for today**, which holds until midnight. **Undo** puts the limit back.

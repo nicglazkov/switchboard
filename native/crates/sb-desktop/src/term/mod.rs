@@ -464,6 +464,12 @@ pub struct TermTab {
     /// What its agent needs from the person (#652), and the line for it under the bar.
     foryou: Entity<crate::foryou::ForYou>,
     foryou_line: Entity<crate::foryou::Line>,
+    /// The line with its branch, code changes and pull request.
+    changes: Entity<crate::changes::Line>,
+    /// The code changes, over the chat while they're read.
+    /// They were just opened or closed: the keyboard goes along.
+    back: bool,
+    viewing: Option<(Entity<crate::changes_view::View>, Subscription)>,
     /// Try again was clicked in a sign-in tab: the new try's tab takes its place when it opens.
     login_retry: bool,
     /// The program a test says runs here.
@@ -639,6 +645,8 @@ impl TermTab {
             this.app.update(cx, |_, cx| cx.emit(AppEvent::SendAsleep(key)));
         });
         let foryou_line = cx.new(|cx| crate::foryou::Line::new(&foryou, cx));
+        let changes = cx.new(|cx| crate::changes::Line::new(app.clone(), cx));
+        let opens = cx.subscribe(&changes, |this, _, _: &crate::changes::OpenChanges, cx| this.view_changes(cx));
         let find = cx.new(|cx| crate::find::FindBar::new(app.clone(), cx));
         let finds = cx.subscribe(&find, |this, bar, ev, cx| this.on_find(&bar, ev, cx));
         let found = cx.observe(&find, |_, _, cx| cx.notify());
@@ -659,6 +667,9 @@ impl TermTab {
             switch: cx.new(|cx| crate::modelswitch::ModelSwitch::new(app.clone(), cx)),
             foryou,
             foryou_line,
+            changes,
+            viewing: None,
+            back: false,
             login_retry: false,
             #[cfg(test)]
             test_busy: None,
@@ -744,7 +755,7 @@ impl TermTab {
             park_task: None,
             waking: false,
             ended_at: None,
-            _subs: vec![sub, list, sends, finds, found],
+            _subs: vec![sub, list, sends, opens, finds, found],
         };
         match start {
             Start::Chat(key) | Start::Stopped(key) if app.read(cx).snap.session(&key).is_none() => {
@@ -907,6 +918,7 @@ impl TermTab {
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.close_colors(cx);
         self.find.update(cx, |b, _| b.hidden = true);
+        self.changes.update(cx, |c, _| c.hide());
         if let Some(p) = &self.page {
             self.focused = false;
             return p.update(cx, |p, _| p.hide());
@@ -919,13 +931,66 @@ impl TermTab {
             // off screen from now: after a while it lets go of its connection (park.rs)
             self.park_watch(cx);
         }
-        if !self.focused {
+        self.unfocused();
+    }
+
+    /// The program is told that the keyboard went elsewhere.
+    fn unfocused(&mut self) {
+        if !std::mem::take(&mut self.focused) {
             return;
         }
-        self.focused = false;
         if self.phase == Phase::Open && self.owner && self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
             self.send(b"\x1b[O".to_vec());
         }
+    }
+
+    pub fn view_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.chat(cx).map(|s| s.key.clone()).filter(|_| self.viewing.is_none()) else { return };
+        let (app, line) = (self.app.clone(), self.changes.clone());
+        let v = cx.new(|cx| crate::changes_view::View::new(app, line, key, cx));
+        let sub = cx.subscribe(&v, |this, _, ev: &crate::changes_view::ChangesEvent, cx| match ev {
+            crate::changes_view::ChangesEvent::Close { esc } => {
+                this.viewing = None;
+                if *esc {
+                    this.finding.esc = Some(Instant::now()); // (the rest of it isn't for the program)
+                }
+                this.back = true;
+                this.pause_keys(cx);
+                cx.notify();
+            }
+        });
+        // (the keyboard moves there when it's drawn)
+        self.back = true;
+        self.viewing = Some((v, sub));
+        cx.notify();
+    }
+
+    /// The code changes, instead of the chat. The chat isn't drawn, so nothing pressed here is for its program.
+    fn changes_over(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let back = std::mem::take(&mut self.back);
+        let Some((v, _)) = &self.viewing else {
+            if back {
+                window.focus(&self.focus, cx);
+            }
+            return None;
+        };
+        let (v, focus) = (v.clone(), v.read(cx).focus.clone());
+        if back || self.focus.is_focused(window) {
+            window.focus(&focus, cx);
+        }
+        self.unfocused();
+        self.blink_task = None;
+        self.show_changes(None, cx);
+        if let Some(key) = self.chat(cx).map(|s| s.key.clone()) {
+            v.update(cx, |v, cx| v.follow(&key, cx));
+        }
+        Some(div().id("term-tab").track_focus(&self.focus).size_full().child(v).into_any_element())
+    }
+
+    /// The tab is being drawn: its line is about the chat it has now. `t`: the terminal's own colors.
+    fn show_changes(&self, t: Option<Theme>, cx: &mut Context<Self>) {
+        let key = self.chat(cx).map(|s| s.key.clone());
+        self.changes.update(cx, |c, cx| c.show(key, t, cx));
     }
 
     /// What the server asks about a chat this one wants to start, above the page.
@@ -3822,13 +3887,20 @@ impl Render for TermTab {
                 let _ = me.update(cx, |t, cx| t.unpark(cx));
             });
         }
+        if let Some(v) = self.changes_over(window, cx) {
+            return v;
+        }
         if let Some(page) = self.page.clone() {
             if self.focus.is_focused(window) {
                 page.update(cx, |p, cx| p.focus(window, cx));
             }
             let question = self.question(&Theme::get(cx), cx);
             let source = self.find_source(cx);
-            page.update(cx, |p, _| p.find = Some((self.find.clone(), source, 0.)));
+            self.show_changes(None, cx);
+            page.update(cx, |p, _| {
+                p.find = Some((self.find.clone(), source, 0.));
+                p.changes = Some(self.changes.clone());
+            });
             return div()
                 .id("term-tab")
                 .track_focus(&self.focus)
@@ -3907,6 +3979,7 @@ impl Render for TermTab {
             let dot = reconnect_dot(&ct);
             self.reconnect_anim.update(cx, |a, _| a.0 = Some(dot));
         }
+        self.show_changes(Some(ct), cx);
         let key = self.chat(cx).map(|s| s.key.clone());
         self.switch.update(cx, |s, cx| s.set(key.as_deref(), Some(ct), strip_w < 1000., cx));
         self.foryou.update(cx, |f, _| {
@@ -4120,6 +4193,7 @@ impl Render for TermTab {
             .flex_col()
             .bg(pal.bg)
             .when_some(strip, |d, s| d.child(s).child(self.foryou_line.clone()))
+            .child(self.changes.clone())
             .children(question)
             .child(
                 div()
@@ -4172,7 +4246,10 @@ impl Render for TermTab {
                     .child(self.drop_hint(&t)),
             )
             // (a chat that isn't running has no bar at the top, and can still need something)
-            .when(!barred, |d| d.child(div().absolute().top(px(8.)).right(px(14.)).child(self.foryou.clone())))
+            .when(!barred, |d| {
+                let line = if self.changes.read(cx).shows(cx) { crate::changes::H } else { 0. };
+                d.child(div().absolute().top(px(line + 8.)).right(px(14.)).child(self.foryou.clone()))
+            })
             .when(!self.far, |d| d.child(self.strip(&ct, wide, cont, colors_btn, cx)))
             .children(pop)
             .into_any_element()
@@ -4934,6 +5011,43 @@ mod held_paste_tests {
             });
         });
         (tab, rx)
+    }
+
+    #[gpui::test]
+    fn no_key_reaches_the_program_while_its_code_changes_are_read(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        cx.update(crate::view::bind_keys);
+        let shown = tab.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Shown(shown));
+        let own = tab.read_with(cx, |t, _| t.focus.clone());
+        cx.update(|window, cx| own.focus(window, cx));
+        cx.run_until_parked();
+        sent(&rx); // (what the program was told of the focus)
+        cx.simulate_keystrokes("a");
+        assert_eq!(sent(&rx), "a");
+        tab.update(cx, |t, cx| t.changes.update(cx, |_, cx| cx.emit(crate::changes::OpenChanges)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("changes-view").is_some() && cx.debug_bounds("changes-line").is_none());
+        sent(&rx);
+        // the tab is given the keyboard again when it's come back to: the changes have it then
+        cx.update(|window, cx| own.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("b enter space down tab c");
+        assert_eq!(sent(&rx), "");
+        let escape = |cx: &mut gpui::VisualTestContext, is_held| {
+            let keystroke = gpui::Keystroke::parse("escape").unwrap();
+            cx.simulate_event(gpui::KeyDownEvent { keystroke, is_held, prefer_character_input: false });
+            cx.run_until_parked();
+        };
+        escape(cx, false);
+        assert!(cx.debug_bounds("changes-view").is_none());
+        sent(&rx);
+        // Escape is still down, and then pressed again at once: it would stop the agent's work
+        escape(cx, true);
+        escape(cx, false);
+        assert_eq!(sent(&rx), "");
+        cx.simulate_keystrokes("d");
+        assert_eq!(sent(&rx), "d");
     }
 
     /// Walks every button there is on and over the terminal, so a new one is in here by itself.

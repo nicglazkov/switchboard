@@ -1428,6 +1428,180 @@ class BusyRecordTest(ChatBase):
         k.save()
         self.assertEqual((k.want, self.sb.acp_get(sid)['status']), ({}, 'busy'))
 
+    def slow(self, sid, meanwhile):
+        """The next write of the record takes until `meanwhile` is over, in another thread."""
+        real, f, once = self.sb._write_then_replace, self.sb._acp_file(sid, 'json'), []
+
+        def write(p, *a, **kw):
+            if p == f and not once:
+                once.append(1)
+                t = threading.Thread(target=meanwhile)
+                t.start()
+                t.join(10)
+            return real(p, *a, **kw)
+        return mock.patch.object(self.sb, '_write_then_replace', write)
+
+    def test_a_note_made_while_the_keeper_saves_is_kept(self):
+        sid = self.start('')
+        k, seen = self.sb.AcpKeeper(sid, None), []
+        k.note(status='busy', can={'load': True}, todo_said=True)
+
+        def other():
+            seen.append(k.noted('todo_said'))
+            k.note(status='idle', say_no=True, used=True)
+        with self.slow(sid, other):
+            self.assertTrue(k.save())
+        self.assertEqual(seen, [True], 'what is being written is known all along')
+        self.assertEqual((k.want, k.rec['status']), ({'status': 'idle', 'say_no': True, 'used': True}, 'busy'))
+        self.assertTrue(k.save())
+        rec = self.sb.acp_get(sid)
+        self.assertEqual([rec.get(x) for x in ('status', 'can', 'todo_said', 'say_no', 'used')], ['idle', {'load': True}, True, True, True])
+        self.assertEqual((k.want, k.rec['status']), ({}, 'idle'))
+
+    def test_a_note_made_while_a_save_fails_wins(self):
+        sid = self.start('')
+        k = self.sb.AcpKeeper(sid, None)
+        k.note(status='busy', on='x')
+
+        def refused(sid, **new):
+            k.note(status='idle', used=True)
+            raise PermissionError(errno.EACCES, 'busy')
+        with mock.patch.object(self.sb, 'acp_set', refused):
+            self.assertFalse(k.save())
+        self.assertEqual(k.want, {'status': 'idle', 'on': 'x', 'used': True})
+        self.assertTrue(k.save())
+        self.assertEqual([self.sb.acp_get(sid).get(x) for x in ('status', 'on', 'used')], ['idle', 'x', True])
+
+    def test_a_file_that_another_thread_reads_right_after_is_not_taken_for_saved(self):
+        sid = self.start('')
+        real, f = self.sb.locked_update, self.sb._acp_file(sid, 'json')
+
+        def update(p, change):
+            out = real(p, change)
+            self.sb._UNOPENED.discard(str(f))  # as _jsafe does in the other thread, once the file opens there
+            return out
+        with mock.patch.object(self.sb, 'locked_update', update):
+            with self.shut(sid), self.assertRaises(OSError):
+                self.sb.acp_set(sid, session='s-1')
+            self.assertIsNone(self.sb.acp_get(sid).get('session'))
+            with self.shut(sid, 2):
+                self.assertEqual(self.sb.acp_set(sid, session='s-1')['session'], 's-1')
+        self.assertEqual(self.sb.acp_get(sid)['session'], 's-1')
+
+    def test_a_write_that_is_refused_for_a_moment_is_made_again(self):
+        sid = self.start('')
+        real, f, n = self.sb._replace, self.sb._acp_file(sid, 'json'), []
+
+        def replace(times):
+            def fn(tmp, p):
+                if p == f and len(n) < times:
+                    n.append(1)
+                    raise PermissionError(errno.EACCES, 'busy')
+                return real(tmp, p)
+            return mock.patch.object(self.sb, '_replace', fn)
+        with replace(2):
+            self.sb.acp_set(sid, session='s-1')
+        self.assertEqual((len(n), self.sb.acp_get(sid)['session']), (2, 's-1'))
+        with replace(10 ** 6), self.assertRaises(PermissionError):
+            self.sb.acp_set(sid, session='s-2')
+        self.assertEqual(self.sb.acp_get(sid)['session'], 's-1')
+
+    def test_a_change_a_list_had_to_leave_out_is_not_saved(self):
+        sid = self.start('')
+        with mock.patch.object(self.sb, 'locked_update', return_value=None), self.assertRaises(OSError):
+            self.sb.acp_set(sid, name='x')
+
+    def test_a_list_does_not_wait_for_each_refused_record(self):
+        sid = self.start('')
+        self.sb.acp_set(sid, status='busy', on='gone')
+        for refused in ({'return_value': None}, {'side_effect': PermissionError(errno.EACCES, 'busy')}):
+            with mock.patch.object(self.sb, 'locked_update', **refused) as tries:
+                self.assertIsNotNone(self.row(sid))
+            self.assertEqual(tries.call_count, 1)
+        self.assertEqual(self.lines(sid), [])
+        self.assertEqual((self.sb._list_pass, self.sb._hook_wait), (False, None), 'and only the list is in a hurry')
+        self.row(sid)
+        self.assertEqual((len(self.lines(sid)), self.sb.acp_get(sid)['status']), (1, 'idle'), 'the next one does it')
+
+    def test_what_still_runs_is_said_once_though_the_record_was_refused(self):
+        me = [os.getpid(), 100, 'server']
+        for marked, note in ([me], f'note: Still running from this chat: server ({os.getpid()}).'), \
+                (None, "note: Switchboard couldn't check whether something from this chat still runs."):
+            sid = self.start('')
+            self.sb.acp_set(sid, keeper=[os.getpid(), 100, 'python'], agent=None)
+            real, no = self.sb._write_then_replace, []
+
+            def write(p, *a, **kw):  # refused once, and a list doesn't try again
+                if p == self.sb._acp_file(sid, 'json') and not no:
+                    no.append(1)
+                    raise PermissionError(errno.EACCES, 'busy')
+                return real(p, *a, **kw)
+            with mock.patch.object(self.sb, '_acp_marked', return_value=marked), mock.patch.object(self.sb, '_write_then_replace', write):
+                self.row(sid)
+                self.assertEqual((no, self.lines(sid)), ([1], []))
+                for _ in range(3):
+                    self.row(sid)
+            self.assertEqual(self.lines(sid), [note])
+            rec = self.sb.acp_get(sid)
+            self.assertEqual((rec['keeper'], rec['left']), (None, marked or []))
+
+    def test_a_chat_with_no_record_saves_nothing(self):
+        sid = self.start('')
+        self.sb._acp_file(sid, 'json').unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.sb.acp_set(sid, name='x')
+        self.assertFalse(self.sb._acp_file(sid, 'json').exists())
+
+    def test_a_session_that_cannot_be_kept_ends_the_opening(self):
+        """Without it the next message would go to a new session, and the agent would know nothing of this one."""
+        self.here()
+        real, on = self.sb.acp_set, [1]
+
+        def put(sid, **new):
+            if on and 'session' in new:
+                raise PermissionError(errno.EACCES, 'busy')
+            return real(sid, **new)
+        with mock.patch.object(self.sb, 'acp_set', put):
+            sid = self.start('hello')
+            until(lambda: 'note: Not sent: hello' in self.lines(sid), 'it says so', 30)
+            until(lambda: not self.sb.acp_running(sid), 'its keeper is gone', 30)
+        self.assertEqual(self.got('session/prompt'), [], 'and nothing went to the agent')
+        self.assertIsNone(self.sb.acp_get(sid).get('session'))
+        self.ok('say', sid=sid, text='again')
+        self.quiet(sid)
+        self.assertEqual(len(self.got('session/prompt')), 1)
+        self.assertTrue(self.sb.acp_get(sid)['session'])
+
+    def test_the_last_save_is_tried_more_than_once(self):
+        self.here()
+        real, n = self.sb.acp_set, []
+
+        def put(sid, **new):
+            if 'used' in new and len(n) < 2:
+                n.append(1)
+                raise PermissionError(errno.EACCES, 'busy')
+            return real(sid, **new)
+        with mock.patch.object(self.sb, 'acp_set', put), mock.patch.object(self.sb, 'ACP_IDLE_S', -1):
+            sid = self.start('hello')
+            until(lambda: 'text' in [i['k'] for i in self.items(sid)] and not self.sb.acp_running(sid), 'it is over', 30)
+        self.assertEqual((len(n), self.sb.acp_get(sid).get('used'), self.sb.acp_get(sid)['status']), (2, True, 'idle'))
+
+    def test_a_model_that_cannot_be_put_back_does_not_hide_why(self):
+        sid = self.start('')
+        real, n = self.sb.acp_set, []
+
+        def put(sid, **new):
+            n.append(new)
+            if len(n) > 1:
+                raise PermissionError(errno.EACCES, 'busy')
+            return real(sid, **new)
+        rec = self.sb.acp_get(sid)
+        with mock.patch.object(self.sb, 'acp_set', put), mock.patch.object(self.sb, 'acp_say', side_effect=self.sb.RpcError('not taken')), \
+                mock.patch.object(self.sb.acp_of(rec).__class__, 'pick', lambda *a: {'model': 'm'}):
+            with self.assertRaisesRegex(self.sb.RpcError, 'not taken'):
+                self.sb.acp_switch(rec, {'model': 'm', 'prompt': 'x'}, time.time())
+        self.assertEqual(len(n), 2)
+
     def test_a_cut_answer_is_said_once(self):
         sid = self.start('')
         self.sb.acp_set(sid, status='busy', on='gone')

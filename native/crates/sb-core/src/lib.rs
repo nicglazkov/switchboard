@@ -23,6 +23,7 @@ pub mod asleep;
 pub mod board;
 pub mod brand;
 pub mod cache;
+pub mod changes;
 pub mod compact;
 pub mod discover;
 pub mod durable;
@@ -37,6 +38,7 @@ pub mod harbor;
 pub mod hostsetup;
 pub mod jobs;
 pub mod keys;
+pub mod later;
 pub mod links;
 pub mod linuxname;
 pub mod live;
@@ -46,6 +48,7 @@ pub mod net;
 pub mod places;
 pub mod ports;
 pub mod quiet;
+pub mod request;
 pub mod search;
 pub mod servers;
 pub mod setup;
@@ -544,6 +547,17 @@ impl Core {
         self.client.budget_op(body)
     }
 
+    /// Changes what waits to start: {op: "continue", machine, sid}, or {op, id} with cancel, retry, clear or move. The
+    /// list after it.
+    pub fn later_op(&self, body: &serde_json::Value) -> Result<Vec<later::Item>, CoreError> {
+        self.client.later_op(body)
+    }
+
+    /// One item of the queue with its whole text.
+    pub fn later_item(&self, id: &str) -> Result<later::Item, CoreError> {
+        self.client.later_item(id)
+    }
+
     /// Library: every tool, the defaults, and each machine's state.
     pub fn library(&self) -> Result<api::ApiLibrary, CoreError> {
         self.client.library()
@@ -662,6 +676,27 @@ impl Core {
         self.client.todo(machine, sid)
     }
 
+    /// A chat's changed files, and the branch it's on.
+    pub fn changes(&self, machine: &str, sid: &str, scope: &str) -> Result<changes::Changes, CoreError> {
+        self.client.changes(machine, sid, scope)
+    }
+
+    /// What changed in one file of the list.
+    pub fn change_file(
+        &self,
+        machine: &str,
+        sid: &str,
+        file: &changes::File,
+        scope: &str,
+    ) -> Result<changes::Diff, CoreError> {
+        self.client.change_file(machine, sid, file, scope)
+    }
+
+    /// The pull request of a chat's branch.
+    pub fn pull(&self, machine: &str, sid: &str, fresh: bool) -> Result<changes::Pull, CoreError> {
+        self.client.pull(machine, sid, fresh)
+    }
+
     pub fn todo_act(
         &self,
         machine: &str,
@@ -754,6 +789,11 @@ impl Core {
 
     pub fn answer(&self, machine: &str, sid: &str, id: &str, choice: talk::Choice) -> Result<(), CoreError> {
         self.client.answer(machine, sid, id, choice)
+    }
+
+    /// The person's answer to one of a chat's own requests (request.rs). The same answer twice goes in once.
+    pub fn answer_request(&self, machine: &str, sid: &str, id: &str, reply: &request::Reply) -> Result<(), CoreError> {
+        self.client.answer_request(machine, sid, id, reply)
     }
 
     /// Yes or no to a question the server asks about a sub-chat (startask.rs). Some: why nothing started after a yes.

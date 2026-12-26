@@ -247,7 +247,7 @@ pub struct ApiRequests {
 }
 
 /// One thing an agent asked, in full (docs/specs/2026-12-24-feature-push/answering.md).
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiRequest {
     pub id: String,
     /// "switchboard": the server's own question about a sub-chat, which has its own card (startask.rs).
@@ -268,9 +268,17 @@ pub struct ApiRequest {
     pub hidden: Option<bool>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub note: Option<String>,
+    /// "permission", "question" or "plan"
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub kind: Option<String>,
+    /// `line` isn't all of it.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub more: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub questions: Vec<crate::request::ApiAsked>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiDetail {
     pub name: String,
     pub value: String,
@@ -283,6 +291,11 @@ pub struct ApiDetail {
 pub enum Choice {
     Allow,
     Deny,
+    /// A plan.
+    Approve,
+    Keep,
+    /// A question, with its answers.
+    Answer,
 }
 
 impl Choice {
@@ -290,12 +303,18 @@ impl Choice {
         match self {
             Choice::Allow => "allow",
             Choice::Deny => "deny",
+            Choice::Approve => "approve",
+            Choice::Keep => "keep",
+            Choice::Answer => "answer",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Choice::Allow => "Allow once",
             Choice::Deny => "Don't allow",
+            Choice::Approve => "Approve the plan",
+            Choice::Keep => "Keep planning",
+            Choice::Answer => "Send answer",
         }
     }
 }

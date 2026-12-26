@@ -743,6 +743,12 @@ pub fn tool_chip(t: &Theme, name: &str) -> Div {
         .child(name.to_string())
 }
 
+/// No characters joined into one: text that has to be read exactly, and a terminal's cells.
+pub fn no_ligatures() -> gpui::FontFeatures {
+    let off = ["calt", "liga", "clig", "dlig", "rlig"];
+    gpui::FontFeatures(std::sync::Arc::new(off.iter().map(|t| (t.to_string(), 0)).collect()))
+}
+
 /// Tabular figures in the UI font, so numbers that change keep their width without going monospace.
 pub fn tnum() -> gpui::FontFeatures {
     gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))

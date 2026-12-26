@@ -134,6 +134,10 @@ const CHAT_STARTS: &str = "Let chats start other chats";
 const CHAT_STARTS_NOTE: &str =
     "A sub-chat uses its account's plan like any other chat, and you can always start one yourself.";
 
+const AT_RESET: &str = "Continue every chat at the reset";
+const AT_RESET_NOTE: &str =
+    "A chat of yours that stops at a plan limit goes on by itself once the limit has reset. Your budget still counts.";
+
 const MODEL_NOTES: &str = "Keep model notes up to date";
 const MODEL_NOTES_NOTE: &str =
     "Once a day, your home computer looks at one public file on GitHub. Nothing about you is sent.";
@@ -343,6 +347,7 @@ pub struct SettingsView {
     error: Option<String>,
     /// "Let chats start other chats" is being saved.
     starts_saving: bool,
+    reset_saving: bool,
     /// "Keep model notes up to date" is being saved.
     notes_saving: bool,
     scroll: ScrollHandle,
@@ -384,6 +389,11 @@ pub struct SettingsView {
     phones: phones_ui::Pane,
     _subs: Vec<Subscription>,
 }
+
+const QUIET_NOTE: &str = "No notifications on iPhones between two times, by the home computer's clock. A question that \
+    still waits afterwards comes then. While Questions is on for iPhones, questions wait on your computers too.";
+const HIDE_NOTE: &str = "Notifications on iPhones don't name the chat or the computer, or say what it wants. Notifications \
+    on your computers still do.";
 
 impl SettingsView {
     pub fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> SettingsView {
@@ -470,6 +480,7 @@ impl SettingsView {
             add_target,
             error: None,
             starts_saving: false,
+            reset_saving: false,
             notes_saving: false,
             scroll: ScrollHandle::new(),
             answers_reveal: None,
@@ -1108,6 +1119,22 @@ impl SettingsView {
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_chat_starts(!on, cx)));
         let row = Self::crow(t, CHAT_STARTS, Some(CHAT_STARTS_NOTE.into()), Some(sw.into_any_element()));
         Some(Self::group(t, "Sub-chats", None, vec![row]))
+    }
+
+    /// Whether every chat that stops at a plan limit goes on by itself. Not shown for a server that does not know it.
+    fn at_reset_row(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let on = self.app.read(cx).prefs.as_ref()?.continue_at_reset?;
+        let sw = ui::switch(t, "st-at-reset", on, self.reset_saving)
+            .role(gpui::Role::Switch)
+            .aria_label(AT_RESET)
+            .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_at_reset(!on, cx)));
+        let row = Self::crow(t, AT_RESET, Some(AT_RESET_NOTE.into()), Some(sw.into_any_element()));
+        Some(Self::group(t, "When a limit stops a chat", None, vec![row]))
+    }
+
+    fn set_at_reset(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.save_switch("continue_at_reset", on, |v| &mut v.reset_saving, |p| &mut p.continue_at_reset, cx)
     }
 
     fn set_chat_starts(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -2462,12 +2489,76 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// Quiet hours and hidden text: the home computer keeps them for every device. They change here once it has them, so a
+    /// save that failed never looks done. Nothing for a server that doesn't know them.
+    fn alert_rows(&self, t: &Theme, p: &sb_core::api::ApiPrefs, cx: &Context<Self>) -> Vec<AnyElement> {
+        fn save(v: &mut SettingsView, body: serde_json::Value, cx: &mut Context<SettingsView>) {
+            v.app.update(cx, |s, cx| {
+                if !s.needs_home(cx) {
+                    s.save_prefs(body, None, cx)
+                }
+            });
+        }
+        let mut rows = Vec::new();
+        if let Some(q) = &p.quiet_hours {
+            let on = q.on;
+            let sw =
+                ui::switch(t, "st-n-quiet", on, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    save(this, serde_json::json!({"quiet_hours": {"on": !on}}), cx)
+                }));
+            rows.push(Self::crow(t, "Quiet hours", Some(QUIET_NOTE.into()), Some(sw.into_any_element())));
+            if on {
+                let time = |id: &'static str,
+                            cur: &str,
+                            other: &str,
+                            pick: fn(&mut Self, String, &mut Context<Self>)| {
+                    let items =
+                        sb_core::api::ApiQuiet::times(cur, other).into_iter().map(|h| (h.clone(), h, None)).collect();
+                    ui::pick_owned(
+                        t,
+                        cx,
+                        id,
+                        self.drop.is_open(id),
+                        cur.into(),
+                        items,
+                        cur,
+                        false,
+                        |v| &mut v.drop,
+                        pick,
+                    )
+                };
+                let from = time("st-n-quiet-from", &q.from, &q.to, |v, h, cx| {
+                    save(v, serde_json::json!({"quiet_hours": {"from": h}}), cx)
+                });
+                let to = time("st-n-quiet-to", &q.to, &q.from, |v, h, cx| {
+                    save(v, serde_json::json!({"quiet_hours": {"to": h}}), cx)
+                });
+                let word = |s: &'static str| div().text_size(px(12.5)).text_color(t.dim).child(s);
+                let both =
+                    div().flex().items_center().gap(px(8.)).child(word("From")).child(from).child(word("to")).child(to);
+                rows.push(Self::crow(t, "Quiet between", None, Some(both.into_any_element())));
+            }
+        }
+        if let Some(hide) = p.hide_alert_text {
+            let sw =
+                ui::switch(t, "st-n-hide", hide, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    save(this, serde_json::json!({"hide_alert_text": !hide}), cx)
+                }));
+            rows.push(Self::crow(t, "Hide text", Some(HIDE_NOTE.into()), Some(sw.into_any_element())));
+        }
+        rows
+    }
+
     fn notifications(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let on = self.app.read(cx).notify_on();
         let mac = Self::crow(
             t,
             "When a chat needs you",
-            Some("A plain notification with the chat's name and the computer. Click it to open the board.".into()),
+            Some(
+                "Shows the chat's name, the computer and what it wants. Click it to open that chat. Chats that finish after \
+                 five minutes or more come too, while Finished chats is on for iPhones."
+                    .into(),
+            ),
             Some(
                 ui::switch(t, "st-notify", on, false)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2481,7 +2572,7 @@ impl SettingsView {
             ),
         );
         let prefs = self.app.read(cx).prefs.clone();
-        let phone: Vec<AnyElement> = match &prefs {
+        let mut phone: Vec<AnyElement> = match &prefs {
             None => vec![ui::loading(t, "st-n-kinds", "Asking the server").into_any_element()],
             Some(p) if p.notify.is_empty() => vec![Self::crow(
                 t,
@@ -2517,6 +2608,7 @@ impl SettingsView {
                 })
                 .collect(),
         };
+        phone.extend(prefs.iter().flat_map(|p| self.alert_rows(t, p, cx)));
         div()
             .child(Self::head(
                 t,
@@ -2944,7 +3036,9 @@ impl SettingsView {
                 )),
             ));
         }
-        body.child(Self::group(t, "Hard limit", Some("Off unless you turn it on."), hard_rows)).into_any_element()
+        body.child(Self::group(t, "Hard limit", Some("Off unless you turn it on."), hard_rows))
+            .children(self.at_reset_row(t, cx))
+            .into_any_element()
     }
 
     /// Claude in Chrome on each machine. There is no machine for all chats: each chat picks its own Chrome machine
@@ -3357,6 +3451,23 @@ mod tests {
     }
 
     #[test]
+    fn quiet_hours_are_read_and_offer_only_times_the_server_takes() {
+        use sb_core::api::{ApiPrefs, ApiQuiet};
+        let read = |v| serde_json::from_value::<ApiPrefs>(v).unwrap();
+        let p = read(
+            serde_json::json!({"quiet_hours": {"on": true, "from": "22:15", "to": "07:00"}, "hide_alert_text": true}),
+        );
+        let q = p.quiet_hours.unwrap();
+        assert_eq!((q.on, p.hide_alert_text), (true, Some(true)));
+        let from = ApiQuiet::times(&q.from, &q.to);
+        assert!(from.contains(&"22:15".into()), "a time set on a phone stays one of them");
+        assert!(!from.contains(&"07:00".into()), "a start that is the end is refused");
+        assert_eq!((from.len(), ApiQuiet::times(&q.to, &q.from).len()), (24, 24));
+        let old = read(serde_json::json!({}));
+        assert_eq!((old.quiet_hours, old.hide_alert_text), (None, None), "an older server: no rows");
+    }
+
+    #[test]
     fn stop_chats_held_by_a_leftover_command_offers_never_to_a_week() {
         let c = super::CMD_STOP_CHOICES;
         assert_eq!(c.map(|(h, _)| h), [0., 6., 24., 72., 168.]);
@@ -3558,6 +3669,28 @@ mod view_tests {
             assert_eq!(s.prefs.as_ref().unwrap().chat_starts, Some(true));
             assert!(s.toasts.iter().any(|t| t.title.contains("wasn't saved")));
             assert!(!v.starts_saving);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_switch_for_chats_at_a_limit_goes_back_when_it_is_not_saved(cx: &mut TestAppContext) {
+        let w = settings(Section::Budget, cx);
+        w.update(cx, |v, _, cx| {
+            let t = Theme::get(cx);
+            for (sent, shown) in [("{}", false), (r#"{"continue_at_reset": false}"#, true)] {
+                v.app.update(cx, |s, _| s.prefs = serde_json::from_str(sent).ok());
+                assert_eq!(v.at_reset_row(&t, cx).is_some(), shown, "{sent}");
+            }
+            v.set_at_reset(true, cx);
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().continue_at_reset, Some(true), "it moves at once");
+        })
+        .unwrap();
+        // there is no server in a test: nothing can be saved
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().continue_at_reset, Some(false));
+            assert!(!v.reset_saving);
         })
         .unwrap();
     }

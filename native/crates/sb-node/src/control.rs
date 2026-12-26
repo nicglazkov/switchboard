@@ -133,7 +133,11 @@ fn body(bytes: &[u8]) -> Result<Value, Box<Response>> {
 async fn status(State(k): State<Arc<Shared>>) -> Response {
     match k.status() {
         Ok(s) => answer(serde_json::to_value(s).unwrap_or(Value::Null)),
-        Err(_) => refuse_as(StatusCode::SERVICE_UNAVAILABLE, &k.idle()),
+        Err(_) => {
+            let why = k.idle();
+            let body = json!({"ok": false, "error": why.text, "kind": why.kind, "version": crate::VERSION});
+            (StatusCode::SERVICE_UNAVAILABLE, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+        }
     }
 }
 
@@ -366,10 +370,47 @@ fn ago(now: u64, then: u64) -> String {
     }
 }
 
-/// The lines `status` prints about keys. None when keys are off here (nothing answers on the control port).
+/// What `status` says when something else has the control port. `answer` is what came back from it, and `open` whether
+/// anything listens there at all.
+fn port_taken(at: SocketAddr, answer: &Result<(u16, Value), String>, open: bool) -> Option<String> {
+    let port = at.port();
+    let other = match answer {
+        Ok((_, v)) if v["ok"].is_boolean() => match v["version"].as_str() {
+            Some(crate::VERSION) => return None,
+            Some(v) => format!("switchboard-node {v}"),
+            None => "an older switchboard-node".into(), // (those don't say which while keys are off)
+        },
+        Err(_) if !open => return None,
+        _ => {
+            return Some(format!(
+                "Problem: another program has port {port}, so the app on this computer and commands like \
+                 switchboard-node code can't reach the helper."
+            ));
+        }
+    };
+    let end = if cfg!(windows) { "signing out and in again" } else { "restarting this computer" };
+    Some(format!(
+        "Problem: {other} has port {port}, and this is {}. The app on this computer and commands like \
+         switchboard-node code get the answers of that one. If it's still there in a few minutes, {end} ends it.",
+        crate::VERSION
+    ))
+}
+
+/// The lines `status` prints about keys and the control port. None when there is nothing to say: keys are off here,
+/// and the port is the helper's.
 pub async fn status_lines() -> Option<Vec<String>> {
     let k = Shared::here(&crate::config_path()).ok()?;
-    match ask(&k, "GET", "/status", None, 5).await {
+    let at = k.ports.control;
+    let answer = crate::http_json(&at.to_string(), "GET", "/status", None, Duration::from_secs(5)).await;
+    let open = answer.is_ok() || tokio::net::TcpStream::connect(at).await.is_ok();
+    match (keys_lines(&k).await, port_taken(at, &answer, open)) {
+        (None, None) => None,
+        (keys, taken) => Some(keys.into_iter().flatten().chain(taken).collect()),
+    }
+}
+
+async fn keys_lines(k: &Shared) -> Option<Vec<String>> {
+    match ask(k, "GET", "/status", None, 5).await {
         Asked::Yes(v) => Some(lines_of(&serde_json::from_value::<Status>(v).ok()?)),
         // (a helper answers on the control port with keys off too: that is "off", not a problem)
         Asked::No(_) if k.role() == crate::keys::Role::Off => None,
@@ -1012,6 +1053,25 @@ mod tests {
         assert!(say(json!({"running": {"what": "backup"}})).contains("being made"));
         let failed = say(json!({"failed": {"what": "move", "error": "Tower didn't answer."}}));
         assert_eq!(failed, "The last move didn't work: Tower didn't answer.");
+    }
+
+    #[test]
+    fn a_taken_port_is_said() {
+        let at = "127.0.0.1:8137".parse().unwrap();
+        let ours = |v: Value| port_taken(at, &Ok((503, v)), true);
+        assert_eq!(ours(json!({"ok": false, "kind": "off", "version": crate::VERSION})), None);
+        assert_eq!(ours(json!({"ok": true, "version": crate::VERSION})), None);
+        assert_eq!(port_taken(at, &Err("nobody".into()), false), None);
+        let old = ours(json!({"ok": false, "kind": "off"})).unwrap();
+        assert!(old.starts_with("Problem: an older switchboard-node has port 8137, and this is "), "{old}");
+        let old = ours(json!({"ok": true, "version": "0.9.22"})).unwrap();
+        assert!(old.starts_with("Problem: switchboard-node 0.9.22 has port 8137"), "{old}");
+        for (answer, open) in
+            [(Ok((404, Value::Null)), true), (Ok((200, json!({"a": 1}))), true), (Err("no".into()), true)]
+        {
+            let l = port_taken(at, &answer, open).unwrap();
+            assert!(l.starts_with("Problem: another program has port 8137"), "{l}");
+        }
     }
 
     #[test]
