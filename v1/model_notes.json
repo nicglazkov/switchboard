@@ -1,281 +1,1173 @@
 {
-  "updated": "2026-12-25T00:00:00Z",
-  "models": {
-    "claude-opus-5-6": {
-      "summary": "Top Claude overall, level with Fable, at a middle price.",
-      "strengths": ["Strong at coding and terminal work", "Cheaper and faster than Fable 5.2", "Good at 3D and web builds"],
-      "weaknesses": ["Twice Sonnet 5.6's price per token", "Wordy, and costly at maximum effort", "Testers report refusals and pauses", "Behind Opus 5.5 on tax work"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["s1"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-opus-5-6", "for": ["s1", "s2", "w1", "w4"]},
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["s2"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-fable-5-2", "for": ["s2"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["s3"]},
-        {"url": "https://arena.ai/leaderboard/code/webdev", "for": ["s3"]},
-        {"url": "https://neuraltrust.ai/blog/claude-sonnet-5-6", "for": ["w1"]},
-        {"url": "https://officechai.com/ai/dumb-underperforming-claude-opus-5-6-gets-a-lukewarm-reaction-from-many-users/", "for": ["w2", "w3"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["w2"]},
-        {"url": "https://www.mindstudio.ai/blog/claude-opus-5-6-hands-on-review", "for": ["w3"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-opus-5-5", "for": ["w4"]}
-      ]
+ "updated": "2026-12-26T12:41:04Z",
+ "models": {
+  "claude-opus-5-6": {
+   "summary": "Top Claude overall, level with Fable, at a middle price.",
+   "strengths": [
+    "Strong at coding and terminal work",
+    "Cheaper and faster than Fable 5.2",
+    "Good at 3D and web builds"
+   ],
+   "weaknesses": [
+    "Twice Sonnet 5.6's price per token",
+    "Wordy, and costly at maximum effort",
+    "Testers report refusals and pauses",
+    "Behind Opus 5.5 on tax work"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "s1"
+     ]
     },
-    "claude-fable-5-2": {
-      "summary": "For big, hard jobs where time and money matter less.",
-      "strengths": ["Strong at building whole apps", "Best Claude knowledge at maximum effort", "Good at 3D scenes"],
-      "weaknesses": ["Costlier than Opus 5.6 per task", "Much slower than Opus 5.6", "Often guesses when it doesn't know"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s1"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-fable-5-2", "for": ["s1", "w1", "w2"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["s2", "w3"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["s3"]},
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["w1", "w2"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-opus-5-6", "for": ["w1", "w2"]}
-      ]
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-opus-5-6",
+     "for": [
+      "s1",
+      "s2",
+      "w1",
+      "w4"
+     ]
     },
-    "claude-sonnet-5-6": {
-      "summary": "Near Opus 5.6 for coding at high effort, at half the token price.",
-      "strengths": ["Excellent at building web apps", "3D work level with Opus 5.6"],
-      "weaknesses": ["Lower overall score than Opus 5.6", "Trails Opus 5.6 on terminal work", "Poor value at maximum effort", "Behind Sonnet 5.5 on tax work"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s1"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-sonnet-5-6", "for": ["s1", "w2", "w4"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["s2"]},
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["w1", "w3"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["w1", "w2", "w3"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w2"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-sonnet-5-5", "for": ["w4"]}
-      ]
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "s2"
+     ]
     },
-    "claude-haiku-5-5": {
-      "summary": "Very cheap per token. Best for small, clearly defined jobs.",
-      "strengths": ["Good at small web apps", "Good at security tasks"],
-      "weaknesses": ["Struggles with terminal tasks", "Weak on long, complex builds", "Weak at science", "Weak at 3D scenes"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s1"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-haiku-5-5", "for": ["s1", "s2", "w1", "w2", "w3"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w1"]},
-        {"url": "https://www.mindstudio.ai/blog/claude-haiku-5-5-real-world-test/", "for": ["w2"]},
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["w3"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["w4"]}
-      ]
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-fable-5-2",
+     "for": [
+      "s2"
+     ]
     },
-    "claude-opus-5-5": {
-      "summary": "The previous Opus. Opus 5.6 is usually the better pick.",
-      "strengths": ["Beats Opus 5.6 on screenshot bugs", "Better than Opus 5.6 on tax", "Still strong at web building"],
-      "weaknesses": ["Costlier than Opus 5.6 per task", "Lower overall score than Opus 5.6", "3D clearly weaker than Opus 5.6", "Refuses some security work"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/benchmarks/swebench-multimodal", "for": ["s1"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-opus-5-5", "for": ["s1", "s2", "w1", "w4"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-opus-5-6", "for": ["s2"]},
-        {"url": "https://arena.ai/leaderboard/code/webdev", "for": ["s3"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s3"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w1"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["w2"]},
-        {"url": "https://www.vals.ai/benchmarks/vals_index", "for": ["w2"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["w3"]}
-      ]
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "s3"
+     ]
     },
-    "claude-sonnet-5-5": {
-      "summary": "The previous Sonnet, replaced by Sonnet 5.6.",
-      "strengths": ["Very good at migrating code", "Builds web apps well", "Better than Sonnet 5.6 on tax", "Beats Sonnet 5.6 on screenshot bugs"],
-      "weaknesses": ["Slower than Sonnet 5.6", "Usually costs more than Sonnet 5.6", "Weaker 3D than Sonnet 5.6", "Refuses some security work"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/models/anthropic_claude-sonnet-5-5", "for": ["s1", "s3", "w1", "w4"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s2"]},
-        {"url": "https://arena.ai/leaderboard/code/webdev", "for": ["s2"]},
-        {"url": "https://www.vals.ai/models/anthropic_claude-sonnet-5-6", "for": ["s3"]},
-        {"url": "https://www.vals.ai/benchmarks/swebench-multimodal", "for": ["s4"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w1", "w2"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["w2"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["w3"]}
-      ]
+    {
+     "url": "https://arena.ai/leaderboard/code/webdev",
+     "for": [
+      "s3"
+     ]
     },
-    "gpt-6.3-astra": {
-      "summary": "For the hardest jobs in Codex.",
-      "strengths": ["Strong at coding and terminal work", "Best at 3D and web", "Strong at science work"],
-      "weaknesses": ["Often guesses when it doesn't know", "Uses up limits fast", "Costs far more than 6.2 Sol", "Sometimes ignores being told to stop"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["s1", "w3"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s1", "w3"]},
-        {"url": "https://www.vals.ai/models/openai_gpt-6.3-astra", "for": ["s1", "s3"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["s2"]},
-        {"url": "https://arena.ai/leaderboard/code/webdev", "for": ["s2"]},
-        {"url": "https://every.to/vibe-check/gpt-6-3", "for": ["s2"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["s3", "w1"]},
-        {"url": "https://neurohive.io/en/news/gpt-6-3-astra-benchmarks-reviews/", "for": ["w1", "w2", "w4"]},
-        {"url": "https://community.openai.com/t/gpt-astra-6-3-broke-my-project-burned-my-plus-limits-in-12-minutes/1443065", "for": ["w2"]},
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["w3"]},
-        {"url": "https://pressinsider.com/technology/openai-triples-astra-usage-limits-as-it-seeks-to-close-a-sales-gap/", "for": ["w4"]}
-      ]
+    {
+     "url": "https://neuraltrust.ai/blog/claude-sonnet-5-6",
+     "for": [
+      "w1"
+     ]
     },
-    "gpt-6.2-astra": {
-      "summary": "The previous Astra, replaced by 6.3 Astra.",
-      "strengths": ["Very strong on science tasks", "Good at long app building", "Praised for 3D and games"],
-      "weaknesses": ["Writes in hard-to-read shorthand", "Often stops before finishing", "Behind 6.3 Astra on maximum-effort coding", "Often guesses when it doesn't know"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/models/openai_gpt-6.2-astra", "for": ["s1", "s2"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["s1"]},
-        {"url": "https://decrypt.co/383539/speaks-tongues-only-6-2-astra-understands-why-early-testers-hate-openai-new-model", "for": ["s3", "w1", "w2"]},
-        {"url": "https://officechai.com/ai/gpt-6-2-astra-early-tester-harsh-reviews/", "for": ["w1", "w2"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w3"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["w3"]},
-        {"url": "https://neurohive.io/en/news/gpt-6-3-astra-benchmarks-reviews/", "for": ["w4"]},
-        {"url": "https://artificialanalysis.ai/models/gpt-6-2-astra", "for": ["w4"]}
-      ]
+    {
+     "url": "https://officechai.com/ai/dumb-underperforming-claude-opus-5-6-gets-a-lukewarm-reaction-from-many-users/",
+     "for": [
+      "w2",
+      "w3"
+     ]
     },
-    "gpt-6.2-sol": {
-      "summary": "For everyday coding in Codex.",
-      "strengths": ["Far cheaper than Astra models", "Very good 3D scenes", "Builds web apps well"],
-      "weaknesses": ["Trails 6.3 Astra on terminal work", "Adds things you didn't ask for", "Often guesses when it doesn't know", "Weak at legal and finance work"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["s1"]},
-        {"url": "https://www.vals.ai/models/openai_gpt-6.2-sol", "for": ["s1", "s3", "w1", "w4"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w1"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["s2"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s3"]},
-        {"url": "https://www.eesel.ai/ja/blog/gpt-6-2-sol-rebyu", "for": ["w2", "w3"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["w3"]}
-      ]
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "w2"
+     ]
     },
-    "gpt-6.1-sol": {
-      "summary": "An older Sol, replaced by 6.2 Sol.",
-      "strengths": ["Low cost per task", "Decent at small web apps"],
-      "weaknesses": ["Slower than 6.2 Sol at coding", "Lower coding scores than 6.2 Sol", "Weak at tax and finance work"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["s1", "w1", "w2"]},
-        {"url": "https://www.vals.ai/models/openai_gpt-6.1-sol", "for": ["s1", "s2", "w3"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s2", "w2"]}
-      ]
+    {
+     "url": "https://www.mindstudio.ai/blog/claude-opus-5-6-hands-on-review",
+     "for": [
+      "w3"
+     ]
     },
-    "gpt-6.1-terra": {
-      "summary": "For routine work on a budget.",
-      "strengths": ["Low cost per task", "Decent at small web apps"],
-      "weaknesses": ["Scores well below 6.2 Sol", "Weak at legal, tax and finance", "Knows fewer facts than 6.2 Sol"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["s1", "w1", "w3"]},
-        {"url": "https://www.vals.ai/models/openai_gpt-6.1-terra", "for": ["s1", "s2", "w2"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s2"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w1"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["w3"]}
-      ]
-    },
-    "gpt-6-astra": {
-      "summary": "An older Astra, from before 6.2 and 6.3.",
-      "strengths": ["Good at science and server work", "Accurate 3D modeling"],
-      "weaknesses": ["Highest Codex price per token", "Dearer app builds than 6.2 Astra", "Weaker app building than 6.3 Astra", "Weak at tax and finance work"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/models/openai_gpt-6-astra", "for": ["s1", "w1", "w2", "w4"]},
-        {"url": "https://betterstack.com/community/guides/ai/opus-55-vs-gpt6-blender/", "for": ["s2"]},
-        {"url": "https://artificialanalysis.ai/articles/aa-3d", "for": ["s2"]},
-        {"url": "https://www.datacamp.com/blog/gpt-6-sol-and-luna", "for": ["w1"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["w2", "w3"]},
-        {"url": "https://www.vals.ai/models/openai_gpt-6.2-astra", "for": ["w2"]}
-      ]
-    },
-    "gpt-6-sol": {
-      "summary": "A legacy Sol, two versions behind.",
-      "strengths": ["Good at security tasks", "Cheap for 3D work"],
-      "weaknesses": ["Scores well below 6.2 Sol", "Dearer than 6.2 Sol for apps", "Weak at tax work", "Often guesses when it doesn't know"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/models/openai_gpt-6-sol", "for": ["s1", "w1", "w2", "w3"]},
-        {"url": "https://artificialanalysis.ai/articles/aa-3d", "for": ["s2"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["w1", "w2"]},
-        {"url": "https://www.vals.ai/models/openai_gpt-6.2-sol", "for": ["w2"]},
-        {"url": "https://artificialanalysis.ai/models/gpt-6-sol", "for": ["w4"]}
-      ]
-    },
-    "gpt-6-luna": {
-      "summary": "A small model for simple, well-defined jobs.",
-      "strengths": ["Very cheap to run", "Decent 3D for its price", "Good at security tasks"],
-      "weaknesses": ["Very low overall score", "Fails most terminal tasks", "Very weak at science", "Often guesses when it doesn't know"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["s1", "w1", "w4"]},
-        {"url": "https://www.vals.ai/models/openai_gpt-6-luna", "for": ["s1", "s3", "w1", "w2", "w3"]},
-        {"url": "https://www.datacamp.com/blog/gpt-6-sol-and-luna", "for": ["s1"]},
-        {"url": "https://artificialanalysis.ai/articles/aa-3d", "for": ["s2"]}
-      ]
-    },
-    "gpt-5.6-luna": {
-      "summary": "A legacy small model, replaced by 6 Luna.",
-      "strengths": ["Handles simple bug fixes", "Cheap for small web apps", "Good at security tasks"],
-      "weaknesses": ["Fails most terminal tasks", "Very weak at science", "Dearer per token than 6 Luna", "Often guesses when it doesn't know"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/models/openai_gpt-5.6-luna", "for": ["s1", "s2", "s3", "w1", "w2", "w3"]},
-        {"url": "https://www.datacamp.com/blog/gpt-6-sol-and-luna", "for": ["w3"]},
-        {"url": "https://artificialanalysis.ai/models/gpt-5-6-luna", "for": ["w4"]}
-      ]
-    },
-    "gemini-4-neon": {
-      "summary": "The main Gemini for demanding work.",
-      "strengths": ["Highest top score among Gemini", "Strong on finance, legal and tax", "Makes up less than Claude", "Good at 3D scenes"],
-      "weaknesses": ["Slower than Helium", "Costs more per task than Helium"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["s1", "w1", "w2"]},
-        {"url": "https://www.vals.ai/models/google_gemini-4-neon", "for": ["s1", "s2", "w1", "w2"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["s3"]},
-        {"url": "https://neurohive.io/en/news/gpt-6-3-astra-benchmarks-reviews/", "for": ["s3"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["s4"]},
-        {"url": "https://www.vals.ai/models/google_gemini-helium", "for": ["w1", "w2"]}
-      ]
-    },
-    "gemini-4-carbon": {
-      "summary": "Neon is usually the better pick.",
-      "strengths": ["Strong on finance, legal and tax", "Makes up less than Claude", "Decent at small web apps"],
-      "weaknesses": ["Lower top score than Neon", "Costs more per task than Neon", "Slower than Neon", "Weaker 3D scenes than Neon"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/models/google_gemini-4-carbon", "for": ["s1", "s3", "w1", "w2"]},
-        {"url": "https://artificialanalysis.ai/evaluations/omniscience", "for": ["s2"]},
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["s2", "w1", "w2", "w3"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s3"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w3"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["w4"]}
-      ]
-    },
-    "gemini-4-hydrogen": {
-      "summary": "A lighter Gemini 4 model.",
-      "strengths": ["Strong on finance, legal and tax", "Half Neon's price per token", "Makes up less than Claude", "Good at small web apps"],
-      "weaknesses": ["Weak at hard coding", "Slower than Helium", "Weaker 3D scenes than Neon"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://www.vals.ai/models/google_gemini-4-hydrogen", "for": ["s1", "s4"]},
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["s2", "s3", "w2"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["s3"]},
-        {"url": "https://www.vals.ai/benchmarks/vibe-code", "for": ["s4"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w1"]},
-        {"url": "https://www.mindstudio.ai/blog/is-google-behind-in-ai-coding-race", "for": ["w1"]},
-        {"url": "https://www.vals.ai/models/google_gemini-helium", "for": ["w2"]},
-        {"url": "https://artificialanalysis.ai/evaluations/aa-3d", "for": ["w3"]}
-      ]
-    },
-    "gemini-helium": {
-      "summary": "The Gemini for everyday jobs.",
-      "strengths": ["Fastest Gemini here", "Low cost per task", "Strong at legal and tax", "Makes up less than Claude"],
-      "weaknesses": ["Weaker terminal work than Neon", "Lower overall score than Neon", "Middling in hands-on coding tests"],
-      "checked": "2026-12-25",
-      "sources": [
-        {"url": "https://artificialanalysis.ai/leaderboards/models", "for": ["s1", "s2", "s4", "w2"]},
-        {"url": "https://www.vals.ai/models/google_gemini-helium", "for": ["s1", "s2", "s3", "w1"]},
-        {"url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/", "for": ["s4"]},
-        {"url": "https://www.vals.ai/benchmarks/terminal-bench-4-1", "for": ["w1", "w3"]},
-        {"url": "https://www.mindstudio.ai/blog/gemini-helium-kingbench-test/", "for": ["w3"]}
-      ]
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-opus-5-5",
+     "for": [
+      "w4"
+     ]
     }
+   ]
+  },
+  "claude-fable-5-2": {
+   "summary": "For big, hard jobs where time and money matter less.",
+   "strengths": [
+    "Strong at building whole apps",
+    "Best Claude knowledge at maximum effort",
+    "Good at 3D scenes"
+   ],
+   "weaknesses": [
+    "Costlier than Opus 5.6 per task",
+    "Much slower than Opus 5.6",
+    "Often guesses when it doesn't know"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s1"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-fable-5-2",
+     "for": [
+      "s1",
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "s2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "s3"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-opus-5-6",
+     "for": [
+      "w1",
+      "w2"
+     ]
+    }
+   ]
+  },
+  "claude-sonnet-5-6": {
+   "summary": "Near Opus 5.6 for coding at high effort, at half the token price.",
+   "strengths": [
+    "Excellent at building web apps",
+    "3D work level with Opus 5.6"
+   ],
+   "weaknesses": [
+    "Lower overall score than Opus 5.6",
+    "Trails Opus 5.6 on terminal work",
+    "Poor value at maximum effort",
+    "Behind Sonnet 5.5 on tax work"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s1"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-sonnet-5-6",
+     "for": [
+      "s1",
+      "w2",
+      "w4"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "w1",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "w1",
+      "w2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-sonnet-5-5",
+     "for": [
+      "w4"
+     ]
+    }
+   ]
+  },
+  "claude-haiku-5-5": {
+   "summary": "Very cheap per token. Best for small, clearly defined jobs.",
+   "strengths": [
+    "Good at small web apps",
+    "Good at security tasks"
+   ],
+   "weaknesses": [
+    "Struggles with terminal tasks",
+    "Weak on long, complex builds",
+    "Weak at science",
+    "Weak at 3D scenes"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s1"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-haiku-5-5",
+     "for": [
+      "s1",
+      "s2",
+      "w1",
+      "w2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w1"
+     ]
+    },
+    {
+     "url": "https://www.mindstudio.ai/blog/claude-haiku-5-5-real-world-test/",
+     "for": [
+      "w2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "w3"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "w4"
+     ]
+    }
+   ]
+  },
+  "claude-opus-5-5": {
+   "summary": "The previous Opus. Opus 5.6 is usually the better pick.",
+   "strengths": [
+    "Beats Opus 5.6 on screenshot bugs",
+    "Better than Opus 5.6 on tax",
+    "Still strong at web building"
+   ],
+   "weaknesses": [
+    "Costlier than Opus 5.6 per task",
+    "Lower overall score than Opus 5.6",
+    "3D clearly weaker than Opus 5.6",
+    "Refuses some security work"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/benchmarks/swebench-multimodal",
+     "for": [
+      "s1"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-opus-5-5",
+     "for": [
+      "s1",
+      "s2",
+      "w1",
+      "w4"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-opus-5-6",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://arena.ai/leaderboard/code/webdev",
+     "for": [
+      "s3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w1"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "w2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vals_index",
+     "for": [
+      "w2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "w3"
+     ]
+    }
+   ]
+  },
+  "claude-sonnet-5-5": {
+   "summary": "The previous Sonnet, replaced by Sonnet 5.6.",
+   "strengths": [
+    "Very good at migrating code",
+    "Builds web apps well",
+    "Better than Sonnet 5.6 on tax",
+    "Beats Sonnet 5.6 on screenshot bugs"
+   ],
+   "weaknesses": [
+    "Slower than Sonnet 5.6",
+    "Usually costs more than Sonnet 5.6",
+    "Weaker 3D than Sonnet 5.6",
+    "Refuses some security work"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-sonnet-5-5",
+     "for": [
+      "s1",
+      "s3",
+      "w1",
+      "w4"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://arena.ai/leaderboard/code/webdev",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/anthropic_claude-sonnet-5-6",
+     "for": [
+      "s3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/swebench-multimodal",
+     "for": [
+      "s4"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "w2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "w3"
+     ]
+    }
+   ]
+  },
+  "gpt-6.3-astra": {
+   "summary": "For the hardest jobs in Codex.",
+   "strengths": [
+    "Strong at coding and terminal work",
+    "Best at 3D and web",
+    "Strong at science work"
+   ],
+   "weaknesses": [
+    "Often guesses when it doesn't know",
+    "Uses up limits fast",
+    "Costs far more than 6.2 Sol",
+    "Sometimes ignores being told to stop"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "s1",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s1",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6.3-astra",
+     "for": [
+      "s1",
+      "s3"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://arena.ai/leaderboard/code/webdev",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://every.to/vibe-check/gpt-6-3",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "s3",
+      "w1"
+     ]
+    },
+    {
+     "url": "https://neurohive.io/en/news/gpt-6-3-astra-benchmarks-reviews/",
+     "for": [
+      "w1",
+      "w2",
+      "w4"
+     ]
+    },
+    {
+     "url": "https://community.openai.com/t/gpt-astra-6-3-broke-my-project-burned-my-plus-limits-in-12-minutes/1443065",
+     "for": [
+      "w2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "w3"
+     ]
+    },
+    {
+     "url": "https://pressinsider.com/technology/openai-triples-astra-usage-limits-as-it-seeks-to-close-a-sales-gap/",
+     "for": [
+      "w4"
+     ]
+    }
+   ]
+  },
+  "gpt-6.2-astra": {
+   "summary": "The previous Astra, replaced by 6.3 Astra.",
+   "strengths": [
+    "Very strong on science tasks",
+    "Good at long app building",
+    "Praised for 3D and games"
+   ],
+   "weaknesses": [
+    "Writes in hard-to-read shorthand",
+    "Often stops before finishing",
+    "Behind 6.3 Astra on maximum-effort coding",
+    "Often guesses when it doesn't know"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6.2-astra",
+     "for": [
+      "s1",
+      "s2"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "s1"
+     ]
+    },
+    {
+     "url": "https://decrypt.co/383539/speaks-tongues-only-6-2-astra-understands-why-early-testers-hate-openai-new-model",
+     "for": [
+      "s3",
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://officechai.com/ai/gpt-6-2-astra-early-tester-harsh-reviews/",
+     "for": [
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "w3"
+     ]
+    },
+    {
+     "url": "https://neurohive.io/en/news/gpt-6-3-astra-benchmarks-reviews/",
+     "for": [
+      "w4"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/models/gpt-6-2-astra",
+     "for": [
+      "w4"
+     ]
+    }
+   ]
+  },
+  "gpt-6.2-sol": {
+   "summary": "For everyday coding in Codex.",
+   "strengths": [
+    "Far cheaper than Astra models",
+    "Very good 3D scenes",
+    "Builds web apps well"
+   ],
+   "weaknesses": [
+    "Trails 6.3 Astra on terminal work",
+    "Adds things you didn't ask for",
+    "Often guesses when it doesn't know",
+    "Weak at legal and finance work"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "s1"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6.2-sol",
+     "for": [
+      "s1",
+      "s3",
+      "w1",
+      "w4"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w1"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s3"
+     ]
+    },
+    {
+     "url": "https://www.eesel.ai/ja/blog/gpt-6-2-sol-rebyu",
+     "for": [
+      "w2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "w3"
+     ]
+    }
+   ]
+  },
+  "gpt-6.1-sol": {
+   "summary": "An older Sol, replaced by 6.2 Sol.",
+   "strengths": [
+    "Low cost per task",
+    "Decent at small web apps"
+   ],
+   "weaknesses": [
+    "Slower than 6.2 Sol at coding",
+    "Lower coding scores than 6.2 Sol",
+    "Weak at tax and finance work"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "s1",
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6.1-sol",
+     "for": [
+      "s1",
+      "s2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s2",
+      "w2"
+     ]
+    }
+   ]
+  },
+  "gpt-6.1-terra": {
+   "summary": "For routine work on a budget.",
+   "strengths": [
+    "Low cost per task",
+    "Decent at small web apps"
+   ],
+   "weaknesses": [
+    "Scores well below 6.2 Sol",
+    "Weak at legal, tax and finance",
+    "Knows fewer facts than 6.2 Sol"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "s1",
+      "w1",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6.1-terra",
+     "for": [
+      "s1",
+      "s2",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w1"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "w3"
+     ]
+    }
+   ]
+  },
+  "gpt-6-astra": {
+   "summary": "An older Astra, from before 6.2 and 6.3.",
+   "strengths": [
+    "Good at science and server work",
+    "Accurate 3D modeling"
+   ],
+   "weaknesses": [
+    "Highest Codex price per token",
+    "Dearer app builds than 6.2 Astra",
+    "Weaker app building than 6.3 Astra",
+    "Weak at tax and finance work"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6-astra",
+     "for": [
+      "s1",
+      "w1",
+      "w2",
+      "w4"
+     ]
+    },
+    {
+     "url": "https://betterstack.com/community/guides/ai/opus-55-vs-gpt6-blender/",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/articles/aa-3d",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://www.datacamp.com/blog/gpt-6-sol-and-luna",
+     "for": [
+      "w1"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "w2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6.2-astra",
+     "for": [
+      "w2"
+     ]
+    }
+   ]
+  },
+  "gpt-6-sol": {
+   "summary": "A legacy Sol, two versions behind.",
+   "strengths": [
+    "Good at security tasks",
+    "Cheap for 3D work"
+   ],
+   "weaknesses": [
+    "Scores well below 6.2 Sol",
+    "Dearer than 6.2 Sol for apps",
+    "Weak at tax work",
+    "Often guesses when it doesn't know"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6-sol",
+     "for": [
+      "s1",
+      "w1",
+      "w2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/articles/aa-3d",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6.2-sol",
+     "for": [
+      "w2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/models/gpt-6-sol",
+     "for": [
+      "w4"
+     ]
+    }
+   ]
+  },
+  "gpt-6-luna": {
+   "summary": "A small model for simple, well-defined jobs.",
+   "strengths": [
+    "Very cheap to run",
+    "Decent 3D for its price",
+    "Good at security tasks"
+   ],
+   "weaknesses": [
+    "Very low overall score",
+    "Fails most terminal tasks",
+    "Very weak at science",
+    "Often guesses when it doesn't know"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "s1",
+      "w1",
+      "w4"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-6-luna",
+     "for": [
+      "s1",
+      "s3",
+      "w1",
+      "w2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.datacamp.com/blog/gpt-6-sol-and-luna",
+     "for": [
+      "s1"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/articles/aa-3d",
+     "for": [
+      "s2"
+     ]
+    }
+   ]
+  },
+  "gpt-5.6-luna": {
+   "summary": "A legacy small model, replaced by 6 Luna.",
+   "strengths": [
+    "Handles simple bug fixes",
+    "Cheap for small web apps",
+    "Good at security tasks"
+   ],
+   "weaknesses": [
+    "Fails most terminal tasks",
+    "Very weak at science",
+    "Dearer per token than 6 Luna",
+    "Often guesses when it doesn't know"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/models/openai_gpt-5.6-luna",
+     "for": [
+      "s1",
+      "s2",
+      "s3",
+      "w1",
+      "w2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.datacamp.com/blog/gpt-6-sol-and-luna",
+     "for": [
+      "w3"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/models/gpt-5-6-luna",
+     "for": [
+      "w4"
+     ]
+    }
+   ]
+  },
+  "gemini-4-neon": {
+   "summary": "The main Gemini for demanding work.",
+   "strengths": [
+    "Highest top score among Gemini",
+    "Strong on finance, legal and tax",
+    "Makes up less than Claude",
+    "Good at 3D scenes"
+   ],
+   "weaknesses": [
+    "Slower than Helium",
+    "Costs more per task than Helium"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "s1",
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/google_gemini-4-neon",
+     "for": [
+      "s1",
+      "s2",
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "s3"
+     ]
+    },
+    {
+     "url": "https://neurohive.io/en/news/gpt-6-3-astra-benchmarks-reviews/",
+     "for": [
+      "s3"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "s4"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/google_gemini-helium",
+     "for": [
+      "w1",
+      "w2"
+     ]
+    }
+   ]
+  },
+  "gemini-4-carbon": {
+   "summary": "Neon is usually the better pick.",
+   "strengths": [
+    "Strong on finance, legal and tax",
+    "Makes up less than Claude",
+    "Decent at small web apps"
+   ],
+   "weaknesses": [
+    "Lower top score than Neon",
+    "Costs more per task than Neon",
+    "Slower than Neon",
+    "Weaker 3D scenes than Neon"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/models/google_gemini-4-carbon",
+     "for": [
+      "s1",
+      "s3",
+      "w1",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/omniscience",
+     "for": [
+      "s2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "s2",
+      "w1",
+      "w2",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w3"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "w4"
+     ]
+    }
+   ]
+  },
+  "gemini-4-hydrogen": {
+   "summary": "A lighter Gemini 4 model.",
+   "strengths": [
+    "Strong on finance, legal and tax",
+    "Half Neon's price per token",
+    "Makes up less than Claude",
+    "Good at small web apps"
+   ],
+   "weaknesses": [
+    "Weak at hard coding",
+    "Slower than Helium",
+    "Weaker 3D scenes than Neon"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://www.vals.ai/models/google_gemini-4-hydrogen",
+     "for": [
+      "s1",
+      "s4"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "s2",
+      "s3",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "s3"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/vibe-code",
+     "for": [
+      "s4"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w1"
+     ]
+    },
+    {
+     "url": "https://www.mindstudio.ai/blog/is-google-behind-in-ai-coding-race",
+     "for": [
+      "w1"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/google_gemini-helium",
+     "for": [
+      "w2"
+     ]
+    },
+    {
+     "url": "https://artificialanalysis.ai/evaluations/aa-3d",
+     "for": [
+      "w3"
+     ]
+    }
+   ]
+  },
+  "gemini-helium": {
+   "summary": "The Gemini for everyday jobs.",
+   "strengths": [
+    "Fastest Gemini here",
+    "Low cost per task",
+    "Strong at legal and tax",
+    "Makes up less than Claude"
+   ],
+   "weaknesses": [
+    "Weaker terminal work than Neon",
+    "Lower overall score than Neon",
+    "Middling in hands-on coding tests"
+   ],
+   "checked": "2026-12-25",
+   "sources": [
+    {
+     "url": "https://artificialanalysis.ai/leaderboards/models",
+     "for": [
+      "s1",
+      "s2",
+      "s4",
+      "w2"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/models/google_gemini-helium",
+     "for": [
+      "s1",
+      "s2",
+      "s3",
+      "w1"
+     ]
+    },
+    {
+     "url": "https://hwbusters.com/systems/claude-opus-5-6-sonnet-5-6-benchmarks-vs-gpt-6-3-gemini-local-ai/5/",
+     "for": [
+      "s4"
+     ]
+    },
+    {
+     "url": "https://www.vals.ai/benchmarks/terminal-bench-4-1",
+     "for": [
+      "w1",
+      "w3"
+     ]
+    },
+    {
+     "url": "https://www.mindstudio.ai/blog/gemini-helium-kingbench-test/",
+     "for": [
+      "w3"
+     ]
+    }
+   ]
+  },
+  "gemini-pro-orchestrator-neon": {
+   "summary": "Too new to say",
+   "strengths": [],
+   "weaknesses": [],
+   "checked": "2026-12-26",
+   "since": "2026-12-26",
+   "sources": [
+    {
+     "url": "https://antigravity.google/docs/models/",
+     "for": []
+    },
+    {
+     "url": "https://ai-muninn.com/en/blog/antigravity-orchestrator-swarm-real-work",
+     "for": []
+    },
+    {
+     "url": "https://discuss.ai.google.dev/t/bug-severe-5h-and-weekly-quota-drain-on-gemini-4-neon-hydrogen-google-ai-pro/210748",
+     "for": []
+    }
+   ]
   }
+ }
 }
