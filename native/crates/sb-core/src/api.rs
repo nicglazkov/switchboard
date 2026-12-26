@@ -2380,6 +2380,12 @@ pub struct ApiMachineRow {
     /// folder. None from an older server.
     #[serde(default)]
     pub roam: Option<bool>,
+    /// The questions of its Antigravity chats may be answered from Switchboard. None from an older server.
+    #[serde(default)]
+    pub agy_answers: Option<bool>,
+    /// The file answer.on is there: they may be answered whatever `agy_answers` says.
+    #[serde(default)]
+    pub answer_file: bool,
 }
 
 impl ApiMachineRow {
@@ -3124,12 +3130,14 @@ mod places_tests {
 
     #[test]
     fn machines_say_whether_they_roam() {
-        let raw = r#"{"ok": true, "machines": [{"name": "studio", "label": "Studio", "roam": false, "features": ["places"]},
+        let raw = r#"{"ok": true, "machines": [{"name": "studio", "label": "Studio", "roam": false, "agy_answers": true, "answer_file": true, "features": ["places"]},
             {"name": "old", "label": "Old"}]}"#;
         let m: ApiMachines = serde_json::from_str(raw).unwrap();
         assert_eq!(m.machines[0].roam, Some(false));
         assert!(m.machines[0].has("places"));
         assert_eq!(m.machines[1].roam, None, "an older server says nothing");
+        assert_eq!((m.machines[0].agy_answers, m.machines[0].answer_file), (Some(true), true));
+        assert_eq!((m.machines[1].agy_answers, m.machines[1].answer_file), (None, false));
     }
 
     #[test]

@@ -142,9 +142,20 @@ between two names. The chat's agent adds and closes its own items. It can't tick
 
 A chat has at most 10 open items. The list stays through a restart, a switch to another model, and sleep. Finished items
 go away after a day, or sooner when there are more than 50. If your whole message is "done" and the list has one open item, that item is ticked. Agents get the
-tool when a chat starts, so chats that are already running get it the next time they start. Claude Code and Codex chats that
-Switchboard starts may change this list without asking you first, unless you have a rule of your own that says otherwise.
-Antigravity decides for itself if it asks, and so does Claude Code in a chat you start in a terminal.
+tool when a chat starts, so chats that are already running get it the next time they start. Chats that Switchboard
+starts may change this list without asking you first, unless you have a rule of your own that says otherwise. Claude Code in a
+chat you start in a terminal decides for itself if it asks.
+
+## Answer Antigravity's questions
+
+This is off on every computer until you turn it on. While it's off, every permission question of an Antigravity chat gets a no,
+and the chat says so. To turn it on:
+
+1. Open **Settings** in the desktop app, then **Computers**, and pick the computer the chats run on.
+2. Turn on **Answer Antigravity's questions**.
+
+Then a question waits in the chat, and you can answer it in the desktop app on any of your computers. Anyone who can open your
+Switchboard can answer too. Unless it takes keys only, that's everyone on your home network. Phones can't answer yet.
 
 ## Turn the summary on or off
 

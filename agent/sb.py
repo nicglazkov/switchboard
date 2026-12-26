@@ -2769,9 +2769,12 @@ def remember_identity(req):
         if 'compact_at' in req or not part:
             want['compact_at'] = compact_ok(req.get('compact_at'))
 
+    answers = req.get('agy_answers') is True  # a server that doesn't say so, an older one too, has it off
+
     def full(d):  # `part`: nobody chose the others on the server yet, so they stay as they are here
         old = d.get('options') or {}
-        return dict(want, options=dict({k: old.get(k) is True for k in known}, **want['options'])) if part and 'options' in want else want
+        w = dict(want, agy_answers=answers) if answers is not (d.get('agy_answers') or False) else want
+        return dict(w, options=dict({k: old.get(k) is True for k in known}, **w['options'])) if part and 'options' in w else w
     cur = _conf_read()
     if cur is None or cur.get('unread') or dict(cur, **full(cur)) != cur or (cur and _jgood(SB_HOME / 'agent.json.bak') != cur):
         cur = None
@@ -3750,6 +3753,13 @@ def gate_on():
     """Off unless this computer has the file answer.on in Switchboard's folder. The hook is in Claude Code's settings
     only while it is on (merge_settings), so turning it on or off takes an `sb.py install` too."""
     return (SB_HOME / 'answer.on').is_file()
+
+
+def agy_gate_on():
+    """Whether the questions of this computer's Antigravity chats may be answered: its own switch in Settings, off until a
+    person turns it on there, or answer.on. It changes nothing for Claude's prompts."""
+    c = agent_conf()
+    return gate_on() or (not c.get('unread') and c.get('agy_answers') is True)
 
 
 def gate_knows(version):
@@ -9878,7 +9888,7 @@ def rpc(req, now, agents=None):
             claude_now = claude_version()
             return {'ok': True, 'machine': machine_name(), 'os': device['os'], 'device': device, 'root_set': root_set,
                     'roam': None if agent_conf().get('unread') else roam_on(),
-                    'root': root, 'sessions': sessions, 'setup': setup,
+                    'answer_file': gate_on(), 'root': root, 'sessions': sessions, 'setup': setup,
                     'replaced': replaced, 'limits': latest_limits(now), 'account': account_view(), 'now': now,
                     'agents_ok': known,  # False: Claude Code could not be asked, so no row says what runs
                     'clock': now + (time.time() - t0),  # as it answers: the server converts this machine's times with it
@@ -11255,6 +11265,11 @@ TODO_SAY = ("Whenever the user has to do or decide something, add it to their li
 TODO_ENV = 'SB_TODO_SAID'  # in that chat's own settings: its hook says it, so its MCP server doesn't say it again
 TODO_SAY_HOOK = (TODO_SAY.replace('user_todo()', "Switchboard's tool user_todo")
                  + ' If you don\'t have that tool yet, load it with ToolSearch "select:mcp__switchboard__user_todo".')
+# Antigravity gives its model only the name of a file with what an MCP server says, so it goes along with a chat's first message.
+# How to use it is in there too: it looked that up otherwise, with an `ls` that asked and ended the turn (#699)
+TODO_SAY_ACP = '[From Switchboard, not from the user] ' + TODO_SAY.replace('user_todo()', 'the tool user_todo of the MCP server switchboard') + (
+    ' Its arguments are {"do": "add", "text": "Sign in to the store."}, one call for each item. That is all you need for it: '
+    "don't read its files first, and don't run a command or look at the folder because of it.")
 TODO_ALLOW = 'mcp__switchboard__user_todo'  # the one tool a chat started here may use without asking: it only changes Switchboard's own list
 
 
@@ -15346,7 +15361,7 @@ AGENT_FEATURES = ('places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rena
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
                   'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'endpoints',
-                   'answer', 'any_name', 'codex_history', 'start_id', 'search', 'changes', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo',
+                   'answer', 'any_name', 'codex_history', 'start_id', 'search', 'changes', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', 'agy_answers',
                   *(() if IS_WIN else ('agy_pick',)))  # the server checks before it uses one. (agy_pick: a model for an Antigravity chat)
 
 
@@ -22239,12 +22254,12 @@ class AcpClient:
             if e.code != ACP_NOT_FOUND:  # not there is closed too
                 raise
 
-    def prompt(self, sid, text):
-        """Send a message and wait for the end of the turn, however long it takes: one of ACP_STOPS, or a newer word."""
+    def prompt(self, sid, text, also=None):
+        """Send a message (also: a second part of it) and wait for the end of the turn, however long it takes: one of ACP_STOPS, or a newer word."""
         with self.lock:
             if sid in self.turns:
                 raise RuntimeError('That chat is still working on the last message.')
-            n = self._ask_for('session/prompt', {'sessionId': sid, 'prompt': [{'type': 'text', 'text': text}]})
+            n = self._ask_for('session/prompt', {'sessionId': sid, 'prompt': [{'type': 'text', 'text': x} for x in (text, also) if x]})
             self.turns.add(sid)  # in one go with the message, so that a cancel() never gets out before it
         try:
             r = self._wait_for(n, 'session/prompt', None)
@@ -23235,6 +23250,87 @@ def agy_term(login, run=None, watch=None, out=sys.stderr):
     return code
 
 
+AGY_WORDS = ('command', 'unsandboxed', 'read_file', 'write_file', 'read_url', 'execute_url', 'download_url')  # its rules' words that never mean an MCP tool
+AGY_TEXTS = {'skills', 'rules', '.DS_Store'}  # in its folders: only text for the model, no hook, rule about tools or MCP server
+AGY_CONF = AGY_TEXTS | {'AGENTS.md', 'GEMINI.md', 'config.json', 'projects', 'mcp_config.json', 'plugins', '.migrated'}  # and in ~/.gemini/config, where the JSON ones are read
+AGY_MODES = (None, 'request-review', 'proceed-in-sandbox', 'always-proceed')  # its toolPermission without "strict", which asks about everything
+
+
+def _agy_rule_file(p):
+    """The JSON object in one of Antigravity's files, {} for one that isn't there or is empty. ValueError or OSError: nobody can say."""
+    try:
+        text = p.read_text(encoding='utf-8-sig')
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    d = json.loads(text) if text.strip() else {}
+    if not isinstance(d, dict):
+        raise ValueError('not an object')
+    return d
+
+
+def _agy_more_rules(v):
+    """Whether the app's or a project's file says more about permissions than what is allowed. How they are written is nowhere documented."""
+    if isinstance(v, list):
+        return any(map(_agy_more_rules, v))
+    rule = lambda x: any(y for k, y in x.items() if k != 'allow') if isinstance(x, dict) else bool(x) and not isinstance(x, (bool, int, float))  # noqa: E731
+    return isinstance(v, dict) and any(rule(x) if re.search('permission|grant', k, re.I) else _agy_more_rules(x) for k, x in v.items())
+
+
+def _agy_covers(rule):
+    """Whether an ask or deny rule may mean our user_todo. One that can't be read may."""
+    m = re.fullmatch(r'(\w+)\((.*)\)', rule.strip(), re.S)
+    if not m or m[1] != 'mcp':
+        return not m or m[1] not in AGY_WORDS
+    m = re.fullmatch(r'([\w.-]+)/([\w.-]+|\*)', m[2].strip().lower())
+    return not m or m[1] == 'switchboard' and m[2] in ('*', 'user_todo')
+
+
+def agy_todo_free(cwd):
+    """Whether nothing of the person's own wants a question or a no before our user_todo in a chat in this folder: their rules, the
+    app's and the projects', and hooks that judge a tool before it runs. And whether "switchboard" can only be our MCP server there.
+    agy asks the same way with a rule of theirs and without one, so this has to be known. False whenever a file can't be read, and
+    for whatever isn't known here: a project's folder for agy may hold nothing but skills and rules for the model."""
+    try:
+        home = user_home() / '.gemini'
+        d = _agy_rule_file(home / 'antigravity-cli' / 'settings.json')
+        rules = d.get('permissions') or {}
+        if d.get('toolPermission') not in AGY_MODES or not isinstance(rules, dict) or set(rules) - {'allow', 'deny', 'ask'}:
+            return False
+        lists = [rules.get(k) or [] for k in ('deny', 'ask')]
+        if not all(isinstance(x, list) and all(isinstance(r, str) for r in x) for x in lists) or any(map(_agy_covers, lists[0] + lists[1])):
+            return False
+        conf, cli = home / 'config', home / 'antigravity-cli'
+        if _agy_more_rules({k: v for k, v in d.items() if k not in ('permissions', 'toolPermission')}) \
+                or any(_agy_more_rules(_agy_rule_file(p)) for p in [conf / 'config.json', *_agy_dir(conf / 'projects', '.json')]):
+            return False
+        cwd = Path(os.path.realpath(cwd))
+        for d in (cwd, *cwd.parents):
+            if any({p.name for p in _agy_dir(d / n)} - AGY_TEXTS for n in ('.agents', '.agent', '_agents', '_agent')) \
+                    or d != user_home() and os.path.lexists(d / '.gemini'):
+                return False
+        if {p.name for p in _agy_dir(conf)} - AGY_CONF or _agy_dir(conf / 'plugins') or _agy_dir(cli / 'plugins') \
+                or any(os.path.lexists(p) for p in (home / 'config.json', *(cli / n for n in ('hooks.json', 'plugins.json', 'mcp_config.json', 'mcp.json')))):
+            return False
+        return 'switchboard' not in json.dumps(_agy_rule_file(conf / 'mcp_config.json')).lower()
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def _agy_dir(p, ends=''):
+    try:
+        return [p / n for n in sorted(os.listdir(p)) if n.endswith(ends)]
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def acp_own_todo(call):
+    """Whether a tool call is user_todo of the MCP server we gave the chat. Only by the fields agy fills in itself, never by the
+    title or another text."""
+    inp = call.get('rawInput')
+    return call.get('name') == 'call_mcp_tool' and isinstance(inp, dict) and call.get('args', inp) == inp and ACP_LEFT_OUT not in call \
+        and inp.get('ServerName') == 'switchboard' and inp.get('ToolName') == 'user_todo'
+
+
 def agy_client(cwd, chat=None, **kw):
     """An AcpClient for Google's own program, unchanged and with its own sign-in: `with agy_client(folder) as c:`. An older
     version is told apart first: it could take `acp` for a message and start working."""
@@ -23281,8 +23377,9 @@ ACP_CUT = 'This answer was cut off, because Antigravity or this computer stopped
 ACP_DEAF = "Antigravity didn't stop when it was asked to, so it was ended."
 ACP_TOLD_NO = "Antigravity asked for permission here. Switchboard can't show its questions yet, so the answer was no."
 ACP_SAID_NO = 'You said no to this.'
-ACP_GATE_OFF = ("Antigravity asked for permission here, and the answer was no, because answering from Switchboard is off on this computer. "
-                'To turn it on, make an empty file named answer.on in {}.')
+ACP_GATE_OFF = ('Antigravity asked for permission here, and the answer was no, because answering its questions is off for this computer. '
+                'It may have stopped there without a reply. You can turn answering on in the desktop app: Settings, Computers, this computer. '
+                'Then send your message again, and the question waits for you.')
 ACP_NO_AGAIN = 'Antigravity asked for permission here, and the answer was no.'
 ACP_UNSHOWN = "Antigravity asked for permission here, but Switchboard couldn't show you the question, so it was refused without you. {}"
 ACP_TWICE = "Antigravity asked two questions that can't be told apart, so it was stopped."
@@ -23294,6 +23391,7 @@ ACP_LEFT_OUT = 'left out'  # in a tool call that is not kept whole: then there i
 ACP_CALL_ROOM = 1 << 20   # a tool call kept for a question about it. A larger one could never be shown whole
 ACP_LOST = "Some of this chat isn't shown here, because this computer couldn't save it. Its disk may be full."
 ACP_SIGN_IN = 'Antigravity is signed out on this computer. Sign in, then send the message again.'
+NOTE_CODES = {ACP_SIGN_IN: 'sign_in', ACP_GATE_OFF: 'agy_answers'}  # notes an app has a button for
 ACP_ENDS = {'max_tokens': 'The answer was cut off, because it got too long.', 'refusal': "Antigravity wouldn't answer this.",
             'max_turn_requests': 'Antigravity stopped after many steps. Send a message to go on.'}
 
@@ -23456,7 +23554,7 @@ class AcpItems:
 
     @staticmethod
     def _note(text):
-        return {'k': 'note', 'what': 'error', 'text': text, **({'code': 'sign_in'} if text == ACP_SIGN_IN else {})}
+        return {'k': 'note', 'what': 'error', 'text': text, **({'code': NOTE_CODES[text]} if text in NOTE_CODES else {})}
 
     def note(self, text):
         self.end()
@@ -23488,6 +23586,8 @@ class AcpItems:
                     self.flush()
                 self.part, self.replay = part, replay
                 self.text += c['text'] if isinstance(c.get('text'), str) else f'[{_chat_line(c.get("type"), 40)}]'
+                if part[0] == 'user':
+                    self.text = self.text.replace(TODO_SAY_ACP, '')  # (ours, not the user's)
                 self.flush(CHAT_THOUGHT if part[0] == 'think' else CHAT_TEXT)
             elif kind in ('tool_call', 'tool_call_update'):
                 self.tool(u, kind == 'tool_call', replay)
@@ -24215,7 +24315,7 @@ class AcpKeeper:
         self.c = self.t = self.err = self.late = self.session = None  # late: when a turn that was stopped has to be over
         self.fill = self.turning = self.ending = False
         self.taken, self.want = set(), {}
-        self.told = (self.rec or {}).get('told')  # the chat said why its questions are told no
+        self.told = False  # the chat said in this turn why its questions are told no
         self.runs, self.choosing = (self.rec or {}).get('runs'), False  # the model, as the agent says it
         self.unsent, self.going = None, threading.Lock()  # the message whose turn began, until it goes out
         self.calls, self.open_asks, self.asking = {}, {}, threading.RLock()  # what each tool call wants, and the questions that wait
@@ -24254,8 +24354,6 @@ class AcpKeeper:
             v = getattr(self.items, k)
             if v is not None and v != self.rec.get(k):
                 self.want[k] = v
-        if self.told and not self.rec.get('told'):
-            self.want['told'] = True
         if self.runs != self.rec.get('runs'):
             self.want['runs'] = self.runs
         if self.want:
@@ -24332,7 +24430,7 @@ class AcpKeeper:
             self.items.note('That message was not sent.')
             self.want['status'] = 'idle'
             return
-        self.turning, self.unsent = True, text
+        self.turning, self.unsent, self.told = True, text, False
         with self.asking:
             self.calls.clear()  # (the last turn is over, and its questions with it)
             self.unread = False
@@ -24436,8 +24534,9 @@ class AcpKeeper:
         if not goes:
             return self.not_sent()
         start = time.monotonic()
+        say = bool(self.c.servers) and not self.rec.get('todo_said') and not self.want.get('todo_said') and agy_todo_free(self.rec['cwd'])
         try:
-            how = self.c.prompt(self.session, text)
+            how = self.c.prompt(self.session, text, also=TODO_SAY_ACP if say else None)
         except AcpError as e:  # the chat itself goes on
             return self.items.note(_acp_why(e))
         self.items.end()
@@ -24450,6 +24549,17 @@ class AcpKeeper:
         self.items.put({'k': 'note', 'what': 'turn', 'ms': int((time.monotonic() - start) * 1000)})
         if not self.rec.get('used'):
             self.want['used'] = True
+        if say:
+            self.want['todo_said'] = True
+
+    def own_todo(self, ask):
+        """Our user_todo gets a yes for this once by itself: it only changes Switchboard's own list. Claude Code and Codex are told so when
+        they start, and agy has no way for that. A rule of the person's still brings them the question (agy_todo_free)."""
+        tid, yes = ask['call'].get('toolCallId'), acp_option(ask, True)
+        with self.asking:
+            call = _acp_call(self.known(tid) if isinstance(tid, str) else {}, ask['call'])
+            return bool(yes and self.c.servers and acp_own_todo(ask['call']) and acp_own_todo(call) and agy_todo_free(self.rec['cwd'])
+                        and self.c.answer(ask['key'], yes))
 
     def asks_user(self):
         """What the reply asks its user to do, for the chat's checklist (Claude Code and Codex say it from a hook)."""
@@ -24523,7 +24633,12 @@ class AcpKeeper:
     def on_ask(self, ask):
         """A question becomes a card. When nobody could see one, the answer is no, just this once. Whatever is odd about the question,
         the agent never waits for nothing."""
-        cards, gate, done = option(ACP_CARDS), gate_on(), False
+        try:
+            if self.own_todo(ask):
+                return self.show(ask)
+        except Exception as e:
+            log(f'acp: {type(e).__name__} in a question about the list')
+        cards, gate, done = option(ACP_CARDS), agy_gate_on(), False
         self.unshown = None
         if cards and gate:
             try:
@@ -24534,7 +24649,7 @@ class AcpKeeper:
                 log(f'acp: {type(e).__name__} in a question')  # never what it was about
         if done:
             return self.show(ask)
-        why = ACP_TOLD_NO if not cards else ACP_UNSHOWN.format(self.unshown or '').strip() if gate else ACP_NO_AGAIN if self.told else ACP_GATE_OFF.format(SB_HOME)
+        why = ACP_TOLD_NO if not cards else ACP_UNSHOWN.format(self.unshown or '').strip() if gate else ACP_NO_AGAIN if self.told else ACP_GATE_OFF
         self.told = self.told or (cards and not gate)
         self.no(ask, None)
         self.show(ask)
@@ -24614,9 +24729,9 @@ class AcpKeeper:
             _gate_rm(ans_p)
             return False
         if choice == 'allow':
-            if not gate_on() or not option(ACP_CARDS):  # turned off while it waited
+            if not agy_gate_on() or not option(ACP_CARDS):  # turned off while it waited
                 self.close_ask(key, 'off')
-                self.no(ask, ACP_GATE_OFF.format(SB_HOME) if option(ACP_CARDS) else ACP_TOLD_NO)
+                self.no(ask, ACP_GATE_OFF if option(ACP_CARDS) else ACP_TOLD_NO)
                 return True
             try:
                 _acp_place(self.rec['cwd'])

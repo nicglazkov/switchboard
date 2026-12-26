@@ -750,7 +750,7 @@ impl ChatPage {
         }))
     }
 
-    fn note(&self, t: &Theme, text: &str, sign_in: bool, cx: &Context<Self>) -> Div {
+    fn note(&self, t: &Theme, text: &str, sign_in: bool, answers: bool, cx: &Context<Self>) -> Div {
         let on = self.app.read(cx).snap.machine(&self.machine);
         // (nothing is known of the sign-in there, so no button)
         let held = on.is_some_and(|m| talk::agy_held_back(m.os.as_deref()));
@@ -782,6 +782,12 @@ impl ChatPage {
                 })
             })
             .when(signed_out && !can && !held, |d| d.child(small(t, talk::NO_SIGN_IN)))
+            // (it only leads there: turning it on is a click on the switch itself)
+            .when(answers, |d| {
+                d.child(ui::line_btn(t, "chat-answers", 30.).child("Open Settings").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| crate::settings::open_answers(this.machine.clone(), cx)),
+                ))
+            })
     }
 
     /// One question, its whole text, and exactly the answers it offers.
@@ -919,7 +925,10 @@ impl ChatPage {
                 }
                 Row::Thought(text) => col.child(small(t, text.to_string()).italic()),
                 // (only the last thing in the chat offers to sign in: an older one is past)
-                Row::Note { text, sign_in } => col.child(self.note(t, text, *sign_in && n + 1 == rows.len(), cx)),
+                Row::Note { text, sign_in, answers } => {
+                    let last = !rows[n + 1..].iter().any(|r| matches!(r, Row::Note { answers: true, .. }));
+                    col.child(self.note(t, text, *sign_in && n + 1 == rows.len(), *answers && last, cx))
+                }
                 Row::Tool { .. } => col.children(self.tool(t, n, row, cx)),
             };
         }

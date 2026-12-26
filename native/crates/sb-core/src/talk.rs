@@ -201,7 +201,7 @@ pub struct ApiItem {
     /// A note: what happened ("stopped", "error").
     #[serde(default, deserialize_with = "lenient_opt")]
     pub what: Option<String>,
-    /// A note the app can help with: "sign_in".
+    /// A note the app can help with: "sign_in", "agy_answers".
     #[serde(default, deserialize_with = "lenient_opt")]
     pub code: Option<String>,
 }
@@ -405,6 +405,8 @@ pub enum Row<'a> {
     Note {
         text: &'a str,
         sign_in: bool,
+        /// Answering Antigravity's questions is off for that computer: its page in Settings has the switch.
+        answers: bool,
     },
 }
 
@@ -570,10 +572,13 @@ impl Page {
                 ("user", Some(t)) => out.push(Row::You(t)),
                 ("text", Some(t)) => out.push(Row::Said(t)),
                 ("think", Some(t)) => out.push(Row::Thought(t)),
-                ("note", Some(text)) => out.push(Row::Note { text, sign_in: i.code.as_deref() == Some("sign_in") }),
+                ("note", Some(text)) => {
+                    let code = |c| i.code.as_deref() == Some(c);
+                    out.push(Row::Note { text, sign_in: code("sign_in"), answers: code("agy_answers") })
+                }
                 // (this one comes with no words of its own)
                 ("note", None) if i.what.as_deref() == Some("stopped") => {
-                    out.push(Row::Note { text: "Stopped.", sign_in: false })
+                    out.push(Row::Note { text: "Stopped.", sign_in: false, answers: false })
                 }
                 ("tool", _) => {
                     let res = i.id.as_deref().and_then(|id| results.get(id));
@@ -740,7 +745,10 @@ mod tests {
             "text": "Antigravity is signed out on this computer. Not sent: go on"});
         p.take(Some(40), slice(serde_json::json!({"items": [note], "end": 80})));
         assert!(p.out().is_empty());
-        assert!(matches!(p.rows()[1], Row::Note { sign_in: true, .. }));
+        assert!(matches!(p.rows()[1], Row::Note { sign_in: true, answers: false, .. }));
+        let off = serde_json::json!({"k": "note", "id": "80.0", "what": "error", "code": "agy_answers", "text": "It is off."});
+        p.take(Some(80), slice(serde_json::json!({"items": [off], "end": 90})));
+        assert!(matches!(p.rows()[2], Row::Note { sign_in: false, answers: true, .. }));
     }
 
     #[test]
@@ -790,7 +798,7 @@ mod tests {
         p.take(None, slice(all));
         let rows = p.rows();
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[3], Row::Note { text: "Stopped.", sign_in: false });
+        assert_eq!(rows[3], Row::Note { text: "Stopped.", sign_in: false, answers: false });
         let (verb, what, state) = ("Ran", "List files", ToolState::Done);
         let Row::Tool { id: rows_id, .. } = rows[0] else { panic!() };
         assert!(rows_id.is_some());

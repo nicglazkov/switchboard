@@ -70,6 +70,41 @@ class ServerDurableTest(unittest.TestCase):
         self.assertEqual((self.d / 'a.json').read_text(), 'old')
         self.assertEqual(os.listdir(self.d), ['a.json'])
 
+    def refusing(self, winerror, times):
+        """os.replace that fails `times` times first, as Windows does while another program has the file open."""
+        real, tries = os.replace, []
+
+        def replace(a, b):
+            tries.append(b)
+            if len(tries) <= times:
+                e = PermissionError(13, 'in use')
+                e.winerror = winerror
+                raise e
+            return real(a, b)
+        return mock.patch.object(os, 'replace', replace), tries
+
+    def test_a_file_another_program_has_open_for_a_moment_is_saved(self):
+        for winerror in (5, 32):
+            for fresh in (False, True):
+                (self.d / 'a.json').write_text('"old"')
+                p, tries = self.refusing(winerror, 3)
+                with p:
+                    durable.put(self.d / 'a.json', '"new"', fresh=fresh)
+                self.assertEqual((self.d / 'a.json').read_text(), '"new"')
+                self.assertEqual(len(tries), 5 if fresh else 4)  # fresh: the copy first
+        self.assertEqual(sorted(os.listdir(self.d)), ['a.json', 'a.json.bak'])
+        self.assertEqual((self.d / 'a.json.bak').read_text(), '"new"')
+
+    def test_it_gives_up_when_the_file_stays_open_and_at_once_for_another_error(self):
+        (self.d / 'a.json').write_text('old')
+        for winerror, wait in ((5, 0.05), (32, 0.05), (112, 60), (None, 60)):  # 112: the disk is full
+            p, tries = self.refusing(winerror, 10 ** 9)
+            with p, mock.patch.object(durable, 'SWAP_S', wait), self.assertRaises(PermissionError):
+                durable.put(self.d / 'a.json', 'new')
+            (self.assertGreater if wait < 1 else self.assertEqual)(len(tries), 1)
+            self.assertEqual((self.d / 'a.json').read_text(), 'old')
+            self.assertEqual(os.listdir(self.d), ['a.json'])
+
     def test_sweep_takes_only_old_temp_files(self):
         old, new, real = self.d / 'jobs.123.tmp', self.d / 'jobs.456.tmp', self.d / 'jobs.json'
         other = self.d / 'settings.json.tmp-99'

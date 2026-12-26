@@ -116,6 +116,7 @@ class NodesTest(unittest.TestCase):
         self.fleet.rename('lab', 'The lab')
         self.fleet.set_root('lab', '~/Work')
         self.fleet.set_roam('lab', False)
+        self.fleet.set_agy_answers('lab', True)
         self.fleet.reorder(['lab', 'desk'])
         told = []
         self.fleet.on_change = told.append
@@ -141,6 +142,7 @@ class NodesTest(unittest.TestCase):
         nodes.sync(self.fleet, hub=self.hub.url)
         m = self.fleet.machines['lab']
         self.assertEqual((m['label'], m.get('root'), m.get('roam')), ('The lab', '~/Work', False))
+        self.assertNotIn('agy_answers', m, 'it may be another computer: a person turns it on again')
         self.assertTrue(self.fleet.snapshot()['machines'][0]['online'])
 
     def test_one_odd_machine_or_answer_never_stops_the_sync(self):

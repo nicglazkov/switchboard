@@ -2209,6 +2209,8 @@ class App:
                         'icon': fleet_mod.icon_of(m), 'via': 'link' if linked else 'ssh', 'target': None if linked else m['target'],
                         'root': m.get('root'), 'online': s.get('online'), 'root_shown': self._root_shown(m, s),
                         'roam': m.get('roam', s.get('roam')),  # what was chosen here, else what the computer says. None: not known
+                        # answer_file: the file answer.on is there, which allows answers whatever the setting says
+                        'agy_answers': m.get('agy_answers') is True, 'answer_file': s.get('answer_file') is True,
                         'needs_root': not m.get('root') and s.get('root_set') is False, 'root_suggest': s.get('root_suggest'),
                         'versions': s.get('versions'), 'features': self._features(m['name'], s.get('features')), 'updated': s.get('updated'),
                         'compact': s.get('compact'),  # its own compact window, as its Claude Code settings hold it
@@ -2248,6 +2250,12 @@ class App:
                 self.fleet.set_root(self._machine(body), body.get('root'))
             elif op == 'roam':  # chats may start anywhere in the machine's home folder, or only in its Claude folder
                 self.fleet.set_roam(self._machine(body), body.get('roam'))
+            elif op == 'agy_answers':  # the questions of its Antigravity chats may be answered from Switchboard
+                name = self._machine(body)
+                if body.get('agy_answers') is True and 'agy_answers' not in (self.fleet.state[name].get('features') or []):
+                    raise HttpError(409, f'Update Switchboard on {self._label(name)} to turn this on.')
+                self.fleet.set_agy_answers(name, body.get('agy_answers'))
+                self._poll_soon(name, 0)
             elif op == 'caps':  # Auto: on or off, tools to leave out, the user's own lines
                 name = self._machine(body)
                 self.feat.auto.set_setting(name, body)

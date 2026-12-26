@@ -261,7 +261,7 @@ class HttpTest(unittest.TestCase):
         cls.app = server.App(fleet.Fleet(MACH, cls.t), state_dir=cls.state, web_dir=Path(__file__).resolve().parents[1] / 'server' / 'web',
                              pusher=lambda *a: cls.pushes.append(a), guard_delay=0.05)
         # The poll a second after an action would land in whichever test runs then, and undo the state it set up.
-        cls.app._refresh_soon = lambda *a, **k: None
+        cls.app._refresh_soon = cls.app._poll_soon = lambda *a, **k: None
         cls.app.fleet.poll()
         cls.httpd = server.make_server('127.0.0.1', 0, cls.app)
         cls.port = cls.httpd.server_address[1]
@@ -413,6 +413,27 @@ class HttpTest(unittest.TestCase):
         self.req('/api/machines', {'op': 'roam', 'machine': 'desk', 'roam': True})
         self.assertIs(self.app.fleet._list_req(self.app.fleet.machines['desk'])['roam'], True)
         self.assertEqual(self.req('/api/machines', {'op': 'roam', 'machine': 'desk', 'roam': 'yes'})[0], 400)
+
+    def test_answering_antigravity_is_a_setting_of_one_computer(self):
+        view = lambda n: [m for m in json.loads(self.req('/api/machines')[1])['machines'] if m['name'] == n][0]  # noqa: E731
+        put = lambda on: self.req('/api/machines', {'op': 'agy_answers', 'machine': 'desk', 'agy_answers': on})  # noqa: E731
+        asked = lambda n: self.app.fleet._list_req(self.app.fleet.machines[n]).get('agy_answers')  # noqa: E731
+        had = self.app.fleet.state['desk']['features']
+        try:
+            self.assertEqual((view('desk')['agy_answers'], asked('desk')), (False, None), 'off until someone turns it on')
+            self.app.fleet.state['desk']['features'] = []
+            self.assertEqual(put(True)[0], 409, 'a helper that has no such setting')
+            self.app.fleet.state['desk']['features'] = ['agy_answers']
+            self.assertEqual([put(x)[0] for x in ('yes', 1, None)], [400] * 3)
+            self.assertIsNone(asked('desk'))
+            self.assertEqual(put(True)[0], 200)
+            self.assertEqual((view('desk')['agy_answers'], asked('desk')), (True, True))
+            self.assertEqual({asked(n) for n in self.app.fleet.machines if n != 'desk'} - {None}, set(), 'no other computer')
+            self.assertEqual(put(False)[0], 200)
+            self.assertEqual((view('desk')['agy_answers'], asked('desk')), (False, None))
+        finally:
+            self.app.fleet.set_agy_answers('desk', False)
+            self.app.fleet.state['desk']['features'] = had
 
     def test_server_page_routes(self):
         st, body = self.req('/api/server')
@@ -718,7 +739,7 @@ class OddBodiesTest(unittest.TestCase):
              '/api/library/update': ['tool', 'auto', 'when'], '/api/live': ['job', 'token'], '/api/job/cancel': ['job'],
              '/api/flags': ['machine', 'sid', 'want'], '/api/devices': ['token', 'name'], '/api/widget-token': ['token', 'name'],
              '/api/privacy_settings': ['machine'],
-             '/api/machines': ['op', 'machine', 'label', 'root', 'names', 'name', 'target', 'roam', 'os']}
+             '/api/machines': ['op', 'machine', 'label', 'root', 'names', 'name', 'target', 'roam', 'agy_answers', 'os']}
 
     def test_no_wrong_type_is_a_server_error(self):
         sid = 'aa' * 4 + '-1111-2222-3333-444444444444'
@@ -733,7 +754,7 @@ class OddBodiesTest(unittest.TestCase):
                 'label': 'x', 'names': ['desk', 'tower']}
         bad = [[], {}, 5, 'x', None, True, [1, 'a'], {'a': []}]
         for path, keys in self.PATHS.items():
-            for op in {'/api/machines': ['rename', 'root', 'roam', 'order', 'remove'], '/api/groups': ['create', 'update', 'add', 'move']}.get(path, [None]):
+            for op in {'/api/machines': ['rename', 'root', 'roam', 'agy_answers', 'order', 'remove'], '/api/groups': ['create', 'update', 'add', 'move']}.get(path, [None]):
                 for verb in ['resume', 'keep', 'star', 'link', 'rename', 'handoff', 'stop', 'fresh'] if path == '/api/action' else [None]:
                     for event in ['ping', 'held', 'prompt'] if path == '/api/event' else [None]:
                         for k in keys:

@@ -2,10 +2,11 @@
 //! (#95). Install and Update show the command first; it then runs in a terminal tab, where the person sees it.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
-    prelude::*, px, relative,
+    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    canvas, div, prelude::*, px, relative,
 };
 use sb_core::accounts::Agent;
+use sb_core::api::ApiMachineRow;
 use sb_core::setup::Op;
 use sb_core::talk::{self, AgyRun, AgyState};
 
@@ -13,6 +14,9 @@ use super::SettingsView;
 use crate::state::AppState;
 use crate::theme::{NUM, Theme};
 use crate::ui;
+
+/// The room kept under the row for answering Antigravity's questions when the page is scrolled to it.
+const ANSWERS_MARGIN: f32 = 40.;
 
 /// An agent on one computer, as its row shows it.
 #[derive(Debug, Default, PartialEq)]
@@ -121,13 +125,38 @@ fn agy_off_says(all: usize, working: usize, asks: usize, queued: bool) -> String
     format!("{chats} in the list, but {takes} no new messages until you turn this on again.{now}{ask}{late}")
 }
 
+/// Whether the switch for answering is on, and the words under it. None where it does nothing, unless it was left on.
+fn agy_answers_row(m: &ApiMachineRow, chats: bool) -> Option<(bool, String)> {
+    let on = m.agy_answers?;
+    if !m.has("agy_answers") || !(chats || on) || talk::agy_held_back(m.os.as_deref()) {
+        return None;
+    }
+    let what = format!(
+        "When an Antigravity chat on {} asks for permission, you can answer in the desktop app, also from another \
+         computer. Anyone who can open this Switchboard can answer too. Phones can't answer yet.",
+        m.label
+    );
+    let now = if m.answer_file {
+        "It's on because of the file answer.on in Switchboard's folder there."
+    } else {
+        "When this is off, every question gets a no."
+    };
+    Some((on, format!("{what} {now}")))
+}
+
 impl SettingsView {
     /// Nothing when the server says nothing of agents there: the page is as it was.
     pub(super) fn agents_group(&self, t: &Theme, machine: &str, cx: &Context<Self>) -> Option<AnyElement> {
         let app = self.app.read(cx);
         let m = app.snap.machine(machine)?;
         let row = |a| Some(self.agent_el(t, m, a, agent_row(m, a)?, cx));
-        let rows = [row(Agent::Claude), row(Agent::Codex), self.agy_switch(t, m, cx), row(Agent::Antigravity)];
+        let rows = [
+            row(Agent::Claude),
+            row(Agent::Codex),
+            self.agy_switch(t, m, cx),
+            row(Agent::Antigravity),
+            self.agy_answers(t, m, cx),
+        ];
         let rows: Vec<AnyElement> = rows.into_iter().flatten().collect();
         (!rows.is_empty()).then(|| Self::group(t, "Agents", None, rows))
     }
@@ -191,6 +220,55 @@ impl SettingsView {
             ui::wrap(why).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.bad)
         });
         Some(div().w_full().flex().flex_col().gap(px(10.)).child(row).children(err).children(ask).into_any_element())
+    }
+
+    /// Answering its Antigravity chats' questions from Switchboard: one switch for each computer, off until it's turned on here.
+    fn agy_answers(&self, t: &Theme, m: &sb_core::Machine, cx: &Context<Self>) -> Option<AnyElement> {
+        let row = self.row_of(&m.name)?;
+        let (on, says) = agy_answers_row(&row, self.app.read(cx).agy_chats() == Some(true))?;
+        let name = m.name.clone();
+        let ctl = if row.answer_file {
+            div().text_size(px(13.)).text_color(t.dim).child("On").into_any_element()
+        } else {
+            ui::switch(t, "st-agy-answers", on, false)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.send(serde_json::json!({"op": "agy_answers", "machine": name, "agy_answers": !on}), cx)
+                }))
+                .into_any_element()
+        };
+        let row = Self::crow(t, "Answer Antigravity's questions", Some(says), Some(ctl));
+        // The chat's "Open Settings" leads to this row: it is brought into sight once it has been laid out.
+        let place = self.answers_reveal.then(|| {
+            let (me, scroll) = (cx.entity().downgrade(), self.scroll.clone());
+            canvas(
+                move |b, _, cx| {
+                    let top = b.top() - scroll.offset().y;
+                    cx.defer(move |cx| {
+                        let _ = me.update(cx, |v, cx| v.reveal_answers(f32::from(top), f32::from(b.size.height), cx));
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+        });
+        Some(div().relative().w_full().child(row).children(place).into_any_element())
+    }
+
+    /// Scrolls the page to that row, `top` in the window as if the page stood at its top.
+    fn reveal_answers(&mut self, top: f32, height: f32, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.answers_reveal) {
+            return;
+        }
+        let (view, off) = (self.scroll.bounds(), self.scroll.offset());
+        let top = top - f32::from(view.top());
+        let max = f32::from(self.scroll.max_offset().y);
+        if let Some(y) =
+            super::reveal_offset(top, top + height, f32::from(view.size.height), f32::from(off.y), max, ANSWERS_MARGIN)
+        {
+            self.scroll.set_offset(gpui::point(off.x, px(y)));
+        }
+        cx.notify();
     }
 
     fn agent_el(&self, t: &Theme, m: &sb_core::Machine, agent: Agent, r: AgentRow, cx: &Context<Self>) -> AnyElement {
@@ -354,6 +432,66 @@ mod tests {
     fn a_server_that_says_nothing_of_agents_adds_no_rows() {
         let m = machine(serde_json::json!({}));
         assert!([Agent::Claude, Agent::Codex, Agent::Antigravity].iter().all(|a| agent_row(&m, *a).is_none()));
+    }
+
+    #[test]
+    fn answering_is_a_switch_of_its_own_for_each_computer() {
+        let of = |v: serde_json::Value| -> ApiMachineRow {
+            let mut m = serde_json::json!({"name": "studio", "label": "Studio", "features": ["agy_answers"]});
+            m.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            serde_json::from_value(m).unwrap()
+        };
+        let (off, on) = (of(serde_json::json!({"agy_answers": false})), of(serde_json::json!({"agy_answers": true})));
+        let (is, says) = agy_answers_row(&off, true).unwrap();
+        assert!(
+            !is && says.contains("on Studio asks for permission") && says.contains("every question gets a no"),
+            "{says}"
+        );
+        assert!(says.contains("Anyone who can open this Switchboard can answer too."), "{says}");
+        assert!(agy_answers_row(&on, true).unwrap().0);
+        assert!(agy_answers_row(&off, false).is_none(), "no Antigravity chats, nothing to answer");
+        assert!(agy_answers_row(&on, false).is_some(), "one that is on never hides");
+        assert!(agy_answers_row(&of(serde_json::json!({})), true).is_none(), "an older server");
+        assert!(
+            agy_answers_row(&of(serde_json::json!({"agy_answers": false, "features": []})), true).is_none(),
+            "an older helper"
+        );
+        let file = agy_answers_row(&of(serde_json::json!({"agy_answers": false, "answer_file": true})), true).unwrap();
+        assert!(file.1.contains("answer.on") && !file.1.contains("When this is off"), "{}", file.1);
+    }
+
+    #[gpui::test]
+    fn open_settings_in_a_chat_shows_the_row_itself(cx: &mut gpui::TestAppContext) {
+        let app = with_agy(cx, &["idle"]);
+        app.update(cx, |s, _| {
+            s.snap.machines[0].agent_setup = machine(serde_json::json!({"agent_setup": {
+            "claude": {"version": "2.1.0"}, "codex": {"version": "0.60.0"}}}))
+            .agent_setup
+        });
+        let w = cx.add_window(|window, cx| SettingsView::new(super::super::Section::Machines, window, cx));
+        let mut v = gpui::VisualTestContext::from_window(w.into(), cx);
+        v.simulate_resize(gpui::size(px(720.), px(500.)));
+        let row: ApiMachineRow = serde_json::from_value(serde_json::json!({
+            "name": "studio", "label": "Studio", "features": ["agy_answers"], "agy_answers": false}))
+        .unwrap();
+        for reveal in [false, true] {
+            w.update(&mut v, |s, _, cx| {
+                s.open_machine("studio".into(), cx);
+                s.machines = Some(Ok(sb_core::api::ApiMachines { machines: vec![row.clone()], ..Default::default() }));
+                s.answers_reveal = reveal;
+                cx.notify();
+            })
+            .unwrap();
+            v.run_until_parked();
+            v.update(|window, _| window.refresh());
+            v.run_until_parked();
+            w.update(&mut v, |s, _, _| {
+                assert!(!s.answers_reveal, "once, then the page stays where the person scrolls it");
+                // (at the top it stands at its heading, just under the page's edge)
+                assert_eq!(s.scroll.offset().y < px(-60.), reveal, "{:?}", s.scroll.offset());
+            })
+            .unwrap();
+        }
     }
 
     /// Studio with these chats of Antigravity's, by status, and the setting on.

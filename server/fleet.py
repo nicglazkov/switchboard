@@ -118,7 +118,15 @@ def clean_machine(m):
         out['root'] = m['root']
     if isinstance(m.get('roam'), bool):  # may chats start anywhere in home, or only in the Claude folder. Missing: nobody chose it on this server
         out['roam'] = m['roam']
+    if m.get('agy_answers') is True:  # its Antigravity chats' questions may be answered from Switchboard. Missing: off
+        out['agy_answers'] = True
     return out
+
+
+def limited(m):
+    """A machine from a copy that may be old: what someone may have turned off since then is off."""
+    m = {k: v for k, v in m.items() if k != 'agy_answers'}
+    return dict(m, roam=False) if 'roam' in m else m
 
 
 def check_root(text, windows=False):
@@ -217,13 +225,14 @@ class FleetConfig:
         if status == durable.OK:
             return self._clean(self._rows(d))
         if status == durable.RECOVERED:
-            rows = [dict(m, roam=False) if 'roam' in m else m for m in self._clean(self._rows(d))]
+            rows = [limited(m) for m in self._clean(self._rows(d))]
             if durable.unopened(self.path):
                 log('fleet.json could not be opened: its last good copy is in use, and the file is left as it is. '
                     'Computers with "Anywhere in home" set here are kept to their Claude folder until the file opens again.')
                 return rows
             log('fleet.json could not be read: its last good copy is in use, and the damaged file is kept beside it. '
                 'Computers with "Anywhere in home" set here are kept to their Claude folder until you turn it on again in Settings. '
+                'Answering Antigravity\'s questions is off on every computer until you turn it on again there. '
                 'Changes made to the file by hand since that copy are not in use: set them again in Settings.')
             try:
                 self.save(rows)  # written down, so a restart does not turn it back on
@@ -533,6 +542,20 @@ class Fleet:
         self._saved()
         return True
 
+    def set_agy_answers(self, name, on, by_user=True):
+        """Whether the questions of the machine's Antigravity chats may be answered from Switchboard. Off until a person
+        turns it on for that one machine."""
+        if not isinstance(on, bool):
+            raise FleetError('agy_answers is true or false')
+        with self.lock:
+            old = self.machines.get(name)
+            if old is None or bool(old.get('agy_answers')) is on:
+                return False
+            new = {k: v for k, v in old.items() if k != 'agy_answers'}
+            self.machines = dict(self.machines, **{name: dict(new, agy_answers=True) if on else new})
+        self._saved(by_user)
+        return True
+
     def _edit(self, name, **kw):
         with self.lock:
             old = self.machines.get(name)
@@ -587,6 +610,8 @@ class Fleet:
             req['root'] = m['root']
         if isinstance(m.get('roam'), bool):  # nobody chose it here: the computer keeps the limit it has (#597)
             req['roam'] = m['roam']
+        if m.get('agy_answers') is True:  # a helper that isn't told so has it off
+            req['agy_answers'] = True
         servers = helper_servers(self.servers, getattr(self, 'keys', 'off'), getattr(self, 'port', 8130))
         if servers:
             req['servers'] = servers
@@ -736,6 +761,7 @@ class Fleet:
                    'compact': options_mod.compact_seen(r.get('compact')),
                    'root_set': r.get('root_set') if isinstance(r.get('root_set'), bool) else None,
                    'roam': r.get('roam') if isinstance(r.get('roam'), bool) else None,
+                   'answer_file': r.get('answer_file') is True,
                    'root_suggest': r.get('root_suggest') if isinstance(r.get('root_suggest'), str) else None,
                    # False: Claude Code there could not be asked what runs, so no row's kind or status says
                    # anything (a chat with neither is not a stopped one). An agent that never says is believed.

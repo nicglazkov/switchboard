@@ -3,6 +3,23 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.28 (2026-12-25)
+
+### Added
+
+- When an Antigravity chat asks for permission, you can answer in the desktop app, also from another computer. It's off until you turn it on for each computer in Settings, Computers. Phones can't answer yet.
+- Once that's on, anyone who can open your Switchboard can answer too. Unless it takes keys only, that includes your home network.
+- An Antigravity chat can now put what it needs from you on its list by itself. With Antigravity plugins, or rules of your own about this, it works as before.
+
+### Changed
+
+- Server: update the home computer first and then your other computers. Answering Antigravity needs this version on both.
+
+### Fixed
+
+- When an Antigravity chat asks for permission and the answer is no because answering is off, the chat says so after every message. A button there opens the setting.
+- Windows: when another program has one of Switchboard's files open for a moment, the home computer waits and tries again instead of failing to save.
+
 ## 0.9.27 (2026-12-25)
 
 ### Added

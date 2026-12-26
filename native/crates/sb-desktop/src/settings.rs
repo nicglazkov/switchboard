@@ -205,6 +205,21 @@ pub fn open_machine(name: String, cx: &mut App) {
     open_with(Section::Machines, Some(name), None, cx)
 }
 
+/// Opens a machine's page at the row for answering Antigravity's questions there.
+pub fn open_answers(name: String, cx: &mut App) {
+    open_machine(name, cx);
+    if let Some(h) = crate::state::app(cx).read(cx).settings_win {
+        let _ = h.update(cx, |v, _, cx| {
+            if let Ok(v) = v.downcast::<SettingsView>() {
+                v.update(cx, |s, cx| {
+                    s.answers_reveal = true;
+                    cx.notify();
+                });
+            }
+        });
+    }
+}
+
 /// A machine that just showed up and has no Claude folder yet: Settings opens at its page and asks. False when the
 /// question waits instead, because Devices is showing the pairing that brought the machine (the code, then "is
 /// paired"): it is asked when that card goes (settings_devices.rs `FolderWait`).
@@ -329,6 +344,8 @@ pub struct SettingsView {
     /// "Keep model notes up to date" is being saved.
     notes_saving: bool,
     scroll: ScrollHandle,
+    /// The row for answering Antigravity's questions is still to be brought into sight.
+    answers_reveal: bool,
     nav_scroll: ScrollHandle,
     /// The sidebar line last brought into sight (its place in the list, and how long the list was), and how many
     /// more frames to try for it: the list must be laid out once before it can be scrolled to a line.
@@ -452,6 +469,7 @@ impl SettingsView {
             starts_saving: false,
             notes_saving: false,
             scroll: ScrollHandle::new(),
+            answers_reveal: false,
             nav_scroll: ScrollHandle::new(),
             nav_reveal: (None, 0),
             dir_scroll: ScrollHandle::new(),
@@ -505,6 +523,7 @@ impl SettingsView {
         self.picker = None;
         self.edit = None;
         self.agy_off_ask = false;
+        self.answers_reveal = false;
         self.scroll.scroll_to_item(0);
         if s == Section::Library {
             self.app.update(cx, |s, cx| s.load_library(cx));
@@ -520,6 +539,7 @@ impl SettingsView {
         self.section = Section::Machines;
         self.edit = None;
         self.agy_off_ask = false;
+        self.answers_reveal = false;
         self.error = None;
         if self.picker.as_ref().is_some_and(|p| p.machine != name) {
             self.picker = None;

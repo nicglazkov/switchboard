@@ -22,7 +22,8 @@ class ChatBase(RpcBase):
         exe = self.fake / ('agy.cmd' if WIN else 'agy')
         exe.write_text(f'@"{sys.executable}" "{FAKE}" %*\n' if WIN else f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
         exe.chmod(0o755)
-        p = mock.patch.dict(os.environ, SB_AGY_EXE=str(exe), FAKE_ACP_DIR=str(self.fake), PYTHONDONTWRITEBYTECODE='1')
+        p = mock.patch.dict(os.environ, SB_AGY_EXE=str(exe), FAKE_ACP_DIR=str(self.fake), PYTHONDONTWRITEBYTECODE='1',
+                            SB_USER_HOME=str(self.tmp / 'home'))  # (the rules in its .gemini are read)
         p.start()
         for k in ('SSH_CONNECTION', 'SSH_CLIENT'):  # the tests themselves may run over ssh
             os.environ.pop(k, None)
@@ -1066,14 +1067,34 @@ class CardTest(ChatBase):
         (self.sb.SB_HOME / 'answer.on').unlink()
         self.assertFalse(self.answer(sid, card, 'allow')['ok'])
         self.assertEqual(self.said(sid), 'o-reject_once')
-        self.assertTrue(any('answer.on' in x for x in self.lines(sid)))
+        self.assertIn(f'note: {self.sb.ACP_GATE_OFF}', self.lines(sid))
         (self.sb.SB_HOME / 'answer.on').touch()
         sid = self.start('ask')
         card = self.card(sid)
         self.on.discard('acp_cards')
         self.assertFalse(self.answer(sid, card, 'allow')['ok'])
         self.assertEqual(self.said(sid), 'o-reject_once')
-        self.assertEqual((any('answer.on' in x for x in self.lines(sid)), f'note: {self.sb.ACP_TOLD_NO}' in self.lines(sid)), (False, True))
+        self.assertEqual((f'note: {self.sb.ACP_GATE_OFF}' in self.lines(sid), f'note: {self.sb.ACP_TOLD_NO}' in self.lines(sid)), (False, True))
+
+    def test_the_switch_in_settings_is_enough_and_claudes_stays_off(self):
+        (self.sb.SB_HOME / 'answer.on').unlink()
+        switch = lambda **kw: self.sb.remember_identity(dict({'verb': 'list', 'as': 'desk'}, **kw))  # noqa: E731
+        switch(agy_answers=True)
+        self.assertEqual((self.sb.agy_gate_on(), self.sb.gate_on()), (True, False))
+        sid = self.start('ask')
+        card = self.card(sid)
+        row = self.row(sid)
+        self.assertEqual((row['status'], [a['id'] for a in row['asks']], bool(row['needs'])), ('waiting', [card['id']], True))
+        self.assertTrue(self.answer(sid, card, 'allow')['ok'])
+        self.assertEqual(self.said(sid), 'o-allow_once')
+        self.ok('say', sid=sid, text='ask')
+        card = self.card(sid, but=card['id'])
+        switch()  # turned off while it waits
+        self.assertFalse(self.answer(sid, card, 'allow')['ok'])
+        chat = self.sb._acp_file(sid, 'jsonl')
+        notes = lambda: [i for i in map(json.loads, chat.read_text(encoding='utf-8').splitlines()) if i.get('code')]  # noqa: E731
+        note = until(notes, 'it says why')
+        self.assertEqual((note[-1]['code'], note[-1]['text']), ('agy_answers', self.sb.ACP_GATE_OFF))
 
     def test_an_answer_is_compared_when_it_is_given(self):
         for what in ('folder', 'tool', 'input', 'id', 'old'):
@@ -1256,10 +1277,21 @@ class CardTest(ChatBase):
             self.ok('say', sid=sid, text='ask')
             until(lambda: not self.sb.acp_busy(sid), 'it is over')
         lines = self.lines(sid)
-        self.assertEqual((sum('answer.on' in x for x in lines), lines.count(f'note: {self.sb.ACP_NO_AGAIN}'), lines.count('text: You said o-reject_once')), (1, 1, 3))
+        self.assertEqual((lines.count(f'note: {self.sb.ACP_GATE_OFF}'), lines.count('text: You said o-reject_once')), (2, 3), 'after every message, and what to do')
         self.assertEqual(list(self.sb._gate_dir().iterdir()), [])
         with mock.patch.object(self.sb, 'option', lambda k: k == 'acp_chats'):
             self.assertFalse(self.sb.option('acp_cards'))
+
+    def test_two_refused_questions_in_one_turn_are_explained_once(self):
+        k = self.sb.AcpKeeper(self.start(''), None)
+        k.c = mock.Mock(asks={}, answer=lambda key, o: True)
+        (self.sb.SB_HOME / 'answer.on').unlink()
+        self.sb.remember_identity({'options': {'acp_cards': True}})
+        for i in 'ab':
+            k.on_ask({'key': i, 'call': {'toolCallId': i, 'title': 'x', 'rawInput': {'command': 'ls'}},
+                      'options': [{'id': 'n', 'name': 'No', 'kind': 'reject_once'}]})
+        notes = [x for x in self.lines(k.sid) if x.startswith('note: Antigravity asked')]
+        self.assertEqual(notes, [f'note: {self.sb.ACP_GATE_OFF}', f'note: {self.sb.ACP_NO_AGAIN}'])
 
     def test_a_card_that_cannot_be_written_is_told_no_and_nobody_else_said_it(self):
         with mock.patch.object(self.sb, '_gate_put', return_value=False):

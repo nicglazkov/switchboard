@@ -30,6 +30,7 @@ from pathlib import Path
 ORPHAN_AGE = 3600  # a write takes milliseconds: an hour-old temp file has no writer
 BAD_KEEP = 3       # copies of a file that could not be read: the newest are kept
 READ_RETRY = (0.05, 0.2)  # waits before reading again a file that is there and would not open
+SWAP_S = 1.0       # how long a rename is tried again while Windows says another program holds the file
 ABSENT, OK, RECOVERED, BROKEN = 'absent', 'ok', 'recovered', 'broken'
 
 _lock = threading.RLock()
@@ -59,6 +60,19 @@ def _parse(raw, shape, check):
     if check is not None and not check(d):
         raise ValueError('not what this file holds')
     return d
+
+
+def _swap(new, path):
+    """os.replace. Windows refuses (access denied, or a sharing violation) for the instant a reader, a virus scanner or a
+    backup has either file open, so there it is tried again for up to SWAP_S. Any other error goes up at once."""
+    end = time.monotonic() + SWAP_S
+    while True:
+        try:
+            return os.replace(new, path)
+        except OSError as e:
+            if getattr(e, 'winerror', None) not in (5, 32) or time.monotonic() >= end:
+                raise
+        time.sleep(0.01)
 
 
 def _bak(path):
@@ -337,7 +351,7 @@ def _undo(path, old):
             os.unlink(bak)
         else:
             _write(new, *old)
-            os.replace(new, bak)
+            _swap(new, bak)
     except FileNotFoundError:
         return old is None
     except OSError:
@@ -396,12 +410,12 @@ def put(path, data, tmp=None, mode=None, keep_bak=False, force=False, fresh=Fals
                 if old is False:
                     raise OSError('the copy will not open')
                 _write(new, raw, mode)
-                os.replace(new, bak)
+                _swap(new, bak)
                 copied = True
             except OSError:
                 _unlink(new)
         try:
-            os.replace(tmp, path)
+            _swap(tmp, path)
         except OSError as e:
             if copied or str(path) in _owed:
                 if not _undo(path, old):

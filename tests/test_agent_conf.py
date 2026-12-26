@@ -109,6 +109,26 @@ class AgentConfTest(RpcBase):
         self.assertEqual((read(self.p)['places'], read(self.p)['roam']), ([], False))
         self.assertNotIn('unread', read(self.p))
 
+    def test_answering_antigravity_is_off_unless_the_server_says_so_each_time(self):
+        self.assertFalse(self.sb.agy_gate_on())
+        for odd in (False, 'yes', 1, None):
+            self.poll(agy_answers=odd)
+            self.assertFalse(self.sb.agy_gate_on(), odd)
+            self.assertNotIn('agy_answers', read(self.p))
+        self.poll(agy_answers=True)
+        self.assertTrue(self.sb.agy_gate_on())
+        self.assertFalse(self.sb.gate_on(), "Claude's stays the file")
+        self.p.write_bytes(ZEROS)
+        self.sb._conf_last.clear()
+        self.assertFalse(self.sb.agy_gate_on(), 'nobody knows what was chosen')
+        self.cli('add', str(self.drive), '--name', 'New')  # written anew from the copy, before a check-in
+        self.assertFalse(self.sb.agy_gate_on())
+        self.poll()  # another server, or it was turned off meanwhile
+        self.assertFalse(self.sb.agy_gate_on())
+        self.poll(agy_answers=True)
+        self.poll()
+        self.assertFalse(self.sb.agy_gate_on())
+
     def test_a_computer_set_up_before_gets_its_copy_at_a_check_in(self):
         """Nothing new is said, so nothing else would make one."""
         self.poll(servers=MINE['servers'])

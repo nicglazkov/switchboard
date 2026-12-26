@@ -339,8 +339,12 @@ usage that will expire unused protects nothing.
   list, and nothing that starts or writes to a chat is allowed this way. Claude Code gets the one tool as an allow rule in
   `--settings`, where the person's deny and ask rules go first. Codex gets `tools.user_todo.approval_mode` as an option of
   that run. There an option would beat the person's config.toml, so it's left out when that says anything about our server.
-  Nothing is written to a settings file. A Claude Code that is a `.cmd` file can't take the rule, and Antigravity has no
-  setting per tool that we can pass, so those ask as before.
+  Nothing is written to a settings file. A Claude Code that is a `.cmd` file can't take the rule, so it asks as before.
+  Antigravity has no setting per tool that we can pass, so its keeper answers that one question with "allow once" (#699). It
+  reads the person's rules first, because the question doesn't say if one of them caused it. An ask or deny rule that could
+  mean this tool wins, and so does anything there that Switchboard doesn't know. A name with a random part for our server
+  would have kept a project's own "switchboard" out too, but then the person's rules for `mcp(switchboard/...)` stop working,
+  and Antigravity keeps a folder for each server name.
 - 2026-12-25: Codex chats now get Switchboard's tools also while `chat_starts` is off, without the two that start and tell chats.
 - 2026-12-16: Codex usage comes from two places. app-server's `account/rateLimits/read` (asked in the background,
   one account at a time, as for Claude Code) gives the report: `rateLimits` and `rateLimitsByLimitId`, each with

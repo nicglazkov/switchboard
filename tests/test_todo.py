@@ -638,6 +638,123 @@ class Antigravity(ChatBase):
         k.asks_user()
         self.assertEqual((pings[0]['session_id'], pings[0]['todo_found'][0]['text']), (sid, 'Please sign in to the store.'))
 
+    INPUT = {'ServerName': 'switchboard', 'ToolName': 'user_todo', 'Arguments': {'do': 'list'}}
+    CALL = {'toolCallId': 'c1', 'name': 'call_mcp_tool', 'args': INPUT, 'kind': 'execute', 'title': 'MCP Tool user_todo', 'rawInput': INPUT}
+
+    def agy(self, name, d):
+        p = self.sb.user_home() / '.gemini' / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(d if isinstance(d, str) else json.dumps(d), encoding='utf-8')
+        return p
+
+    def free(self):
+        return self.sb.agy_todo_free(str(self.root / 'proj'))
+
+    def told(self, call):
+        """What a new chat's question about this call gets: the chosen option. Nobody can answer from Switchboard here."""
+        sid = self.start('ask with ' + json.dumps({'call': call}))
+        self.quiet(sid)
+        return next(x for x in self.lines(sid) if x.startswith('text: You said'))[len('text: You said '):], self.lines(sid)
+
+    def test_an_antigravity_chat_hears_of_the_list_once(self):
+        self.here()
+        sid = self.start('hello')
+        self.quiet(sid)
+        self.ok('say', sid=sid, text='more')
+        self.quiet(sid)
+        sent = [[x['text'] for x in m['params']['prompt']] for m in self.got('session/prompt')]
+        self.assertEqual(sent, [['hello', self.sb.TODO_SAY_ACP], ['more']])
+        items = self.sb.AcpItems(self.tmp / 'x.jsonl')
+        for t in sent[0]:
+            items.update({'sessionUpdate': 'user_message_chunk', 'content': {'type': 'text', 'text': t}}, True)
+        items.end()
+        self.assertEqual([items.last()['k'], items.last()['text']], ['user', 'hello'])
+
+    def test_only_our_list_gets_a_yes_by_itself_and_only_for_once(self):
+        self.here()
+        said, lines = self.told(self.CALL)
+        self.assertEqual(said, 'o-allow_once')
+        self.assertFalse([x for x in lines if x.startswith('note: Antigravity asked')])
+        but = lambda **kw: dict(self.CALL, **kw)  # noqa: E731
+        inp = lambda **kw: but(rawInput=dict(self.INPUT, **kw), args=dict(self.INPUT, **kw))  # noqa: E731
+        for other in (inp(ServerName='files'), inp(ToolName='run_on'), inp(ToolName='user_todo '), but(name='run_command'), but(rawInput={'command': 'ls'}),
+                      but(rawInput=None), {'toolCallId': 'c1', 'title': 'MCP Tool user_todo', 'kind': 'execute'},
+                      {'toolCallId': 'c1', 'title': json.dumps(self.INPUT), 'name': 'call_mcp_tool', 'rawInput': json.dumps(self.INPUT)}):
+            self.assertEqual(self.told(other)[0], 'o-reject_once', other)
+
+    def test_a_rule_of_the_persons_still_wins(self):
+        self.here()
+        for k in ('ask', 'deny'):
+            p = self.agy('antigravity-cli/settings.json', {'permissions': {k: ['mcp(switchboard/user_todo)']}})
+            was = p.read_bytes()
+            self.assertEqual(self.told(self.CALL)[0], 'o-reject_once', k)
+            self.assertEqual(p.read_bytes(), was)
+            p.unlink()
+        self.assertEqual(self.told(self.CALL)[0], 'o-allow_once', 'and without one it is a yes')
+        self.assertEqual([len(m['params']['prompt']) for m in self.got('session/prompt')], [1, 1, 2], 'nor is the chat told to use it')
+
+    def test_an_always_is_never_picked(self):
+        k = self.sb.AcpKeeper(self.start(''), None)
+        for kinds, want in (['allow_always', 'reject_once'], None), (['allow_once', 'allow_once'], None), (['allow_always', 'allow_once'], '1'):
+            gave = []
+            k.c = mock.Mock(servers=[1], answer=lambda key, o: gave.append(o) or True)
+            k.own_todo({'key': 'a', 'call': self.CALL, 'options': [{'id': str(i), 'name': x, 'kind': x} for i, x in enumerate(kinds)]})
+            self.assertEqual(gave, [want] if want else [])
+        k.c = mock.Mock(servers=[], answer=lambda key, o: self.fail('it has no tools of ours'))
+        self.assertFalse(k.own_todo({'key': 'a', 'call': self.CALL, 'options': [{'id': 'y', 'name': 'y', 'kind': 'allow_once'}]}))
+
+    def test_whose_settings_leave_room_for_it(self):
+        self.assertTrue(self.free())
+        f = 'antigravity-cli/settings.json'
+        for d in ({}, '', '\ufeff{}', {'permissions': {}, 'toolPermission': 'request-review'},
+                  {'permissions': {'deny': ['mcp(files/*)', 'mcp(switchboard/run_on)', 'command(*)', 'command(echo mcp)', 'read_url(*)']}},
+                  {'permissionGrants': {'allow': ['mcp(*)']}, 'theme': 'dark'}):
+            self.agy(f, d)
+            self.assertTrue(self.free(), d)
+        for rule in ('mcp(switchboard/user_todo)', 'mcp(switchboard/*)', 'mcp(*)', 'mcp(*/user_todo)', 'mcp(switch*/x)', 'mcp', '*', 'mcp_tool(x)', 'odd', 'any(*)', 'tool(*)', 'mcp(Switchboard/*)'):
+            for k in ('deny', 'ask'):
+                self.agy(f, {'permissions': {k: ['command(rm)', rule]}})
+                self.assertFalse(self.free(), (k, rule))
+        for d in ('{broken', '[]', {'permissions': [1]}, {'permissions': {'deny': 'mcp(*)'}}, {'permissions': {'ask': [1]}}, {'permissions': {'never': []}},
+                  {'toolPermission': 'strict'}, {'toolPermission': 'a newer one'}, {'permissionGrants': {'deny': ['mcp(*)']}}):
+            self.agy(f, d)
+            self.assertFalse(self.free(), d)
+
+    def test_other_files_that_may_say_something_about_it(self):
+        for name in ('config/config.json', 'config/projects/p.json'):
+            for d, free in ({'plugins': {'x': {'enabled': True}}}, True), ({'permissionGrants': {'allow': ['command(ls)'], 'deny': []}}, True), \
+                    ({'permissionGrants': {'deny': ['command(ls)']}}, False), ({'a': [{'globalPermissionGrants': {'ask': ['mcp(*)']}}]}, False), \
+                    ({'permissions': [{'rule': 'command(ls)', 'is': 'deny'}]}, False), ('{broken', False):
+                p = self.agy(name, d)
+                self.assertEqual(self.free(), free, (name, d))
+            p.unlink()
+        mine = self.sb.user_home() / '.gemini' / 'config' / 'mcp_config.json'
+        for text, free in ('', True), ('{"mcpServers": {"files": {"command": "x"}}}', True), ('{', False), ('{"mcpServers": {"Switchboard": {}}}', False):
+            mine.write_text(text)
+            self.assertEqual(self.free(), free, text)
+        mine.unlink()
+        proj, home = self.root / 'proj', self.sb.user_home()
+        # whatever may hold a hook, a rule or a server and isn't known: the question comes, also for one with nothing in it
+        bad = [d / n / f for d in (proj, self.root) for n in ('.agents', '.agent', '_agents', '_agent')
+               for f in ('hooks.json', 'mcp_config.json', 'mcp.json', 'plugins.json', 'plugins/x/y', 'agents/a.md', 'new.json')]
+        bad += [proj / '.gemini' / 'config.json', self.root / '.gemini' / 'x', home / '.gemini' / 'config.json']
+        bad += [home / '.gemini' / 'config' / f for f in ('hooks.json', 'plugins.json', 'plugins/x/hooks.json', 'new.json')]
+        bad += [home / '.gemini' / 'antigravity-cli' / f for f in ('hooks.json', 'plugins.json', 'mcp_config.json', 'plugins/x/mcp.json')]
+        for p in bad:
+            made = [d for d in p.parents if not d.exists()]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('{}')
+            self.assertFalse(self.free(), p)
+            p.unlink()
+            for d in made:
+                d.rmdir()
+            self.assertTrue(self.free(), p)
+        for d in (home / '.agents' / 'skills' / 'x', proj / '.agents' / 'rules', home / '.gemini' / 'config' / 'plugins'):
+            d.mkdir(parents=True, exist_ok=True)
+        self.assertTrue(self.free(), 'skills and rules are only text for the model')
+        with mock.patch.object(self.sb, '_agy_rule_file', side_effect=PermissionError(13, 'no')):
+            self.assertFalse(self.free())
+
     def test_an_agent_that_wants_no_tools_still_gets_its_chat(self):
         c = self.sb.AcpClient(['x'], '/', servers=[{'name': 'switchboard'}])
         seen = []
