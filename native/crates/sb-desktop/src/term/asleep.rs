@@ -14,7 +14,7 @@ use gpui::{
 use sb_core::CoreError;
 use sb_core::asleep::{self, Answer, ApiWake, Card, Way};
 use sb_core::talk::Unsent;
-use sb_core::term::{Need, textbox};
+use sb_core::term::{Need, keys, textbox};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -38,6 +38,7 @@ const BESIDE: f32 = 980.;
 const ASKS: &str = "The chat asks you something first. It goes in after your answer.";
 const NOT_READY: &str = "The chat isn't ready for it. It goes in when the chat is.";
 const UNSURE: &str = "Switchboard can't tell if the chat is ready for it. It goes in once it can.";
+const SHELL: &str = "It starts with !, so the chat would take it as a command. Closing this drops it.";
 /// How long the chat's computer has to say whether the chat asks something, and when it is asked again.
 const SAYS_LIMIT: Duration = Duration::from_secs(5);
 const SAYS_AGAIN: Duration = Duration::from_secs(10);
@@ -53,6 +54,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", NoAction, k),
         KeyBinding::new("space", NoAction, k),
     ]);
+}
+
+impl Asleep {
+    pub(super) fn shown_page(&self) -> Option<Entity<ChatPage>> {
+        self.page.as_ref().map(|(p, _)| p.clone())
+    }
 }
 
 #[derive(Default)]
@@ -136,7 +143,7 @@ impl TermTab {
         let on_its_way = self.phase.connecting() || matches!(self.phase, Phase::Failed(_));
         self.local.is_none()
             && self.login.is_none()
-            && !self.talk
+            && self.talk.is_none()
             && (self.stopped() || (self.asleep.page.is_some() && on_its_way))
     }
 
@@ -360,11 +367,16 @@ impl TermTab {
         self.hand = Some(Hand { chat, epoch, at: HandAt::Waits, text: String::new(), hold: None });
         cx.spawn(async move |this, cx| {
             let (mut ready, mut waited, mut next) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
-            let mut told = false;
+            let mut told = None;
             loop {
                 cx.background_executor().timer(REVIVE_LOOK).await;
                 let look = this.update(cx, |t, cx| {
                     let (chat, text) = t.box_due(epoch, cx)?;
+                    if keys::is_command(&text) {
+                        ready = Duration::ZERO;
+                        t.box_waits(chat, SHELL, text, &mut told, cx);
+                        return Some(None);
+                    }
                     if t.replies > 0 || !t.ready() {
                         ready = Duration::ZERO;
                         return Some(None);
@@ -375,8 +387,8 @@ impl TermTab {
                     if ready >= REVIVE_SETTLE && waited >= next {
                         return Some(Some(t.asks_now(&chat, cx)));
                     }
-                    if ready.is_zero() && (asks || waited >= REVIVE_LIMIT) && !std::mem::replace(&mut told, true) {
-                        t.box_waits(chat, if asks { ASKS } else { NOT_READY }, text, cx);
+                    if ready.is_zero() && (asks || waited >= REVIVE_LIMIT) {
+                        t.box_waits(chat, if asks { ASKS } else { NOT_READY }, text, &mut told, cx);
                     }
                     Some(None)
                 });
@@ -412,15 +424,13 @@ impl TermTab {
 
     /// The chat's computer has said whether it asks something (None: it couldn't say). The text goes in only if
     /// nothing speaks against it at this moment. True: go on waiting.
-    fn box_in(&mut self, epoch: u64, says: Option<bool>, told: &mut bool, cx: &mut Context<Self>) -> bool {
+    fn box_in(&mut self, epoch: u64, says: Option<bool>, told: &mut Option<String>, cx: &mut Context<Self>) -> bool {
         let Some((chat, text)) = self.box_due(epoch, cx) else { return false };
         if says != Some(false) {
-            if !std::mem::replace(told, true) {
-                self.box_waits(chat, if says.is_some() { ASKS } else { UNSURE }, text, cx);
-            }
+            self.box_waits(chat, if says.is_some() { ASKS } else { UNSURE }, text, told, cx);
             return true;
         }
-        if self.replies > 0 || !self.ready() || self.asks(&chat, cx) || !self.at_box(cx) {
+        if keys::is_command(&text) || self.replies > 0 || !self.ready() || self.asks(&chat, cx) || !self.at_box(cx) {
             return true;
         }
         // (another tab with this chat puts it in)
@@ -435,8 +445,13 @@ impl TermTab {
         false
     }
 
-    fn box_waits(&mut self, chat: String, why: &str, text: String, cx: &mut Context<Self>) {
-        self.wrote_note(Wrote::Box(chat), "Your text isn't in the chat yet", why.into(), text, cx);
+    /// Once for each text (`told`: the last one), so that a closed card stays closed and one that is open is not out of
+    /// date.
+    fn box_waits(&mut self, chat: String, why: &str, text: String, told: &mut Option<String>, cx: &mut Context<Self>) {
+        if told.as_ref() != Some(&text) {
+            *told = Some(text.clone());
+            self.wrote_note(Wrote::Box(chat), "Your text isn't in the chat yet", why.into(), text, cx);
+        }
     }
 
     /// The list has it stopped at a prompt. (A turn that ended with a question is "idle": the text may be its answer.)
@@ -465,7 +480,7 @@ impl TermTab {
     /// The screen shows a text box with the keyboard in it, not a permission or a menu.
     /// (No while the list doesn't have the chat: whose box it would be isn't known.)
     fn at_box(&self, cx: &App) -> bool {
-        let Some(codex) = self.chat(cx).filter(|s| !s.is_antigravity()).map(|s| s.is_codex()) else { return false };
+        let Some(codex) = self.chat(cx).filter(|s| !s.is_acp()).map(|s| s.is_codex()) else { return false };
         if !self.takes_input() || !self.pending.is_empty() {
             return false;
         }
@@ -487,10 +502,16 @@ impl TermTab {
         }
     }
 
-    /// Text that was cut off is settled once its card is closed. Text that still waits for the prompt goes on waiting.
-    pub(super) fn box_card_closed(&mut self, cx: &mut Context<Self>) {
+    /// Text that was cut off, or that never goes in, is settled once its card is closed. Text that still waits for the
+    /// prompt goes on waiting, and so does what was typed in another tab since the card (`shown`) was written.
+    pub(super) fn box_card_closed(&mut self, shown: &str, cx: &mut Context<Self>) {
         if let Some(h) = self.hand.take_if(|h| h.at == HandAt::Cut) {
-            self.box_done(h, cx);
+            return self.box_done(h, cx);
+        }
+        let Some(chat) = self.hand.as_ref().map(|h| h.chat.clone()) else { return };
+        if keys::is_command(shown) && self.box_text(&chat, cx).as_deref() == Some(shown) {
+            self.hand = None;
+            self.app.update(cx, |a, cx| a.typed_taken(&chat, shown, cx));
         }
     }
 
@@ -682,6 +703,15 @@ impl TermTab {
         cx.notify();
     }
 
+    /// The person looks for something in the conversation: the question goes out of the way, unless a message or a
+    /// start waits for its answer. Start stays beside the box.
+    pub(super) fn asleep_to_read(&mut self, cx: &App) {
+        let waits = self.asleep.send || self.asleep.tried.is_some();
+        if self.sleeping() && !waits && matches!(self.face(cx), Face::Ask(_) | Face::Quiet) {
+            (self.asleep.open, self.asleep.grab, self.asleep.put_away) = (false, false, true);
+        }
+    }
+
     fn face(&self, cx: &App) -> Face {
         let sent = self.asleep.page.as_ref().is_some_and(|(p, _)| p.read(cx).sending(false));
         match &self.phase {
@@ -740,7 +770,18 @@ impl TermTab {
             over: over.into(),
             screen: self.has_output.then(|| self.grid_view.clone().into()),
         };
-        page.update(cx, |p, _| p.rest = Some(rest));
+        let source = self.find_source(cx);
+        // (below the list's button, where that has the same corner)
+        let beside = f32::from(window.viewport_size().width) >= BESIDE;
+        let top = if beside && self.foryou.read(cx).shows(cx) { 34. } else { 0. };
+        page.update(cx, |p, _| {
+            p.rest = Some(rest);
+            p.find = Some((self.find.clone(), source, top));
+        });
+        if page.read(cx).unread() {
+            // the last screen stands in for the conversation
+            self.find_sync(Theme::get(cx), cx);
+        }
 
         let failed = matches!(face, Face::Failed(_));
         if failed && !std::mem::replace(&mut self.asleep.failed, failed) {
@@ -769,6 +810,7 @@ impl TermTab {
         }
         // The card waits for whoever is at the list, its line or a question's button: Enter there isn't for it.
         let free = !listed
+            && !self.find.read(cx).has_keys(window, cx)
             && (self.asleep.asked
                 || self.focus.is_focused(window)
                 || main.is_focused(window)
@@ -841,8 +883,8 @@ impl TermTab {
     /// The terminal has taken the page's place: the keyboard, if it was in there, goes on in it.
     pub(super) fn asleep_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.asleep.listed = false;
-        // (the open list stays open over the terminal, and keeps it)
-        let open = self.foryou.read(cx).focus().contains_focused(window, cx);
+        // (the open list stays open over the terminal, and keeps it; so does the find bar)
+        let open = self.foryou.read(cx).focus().contains_focused(window, cx) || self.find.read(cx).has_keys(window, cx);
         if std::mem::take(&mut self.asleep.focused) && !open {
             window.focus(&self.focus, cx);
         }
@@ -1179,6 +1221,48 @@ mod tests {
         assert!(at_main(&tab, cx));
         press_enter(cx);
         tab.read_with(cx, |t, _| assert_eq!(t.asleep.tried, Some(Way::Summary), "Enter starts the recommended one"));
+    }
+
+    #[gpui::test]
+    fn another_model_leaves_the_chats_page_alone(cx: &mut TestAppContext) {
+        for (agent, follows) in [("antigravity", false), ("opencode", false), ("claude", true)] {
+            let (tab, _, cx) = asleep_tab(agent, cx);
+            tab.update(cx, |t, cx| {
+                t.follow_job("j1".into(), cx);
+                assert_eq!(matches!(t.phase, Phase::Job(_)), follows, "{agent}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn finding_text_puts_the_question_away_and_starts_nothing(cx: &mut TestAppContext) {
+        for asked_first in [true, false] {
+            let (tab, _, cx) = asleep_tab("claude", cx);
+            cx.update(|_, cx| crate::find::bind_keys(cx));
+            if asked_first {
+                says(&tab, offers("summary", &["whole", "summary"]), cx);
+                assert!(at_main(&tab, cx));
+            }
+            tab.update_in(cx, |t, window, cx| t.find_in(window, cx));
+            cx.run_until_parked();
+            if !asked_first {
+                says(&tab, offers("summary", &["whole", "summary"]), cx);
+            }
+            assert_eq!(face(&tab, cx), Face::Quiet, "{asked_first}");
+            cx.simulate_keystrokes("a b enter shift-enter");
+            press_enter(cx);
+            tab.update_in(cx, |t, window, cx| {
+                assert!(t.find.read(cx).has_keys(window, cx), "{asked_first}");
+                assert_eq!((t.asleep.tried, t.sleeping()), (None, true));
+                assert_eq!(t.asleep_page(cx).read(cx).typed(), "", "nothing went into the message");
+            });
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            tab.update_in(cx, |t, window, cx| {
+                assert!(!t.find.read(cx).is_open());
+                assert!(t.asleep_page(cx).read(cx).at_box(window, cx), "the cursor is in the box again");
+            });
+        }
     }
 
     #[gpui::test]
@@ -1702,13 +1786,70 @@ mod tests {
         // the screen has it, also when it came while the computer was asked
         SAYS.set(Some(Some(false)));
         draws(&tab, PERMISSION, cx);
-        tab.update(cx, |t, cx| assert!(t.box_in(t.epoch, Some(false), &mut false, cx)));
+        tab.update(cx, |t, cx| assert!(t.box_in(t.epoch, Some(false), &mut None, cx)));
         wait(REVIVE_LIMIT, cx);
         assert_eq!(sent(&rx), "");
         assert_eq!(kept(&app, "studio:a", cx).as_deref(), Some("y"));
         draws(&tab, BOX, cx);
         wait(REVIVE_LIMIT, cx);
         assert_eq!(sent(&rx), "\x1b[200~y\x1b[201~");
+        assert!(cards(&tab, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn text_that_would_be_a_command_stays_on_its_card(cx: &mut TestAppContext) {
+        let (tab, app, cx) = asleep_tab("claude", cx);
+        page_of(&tab, cx).update(cx, |p, cx| p.add_text("!ls", cx));
+        let rx = attach(&tab, cx);
+        prompt(&tab, cx);
+        wait(REVIVE_LIMIT * 2, cx);
+        assert_eq!(sent(&rx), "");
+        let card = cards(&tab, cx);
+        assert_eq!(card.iter().map(|c| c.2.as_str()).collect::<Vec<_>>(), ["!ls"], "to copy");
+        assert_eq!(kept(&app, "studio:a", cx).as_deref(), Some("!ls"));
+        // it would never go in, so closing the card is the end of it
+        tab.update(cx, |t, cx| t.close_card(card[0].0, cx));
+        assert_eq!(kept(&app, "studio:a", cx), None);
+        wait(REVIVE_LIMIT, cx);
+        assert_eq!((sent(&rx).as_str(), cards(&tab, cx).len()), ("", 0));
+    }
+
+    #[gpui::test]
+    fn closing_a_card_never_drops_text_it_did_not_show(cx: &mut TestAppContext) {
+        for (was, is) in [("go on", "!ls"), ("!ls", "!ls and more"), ("!ls", "go on")] {
+            let (tab, app, cx) = asleep_tab("claude", cx);
+            page_of(&tab, cx).update(cx, |p, cx| p.add_text(was, cx));
+            let rx = attach(&tab, cx);
+            wait(REVIVE_LIMIT, cx);
+            let card = cards(&tab, cx);
+            assert_eq!(card[0].2, was);
+            // changed in another tab, and this card closed before it says so
+            app.update(cx, |a, cx| a.typed_put("studio:a", is, cx));
+            tab.update(cx, |t, cx| t.close_card(card[0].0, cx));
+            assert_eq!(kept(&app, "studio:a", cx).as_deref(), Some(is));
+            wait(REVIVE_LIMIT, cx);
+            let card = cards(&tab, cx);
+            assert_eq!(card.iter().map(|c| c.2.as_str()).collect::<Vec<_>>(), [is], "a card for the new text");
+            assert_eq!(sent(&rx), "");
+        }
+    }
+
+    #[gpui::test]
+    fn only_a_first_mark_makes_it_a_command(cx: &mut TestAppContext) {
+        // (tried with the real agents: after a space or an empty line it is text, and / waits for Enter)
+        for text in [" !ls", "\n!ls", "/status"] {
+            assert!(!keys::is_command(text), "{text:?}");
+        }
+        assert!(keys::is_command("\x1b!ls"), "the escape is gone once it is pasted");
+        let (tab, app, cx) = asleep_tab("claude", cx);
+        page_of(&tab, cx).update(cx, |p, cx| p.add_text("!ls", cx));
+        let rx = attach(&tab, cx);
+        prompt(&tab, cx);
+        wait(REVIVE_LIMIT, cx);
+        // changed in another tab: now it goes in
+        app.update(cx, |a, cx| a.typed_put("studio:a", "/status", cx));
+        wait(REVIVE_LIMIT, cx);
+        assert_eq!(sent(&rx), "\x1b[200~/status\x1b[201~");
         assert!(cards(&tab, cx).is_empty());
     }
 

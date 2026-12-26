@@ -913,9 +913,9 @@ impl BoardView {
                 who.accounts.push(if a.default { agent.name().into() } else { a.name });
             }
         }
-        if let Some(house) = Self::agy_house(app) {
+        for (agent, house) in Self::acp_houses(app) {
             now.accounts.push(house);
-            who.accounts.push(Agent::Antigravity.name().into());
+            who.accounts.push(agent.name().into());
         }
         let mine = Self::here_name(app);
         let home = who.host.as_ref().map(|h| h.to_lowercase());
@@ -1542,9 +1542,7 @@ impl BoardView {
             .filter(|(a, st)| Self::ready(a, st))
             .map(|(a, _)| if a.default { a.agent.name().into() } else { format!("{} ({})", a.name, a.agent.name()) })
             .collect();
-        if Self::agy_here(c.app).is_some_and(|a| a.ready()) {
-            accounts.push(Agent::Antigravity.name().into());
-        }
+        accounts.extend(Self::acp_here(c.app).iter().filter(|a| a.ready()).map(|a| a.agent.name().into()));
         let or = |v: Vec<String>, none: &str| if v.is_empty() { none.into() } else { hostsetup::and_list(&v) };
         let mut has = vec![
             col("Your devices", format!("{}. Change it in Settings, Devices.", or(there, "Nothing yet")), None),
@@ -2114,6 +2112,10 @@ mod tests {
         with_accounts(&v, &[("default", "Default", "claude", "signed_in")], cx);
         for (more, want) in [
             (serde_json::json!({"os": "windows", "agent_setup": {"codex": {"state": "unsupported"}}}), Never),
+            (
+                serde_json::json!({"os": "windows", "agent_setup": {"codex": {"action": "install", "command": "get codex"}}}),
+                Never,
+            ),
             (serde_json::json!({"os": "windows", "features": ["codex", "accounts"]}), Never),
             (serde_json::json!({"agent_setup": {"claude": {"version": "2.1.0"}}}), Ask(false)),
             (serde_json::json!({"agent_setup": {"codex": {}}}), Ask(false)),

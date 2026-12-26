@@ -22,9 +22,9 @@ import durable
 import fleet as fleet_mod
 import flags as flags_mod
 
-CLAUDE, CODEX, AGY = 'claude', 'codex', fleet_mod.AGY
-AGENTS = (CLAUDE, CODEX, AGY)
-AGENT_WORD = {CLAUDE: 'Claude Code', CODEX: 'Codex', AGY: 'Antigravity'}
+CLAUDE, CODEX, ACP = 'claude', 'codex', fleet_mod.ACP
+AGENTS = (CLAUDE, CODEX, *ACP)
+AGENT_WORD = {CLAUDE: 'Claude Code', CODEX: 'Codex', **{k: a['name'] for k, a in ACP.items()}}
 FEATURE = 'sub_chats'  # the server says it in GET /api/sessions, and each computer's helper in its own list: apps look at both
 WORK_MAX = 5            # sub-chats of one chat that work at a time, or wait for the person's yes; those a person started don't count
 LINKS_KEEP = 3000
@@ -34,6 +34,7 @@ SAME_FOR = 3600         # the same task asked for again this soon is the chat th
 RUNS = ('idle', 'busy', 'waiting')  # the states of a chat that runs
 SAY_SAME = 120          # and the same message, this soon after it was sent
 TASK_MAX, SAY_MAX = 18_000, 18_000
+COMMAND_RE = re.compile(r'[\s\x00-\x1f\x7f-\x9f]*!')  # Codex runs a first message that starts with ! as a shell command (#728)
 SID_RE = re.compile(r'[0-9a-f-]{36}')
 MESSAGE_RE = re.compile(r'[A-Za-z0-9_-]{8,64}')
 NOTE = ('Another chat on {a} started you with the task above. The user did not type it. Do the work, then end with a short '
@@ -274,7 +275,7 @@ class SubChats:
         if FEATURE not in ((app.fleet.state.get(name) or {}).get('features') or []):
             raise self.HttpError(409, f'Update Switchboard on {app._label(name)} to start a chat under another one there.')
         row, agent = app._session(up['machine'], up['sid'], look=True)[1], body.get('agent') or CLAUDE
-        if body.get('account') or agent == AGY or (row.get('agent') or CLAUDE) != agent:
+        if body.get('account') or agent in ACP or (row.get('agent') or CLAUDE) != agent:
             return body
         acct = row.get('account') or (fleet_mod.ACCOUNT_DEFAULT if agent == CLAUDE else None)
         if acct and acct not in app.fleet.accounts_of(name):
@@ -331,8 +332,8 @@ class SubChats:
         k = ck(name, s['sid'])
         if self.of(k) or self.dispatch.origin(k):
             raise self.HttpError(409, "Another chat started this one, so it can't start chats of its own. Do the work here, or say in your report what is left.")
-        if s.get('agent') == AGY:  # it has no tools of Switchboard's, and what it follows can't be read
-            raise self.HttpError(409, "An Antigravity chat can't start other chats.")
+        if s.get('agent') in ACP:  # it has no tools of Switchboard's, and what it follows can't be read
+            raise self.HttpError(409, f"An {AGENT_WORD[s['agent']]} chat can't start other chats.")
         return name, s
 
     def may_send(self, name, sid):
@@ -364,8 +365,8 @@ class SubChats:
         return next((f[1] for f in self.app._runs_with(row)[0] if f[0] == '--permission-mode' and len(f) > 1), 'manual')
 
     def _rights(self, name, row, agent, target):
-        """What a sub-chat of `row` starts with: {'flags': [...]} for Claude, {'codex': {...}} for Codex, {} for Antigravity,
-        which asks before each step. Never more than the parent may do now."""
+        """What a sub-chat of `row` starts with: {'flags': [...]} for Claude, {'codex': {...}} for Codex, {} for Antigravity
+        and OpenCode, which ask before each step. Never more than the parent may do now."""
         app, label = self.app, self.app._label(target)
         limits = []
         if row.get('agent') == CODEX:
@@ -439,7 +440,7 @@ class SubChats:
         self.app.fleet.look(name)
         row, limits = self.app._session(name, sid, look=True)[1], []
         ours = self.app._runs_with(up)[0] if up.get('agent') != CODEX else codex_extras(up)
-        if rec.get('agent') == AGY:  # it asks before each step, and has no limits that could be missing unseen (_needs)
+        if rec.get('agent') in ACP:  # it asks before each step, and has no limits that could be missing unseen (_needs)
             return []
         if rec.get('agent') == CODEX:
             has = codex_extras(row)
@@ -500,7 +501,7 @@ class SubChats:
         if said and not said['yes']:
             raise self.HttpError(409, f"The user said no to {'this chat' if start else 'this message'}, so nothing was {'started' if start else 'sent'}. "
                                       "Don't ask for it another way. Do the work here, or tell the user what is left.")
-        title, word = clip(up.get('title') or 'A chat', 80), {CLAUDE: 'a Claude', CODEX: 'a Codex', AGY: 'an Antigravity'}[agent]
+        title, word = clip(up.get('title') or 'A chat', 80), {CLAUDE: 'a Claude', CODEX: 'a Codex', **{k: f"an {a['name']}" for k, a in ACP.items()}}[agent]
         lead = (f"“{title}” wants to start {word} chat: “{clip(body['task'], 200)}”" if start else
                 f"“{title}” wants to write to its chat “{clip(more.get('name'), 80)}”: “{clip(body['text'], 200)}”")
         yes, no = ('Start it anyway', "Don't start") if start else ('Send it anyway', "Don't send")
@@ -699,26 +700,27 @@ class SubChats:
         acct = body.get('account') or None
         agent = (body.get('agent') or '').strip().lower() or (acct and app._account_agent(target, acct)) or up.get('agent') or CLAUDE
         if agent not in AGENTS:
-            raise bad('agent is claude, codex or antigravity')
+            raise bad(fleet_mod.AGENTS_ARE)
         self._opens(target, agent)
         folder, shares, note = self._folder(home, up, target, body.get('folder'))
         same_agent = (up.get('agent') or CLAUDE) == agent
-        if agent != AGY and not acct and same_agent and (up.get('account') or fleet_mod.ACCOUNT_DEFAULT) in app.fleet.accounts_of(target):
+        if agent not in ACP and not acct and same_agent and (up.get('account') or fleet_mod.ACCOUNT_DEFAULT) in app.fleet.accounts_of(target):
             acct = up.get('account') or fleet_mod.ACCOUNT_DEFAULT  # its own account, as run_on has it. Never one picked by usage
         rights = self._rights(home, up, agent, target)
         can = 'any_name' in (there.get('features') or [])
         title = name or self.dispatch.topic(task, 64, can)
         # what the chat's own computer checks goes through the same doors as a chat a person starts
         ask = {'folder': folder, 'name': title, 'account': acct, 'model': body.get('model') or None,
-               'prompt': f'{task.strip()}\n\n{NOTE.format(a=app._label(home))}'}
+               'prompt': f'{"Your task: " if COMMAND_RE.match(task) else ""}{task.strip()}\n\n{NOTE.format(a=app._label(home))}'}
         got = []
         keep = lambda n, plan, when=None: got.append(plan)
         if agent == CODEX:
             app._new_codex(target, dict(ask, agent=CODEX, codex=rights['codex']), 'web', keep)
-        elif agent == AGY:
+        elif agent in ACP:
             if 'acp_report' not in (there.get('features') or []):
-                raise self.HttpError(409, f'Update Switchboard on {label} to start Antigravity chats there from another chat.')
-            app._new_agy(target, dict(ask, agent=AGY), 'web', keep)
+                raise self.HttpError(409, f'Update Switchboard on {label} to start {AGENT_WORD[agent]} chats there from another chat.')
+            app._new_acp(target, dict(ask, agent=agent), 'web', keep)
+            got[0]['req']['asks'] = True  # only if it asks before each step: the person's own OpenCode settings can turn that off
         else:
             got.append(self._claude(target, ask, rights['flags']))
         self.fits(target, got[0]['req'])
@@ -726,9 +728,9 @@ class SubChats:
         key = hashlib.sha256(json.dumps([task.strip()] + [body.get(k) or None for k in ('agent', 'model', 'account', 'machine', 'folder', 'name')])
                              .encode()).hexdigest()[:24]
         rec = {'job': app.new_job(), 'from': {'machine': home, 'sid': up['sid']}, 'machine': target, 'task': task[:300], 'folder': folder,
-               'name': title, 'created': app.clock(), 'state': 'starting', 'account': acct or (AGY if agent == AGY else fleet_mod.ACCOUNT_DEFAULT),
+               'name': title, 'created': app.clock(), 'state': 'starting', 'account': acct or (agent if agent in ACP else fleet_mod.ACCOUNT_DEFAULT),
                'sub': True, 'agent': agent, 'key': key}
-        d, needs = self.dispatch, self._needs(home, up, agent, target, folder, rec['account'] if agent != AGY else None)
+        d, needs = self.dispatch, self._needs(home, up, agent, target, folder, rec['account'] if agent not in ACP else None)
         with self.going:
             there_is = self._again(home, up['sid'], key, did)
             if there_is:
@@ -757,11 +759,12 @@ class SubChats:
         """HttpError when macOS may ask the person at that Mac before it opens the agent's program (#638): the start would hang there
         until somebody answers, and nobody but the parent would know. It gets the sentence that says what to do."""
         st, os_ = self.app.fleet.state.get(name) or {}, self.app._os(name)
-        if agent == AGY:
-            self.app._sure_agy(name)  # (turned off comes first)
-            why = fleet_mod.agy_view(st.get('antigravity'), os_).get('why')
+        if agent in ACP:
+            self.app._sure_acp(name, agent)  # (turned off comes first)
+            why = fleet_mod.acp_view(st.get(agent), os_, agent).get('why')
         else:
-            why = (fleet_mod.setup_view(st.get('agent_setup'), os_).get(agent) or {}).get('why')
+            has = fleet_mod.setup_view(st.get('agent_setup'), os_).get(agent) or {}
+            why = has.get('why') if has.get('state') == 'unknown' else None
         if why:
             raise self.HttpError(409, f'Nothing was started. Somebody has to allow it on {self.app._label(name)} first. {why}')
 
@@ -888,7 +891,7 @@ class SubChats:
                 raise self.HttpError(409, 'Another message to that chat waits for the user. Wait with check until they answered.')
             self._room(home, up['sid'], did)
             needs = self._open_needs(home, up['sid'], self._needs(home, up, rec.get('agent') or CLAUDE, rec['machine'], rec.get('folder'),
-                                                                 rec.get('account') if rec.get('agent') != AGY else None, (rec, said)))
+                                                                 rec.get('account') if rec.get('agent') not in ACP else None, (rec, said)))
             if needs:
                 return self._hold('tell', did, dict(body, id=mid or 'm-' + os.urandom(8).hex()), home, up, rec.get('agent') or CLAUDE, needs,
                                   {'model': None, 'machine': rec['machine'], 'folder': rec.get('folder') or ''}, said=said, name=rec.get('name'))

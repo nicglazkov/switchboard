@@ -15,6 +15,8 @@ limits and budget.
 - Codex CLI, installed the normal way: `npm i -g @openai/codex`. Switchboard finds it on your PATH, in Homebrew's
   folder, or under a Node version manager (nvm, fnm, mise, asdf, nodenv, n, Volta), and runs it with the Node
   it was installed with. If you installed it under nvm, your system Node can be older and that's fine.
+- On Windows, Settings, Computers can install and update Codex with OpenAI's own installer. It's for a terminal
+  there: Switchboard can't start Codex chats on Windows yet, so you sign in there too, with `codex login`.
 - tmux (`brew install tmux` on a Mac). Codex has no background mode of its own, so Switchboard keeps each chat
   in a tmux session on its own socket. Your own tmux sessions are never touched.
 

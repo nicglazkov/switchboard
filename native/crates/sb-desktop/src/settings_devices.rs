@@ -1172,7 +1172,7 @@ impl SettingsView {
     }
 
     /// One line that says what went wrong, in the page's red.
-    fn devices_trouble(&self, t: &Theme, text: &str) -> AnyElement {
+    pub(super) fn devices_trouble(&self, t: &Theme, text: &str) -> AnyElement {
         div()
             .flex()
             .items_start()

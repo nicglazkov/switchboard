@@ -660,7 +660,8 @@ class DueTest(Base):
     def test_a_home_servers_lists(self):
         says = {'': {'source': 'machines', 'models': [{'id': 'opus', 'version': 'claude-opus-9', 'detail': 'Opus 9'}, {'id': 'x', 'version': ''}],
                      'more': [{'id': 'claude-opus-8', 'label': 'Opus 8'}]},
-                '?agent=codex': {'source': 'fallback', 'models': []}}
+                '?agent=codex': {'source': 'fallback', 'models': []},
+                '?agent=opencode': {'source': 'machines', 'models': [{'id': 'house/coder', 'label': 'Coder'}]}}  # never asked for: no notes on those
         opener = mock.Mock()
         opener.open = lambda url, timeout: io.BytesIO(json.dumps(says[url.split('/api/models')[1]]).encode()) if url.split('/api/models')[1] in says else self.off()
         with mock.patch.object(notes.urllib.request, 'build_opener', lambda *a: opener):

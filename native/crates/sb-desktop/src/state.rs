@@ -637,9 +637,12 @@ pub enum AppEvent {
         account: String,
         /// The sign-in try it belongs to (0 for a sign-out).
         attempt: u64,
+        /// The window for several computers asked for it (agents_win.rs) and shows it: no tab opens.
+        far: bool,
     },
-    /// From History: an Antigravity chat the board no longer has. Its page opens all the same.
+    /// From History: an Antigravity or OpenCode chat the board no longer has. Its page opens all the same.
     OpenTalk {
+        agent: Agent,
         machine: String,
         sid: String,
         label: String,
@@ -694,19 +697,37 @@ pub enum AppEvent {
 /// The account name of an installer's tab: no account has a colon in its id.
 const SETUP_TAB: &str = "setup:";
 
+/// The account name of such a tab, and of an agent's own sign-in. (Antigravity's was there first, without the colon.)
+pub fn setup_account(agent: Agent) -> String {
+    match agent {
+        Agent::Antigravity => talk::ANTIGRAVITY.into(),
+        a => format!("{SETUP_TAB}{}", a.key()),
+    }
+}
+
 /// The agent whose Install, Update or own sign-in a tab with this `account` runs. None: an account's sign-in.
 fn setup_agent(account: &str) -> Option<Agent> {
     let agent = account.strip_prefix(SETUP_TAB).or((account == talk::ANTIGRAVITY).then_some(account))?;
     Some(Agent::parse(Some(agent)))
 }
 
-/// What such a tab runs, by its `attempt`. None: Antigravity's sign-in.
+/// What such a tab runs, by its `attempt`. None: the agent's own sign-in.
 fn setup_op(attempt: u64) -> Option<Op> {
     match attempt {
         2 => Some(Op::Install),
         3 => Some(Op::Update),
         _ => None,
     }
+}
+
+/// Such a tab runs an installer, not a sign-in.
+pub fn is_setup(account: &str, attempt: u64) -> bool {
+    setup_agent(account).is_some() && setup_op(attempt).is_some()
+}
+
+/// How long a sign-in may take, in seconds. With the browser on another computer it's as long as a code lasts.
+fn sign_in_time(method: Option<&str>) -> f64 {
+    if method == Some("device") { 900. } else { 300. }
 }
 
 fn setup_key(machine: &str, agent: Agent) -> String {
@@ -875,6 +896,8 @@ pub struct AppState {
     pub settings_win: Option<gpui::AnyWindowHandle>,
     pub about_win: Option<gpui::AnyWindowHandle>,
     pub accounts_win: Option<gpui::AnyWindowHandle>,
+    /// The window that sets an agent up on several computers.
+    pub agents_win: Option<gpui::AnyWindowHandle>,
     /// GET /api/accounts as last read (the signed-in states), why the last read failed, and when it was read.
     pub accounts_list: Option<sb_core::accounts::ApiAccounts>,
     pub accounts_err: Option<String>,
@@ -955,13 +978,13 @@ pub struct AppState {
     pub update_fails: u32,
     pub update_started: f64,
     pub update_busy: bool,
-    /// Jobs whose new chat has a page (Antigravity), and what is under way for Antigravity by computer.
-    talk_jobs: HashSet<String>,
+    /// Jobs whose new chat has a page (Antigravity, OpenCode), and what is under way for an agent by computer.
+    talk_jobs: HashMap<String, Agent>,
     pub(crate) agy_busy: HashSet<String>,
     /// The Install, Update and own sign-in tabs that are open now (`setup_key`): one for each agent on a computer.
     setup_tabs: HashSet<String>,
-    /// Why Google Antigravity chats couldn't be turned on or off.
-    pub agy_chats_err: Option<String>,
+    /// Whose chats couldn't be turned on or off, and why.
+    pub acp_chats_err: Option<(Agent, String)>,
     /// What became of the last press for an agent there, by `setup_key`, for the tab that tries again.
     setup_said: HashMap<String, Refused>,
     setup_asked: HashMap<String, SetupAsk>,
@@ -970,6 +993,9 @@ pub struct AppState {
     /// What was sent for Install and Update.
     #[cfg(test)]
     pub test_setup: Vec<serde_json::Value>,
+    /// Answers a sign-in in place of a server.
+    #[cfg(test)]
+    pub test_ticket: Option<fn(&serde_json::Value) -> sb_core::term::TermTicket>,
     /// The tool library (Settings > Library, the New sheet's Tools, a chat's Tools), once asked for.
     pub library: Option<Result<sb_core::api::ApiLibrary, String>>,
     /// Bumped per read of the library, and the newest read shown: an older read that comes back later is dropped.
@@ -1123,6 +1149,7 @@ impl AppState {
                 settings_win: None,
                 about_win: None,
                 accounts_win: None,
+                agents_win: None,
                 accounts_list: None,
                 accounts_err: None,
                 accounts_loading: false,
@@ -1169,15 +1196,17 @@ impl AppState {
                 update_fails: 0,
                 update_started: AppState::now(),
                 update_busy: false,
-                talk_jobs: HashSet::new(),
+                talk_jobs: HashMap::new(),
                 agy_busy: HashSet::new(),
                 setup_tabs: HashSet::new(),
-                agy_chats_err: None,
+                acp_chats_err: None,
                 setup_said: HashMap::new(),
                 setup_asked: HashMap::new(),
                 setup_from: HashMap::new(),
                 #[cfg(test)]
                 test_setup: vec![],
+                #[cfg(test)]
+                test_ticket: None,
                 library: None,
                 lib_seq: 0,
                 lib_shown: 0,
@@ -1772,7 +1801,7 @@ impl AppState {
                 title: j.from.clone(),
             })
         } else if let (Some(m), Some(s), false) = (&j.new_machine, &j.new_sid, j.kind == JobKind::Handoff) {
-            Some(NoticeAct::Terminal { key: format!("{m}:{s}"), page: self.talk_job(&j.id) })
+            Some(NoticeAct::Terminal { key: format!("{m}:{s}"), page: self.talk_job(&j.id).is_some() })
         } else {
             j.url.clone().map(|url| NoticeAct::Link { url })
         };
@@ -2155,7 +2184,7 @@ impl AppState {
                 None => {
                     let sub = if s.alive && !s.background() {
                         format!("It's open in the terminal on {}.", s.machine_label)
-                    } else if s.is_antigravity() {
+                    } else if s.is_acp() {
                         return cx.emit(AppEvent::OpenTerm { key: key.to_string(), resume: false });
                     } else if s.is_codex() {
                         format!("Codex chats have none. Open its terminal to use it on {}.", s.machine_label)
@@ -2231,7 +2260,7 @@ impl AppState {
             ActionId::Split => return self.unlink(key, true, cx),
             _ => {}
         }
-        if id == ActionId::Stop && self.snap.session(key).is_some_and(|s| s.is_antigravity()) {
+        if id == ActionId::Stop && self.snap.session(key).is_some_and(|s| s.is_acp()) {
             return self.stop_answer(key, cx);
         }
         let Some(verb) = id.verb() else { return };
@@ -2340,9 +2369,9 @@ impl AppState {
         );
     }
 
-    // ---------- Antigravity (#95) ----------
+    // ---------- Antigravity (#95) and OpenCode (#715) ----------
 
-    /// Stop in an Antigravity chat: its answer ends and the chat goes on.
+    /// Stop in such a chat: its answer ends and the chat goes on.
     fn stop_answer(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some((machine, sid)) = self.snap.session(key).map(|s| (s.machine.clone(), s.sid.clone())) else { return };
         let busy = format!("{key}:stop");
@@ -2366,9 +2395,9 @@ impl AppState {
         );
     }
 
-    /// The job `id` starts a chat that has a page in place of a terminal.
-    pub fn talk_job(&self, id: &str) -> bool {
-        self.talk_jobs.contains(id)
+    /// The agent of the chat that job `id` starts, when it has a page in place of a terminal.
+    pub fn talk_job(&self, id: &str) -> Option<Agent> {
+        self.talk_jobs.get(id).copied()
     }
 
     /// What was typed in the box of `chat` and not sent (typed.rs).
@@ -2459,7 +2488,7 @@ impl AppState {
         }
     }
 
-    /// An Antigravity start goes out: its id is known again if the same is asked while nobody knows its end.
+    /// Such a start goes out: its id is known again if the same is asked while nobody knows its end.
     pub fn agy_start_out(&mut self, (id, body): (String, String)) {
         // (counted from the first time it went out)
         if self.settings.unsure_start.as_ref().is_none_or(|u| u.id != id) {
@@ -2481,17 +2510,12 @@ impl AppState {
         said
     }
 
-    /// Its sign-in or installer is on its way to a terminal tab.
-    pub fn agy_opening(&self, machine: &str) -> bool {
-        self.setup_opening(machine, Agent::Antigravity)
-    }
-
     /// An agent's sign-in or installer is on its way to a terminal tab.
     pub fn setup_opening(&self, machine: &str, agent: Agent) -> bool {
         self.agy_busy.contains(&format!("{machine}:{}:run", agent.key()))
     }
 
-    /// An agent's installer, or Antigravity's sign-in, is open in a tab there.
+    /// An agent's installer, or its own sign-in, is open in a tab there.
     pub fn setup_tab(&self, machine: &str, agent: Agent) -> bool {
         self.setup_tabs.contains(&setup_key(machine, agent))
     }
@@ -2503,9 +2527,9 @@ impl AppState {
         }
     }
 
-    /// Antigravity's sign-in or installer is open there, or about to be.
-    pub fn agy_signing(&self, machine: &str) -> bool {
-        self.agy_opening(machine) || self.setup_tab(machine, Agent::Antigravity)
+    /// This agent's own sign-in or installer is open there, or about to be.
+    pub fn acp_signing(&self, machine: &str, agent: Agent) -> bool {
+        self.setup_opening(machine, agent) || self.setup_tab(machine, agent)
     }
 
     /// Why this agent's last Install or Update didn't start there, if it didn't.
@@ -2531,8 +2555,8 @@ impl AppState {
 
     fn setup_version(&self, machine: &str, agent: Agent) -> Option<String> {
         let m = self.snap.machine(machine)?;
-        if agent == Agent::Antigravity {
-            return m.antigravity.as_ref()?.version.clone();
+        if agent.is_acp() {
+            return m.acp(agent)?.version.clone();
         }
         m.agent_setup.as_ref()?.get(agent.key())?.version.clone()
     }
@@ -2543,7 +2567,7 @@ impl AppState {
 
     /// Try again on an Install or Update whose link dropped: that computer says first which version it has now, for
     /// the update may have run to its end. Only when it hasn't, or can't tell, does it start over.
-    fn setup_again(&mut self, machine: String, agent: Agent, op: Op, cx: &mut Context<Self>) {
+    fn setup_again(&mut self, machine: String, agent: Agent, op: Op, far: bool, cx: &mut Context<Self>) {
         let key = setup_key(&machine, agent);
         let busy = format!("{key}:run");
         if !self.agy_busy.insert(busy.clone()) {
@@ -2559,7 +2583,7 @@ impl AppState {
             move |st, res, cx| {
                 st.agy_busy.remove(&busy);
                 match res {
-                    Ok(r) => st.setup_looked(machine, agent, op, r.setup_version(agent), cx),
+                    Ok(r) => st.setup_looked(machine, agent, op, r.setup_version(agent), far, cx),
                     Err(e) => st.setup_refused(key, e.to_string()),
                 }
                 cx.notify();
@@ -2568,7 +2592,15 @@ impl AppState {
     }
 
     /// `now`: the version that computer found, None when it can't tell.
-    pub fn setup_looked(&mut self, machine: String, agent: Agent, op: Op, now: Option<String>, cx: &mut Context<Self>) {
+    pub fn setup_looked(
+        &mut self,
+        machine: String,
+        agent: Agent,
+        op: Op,
+        now: Option<String>,
+        far: bool,
+        cx: &mut Context<Self>,
+    ) {
         let key = setup_key(&machine, agent);
         let before = self.setup_from.get(&key).cloned().flatten();
         let done = match (&before, &now) {
@@ -2576,7 +2608,7 @@ impl AppState {
             (None, Some(_)) => op == Op::Install,
             _ => false,
         };
-        let Some(v) = now.filter(|_| done) else { return self.setup_run(machine, agent, op, false, cx) };
+        let Some(v) = now.filter(|_| done) else { return self.setup_run_for(machine, agent, op, false, far, cx) };
         let label = self.snap.machine(&machine).map_or(machine.clone(), |m| m.label.clone());
         let why = format!("{} on {label} is version {v} now. You can close this tab.", agent.name());
         self.setup_said.insert(key, Refused { why, again: false });
@@ -2586,6 +2618,20 @@ impl AppState {
     /// Install or Update of an agent on a computer, in a terminal tab. Only ever from a press, once at a time for
     /// each agent there. `anyway`: the person read that its chats run there and goes on.
     pub fn setup_run(&mut self, machine: String, agent: Agent, op: Op, anyway: bool, cx: &mut Context<Self>) {
+        self.setup_run_for(machine, agent, op, anyway, false, cx)
+    }
+
+    /// `far`: for the window for several computers, which shows what comes of it itself. Every answer carries the mark
+    /// of its own request, so two that are on their way at once can't be mixed up.
+    fn setup_run_for(
+        &mut self,
+        machine: String,
+        agent: Agent,
+        op: Op,
+        anyway: bool,
+        far: bool,
+        cx: &mut Context<Self>,
+    ) {
         let key = setup_key(&machine, agent);
         let busy = format!("{key}:run");
         if self.setup_tabs.contains(&key) || !self.agy_busy.insert(busy.clone()) {
@@ -2606,26 +2652,63 @@ impl AppState {
                 match res {
                     Ok(Reply::Ticket(ticket)) => {
                         st.setup_from.insert(key, from);
+                        let account = setup_account(agent);
                         cx.emit(AppEvent::OpenLogin {
                             ticket,
                             title: format!("{} {}", op.label(), agent.name()),
-                            account: if agent == Agent::Antigravity {
-                                talk::ANTIGRAVITY.into()
-                            } else {
-                                format!("{SETUP_TAB}{}", agent.key())
-                            },
+                            far,
+                            account,
                             attempt: if op == Op::Install { 2 } else { 3 },
                         })
                     }
                     Ok(Reply::Running(why)) => st.setup_question(SetupAsk { machine, agent, op, why }),
                     Err(e) => {
                         st.setup_refused(key, e.to_string());
-                        st.toast(e.to_string(), None, true, cx);
+                        if !far {
+                            st.toast(e.to_string(), None, true, cx);
+                        }
                     }
                 }
                 cx.notify();
             },
         );
+    }
+
+    /// Install or Update for the window for several computers. `again`: the last try's link dropped, so that computer
+    /// says first which version it has. False when it's open already, somewhere else.
+    pub fn far_run(
+        &mut self,
+        machine: &str,
+        agent: Agent,
+        op: Op,
+        anyway: bool,
+        again: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.setup_tab(machine, agent) || self.setup_opening(machine, agent) {
+            return false;
+        }
+        if again {
+            self.setup_again(machine.to_string(), agent, op, true, cx);
+        } else {
+            self.setup_run_for(machine.to_string(), agent, op, anyway, true, cx);
+        }
+        true
+    }
+
+    /// A sign-in for the window for several computers: its page opens in the browser here. False when one is open
+    /// already, somewhere else.
+    pub fn far_sign_in(&mut self, machine: &str, a: &sb_core::accounts::Account, cx: &mut Context<Self>) -> bool {
+        let agy = a.agent == Agent::Antigravity;
+        if if agy { self.acp_signing(machine, a.agent) } else { self.sign_in_waiting(machine, &a.id) } {
+            return false;
+        }
+        if agy {
+            self.acp_sign_in(machine.to_string(), Agent::Antigravity, true, cx);
+        } else {
+            self.start_sign_in_for(machine.to_string(), a, Some("device"), true, cx);
+        }
+        true
     }
 
     /// The question shows in Settings, and in the tab that tries again.
@@ -2639,26 +2722,30 @@ impl AppState {
         self.agy_busy.contains(&format!("{}:check", setup_key(machine, agent)))
     }
 
-    /// Antigravity's own sign-in, or Google's installer, in a terminal tab. Only ever from a press. When it ends
+    /// An agent's own sign-in, or its maker's installer, in a terminal tab. Only ever from a press. When it ends
     /// nothing is asked by itself: a look at the sign-in can bring up a question on that computer.
-    pub fn agy_open(&mut self, machine: String, run: talk::AgyRun, cx: &mut Context<Self>) {
+    pub fn acp_open(&mut self, machine: String, agent: Agent, run: talk::AgyRun, cx: &mut Context<Self>) {
         match run {
-            talk::AgyRun::Install => return self.setup_run(machine, Agent::Antigravity, Op::Install, false, cx),
-            talk::AgyRun::Update => return self.setup_run(machine, Agent::Antigravity, Op::Update, false, cx),
-            talk::AgyRun::SignIn => {}
+            talk::AgyRun::Install => self.setup_run(machine, agent, Op::Install, false, cx),
+            talk::AgyRun::Update => self.setup_run(machine, agent, Op::Update, false, cx),
+            talk::AgyRun::SignIn => self.acp_sign_in(machine, agent, false, cx),
         }
-        if self.setup_tab(&machine, Agent::Antigravity) {
+    }
+
+    fn acp_sign_in(&mut self, machine: String, agent: Agent, far: bool, cx: &mut Context<Self>) {
+        if self.setup_tab(&machine, agent) {
             return; // (one tab for it)
         }
-        let key = setup_key(&machine, Agent::Antigravity);
+        let key = setup_key(&machine, agent);
         let busy = format!("{key}:run");
         if !self.agy_busy.insert(busy.clone()) {
             return;
         }
         self.setup_said.remove(&key);
         cx.notify();
-        let body =
-            serde_json::json!({"op": "login", "machine": machine, "account": talk::ANTIGRAVITY, "method": "device"});
+        let body = setup::login(&machine, agent);
+        #[cfg(test)]
+        self.test_setup.push(body.clone());
         self.call(
             cx,
             move |core| core.account_login(&body),
@@ -2667,13 +2754,16 @@ impl AppState {
                 match res {
                     Ok(ticket) => cx.emit(AppEvent::OpenLogin {
                         ticket,
-                        title: "Sign in, Antigravity".into(),
-                        account: talk::ANTIGRAVITY.into(),
+                        title: format!("Sign in, {}", agent.name()),
+                        account: setup_account(agent),
                         attempt: 1,
+                        far,
                     }),
                     Err(e) => {
                         st.setup_refused(key, e.to_string());
-                        st.toast(e.to_string(), None, true, cx);
+                        if !far {
+                            st.toast(e.to_string(), None, true, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -3135,6 +3225,17 @@ impl AppState {
         method: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
+        self.start_sign_in_for(machine, a, method, false, cx)
+    }
+
+    fn start_sign_in_for(
+        &mut self,
+        machine: String,
+        a: &sb_core::accounts::Account,
+        method: Option<&'static str>,
+        far: bool,
+        cx: &mut Context<Self>,
+    ) {
         let (account, name, agent) = (a.id.clone(), a.name.clone(), a.agent);
         // One try at a time for an account on a computer: a second click while it waits would open a second tab and
         // poll. The same account on another computer is a sign-in of its own.
@@ -3159,14 +3260,24 @@ impl AppState {
         if let Some(m) = method {
             body["method"] = m.into();
         }
+        #[cfg(test)]
+        self.test_setup.push(body.clone());
+        #[cfg(test)]
+        let ticket = self.test_ticket;
         let title = format!("Sign in, {name}");
         self.call(
             cx,
-            move |core| core.account_login(&body),
+            move |core| {
+                #[cfg(test)]
+                if let Some(t) = ticket {
+                    return Ok(t(&body));
+                }
+                core.account_login(&body)
+            },
             move |st, res, cx| {
                 match res {
                     Ok(ticket) => {
-                        cx.emit(AppEvent::OpenLogin { ticket, title, account: account.clone(), attempt });
+                        cx.emit(AppEvent::OpenLogin { ticket, title, account: account.clone(), attempt, far });
                         st.poll_sign_in(attempt, Self::now(), cx);
                     }
                     Err(e) => {
@@ -3210,7 +3321,7 @@ impl AppState {
                         if si.state != SignInState::Waiting {
                             return false;
                         }
-                        if Self::now() - began > 300.0 {
+                        if Self::now() - began > sign_in_time(si.method) {
                             st.sign_in_failed(attempt, cx);
                             return false;
                         }
@@ -3281,10 +3392,10 @@ impl AppState {
     pub fn login_closed(&mut self, machine: &str, account: &str, attempt: u64, cx: &mut Context<Self>) {
         if let Some(agent) = setup_agent(account) {
             self.setup_tabs.remove(&setup_key(machine, agent));
-            if agent != Agent::Antigravity {
+            if !agent.is_acp() {
                 self.check_sign_in(machine.to_string(), String::new(), 0, false, cx); // (its accounts can work now)
             }
-            return self.refresh(cx); // (never a status call for Antigravity: see `agy_open`)
+            return self.refresh(cx); // (never a status call for the others: see `acp_open`)
         }
         if let Some(si) = self.sign_in_try(attempt) {
             si.over = true;
@@ -3301,8 +3412,8 @@ impl AppState {
                 return false;
             }
             match setup_op(attempt) {
-                Some(op) => self.setup_again(machine, agent, op, cx),
-                None => self.agy_open(machine, talk::AgyRun::SignIn, cx),
+                Some(op) => self.setup_again(machine, agent, op, false, cx),
+                None => self.acp_open(machine, agent, talk::AgyRun::SignIn, cx),
             }
             return true;
         }
@@ -3367,7 +3478,7 @@ impl AppState {
             move |core| core.account_login(&body),
             move |st, res, cx| {
                 match res {
-                    Ok(ticket) => cx.emit(AppEvent::OpenLogin { ticket, title, account, attempt: 0 }),
+                    Ok(ticket) => cx.emit(AppEvent::OpenLogin { ticket, title, account, attempt: 0, far: false }),
                     Err(e) => st.acct_err = Some(e.to_string()),
                 }
                 cx.notify();
@@ -3599,32 +3710,40 @@ impl AppState {
         );
     }
 
-    /// Google Antigravity chats, on or off for every computer. None: the prefs aren't read yet, or the server has no
-    /// such setting.
-    pub fn agy_chats(&self) -> Option<bool> {
-        self.prefs.as_ref().and_then(|p| p.antigravity)
+    /// This agent's chats (Antigravity, OpenCode), on or off for every computer. None: the prefs aren't read yet, or
+    /// the server has no such setting.
+    pub fn acp_chats(&self, agent: Agent) -> Option<bool> {
+        let p = self.prefs.as_ref()?;
+        match agent {
+            Agent::Antigravity => p.antigravity,
+            Agent::OpenCode => p.opencode,
+            _ => None,
+        }
     }
 
     /// Turns them on or off. The switch moves at once; a save that fails puts it back and says why.
-    pub fn set_agy_chats(&mut self, on: bool, cx: &mut Context<Self>) {
-        const BUSY: &str = "chats:save";
-        if self.agy_chats().is_none() || !self.agy_busy.insert(BUSY.into()) {
+    pub fn set_acp_chats(&mut self, agent: Agent, on: bool, cx: &mut Context<Self>) {
+        let busy = format!("chats:{}:save", agent.key());
+        if self.acp_chats(agent).is_none() || !self.agy_busy.insert(busy.clone()) {
             return;
         }
-        self.agy_chats_err = None;
-        let was = self.agy_chats();
-        let put = |st: &mut Self, v| {
+        self.acp_chats_err = None;
+        let was = self.acp_chats(agent);
+        let put = move |st: &mut Self, v| {
             if let Some(p) = st.prefs.as_mut() {
-                p.antigravity = v;
+                match agent {
+                    Agent::OpenCode => p.opencode = v,
+                    _ => p.antigravity = v,
+                }
             }
         };
         put(self, Some(on));
         cx.notify();
         self.call(
             cx,
-            move |core| core.set_prefs(&serde_json::json!({ "antigravity": on })),
+            move |core| core.set_prefs(&serde_json::json!({ agent.key(): on })),
             move |st, res, cx| {
-                st.agy_busy.remove(BUSY);
+                st.agy_busy.remove(&busy);
                 match res {
                     Ok(()) => {
                         st.load_prefs(|_, _| {}, cx);
@@ -3632,7 +3751,7 @@ impl AppState {
                     }
                     Err(e) => {
                         put(st, was);
-                        st.agy_chats_err = Some(e.to_string());
+                        st.acp_chats_err = Some((agent, e.to_string()));
                     }
                 }
                 cx.notify();
@@ -3640,11 +3759,11 @@ impl AppState {
         );
     }
 
-    /// The Antigravity chats listed, how many of them are in the middle of an answer, how many wait for
+    /// This agent's chats listed, how many of them are in the middle of an answer, how many wait for
     /// yours, and whether messages wait in any of them.
-    pub fn agy_chat_count(&self) -> (usize, usize, usize, bool) {
+    pub fn acp_chat_count(&self, agent: Agent) -> (usize, usize, usize, bool) {
         use sb_core::model::Activity::{Held, Needs, Quiet};
-        let all = self.snap.machines.iter().flat_map(|m| &m.sessions).filter(|s| s.is_antigravity());
+        let all = self.snap.machines.iter().flat_map(|m| &m.sessions).filter(|s| s.acp() == Some(agent));
         all.fold((0, 0, 0, false), |(n, at, asks, waits), s| {
             let waits = waits || s.queued > 0;
             match s.activity {
@@ -4267,12 +4386,12 @@ impl AppState {
         machine: String,
         label: String,
         title: String,
-        talks: bool,
+        talks: Option<Agent>,
         show: bool,
         cx: &mut Context<Self>,
     ) {
-        if talks {
-            self.talk_jobs.insert(job.clone());
+        if let Some(agent) = talks {
+            self.talk_jobs.insert(job.clone(), agent);
         }
         self.start_job(&job, JobKind::Switch, Some(key), &label, &label, Some(title.clone()), Some(title.clone()), cx);
         if show {
@@ -4291,7 +4410,7 @@ impl AppState {
         done: impl FnOnce(Result<Option<String>, CoreError>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let talks = req.agent.as_deref() == Some(talk::ANTIGRAVITY);
+        let talks = Agent::known(req.agent.as_deref()).filter(|a| a.is_acp());
         let kind = if req.machine == "auto" { JobKind::Auto } else { JobKind::Start };
         self.call(
             cx,
@@ -4302,8 +4421,8 @@ impl AppState {
             move |st, res, cx| {
                 match res {
                     Ok(Some(jid)) => {
-                        if talks {
-                            st.talk_jobs.insert(jid.clone());
+                        if let Some(agent) = talks {
+                            st.talk_jobs.insert(jid.clone(), agent);
                         }
                         st.start_job(&jid, kind, None, &label, &label, None, Some(name), cx);
                         cx.defer(move |cx| done(Ok(Some(jid)), cx));
@@ -4457,7 +4576,7 @@ impl AppState {
         match res {
             Ok(j) => {
                 job.update(&j, now);
-                if let (Some(why), true) = (&job.error, self.talk_jobs.contains(id)) {
+                if let (Some(why), true) = (&job.error, self.talk_jobs.contains_key(id)) {
                     job.error = Some(talk::start_failed(why, j.maybe_sent == Some(true)));
                 }
             }

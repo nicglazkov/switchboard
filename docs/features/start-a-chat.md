@@ -81,6 +81,11 @@ See [Places and folders](../concepts/places-and-folders.md).
 **Model** is **Default** or one of the models your computers' Claude Code offers. **Default** leaves the
 choice to Claude Code on that computer.
 
+For an Antigravity chat, **Model** lists what Antigravity offers on the computer you picked, and **Effort** shows
+under it when the model has levels to choose from. With **Default**, Antigravity picks. If the list can't be read,
+New chat says so, and you can try again or start with the default. On a Windows computer you can't pick
+Antigravity's model yet, so its default runs. An OpenCode chat has **Model** the same way, without an effort.
+
 ### Set the options
 
 You can leave any of these options as it is:

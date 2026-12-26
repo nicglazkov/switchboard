@@ -653,6 +653,93 @@ class ChatsTest(CodexBase):
             self.start()
         self.assertIn('npm i -g @openai/codex', str(e.exception))
 
+    def test_a_start_that_codex_refuses_is_told_at_once_in_its_words(self):
+        self.add()
+        ended = lambda rc: lambda *a, **kw: type('R', (), {'returncode': rc, 'stdout': '', 'stderr': ''})()
+        screen = "error: the argument '--approve-for-me' cannot be used with '--sandbox <SANDBOX_MODE>'\n\nUsage: codex [OPTIONS]\n"
+
+        def tmux(argv, **kw):
+            r = self.run(argv, **kw)
+            if 'new-session' in argv:  # what runs in the terminal: Codex, which ends with exit code 2
+                with mock.patch.object(self.sb.subprocess, 'run', side_effect=lambda a, **k: type('R', (), {
+                        'returncode': 0 if 'capture-pane' in a else 2, 'stdout': screen if 'capture-pane' in a else '', 'stderr': ''})()):
+                    self.sb.codex_run_main(argv[-1], out=io.StringIO())
+            return r
+        (Path(self.sb.codex_accounts()[0]['home']) / 'signed-in-marker').write_text('')
+        job, t = 'ab' * 6, time.time()
+        with self.assertRaises(self.sb.RpcError) as e:
+            self.sb.codex_start({'verb': 'start', 'agent': 'codex', 'folder': 'proj', 'prompt': 'Fix the tests', 'job': job}, NOW, runner=tmux,
+                                trust=lambda home, folder: None, wait_sid=10)
+        self.assertLess(time.time() - t, 5)
+        want = "Codex didn't start: the argument '--approve-for-me' cannot be used with '--sandbox <SANDBOX_MODE>'"
+        self.assertEqual(str(e.exception), want)
+        got = [json.loads(p.read_text()) for p in (self.tmp / 'sbhome' / 'queue').glob('*.result.json')]
+        self.assertEqual([(g['state'], g['error']) for g in got], [('error', want)])
+        run = self.sb.codex_runs()[0]
+        self.assertEqual((run['status'], run['rc'], run['refused']), ('stopped', 2, want))
+        # a chat that ran and ended is no refusal, whatever its exit code
+        said = []
+        self.sb._jput(self.sb._codex_run_path(run['run']), dict(run, refused=None, codex_pid=77))
+        with mock.patch.object(self.sb, 'codex_run_update', side_effect=lambda r, f: said.append(f)):
+            self.sb.codex_run_main(run['run'], out=io.StringIO(), run_proc=ended(1))
+        self.assertNotIn('refused', said[-1])
+
+    def launched(self, steps, wait_sid=0.5):
+        """Go on with a chat while its terminal writes `steps` ((seconds, fields)) down: (the answer or the refusal, seconds)."""
+        if not self.sb.codex_accounts():
+            self.add()
+        (Path(self.sb.codex_accounts()[0]['home']) / 'signed-in-marker').write_text('')
+
+        def tmux(argv, **kw):
+            r = self.run(argv, **kw)
+            if 'new-session' in argv:
+                for after, fields in steps:
+                    t = threading.Timer(after, self.sb.codex_run_update, (argv[-1], fields))
+                    t.start()
+                    self.addCleanup(t.join)
+            return r
+        rec, t = {'account': 'personal', 'cwd': str(self.tmp), 'name': 'n', 'opts': {}, 'resume': SID_X}, time.time()
+        try:
+            got = self.sb.codex_launch(rec, NOW, runner=tmux, wait_sid=wait_sid)
+        except self.sb.RpcError as e:
+            got = str(e)
+        return got, time.time() - t
+
+    def test_a_late_refusal_is_told_and_a_good_start_waits_no_longer(self):  # (#733)
+        got, took = self.launched([(1.2, {'status': 'stopped', 'ended': 1, 'rc': 1, 'refused': "Codex didn't start: no"})])
+        self.assertEqual(got, "Codex didn't start: no")
+        got, took = self.launched([(0.1, {'up': True})])
+        self.assertTrue(got['ok'])
+        self.assertLess(took, 1.2)
+
+    def test_a_run_that_ended_before_codex_came_up_did_not_start(self):  # (#733)
+        no_key = 'This account has no API key yet.'
+        for fields, want in (({'error': no_key}, no_key), ({'rc': 101}, "Codex didn't start, and didn't say why."),
+                             ({'rc': None, 'error': "Couldn't start Codex here (No such file)."}, "Couldn't start Codex here (No such file).")):
+            self.assertEqual(self.launched([(0, dict(fields, status='stopped', ended=1))])[0], want)
+        for fields in ({'rc': 0}, {'rc': 1, 'up': True}, {'rc': 1, 'codex_pid': 77}):  # it ran, and ended
+            self.assertTrue(self.launched([(0, dict(fields, status='stopped', ended=1))])[0]['ok'], fields)
+
+    @unittest.skipIf(sys.platform == 'win32', 'no terminals like this on Windows')
+    def test_codex_is_up_once_it_reads_its_terminal_key_by_key(self):
+        import pty
+        import tty
+        self.add()
+        self.start()
+        run = self.sb.codex_runs()[0]['run']
+        a, b = pty.openpty()
+        self.addCleanup(os.close, a)
+        self.addCleanup(os.close, b)
+        ended = threading.Event()
+        t = threading.Thread(target=self.sb.codex_watch_up, args=(run, ended, b))
+        t.start()
+        time.sleep(0.4)
+        self.assertNotIn('up', self.sb.codex_run_get(run))
+        tty.setraw(b)
+        t.join(5)
+        ended.set()
+        self.assertTrue(self.sb.codex_run_get(run)['up'])
+
     def test_the_run_wrapper_brings_the_key_from_the_keychain(self):
         self.add(auth='api_key')
         self.sb.codex_alive = lambda runner=None: self.run.alive
@@ -2006,6 +2093,15 @@ class OptionsTest(CodexBase):
         self.assertEqual(f, ['--approve-for-me', '-p', 'p', '--add-dir', '/a', '--add-dir', '/b', '--worktree'])
         self.assertEqual(self.sb.codex_flags({'bypass': True}), ['--dangerously-bypass-approvals-and-sandbox'])
         self.assertEqual(self.sb.codex_flags({'approval': 'never'}), ['-a', 'never'])
+        # --approve-for-me is workspace-write by itself, and Codex 0.180.0 ends when it gets -s beside it (#726)
+        self.assertEqual(self.sb.codex_flags({'approval': 'auto', 'sandbox': 'workspace-write'}), ['--approve-for-me'])
+        self.assertEqual(self.sb.codex_flags({'approval': 'on-request', 'sandbox': 'read-only'}), ['-a', 'on-request', '-s', 'read-only'])
+        for box in ('read-only', 'danger-full-access'):
+            with self.assertRaises(ValueError) as e:
+                self.sb.codex_flags({'approval': 'auto', 'sandbox': box})
+            self.assertIn('only in the workspace-write sandbox', str(e.exception))
+        with self.assertRaises(ValueError):  # (#733: a relaunch that added one to the other)
+            self.sb.codex_flags({'approval': 'auto', 'bypass': True})
         rec = {'cwd': '/w', 'resume': SID_X, 'opts': {'worktree': True, 'model': 'm'}}
         self.assertEqual(self.sb.codex_argv(rec, 'codex'), ['codex', 'resume', '--no-daemon', '-C', '/w', '-m', 'm', '--', SID_X])
         self.assertEqual(self.sb.codex_argv({'cwd': '/w', 'opts': {}, 'prompt': '-x'}, 'codex'),

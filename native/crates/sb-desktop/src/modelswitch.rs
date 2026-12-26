@@ -35,6 +35,8 @@ struct Hand {
     agent: Agent,
     account: Option<String>,
     model: Option<String>,
+    /// As picked ("" is Default). What goes out is `effort`.
+    effort: String,
     name: String,
     /// None: it is still being read.
     view: Option<Result<Preview, String>>,
@@ -48,6 +50,7 @@ struct Hand {
 struct Sub {
     agent: Agent,
     model: Option<String>,
+    effort: String,
     name: String,
     /// The accounts the person picked. Without one, the server takes this chat's, or the other provider's default.
     acct: HashMap<Agent, String>,
@@ -62,8 +65,8 @@ struct Press {
     now: bool,
     sending: bool,
     error: Option<String>,
-    /// The folder another agent was never let into, to ask about.
-    trust: Option<String>,
+    /// The folder another agent was never let into, to ask about, and what its own settings have to do with it.
+    trust: Option<(String, Option<String>)>,
     /// The chat that works in the folder now, which is what stopped the switch.
     other: Option<String>,
 }
@@ -80,7 +83,7 @@ impl Press {
             self.once = talk::new_id();
         }
         match e {
-            CoreError::Trust { folder_shown, .. } => self.trust = Some(folder_shown),
+            CoreError::Trust { folder_shown, own, .. } => self.trust = Some((folder_shown, own)),
             e => {
                 self.error = Some(e.to_string());
                 if let CoreError::OtherChat { key, .. } = e {
@@ -103,6 +106,7 @@ struct Draft {
     agent: Agent,
     account: Option<String>,
     model: Option<String>,
+    effort: String,
     name: String,
     acct: HashMap<Agent, String>,
     say: String,
@@ -263,10 +267,11 @@ impl ModelSwitch {
             Step::Sub(s) => (s.agent, None, s.model.clone(), s.name.clone(), s.acct.clone()),
             _ => return,
         };
+        let effort = self.picked_effort().to_string();
         // (an error with nothing typed isn't worth coming back to, but its id is while nobody knows if it went)
         if !say.is_empty() || note.is_some() || press.sending || press.error.is_some() || press.trust.is_some() {
             self.last.insert(key.clone(), kind);
-            self.drafts.insert((key, kind), Draft { agent, account, model, name, acct, say, note, press });
+            self.drafts.insert((key, kind), Draft { agent, account, model, effort, name, acct, say, note, press });
         }
     }
 
@@ -399,17 +404,22 @@ impl ModelSwitch {
                 continue;
             }
             let core = self.app.read(cx).core.clone();
+            let machine = self.session(cx).map(|s| s.machine.clone()).unwrap_or_default();
+            let there = machine.clone();
             cx.spawn(async move |this, cx| {
                 let (agent, account) = key.clone();
                 let ask = cx.background_executor().spawn(async move {
                     match agent {
                         Agent::Claude => core.models(),
                         Agent::Codex if !account.is_empty() => core.models_of(&account),
-                        a => core.models_for(a.key()),
+                        a => core.models_for(a.key(), &machine),
                     }
                 });
                 let got = ask.await;
                 let _ = this.update(cx, |s, cx| {
+                    if s.session(cx).is_none_or(|c| c.machine != there) {
+                        return; // (another chat shows by now, and this is about the other one's computer)
+                    }
                     s.got_list(key, got);
                     cx.notify();
                 });
@@ -475,6 +485,9 @@ impl ModelSwitch {
 
     fn pick(&mut self, g: &Group, m: &ModelChoice, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.key.clone() else { return };
+        if self.session(cx).is_some_and(|s| g.is_on(m, s)) {
+            return self.close(window, cx);
+        }
         if !g.same {
             return self.hand(g, m, window, cx);
         }
@@ -483,26 +496,80 @@ impl ModelSwitch {
             return self.close(window, cx);
         }
         if !matches!(g.agent, Agent::Claude | Agent::Silk) {
-            let Some((machine, sid)) = key.split_once(':') else { return };
-            let req = HandoverRequest {
-                machine: machine.into(),
-                sid: sid.into(),
-                agent: g.agent.key().into(),
-                model: Some(m.id.clone()),
-                when: Some("idle".into()),
-                ..Default::default()
-            };
-            let id = self.press.once.clone();
-            self.press.sending = true;
-            self.relaunched = Some(key.clone());
-            self.app.update(cx, |s, cx| s.other_model(&key, req, id, cx));
-            return cx.notify();
+            return self.go_on(g.agent, m.id.clone(), None, cx);
         }
         // the chat's other settings stay; it waits for the reply going on now
         let edit = serde_json::json!({"edit": {"model": [m.id]}});
         self.press.sending = true;
         self.relaunched = Some(key.clone());
         self.app.update(cx, |s, cx| s.relaunch(&key, edit, None, cx));
+        cx.notify();
+    }
+
+    /// The same chat goes on with another model of its provider, or with another effort.
+    fn go_on(&mut self, agent: Agent, model: String, effort: Option<String>, cx: &mut Context<Self>) {
+        let Some(key) = self.key.clone() else { return };
+        let Some((machine, sid)) = key.split_once(':') else { return };
+        let req = HandoverRequest {
+            machine: machine.into(),
+            sid: sid.into(),
+            agent: agent.key().into(),
+            model: Some(model),
+            effort,
+            when: Some("idle".into()),
+            ..Default::default()
+        };
+        let id = self.press.once.clone();
+        self.press.sending = true;
+        self.relaunched = Some(key.clone());
+        self.app.update(cx, |s, cx| s.other_model(&key, req, id, cx));
+        cx.notify();
+    }
+
+    /// Another effort for the model this chat goes on with.
+    fn own_effort(&mut self, effort: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.session(cx).cloned() else { return };
+        let Some(g) = self.groups(cx).into_iter().find(|g| g.same) else { return };
+        let Some(m) = g.next(&s).filter(|m| m.efforts.contains(&effort) && !self.press.sending) else { return };
+        if s.flags.effort.as_ref() == Some(&effort) {
+            return self.close(window, cx);
+        }
+        self.go_on(g.agent, m.id.clone(), Some(effort), cx)
+    }
+
+    fn picked_effort(&self) -> &str {
+        match &self.step {
+            Step::Hand(h) => &h.effort,
+            Step::Sub(s) => &s.effort,
+            _ => "",
+        }
+    }
+
+    /// The efforts of the model on this page. None when it has none to pick.
+    fn efforts(&self, cx: &App) -> Vec<String> {
+        let (agent, model) = match &self.step {
+            Step::Hand(h) => (h.agent, &h.model),
+            Step::Sub(s) => (s.agent, &s.model),
+            _ => return Vec::new(),
+        };
+        let g = self.groups(cx).into_iter().find(|g| g.agent == agent);
+        let m = g.and_then(|g| g.models.into_iter().find(|m| Some(&m.id) == model.as_ref()));
+        m.map(|m| m.efforts).unwrap_or_default()
+    }
+
+    /// The effort this page sends: only one that the model on it has.
+    fn effort(&self, cx: &App) -> Option<String> {
+        self.efforts(cx).into_iter().find(|e| e == self.picked_effort())
+    }
+
+    fn use_effort(&mut self, effort: String, _: &mut Window, cx: &mut Context<Self>) {
+        match &mut self.step {
+            _ if self.press.sending => return,
+            Step::Hand(h) => h.effort = effort,
+            Step::Sub(s) => s.effort = effort,
+            _ => return,
+        }
+        self.press = Press::new(); // (another request)
         cx.notify();
     }
 
@@ -526,11 +593,14 @@ impl ModelSwitch {
         self.start_over();
         let mut to = (account, model, name);
         let draft = self.key.clone().and_then(|k| self.drafts.remove(&(k, Kind::Hand(agent))));
-        let (mut said, mut kept) = (String::new(), None);
+        let (mut said, mut kept, mut effort) = (String::new(), None, String::new());
         if let Some(d) = draft {
             (said, kept) = (d.say, d.note);
             if d.press.sending {
                 to = (d.account.clone(), d.model.clone(), d.name);
+            }
+            if to.1 == d.model {
+                effort = d.effort;
             }
             if (&to.0, &to.1) == (&d.account, &d.model) {
                 self.press = d.press;
@@ -544,7 +614,7 @@ impl ModelSwitch {
         self.say = Some(say);
         let (account, model, name) = to;
         let pick = ui::Drop::default();
-        self.step = Step::Hand(Hand { agent, account, model, name, view: None, note, kept, pick });
+        self.step = Step::Hand(Hand { agent, account, model, effort, name, view: None, note, kept, pick });
         self.look(window, cx);
     }
 
@@ -598,6 +668,7 @@ impl ModelSwitch {
             agent: h.agent.key().into(),
             account: h.account.clone(),
             model: h.model.clone(),
+            effort: self.effort(cx),
             say: self.said(cx),
             // only a note the person changed: the server's own may be newer by the time it goes
             note: self.own_note(cx),
@@ -686,8 +757,11 @@ impl ModelSwitch {
         }
         req.trust = trust;
         self.press = Press { sending: true, once: self.press.once.clone(), now: self.press.now, ..Press::new() };
-        let (once, key, talks) =
-            (self.press.once.clone(), self.key.clone().unwrap_or_default(), req.agent == talk::ANTIGRAVITY);
+        let (once, key, talks) = (
+            self.press.once.clone(),
+            self.key.clone().unwrap_or_default(),
+            Agent::known(Some(&req.agent)).filter(|a| a.is_acp()),
+        );
         let (me, win, machine) = (cx.entity().downgrade(), window.window_handle(), req.machine.clone());
         let id = once.clone();
         self.app.update(cx, |a, cx| {
@@ -761,10 +835,17 @@ impl ModelSwitch {
         let mut acct = self.acct.clone();
         acct.remove(&own);
         let mut said = String::new();
-        let mut sub = Sub { agent: own, model: None, name: String::new(), acct, pick: ui::Drop::default() };
+        let mut sub = Sub {
+            agent: own,
+            model: None,
+            effort: String::new(),
+            name: String::new(),
+            acct,
+            pick: ui::Drop::default(),
+        };
         let fresh = draft.is_none();
         if let Some(d) = draft {
-            (sub.agent, sub.model, sub.name, sub.acct) = (d.agent, d.model, d.name, d.acct);
+            (sub.agent, sub.model, sub.effort, sub.name, sub.acct) = (d.agent, d.model, d.effort, d.name, d.acct);
             (said, self.press) = (d.say, d.press);
         }
         self.step = Step::Sub(sub);
@@ -799,8 +880,9 @@ impl ModelSwitch {
             prompt: self.said(cx),
             mode: "normal".into(),
             model: sub.model.clone().filter(|_| !codex),
+            effort: self.effort(cx),
             account,
-            agent: (codex || sub.agent == Agent::Antigravity).then(|| sub.agent.key().to_string()),
+            agent: (codex || sub.agent.is_acp()).then(|| sub.agent.key().to_string()),
             codex: codex.then(|| CodexOptions { model: sub.model.clone(), ..Default::default() }),
             parent: Some(ApiChatRef { machine: Some(s.machine.clone()), sid: Some(s.sid.clone()) }),
             ..Default::default()
@@ -852,7 +934,7 @@ impl ModelSwitch {
             Fix::SignIn => talk::AgyRun::SignIn,
         };
         match (agent, fix) {
-            (Agent::Antigravity, _) => self.app.update(cx, |s, cx| s.agy_open(m, run, cx)),
+            (a, _) if a.is_acp() => self.app.update(cx, |s, cx| s.acp_open(m, a, run, cx)),
             (_, Fix::SignIn) => cx.defer(move |cx| crate::accounts::open(None, cx)),
             (_, f) => {
                 let op = if f == Fix::Install { sb_core::setup::Op::Install } else { sb_core::setup::Op::Update };
@@ -872,13 +954,24 @@ impl ModelSwitch {
         if !self.open {
             self.show(window, cx);
         }
+        // (antigravity/low: with that effort. sub/antigravity: a sub-chat on that provider's first model)
+        let (step, more) = step.split_once('/').unwrap_or((step, ""));
         match step {
             "" => {}
-            "sub" => self.start_sub(window, cx),
+            "sub" => {
+                self.start_sub(window, cx);
+                let g = self.groups(cx).into_iter().find(|g| g.agent.key() == more);
+                if let (Step::Sub(s), Some((agent, m))) =
+                    (&mut self.step, g.and_then(|g| Some((g.agent, g.models.first()?.clone()))))
+                {
+                    (s.agent, s.model, s.name) = (agent, Some(m.id), m.name);
+                }
+            }
             a => {
                 let g = self.groups(cx).into_iter().find(|g| g.agent.key() == a);
                 if let Some((g, m)) = g.and_then(|g| g.models.first().cloned().map(|m| (g, m))) {
                     self.pick(&g, &m, window, cx);
+                    self.use_effort(more.into(), window, cx);
                 }
             }
         }
@@ -1080,9 +1173,15 @@ impl ModelSwitch {
                 rows.push(div().h(px(30.)).pl(px(31.)).flex().items_center().child(w).into_any_element());
                 continue;
             }
+            if let Some(d) = self.only_default(t, &g, Some(rows.len()), cx) {
+                rows.push(d.pl(px(31.)).pr(px(8.)).py(px(3.)).into_any_element());
+            }
+            let next = g.next(s).filter(|m| g.same && !m.efforts.is_empty()).map(|m| m.id.clone());
             let open = self.more.contains(&g.agent);
             for (i, m) in g.models.iter().enumerate().filter(|(_, m)| open || !m.more) {
-                let on = g.same && handover::is_running(m, &s.model);
+                let on = g.is_on(m, s);
+                // (picked, and nothing was written to it since)
+                let soon = on && !handover::is_running(m, &s.model);
                 let id = SharedString::from(format!("ms-{}-{i}", g.agent.key()));
                 let row = div()
                     .id(id.clone())
@@ -1097,6 +1196,7 @@ impl ModelSwitch {
                     .text_color(t.ink)
                     .role(Role::Button)
                     .aria_label(match on {
+                        true if soon => format!("{}, {name}. From the next message", m.name),
                         true => format!("{}, {name}. On this chat now", m.name),
                         false => format!("{}, {name}. {word}", m.name),
                     })
@@ -1104,16 +1204,18 @@ impl ModelSwitch {
                     .children(crate::provider_icons::maker(&m.name, t.dark, 14.))
                     .child(div().flex_none().when(on, |d| d.font_weight(FontWeight::SEMIBOLD)).child(m.name.clone()))
                     .child(div().flex_1())
+                    .when(soon, |d| {
+                        d.child(div().flex_none().text_size(px(12.)).text_color(t.dim).child("From the next message"))
+                    })
                     .when(on, |d| d.child(ui::icon("check", 13., t.accent)));
                 let (g2, m2) = (g.clone(), m.clone());
                 let row = if self.press.sending && !on {
                     row.opacity(ui::OFF)
                 } else {
-                    ui::focusable_flat(row, t).cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            if on { this.close(window, cx) } else { this.pick(&g2, &m2, window, cx) }
-                        },
-                    ))
+                    ui::focusable_flat(row, t)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick(&g2, &m2, window, cx)))
                 };
                 let at = self.stop_in(rows.len(), cx);
                 if on {
@@ -1121,6 +1223,16 @@ impl ModelSwitch {
                 }
                 let card = SharedString::from(format!("{id}-card"));
                 rows.push(with_card_at(row, card, &m.name, runs.clone(), m.about.as_ref(), Some(at)));
+                if next.as_ref() == Some(&m.id) {
+                    let (n, cur) = (rows.len(), s.flags.effort.as_deref().unwrap_or_default());
+                    let stop = || Some(self.stop_in(n, cx));
+                    let off = self.press.sending;
+                    let seg =
+                        ui::effort_seg(t, cx, "ms-own-effort", &m.efforts, false, cur, off, stop, Self::own_effort);
+                    let word = div().flex_none().text_size(px(12.5)).text_color(t.dim).child("Effort");
+                    let row = div().pl(px(31.)).pr(px(8.)).py(px(3.)).flex().items_center().gap(px(10.));
+                    rows.push(row.child(word).child(seg).into_any_element());
+                }
             }
             if g.models.iter().any(|m| m.more) {
                 let agent = g.agent;
@@ -1303,6 +1415,34 @@ impl ModelSwitch {
             )
     }
 
+    /// Why a provider has only its default to pick. `row`: in that row of the list.
+    fn only_default(&self, t: &Theme, g: &Group, row: Option<usize>, cx: &Context<Self>) -> Option<Div> {
+        let note = g.note.clone()?;
+        let again = g.failed.then(|| {
+            let b = ui::line_btn(t, SharedString::from(format!("ms-read-{}", g.agent.key())), 26.);
+            let b = match row {
+                Some(r) => b.track_focus(&self.stop_in(r, cx)),
+                None => b,
+            };
+            b.role(Role::Button)
+                .aria_label(format!("Read the models of {} again", self.whose(g.agent, cx).0))
+                .child("Try again")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.again(cx)))
+        });
+        let say = ui::wrap(note).flex_1().text_size(px(12.5)).line_height(relative(1.35)).text_color(t.dim);
+        Some(div().flex().items_center().gap(px(10.)).child(say).children(again))
+    }
+
+    /// The efforts of the model on this page, under the word `label`.
+    fn effort_row(&self, t: &Theme, label: Div, cx: &Context<Self>) -> Option<Div> {
+        let levels = self.efforts(cx);
+        let seg = |cx| {
+            let off = self.press.sending;
+            ui::effort_seg(t, cx, "ms-effort", &levels, true, self.picked_effort(), off, || None, Self::use_effort)
+        };
+        (!levels.is_empty()).then(|| div().flex().items_center().gap(px(10.)).child(label).child(seg(cx)))
+    }
+
     /// The foot of a step: what stands in the way, and the one button.
     fn foot(
         &self,
@@ -1319,11 +1459,13 @@ impl ModelSwitch {
             _ => Agent::Claude,
         };
         let (who, _) = self.whose(step, cx);
-        let ask = self
-            .press
-            .trust
-            .as_ref()
-            .map(|f| format!("{who} hasn't worked in {f} yet. Let it read and change files there?"));
+        let on = self.session(cx).map(|s| s.machine_label.clone()).unwrap_or_default();
+        let ask = self.press.trust.as_ref().map(|(f, own)| match step {
+            a if Agent::ACP.contains(&a) => {
+                format!("Let {who} work in {f}? {}", crate::trust::acp_says(a, &on, own.as_deref()))
+            }
+            _ => format!("{who} hasn't worked in {f} yet. Let it read and change files there?"),
+        });
         let trust = ask.is_some();
         let say = |text: String, ink| ui::wrap(text).text_size(px(12.5)).line_height(relative(1.4)).text_color(ink);
         let word = match (self.press.sending, trust) {
@@ -1370,8 +1512,12 @@ impl ModelSwitch {
 
     fn hand_step(&self, t: &Theme, h: &Hand, cx: &Context<Self>) -> Div {
         let small = |text: String| ui::wrap(text).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2);
-        let group = self.groups(cx).into_iter().find(|g| g.agent == h.agent).filter(|g| g.accounts.len() > 1);
+        let group = self.groups(cx).into_iter().find(|g| g.agent == h.agent);
+        let only = group.as_ref().filter(|_| h.model.is_none()).and_then(|g| self.only_default(t, g, None, cx));
+        let group = group.filter(|g| g.accounts.len() > 1);
         let spent = group.as_ref().and_then(|g| g.login()?.spent.clone());
+        let bold =
+            |w: &'static str| div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child(w);
         let body = match &h.view {
             None => div().h(px(60.)).flex().items_center().child(small("Reading this chat".into())),
             Some(Err(why)) => {
@@ -1419,6 +1565,8 @@ impl ModelSwitch {
                             .child(self.account_pick(t, &g, &h.pick, None, cx))
                             .children(spent.map(|w| ui::line(w).flex_1().text_size(px(12.)).text_color(t.bad)))
                     }))
+                    .children(only)
+                    .children(self.effort_row(t, bold("Effort"), cx))
                     .child(small(p.line(&h.name)))
                     .child(self.boxed(t, "Note", &h.note))
                     .children(self.say.as_ref().map(|f| self.boxed(t, "What to do next", f)))
@@ -1495,7 +1643,9 @@ impl ModelSwitch {
         let sure = handover::agent_of(s, &self.app.read(cx).accounts()) != Agent::Silk
             && self.app.read(cx).snap.machine(&s.machine).is_some_and(|m| handover::is_known(m, s));
         let least = if sure { 1 } else { 0 };
-        let group = self.groups(cx).into_iter().find(|g| g.agent == sub.agent).filter(|g| g.accounts.len() > least);
+        let group = self.groups(cx).into_iter().find(|g| g.agent == sub.agent);
+        let only = group.as_ref().filter(|_| sub.model.is_none()).and_then(|g| self.only_default(t, g, None, cx));
+        let group = group.filter(|g| g.accounts.len() > least);
         let spent = group.as_ref().and_then(|g| g.login()?.spent.clone());
         // (as wide as the longer one, so the two boxes line up)
         let word = |w: &'static str| {
@@ -1517,6 +1667,8 @@ impl ModelSwitch {
                     .child(word("Model"))
                     .child(div().relative().flex_none().child(trigger).children(menu)),
             )
+            .children(only)
+            .children(self.effort_row(t, word("Effort"), cx))
             .children(group.map(|g| {
                 let pick = self.account_pick(t, &g, &sub.pick, None, cx);
                 let row = div().flex().items_center().gap(px(10.)).child(word("Account")).child(pick);
@@ -1721,7 +1873,7 @@ fn answered(
 fn told(e: &CoreError, at: Landed) -> String {
     let (first, then) = match e {
         CoreError::Trust { folder_shown, .. } => {
-            (format!("It hasn't worked in {folder_shown} yet."), "Open the panel again to answer.")
+            (format!("It needs your OK to work in {folder_shown}."), "Open the panel again to answer.")
         }
         e => (e.to_string(), "What you wrote is still in the panel."),
     };
@@ -1855,6 +2007,122 @@ mod tests {
         let g = s.groups(cx).into_iter().find(|g| g.agent == Agent::Codex).unwrap();
         let m = g.models[0].clone();
         s.pick(&g, &m, window, cx);
+    }
+
+    /// Antigravity on Studio, with what it lists: Neon thinks as hard as told, Helium doesn't ask.
+    fn with_agy(s: &mut ModelSwitch, cx: &mut Context<ModelSwitch>) {
+        s.app.update(cx, |a, _| {
+            let m = a.snap.machines.iter_mut().find(|m| m.name == "studio").unwrap();
+            m.features.push(handover::AGY_MODEL.into());
+            m.antigravity =
+                Some(serde_json::from_value(serde_json::json!({"state": "ok", "signed_in": true})).unwrap());
+        });
+        let l = serde_json::json!({"agent": "antigravity", "models": [
+            {"id": "gemini-4-neon", "label": "Gemini 4 Neon", "efforts": ["low", "high"]},
+            {"id": "gemini-helium", "label": "Gemini Helium", "efforts": []}]});
+        s.got_list((Agent::Antigravity, String::new()), Some(serde_json::from_value(l).unwrap()));
+    }
+
+    fn agy_group(s: &ModelSwitch, cx: &App) -> Group {
+        s.groups(cx).into_iter().find(|g| g.agent == Agent::Antigravity).unwrap()
+    }
+
+    #[gpui::test]
+    fn the_effort_goes_along_when_the_model_has_it(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        w.update(cx, |s, window, cx| {
+            with_agy(s, cx);
+            let g = agy_group(s, cx);
+            s.pick(&g, &g.models[0], window, cx);
+            let ask = |s: &ModelSwitch, cx: &App| {
+                let r = s.request(cx).unwrap();
+                (r.model.unwrap(), r.effort)
+            };
+            assert_eq!(ask(s, cx), ("gemini-4-neon".into(), None));
+            let once = s.press.once.clone();
+            s.use_effort("low".into(), window, cx);
+            assert_ne!(s.press.once, once, "another effort is another request");
+            assert_eq!(ask(s, cx), ("gemini-4-neon".into(), Some("low".into())));
+            // what was typed comes back with its effort, and on another model without
+            typed(s, "Go on", window, cx);
+            s.back(window, cx);
+            s.pick(&g, &g.models[0], window, cx);
+            assert_eq!(ask(s, cx).1.as_deref(), Some("low"));
+            s.back(window, cx);
+            s.pick(&g, &g.models[1], window, cx);
+            assert_eq!(ask(s, cx), ("gemini-helium".into(), None));
+            // on its way it stays as it was sent
+            s.press.sending = true;
+            s.use_effort("high".into(), window, cx);
+            assert_eq!(s.picked_effort(), "");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_sub_chat_takes_an_effort(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        w.update(cx, |s, window, cx| {
+            with_agy(s, cx);
+            s.start_sub(window, cx);
+            typed(s, "Write the tests", window, cx);
+            assert_eq!(s.sub_request(cx).unwrap().effort, None);
+            let Step::Sub(sub) = &mut s.step else { panic!() };
+            (sub.agent, sub.model) = (Agent::Antigravity, Some("gemini-4-neon".into()));
+            s.use_effort("high".into(), window, cx);
+            let r = s.sub_request(cx).unwrap();
+            assert_eq!((r.model.as_deref(), r.effort.as_deref()), (Some("gemini-4-neon"), Some("high")));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn opencode_gets_its_own_model_and_no_effort(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        w.update(cx, |s, window, cx| {
+            with_agy(s, cx);
+            s.app.update(cx, |a, _| {
+                let m = a.snap.machines.iter_mut().find(|m| m.name == "studio").unwrap();
+                m.features.push(handover::OPENCODE_MODEL.into());
+                m.opencode =
+                    Some(serde_json::from_value(serde_json::json!({"state": "ok", "signed_in": true})).unwrap());
+            });
+            let l = serde_json::json!({"agent": "opencode", "models": [
+                {"id": "opencode/big-pickle", "label": "Big Pickle", "efforts": ["low", "high"]}]});
+            s.got_list((Agent::OpenCode, String::new()), Some(serde_json::from_value(l).unwrap()));
+            let g = s.groups(cx).into_iter().find(|g| g.agent == Agent::OpenCode).unwrap();
+            assert_eq!(g.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["opencode/big-pickle"]);
+            s.pick(&g, &g.models[0], window, cx);
+            s.use_effort("high".into(), window, cx);
+            assert!(s.efforts(cx).is_empty() && s.effort(cx).is_none(), "the helper refuses one");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_antigravity_chat_takes_another_effort(cx: &mut gpui::TestAppContext) {
+        let agy = serde_json::json!({"agent": "antigravity", "account": "antigravity", "model": "Gemini Helium",
+            "flags": {"model": "gemini-4-neon", "effort": "low"}});
+        let w = open(agy, cx);
+        w.update(cx, |s, window, cx| {
+            with_agy(s, cx);
+            let chat = s.session(cx).cloned().unwrap();
+            assert_eq!(agy_group(s, cx).next(&chat).unwrap().id, "gemini-4-neon", "what the next message goes to");
+            // Neon counts from the next message: a click on it changes nothing, one on Helium takes it back
+            let g = agy_group(s, cx);
+            assert_eq!(g.models.iter().map(|m| g.is_on(m, &chat)).collect::<Vec<_>>(), [true, false]);
+            s.pick(&g, &g.models[0], window, cx);
+            assert!(!s.open && !s.press.sending);
+            s.show(window, cx);
+            s.pick(&g, &g.models[1], window, cx);
+            assert!(s.press.sending && s.on_list());
+            s.press.sending = false;
+            s.own_effort("max".into(), window, cx);
+            assert!(!s.press.sending, "one it doesn't have");
+            s.own_effort("high".into(), window, cx);
+            assert!(s.press.sending);
+        })
+        .unwrap();
     }
 
     #[gpui::test]
@@ -2238,6 +2506,7 @@ mod tests {
                 folder_shown: "code/site".into(),
                 message: "Asks".into(),
                 declined: false,
+                own: None,
             });
             s.send_hand(true, false, window, cx);
             assert_eq!(s.request(cx).unwrap().when.as_deref(), Some("now"), "yes to the question is the same press");

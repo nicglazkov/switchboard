@@ -384,6 +384,35 @@ class WakeTest(unittest.TestCase):
         self.now[0] += sleep_mod.JUST + 1
         self.assertNotEqual(self.ask(app, how='whole')['job'], jid, 'it went to sleep again since')
 
+    def test_one_put_to_sleep_again_right_after_is_a_new_start(self):  # (#727)
+        app = self.asleep()
+        jid = self.ask(app, how='whole')['job']
+        app.jobs[jid].update(state='done', finished=self.now[0])
+        self.now[0] += 5
+        app.fleet.mark_stopped('desk', sid(1))
+        for _ in range(2):  # its computer's own list says so too by now
+            self.now[0] += 5
+            app.fleet.poll()
+            app.fleet.snapshot()
+        self.assertTrue(self.ask(app)['asleep'])
+        again = self.ask(app, how='whole')['job']
+        self.assertNotEqual(again, jid)
+        self.assertEqual(self.ask(app, how='whole')['job'], again, 'and two clicks are still one start')
+
+    def test_a_copy_or_a_failed_start_leaves_it_asleep(self):  # (#733)
+        for req, state in (({'fork': True}, 'done'), ({}, 'error')):
+            app = self.asleep()
+            jid = self.ask(app, how='whole')['job']
+            app.jobs[jid].update(state='done', finished=self.now[0])
+            self.now[0] += 5
+            app.fleet.mark_stopped('desk', sid(1))
+            other = 'ef' * 6
+            app.jobs[other] = {'kind': 'resume', 'machine': 'desk', 'state': 'running', 'started': self.now[0],
+                               'plan': {'req': dict(req, sid=sid(1), verb='resume')}}
+            app._finish(other, {'state': state})
+            self.now[0] += 5
+            self.assertNotIn(self.ask(app, how='whole')['job'], (jid, other))
+
     def test_one_that_failed_can_be_tried_again(self):
         app = self.asleep()
         jid = self.ask(app, how='whole')['job']

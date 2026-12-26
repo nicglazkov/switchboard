@@ -4,7 +4,7 @@ description: Every keyboard shortcut in the Switchboard desktop app, on Mac, Win
 
 # Keyboard shortcuts
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+<p class="sb-meta">Last validated: Dec 26, 2026</p>
 
 This page lists every keyboard shortcut in the Switchboard desktop app. Where a table has one column of keys,
 use ++ctrl++ on Windows and Linux in place of ++cmd++.
@@ -24,6 +24,7 @@ use ++ctrl++ on Windows and Linux in place of ++cmd++.
 | ++cmd+o++ | ++ctrl+o++ | Find a chat and open it in a terminal |
 | ++cmd+b++ | ++ctrl+b++ | Open History |
 | ++cmd+1++ | ++ctrl+1++ | Show the board |
+| ++cmd+f++ | ++ctrl+shift+f++ | In a chat or a terminal, [find text](chats.md#find-text-in-a-chat) |
 | ++cmd+shift+m++ | ++ctrl+shift+m++ | In a chat, open the panel to [switch models or start a sub-chat](chats.md#switch-models-or-start-a-sub-chat) |
 | ++cmd+shift+y++ | ++ctrl+shift+y++ | Open or close the list of [what your agent needs from you](chats.md#what-your-agent-needs-from-you). On the board, that of every chat |
 | ++cmd+shift+h++ | ++ctrl+shift+h++ | Switch between the board and [the harbor](features/harbor.md) |
@@ -90,6 +91,15 @@ copies the selection, or pastes when nothing is selected. See [Terminals](termin
 | ++cmd+backspace++ | None | Delete to the start of the line |
 | ++cmd+plus++, ++cmd+minus++, ++cmd+0++ | ++ctrl+plus++, ++ctrl+minus++, ++ctrl+0++ | Make the text bigger, smaller or its usual size |
 | ++cmd+shift+r++ | ++ctrl+shift+r++ | Redraw the terminal |
+
+## In the find bar
+
+| Key | What it does |
+|---|---|
+| ++enter++ | Go to the next match |
+| ++shift+enter++ | Go to the previous match |
+| ++tab++, ++shift+tab++ | Move between the field and the buttons |
+| ++esc++ | Close the bar and go back to the chat |
 
 ## In the command palette
 

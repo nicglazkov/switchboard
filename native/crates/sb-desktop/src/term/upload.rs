@@ -206,10 +206,10 @@ impl TermTab {
     /// The person closed a card. A message it showed is settled with that.
     pub(super) fn close_card(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(at) = self.uploads.iter().position(|u| u.id == id) else { return };
-        if let UpState::Wrote(of, ..) = self.uploads.remove(at).state {
+        if let UpState::Wrote(of, _, _, text) = self.uploads.remove(at).state {
             match of {
                 Wrote::Message(id) => self.app.update(cx, |a, cx| a.unsent_drop(&[id], cx)),
-                Wrote::Box(_) => self.box_card_closed(cx),
+                Wrote::Box(_) => self.box_card_closed(&text, cx),
             }
         }
         cx.notify();

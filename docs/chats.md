@@ -4,7 +4,7 @@ description: Start chats on any computer, and know what going back to a chat wil
 
 # Chats and what they cost
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+<p class="sb-meta">Last validated: Dec 26, 2026</p>
 
 A chat is one Claude Code conversation running on one of your computers. This page is an overview of what
 Switchboard lets you do with chats: start one on any computer, see what your next message would cost, and take
@@ -119,6 +119,28 @@ keys go from one thing to the next, and ++tab++ goes through the buttons.
 An agent's permission questions are never on this list. Answer those in the chat. If a tick can't be saved, the
 thing is open again with the reason and **Try again**. If something was answered on another device while you were
 typing, your text stays until you remove it.
+
+## Find text in a chat
+
+Press ++cmd+f++ on a Mac, or ++ctrl+shift+f++ on Windows and Linux. Plain ++ctrl+f++ goes to the agent there.
+**Find in this chat** in the menu does the same.
+
+A small bar opens at the top right. Type a word, and the bar says how many matches there are, such as **3 of 12**.
+++enter++ goes to the next one, ++shift+enter++ to the previous one, and ++esc++ closes the bar. Capital and small
+letters count as the same. Nothing you type in the bar reaches the agent.
+
+A match on the screen is marked where it is. Claude Code and Codex keep only what's on the screen, so Switchboard
+looks for the rest in the chat's saved messages. Those matches are in a list under the bar, with who wrote them, when,
+and the words around them. They can't be shown in the terminal itself.
+
+On the page of an Antigravity or OpenCode chat, or of a chat that is asleep, the page scrolls to the match and loads older
+messages when it needs to. If a chat that is asleep asks whether to start it, the question goes away while you look.
+**Start** stays beside the message box.
+
+In a very long chat only the newest part is searched, about 4 million letters. The bar says so. A text
+with more than 10,000 matches shows the newest 10,000.
+
+This is in the desktop app. The phone apps don't have it yet.
 
 ## Continue on another computer
 

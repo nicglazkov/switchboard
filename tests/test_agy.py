@@ -273,8 +273,8 @@ class SetupTest(RpcBase):
         self.assertEqual(self.argv('codex', 'install')[-1], 'set -o pipefail; curl -fsSL https://chatgpt.com/codex/install.sh | sh')
         with mock.patch.object(self.sb, 'IS_WIN', True):
             self.assertEqual(self.sb.setup_argv('claude', 'install')[-1], 'irm https://claude.ai/install.ps1 | iex')
-            self.assertIsNone(self.sb.setup_argv('codex', 'install'))
-            self.assertFalse(self.ask('agent_install', agent='codex')['ok'])
+            self.assertEqual(self.sb.setup_argv('codex', 'install')[-1], 'irm https://chatgpt.com/codex/install.ps1 | iex')
+            self.assertTrue(self.ask('agent_install', agent='codex')['ok'])
         self.assertIsNone(self.sb.setup_argv('claude', 'update'), 'there is none')
 
     @unittest.skipIf(WIN, 'paths of macOS and Linux')
@@ -291,6 +291,41 @@ class SetupTest(RpcBase):
         self.assertIn("doesn't run", self.ask('agent_update', agent='codex')['error'])
         self.put('codex', 'old/codex', '0.127.9')
         self.assertIn("can't update itself", self.ask('agent_update', agent='codex')['error'])
+
+    def test_codex_on_windows_is_found_where_its_installer_puts_it(self):
+        d = self.tmp / 'Local' / 'Programs' / 'OpenAI' / 'Codex' / 'bin'
+        d.mkdir(parents=True)
+        (d / 'codex.exe').write_text('')
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp / 'Local')):
+            self.assertIn(str(d / 'codex.exe'), self.sb._codex_candidates())
+            with mock.patch.object(self.sb, 'setup_look', lambda agent, *a, **k: (str(d / 'codex.exe'), '0.180.0') if agent == 'codex' else (None, None)):
+                said = self.sb.setup_or_nothing(time.time(), None)['agent_setup']['codex']
+            self.assertEqual((said['version'], said['update']), ('0.180.0', 'codex update'))
+        with mock.patch.object(self.sb, 'IS_WIN', False), mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp / 'Local')):
+            self.assertNotIn(str(d / 'codex.exe'), self.sb._codex_candidates())
+
+    def test_an_older_standalone_codex_on_windows_says_what_to_do(self):
+        d = self.tmp / 'Programs' / 'OpenAI' / 'Codex' / 'bin'
+        d.mkdir(parents=True)
+        attrs, real, exe = [0x10], os.lstat, str(d / 'codex.exe')
+        said = [None, None]
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp)), \
+                mock.patch.object(self.sb, 'setup_look', lambda agent, *a, **k: tuple(said) if agent == 'codex' else (None, None)), \
+                mock.patch.object(self.sb.os, 'lstat', lambda p, **k: mock.Mock(st_file_attributes=attrs[0]) if p == d else real(p, **k)):
+            row = lambda: self.sb.setup_or_nothing(time.time(), None)['agent_setup']['codex'].get('old_copy', False)
+            (d / 'codex.exe').write_text('')
+            self.assertFalse(row())
+            (d / 'rg.exe').write_text('')
+            for said[:] in ((exe, None), (exe, '0.125.0'), (exe, '0.130.0')):  # one that doesn't start, one without `codex update`, one with it
+                self.assertTrue(row(), said)
+                for verb in ('agent_install', 'agent_update') if said[1] else ('agent_install',):
+                    self.assertIn('answer y', self.ask(verb, agent='codex')['error'], (verb, said))
+            said[:] = (str(self.tmp / 'npm' / 'codex.cmd'), '0.180.0')  # another one works, and is updated its own way
+            self.assertFalse(row())
+            self.assertTrue(self.ask('agent_update', agent='codex')['ok'])
+            said[:], attrs[0] = (exe, '0.180.0'), 0x410  # a junction: a current install
+            self.assertFalse(row())
+            self.assertTrue(self.ask('agent_update', agent='codex')['ok'])
 
     def test_one_from_winget(self):
         with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(self.sb.os.path, 'realpath', lambda p: os.sep.join(('C:', 'WinGet', 'Packages', 'claude.exe'))):
@@ -309,6 +344,12 @@ class SetupTest(RpcBase):
                 mock.patch.object(self.sb, 'codex_exe', return_value=None), mock.patch.object(self.sb, 'claude_version', lambda *a: asked.append(1)):
             r = self.sb.rpc({'verb': 'list'}, NOW, agents=[])
         self.assertEqual((r['agent_setup']['claude'], len(asked)), ({'here': True, 'version': None, 'update': None}, 1))
+
+    def test_a_key_set_for_every_program_is_told_and_never_shown(self):
+        with mock.patch.object(self.sb, 'setup_look', self.look), mock.patch.dict(os.environ, ANTHROPIC_API_KEY='made-up-key'):
+            r = self.sb.rpc({'verb': 'list'}, NOW, agents=[])
+        self.assertIs(r['agent_setup']['claude']['key_set'], True)
+        self.assertNotIn('made-up-key', str(r))
 
     def test_a_codex_that_was_slow_once_is_asked_anew_at_the_click_and_after(self):
         import subprocess

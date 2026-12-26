@@ -1,5 +1,6 @@
-//! A chat without a terminal (Antigravity, #95): its messages as the server gives them, what it asks, and what is on
-//! its way to it. No drawing and no network here, only what the chat page of every window shows and may do.
+//! A chat without a terminal (Antigravity #95, OpenCode #715): its messages as the server gives them, what it asks,
+//! and what is on its way to it. No drawing and no network here, only what the chat page of every window shows and
+//! may do.
 //!
 //! What may be said about a message is kept strict: it is "sent" only when the server says so, a new try of one that
 //! may have arrived carries the same id (the server takes an id once), and nothing here ever picks an answer.
@@ -10,10 +11,12 @@ use std::hash::{BuildHasher, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
+use crate::accounts::Agent;
 use crate::api::{lenient_opt, lenient_vec};
 
-/// The agent's name in rows and requests.
+/// The agents' names in rows and requests.
 pub const ANTIGRAVITY: &str = "antigravity";
+pub const OPENCODE: &str = "opencode";
 /// The longest message the server takes.
 pub const SAY_MAX: usize = 20_000;
 
@@ -28,11 +31,11 @@ pub fn new_id() -> String {
     format!("{:016x}{:016x}", half(1), half(2))
 }
 
-// ---------- a computer's Antigravity ----------
+// ---------- a computer's Antigravity or OpenCode ----------
 
-/// `machines[].antigravity`. Missing while the setting is off, and from a helper that can't do it yet.
+/// `machines[].antigravity` and `.opencode`. Missing while the setting is off, and from a helper that can't do it yet.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ApiAntigravity {
+pub struct ApiAcp {
     #[serde(default, deserialize_with = "lenient_opt")]
     pub state: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -51,6 +54,9 @@ pub struct ApiAntigravity {
     /// With "unknown": what somebody has to do there first.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub why: Option<String>,
+    /// Why there is no list of its models, and what to do about it.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub models_note: Option<String>,
 }
 
 /// Whether Windows computers are offered for Antigravity. The real one has been tried there (#603). With false the apps
@@ -60,6 +66,15 @@ pub const AGY_ON_WINDOWS: bool = true;
 /// Antigravity isn't offered on a computer with this system.
 pub fn agy_held_back(os: Option<&str>) -> bool {
     os == Some("windows") && !AGY_ON_WINDOWS
+}
+
+/// The same for either agent. OpenCode chats don't run on Windows yet (#715).
+pub fn held_back(agent: Agent, os: Option<&str>) -> bool {
+    match agent {
+        Agent::Antigravity => agy_held_back(os),
+        Agent::OpenCode => os == Some("windows"),
+        _ => false,
+    }
 }
 
 /// Said when nobody can tell whether a start arrived.
@@ -74,7 +89,7 @@ pub fn start_failed(why: &str, maybe: bool) -> String {
 pub const NO_SIGN_IN: &str =
     "Windows doesn't let Antigravity use a sign-in over SSH. Link that computer with the Switchboard node first.";
 
-/// What runs in a terminal tab for Antigravity on one computer, only ever after a press.
+/// What runs in a terminal tab for such an agent on one computer, only ever after a press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgyRun {
     SignIn,
@@ -82,7 +97,7 @@ pub enum AgyRun {
     Update,
 }
 
-/// Google's own way to install it, for the person to run.
+/// The maker's own way to install it, for the person to run.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiInstall {
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -101,7 +116,7 @@ pub enum AgyState {
     Unknown,
 }
 
-impl ApiAntigravity {
+impl ApiAcp {
     pub fn state(&self) -> AgyState {
         match self.state.as_deref() {
             // (over SSH on Windows nobody can tell, and an older server calls that ok)
@@ -118,7 +133,7 @@ impl ApiAntigravity {
         self.can_sign_in != Some(false)
     }
 
-    /// The button that would make it work there, and what it runs when that is Google's installer. None: there is
+    /// The button that would make it work there, and what it runs when that is the maker's installer. None: there is
     /// nothing to press.
     pub fn fix(&self) -> Option<(AgyRun, &'static str, Option<&str>)> {
         let cmd = self.install.as_ref().and_then(|i| i.command.as_deref()).filter(|c| !c.trim().is_empty());
@@ -134,19 +149,20 @@ impl ApiAntigravity {
         }
     }
 
-    /// Why no chat can start on `label`, in a sentence. None when one can.
-    pub fn why_not(&self, label: &str) -> Option<String> {
+    /// Why no chat of `agent` can start on `label`, in a sentence. None when one can.
+    pub fn why_not(&self, agent: Agent, label: &str) -> Option<String> {
+        let name = agent.name();
         Some(match self.state() {
             AgyState::Ready => return None,
-            AgyState::SignedOut if !self.may_sign_in() => format!("Antigravity can't start on {label} yet."),
-            AgyState::SignedOut => format!("Antigravity is signed out on {label}."),
-            AgyState::Missing => format!("Antigravity isn't installed on {label}."),
+            AgyState::SignedOut if !self.may_sign_in() => format!("{name} can't start on {label} yet."),
+            AgyState::SignedOut => format!("{name} is signed out on {label}."),
+            AgyState::Missing => format!("{name} isn't installed on {label}."),
             AgyState::Old => match (&self.version, &self.need) {
-                (Some(v), Some(n)) => format!("Antigravity {v} on {label} is too old. It needs {n} or newer."),
-                _ => format!("Antigravity on {label} is too old."),
+                (Some(v), Some(n)) => format!("{name} {v} on {label} is too old. It needs {n} or newer."),
+                _ => format!("{name} on {label} is too old."),
             },
             AgyState::Unknown if self.why.is_some() => self.why.clone()?,
-            AgyState::Unknown => format!("Switchboard doesn't know yet if Antigravity works on {label}."),
+            AgyState::Unknown => format!("Switchboard doesn't know yet if {name} works on {label}."),
         })
     }
 }
@@ -177,6 +193,11 @@ pub struct ApiTranscript {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ApiItem {
     pub k: String,
+    /// Where its record starts in the chat, and when it was written.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub o: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub ts: Option<f64>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub id: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -191,6 +212,9 @@ pub struct ApiItem {
     pub path: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub cmd: Option<String>,
+    /// What the person pasted, apart from what they typed.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub paste: Option<String>,
     /// A result: what the tool printed.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub out: Option<String>,
@@ -201,7 +225,7 @@ pub struct ApiItem {
     /// A note: what happened ("stopped", "error").
     #[serde(default, deserialize_with = "lenient_opt")]
     pub what: Option<String>,
-    /// A note the app can help with: "sign_in", "agy_answers".
+    /// A note the app can help with: "sign_in", "agy_answers", "opencode_answers".
     #[serde(default, deserialize_with = "lenient_opt")]
     pub code: Option<String>,
 }
@@ -405,7 +429,7 @@ pub enum Row<'a> {
     Note {
         text: &'a str,
         sign_in: bool,
-        /// Answering Antigravity's questions is off for that computer: its page in Settings has the switch.
+        /// Answering that agent's questions is off for that computer: its page in Settings has the switch.
         answers: bool,
     },
 }
@@ -429,6 +453,11 @@ impl Page {
     /// Where older messages end, when there are any.
     pub fn before(&self) -> Option<u64> {
         (self.loaded && self.more).then_some(self.start)
+    }
+
+    /// What of the chat is here: from where, to where, and how many things. The same again: nothing new was read.
+    pub fn span(&self) -> (u64, u64, usize) {
+        (self.start, self.end, self.items.len())
     }
 
     /// What came for `after` (None: the newest). An answer for another place than the page is at now is old: dropped.
@@ -574,7 +603,11 @@ impl Page {
                 ("think", Some(t)) => out.push(Row::Thought(t)),
                 ("note", Some(text)) => {
                     let code = |c| i.code.as_deref() == Some(c);
-                    out.push(Row::Note { text, sign_in: code("sign_in"), answers: code("agy_answers") })
+                    out.push(Row::Note {
+                        text,
+                        sign_in: code("sign_in"),
+                        answers: code("agy_answers") || code("opencode_answers"),
+                    })
                 }
                 // (this one comes with no words of its own)
                 ("note", None) if i.what.as_deref() == Some("stopped") => {
@@ -827,13 +860,13 @@ mod tests {
 
     #[test]
     fn only_what_can_work_is_offered() {
-        let a = |v: serde_json::Value| serde_json::from_value::<ApiAntigravity>(v).unwrap();
+        let a = |v: serde_json::Value| serde_json::from_value::<ApiAcp>(v).unwrap();
         let out = a(serde_json::json!({"state": "signed_out"}));
         assert_eq!(out.fix(), Some((AgyRun::SignIn, "Sign in", None)));
         assert_eq!(a(serde_json::json!({"state": "signed_out", "can_sign_in": false})).fix(), None);
         let far = a(serde_json::json!({"state": "ok", "can_sign_in": false}));
         assert_eq!((far.state(), far.fix()), (AgyState::SignedOut, None));
-        assert_eq!(far.why_not("Tower").as_deref(), Some("Antigravity can't start on Tower yet."));
+        assert_eq!(far.why_not(Agent::Antigravity, "Tower").as_deref(), Some("Antigravity can't start on Tower yet."));
         assert_eq!(
             a(serde_json::json!({"state": "ok", "can_sign_in": false, "signed_in": true})).state(),
             AgyState::Ready
@@ -857,7 +890,8 @@ mod tests {
 
     #[test]
     fn a_computer_says_why_nothing_can_start_there() {
-        let a = |v: serde_json::Value| serde_json::from_value::<ApiAntigravity>(v).unwrap().why_not("Studio");
+        let a =
+            |v: serde_json::Value| serde_json::from_value::<ApiAcp>(v).unwrap().why_not(Agent::Antigravity, "Studio");
         assert_eq!(a(serde_json::json!({"state": "ok", "signed_in": null})), None);
         assert_eq!(a(serde_json::json!({"state": "signed_out"})).unwrap(), "Antigravity is signed out on Studio.");
         assert_eq!(a(serde_json::json!({"state": "missing"})).unwrap(), "Antigravity isn't installed on Studio.");

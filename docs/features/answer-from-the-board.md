@@ -146,13 +146,13 @@ tool when a chat starts, so chats that are already running get it the next time 
 starts may change this list without asking you first, unless you have a rule of your own that says otherwise. Claude Code in a
 chat you start in a terminal decides for itself if it asks.
 
-## Answer Antigravity's questions
+## Answer Antigravity's and OpenCode's questions
 
-This is off on every computer until you turn it on. While it's off, every permission question of an Antigravity chat gets a no,
+This is off on every computer until you turn it on. While it's off, every permission question of an Antigravity or OpenCode chat gets a no,
 and the chat says so. To turn it on:
 
 1. Open **Settings** in the desktop app, then **Computers**, and pick the computer the chats run on.
-2. Turn on **Answer Antigravity's questions**.
+2. Turn on **Answer Antigravity's questions** or **Answer OpenCode's questions**.
 
 Then a question waits in the chat, and you can answer it in the desktop app on any of your computers. Anyone who can open your
 Switchboard can answer too. Unless it takes keys only, that's everyone on your home network. Phones can't answer yet.

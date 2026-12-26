@@ -621,7 +621,7 @@ impl ForYou {
     pub(crate) fn send(&mut self, keys: &[String], window: &mut Window, cx: &mut Context<Self>) {
         let sleeps = |k: &&String| {
             let s = self.app.read(cx).snap.session(k);
-            s.is_some_and(|s| !s.alive && !s.is_antigravity())
+            s.is_some_and(|s| !s.alive && !s.is_acp())
         };
         let (asleep, up): (Vec<&String>, Vec<&String>) = keys.iter().partition(sleeps);
         self.todos.update(cx, |t, cx| up.into_iter().for_each(|k| t.send(k, cx)));

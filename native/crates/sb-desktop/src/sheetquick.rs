@@ -1,8 +1,6 @@
 //! The New sheet as one small box at the bottom of the harbor: a message, the account, where it goes, Start. It's the
 //! same sheet with the same defaults and the same start, drawn smaller; "More" opens it whole.
 
-use sb_core::accounts::Agent;
-
 use super::*;
 use crate::acct_ui as au;
 use crate::view::StartNew;
@@ -55,7 +53,7 @@ impl NewSheet {
 
     /// The last start of this message got no answer, now or before the box was opened.
     pub(super) fn in_doubt(&self, cx: &App) -> bool {
-        self.unsure || (self.agy_on(cx) && self.agy_doubt(&self.msg.read(cx).value(), cx))
+        self.unsure || (self.agy_on(cx) && self.agy_doubt(&self.msg.read(cx).value(), cx).is_some())
     }
 
     /// The box sent its message: it's no draft any more, so a New sheet opened meanwhile can't start it again.
@@ -82,14 +80,14 @@ impl NewSheet {
         let place = self.where_text(cx);
         let doubt = self.in_doubt(cx);
         // A start left open in the New sheet comes back with its agent, which has no accounts to pick from.
-        let agy = self.agy_on(cx).then(|| {
+        let agy = self.acp(cx).map(|agent| {
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .text_color(t.dim)
-                .child(au::outline_mark(&t, Agent::Antigravity, 14., t.dim))
-                .child(Agent::Antigravity.name())
+                .child(au::outline_mark(&t, agent, 14., t.dim))
+                .child(agent.name())
                 .into_any_element()
         });
         let maybe = sb_core::talk::MAYBE_STARTED;

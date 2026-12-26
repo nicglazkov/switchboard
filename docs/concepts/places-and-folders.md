@@ -89,6 +89,11 @@ Saying yes records the same answer that accepting Claude Code's own prompt would
 again in its terminal. If you once said no to that folder in Claude Code, the app tells you, and it asks again
 every time. It never opens that folder without asking.
 
+OpenCode chats have one more question, also inside the Claude folder. A project can bring OpenCode settings of its own
+(`opencode.json`, `opencode.jsonc` or a `.opencode` folder), and OpenCode starts the plugins and MCP servers in them right away. They
+can do anything you can on that computer, and Switchboard can't ask you first. So say yes only if you trust who made the
+project. Switchboard remembers the yes for that folder and asks again when those settings change.
+
 Files shows where each folder stands before you start anything: **Claude can work here**, **Claude hasn't worked
 here yet** or **You said no to Claude here before**.
 

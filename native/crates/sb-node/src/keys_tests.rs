@@ -795,18 +795,25 @@ async fn computers_the_hub_already_lists_are_asked_once_to_switch() {
         {"name": "away", "label": "Away", "online": false, "version": "0.8.1"},
         {"name": "busy", "label": "Busy", "online": true, "version": "0.8.1"},
     ]);
-    let answering = newer.clone();
-    *hub.rpc.lock().unwrap() = Some(Box::new(move |machine, req| match machine {
-        "new" => {
-            assert_eq!(req["verb"], "node.keys");
-            (200, answering.node_keys(req))
+    let (answering, asked) = (newer.clone(), Arc::new(Mutex::new(Vec::new())));
+    let note = asked.clone();
+    *hub.rpc.lock().unwrap() = Some(Box::new(move |machine, req| {
+        // once "new" is paired, home's own look sends it the list of devices too, before or after what is checked here
+        if (machine, req["verb"].as_str()) == ("new", Some("node.roster")) {
+            return (503, json!({"ok": false, "error": "not linked"}));
         }
-        "busy" => (504, json!({"ok": false, "error": "timed out"})),
-        // what an older helper's sb.py says to a verb it does not know
-        _ => (200, json!({"ok": false, "error": "unknown verb: node.keys"})),
+        assert_eq!(req["verb"], "node.keys");
+        note.lock().unwrap().push(machine.to_string());
+        match machine {
+            "new" => (200, answering.node_keys(req)),
+            "busy" => (504, json!({"ok": false, "error": "timed out"})),
+            // what an older helper's sb.py says to a verb it does not know
+            _ => (200, json!({"ok": false, "error": "unknown verb: node.keys"})),
+        }
     }));
     home.walk_now().await;
-    assert_eq!(*hub.asked.lock().unwrap(), vec!["old".to_string(), "new".to_string(), "busy".to_string()]);
+    home.publish_now().await; // (so that the list was sent by now, in every run)
+    assert_eq!(*asked.lock().unwrap(), vec!["old".to_string(), "new".to_string(), "busy".to_string()]);
 
     let devices = home.devices().unwrap();
     assert_eq!(devices.len(), 1);
@@ -823,7 +830,7 @@ async fn computers_the_hub_already_lists_are_asked_once_to_switch() {
 
     // asked once: only the one that could not answer is asked again
     home.walk_now().await;
-    assert_eq!(hub.asked.lock().unwrap()[3..], ["busy".to_string()]);
+    assert_eq!(asked.lock().unwrap()[3..], ["busy".to_string()]);
 
     // the new one kept its hub link settings, noted home, and now reaches it by key
     let cfg = crate::load_from(&nd.join("node.json")).unwrap();

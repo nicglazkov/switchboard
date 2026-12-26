@@ -25,25 +25,50 @@ fn claude_box(rows: &[String], top: usize) -> Option<(usize, usize)> {
     (top + 2..rows.len()).find(|i| rows[*i].trim().starts_with(end)).map(|end| (top + 1, end))
 }
 
+/// The rows of Codex's box: `›` between the last two lines on the screen.
+fn codex_box(rows: &[String]) -> Option<(usize, usize)> {
+    let line = |r: &String| r.trim().starts_with("────");
+    let end = rows.iter().rposition(line)?;
+    let top = rows[..end].iter().rposition(line)? + 1;
+    mark(&rows[top], '›').then_some((top, end))
+}
+
 /// Whether the screen of a Codex or a Claude Code chat shows its text box. `rows`: from top to bottom.
 pub fn has_box(rows: &[String], codex: bool) -> bool {
     const MARKS: [char; 3] = ['❯', '›', '>'];
     // (a permission can stand in a frame)
     let bare = |r: &String| r.trim().trim_start_matches('│').trim().to_string();
     let option = |r: &String| MARKS.iter().any(|m| bare(r).starts_with(*m) && !mark(&bare(r), *m));
-    let found = if codex {
-        rows.iter().rposition(|r| r.trim().starts_with('›')).map(|at| (at, at))
-    } else {
-        (0..rows.len()).rev().find_map(|top| claude_box(rows, top))
-    };
+    let found = if codex { codex_box(rows) } else { (0..rows.len()).rev().find_map(|top| claude_box(rows, top)) };
     let Some((top, end)) = found else { return false };
-    // Under the box there may be hints and a short status line of the person's own, with lines in it, but no choice.
+    // Under the box there may be hints and a short status line of the person's own, with lines in it, but no choice,
+    // and no `!`: then this is a sent message, and the box under it takes a command for the shell.
     let below = &rows[end + 1..];
-    let filled = below.iter().filter(|r| !r.trim().trim_matches('─').is_empty()).count();
+    let filled: Vec<_> = below.iter().filter(|r| !r.trim().trim_matches('─').is_empty()).collect();
     // Claude Code's own last row says its mode, whatever is above it. A menu or a permission takes that row away.
-    let mode =
-        !codex && below.iter().rev().find(|r| !r.trim().is_empty()).is_some_and(|r| r.trim().starts_with(['⏸', '⏵']));
-    !rows[top..=end].iter().any(option) && (filled <= 3 || mode) && !below.iter().any(|r| bare(r).starts_with(MARKS))
+    // Only a hint at the right edge may be under it.
+    let hint = filled.last().is_some_and(|r| r.starts_with("          "));
+    let mode = |r: &&String| r.trim().starts_with(['⏸', '⏵']);
+    let mode = !codex && filled.iter().rev().take(1 + usize::from(hint)).any(mode);
+    // (a long title takes more rows in a narrow window)
+    let few = filled.len() <= if codex { 4 } else { 3 };
+    let other = |r: &String| bare(r).starts_with(MARKS) || bare(r).starts_with('!');
+    // Also `!` behind the mark runs as a command.
+    let shell = bare(&rows[top]).trim_start_matches(MARKS).trim_start().starts_with('!');
+    // All that belongs to a box is indented. At the left edge stand a reply, and the computer's own prompt once the
+    // agent has ended.
+    // (such a prompt can have a frame of its own)
+    let indented = |r: &String| r.trim().is_empty() || r.starts_with(char::is_whitespace) || r.starts_with('─');
+    let keys = |r: &String| {
+        let r = r.to_lowercase();
+        ["enter to", "esc to cancel", "esc to close", "esc to go back"].iter().any(|k| r.contains(k))
+    };
+    !shell
+        && !rows[top..=end].iter().any(option)
+        && rows[top + 1..=end].iter().all(|r| indented(r) || r.starts_with(['│', '╰']))
+        && below.iter().all(indented)
+        && (few || mode)
+        && !below.iter().any(|r| other(r) || keys(r))
 }
 
 #[cfg(test)]
@@ -66,7 +91,9 @@ mod tests {
     fn a_text_box_is_told_from_a_menu() {
         assert!(has("> hi\n\n──────\n❯ \n──────\n  ? for shortcuts\n\n"));
         assert!(has("───── Photos ──\n❯\u{a0}two\n  rows\n──────\n  plan mode on"));
-        assert!(codex("› hi\n\n* Done\n\n› Ask Codex to do anything\n\n  gpt · ~/photos"));
+        assert!(codex(
+            "› hi\n\n* Done\n\n──────\n› Ask Codex to do anything\n──────\n  gpt · ~/photos\n  ? for shortcuts"
+        ));
         assert!(!has("──────\n Edit file\n──────\n Do you want to?\n ❯ 1. Yes\n   2. No"));
         assert!(!has("❯ hi\n\nWhere?\n  1. Local\n❯ 2. Cloud\n\nEsc to cancel"));
         assert!(!has("──────\n❯ 1. Local\n  2. Cloud\n──────\n  3. Chat about this"));
@@ -126,5 +153,77 @@ mod tests {
         assert!(!has(" Bash command\n ❯ 1. Yes\n   2. No\n\n› main"), "a status line with Codex's mark");
         assert!(!has("› Ask Codex to do anything\n\n  gpt"));
         assert!(!codex("──────\n❯ \n──────\n"));
+    }
+
+    #[test]
+    fn a_shell_line_under_a_sent_message_is_no_box() {
+        // the text would run as a command
+        assert!(!codex("› hi\n──────\n!\n──────\n  gpt · ~/photos\n      Shell mode"));
+        assert!(!codex("──────\n› hi\n──────\n!\n──────\n  gpt · ~/photos\n      Shell mode"));
+        assert!(!codex("──────\n› hi\n\n* Hi!\n──────\n! ls\n──────\n  gpt"));
+    }
+
+    #[test]
+    fn a_shell_line_under_a_line_and_a_message_is_no_box() {
+        assert!(!has("──────\n❯ hi\n\n* Hi!\n──────\n! \n──────\n  ! for shell mode"));
+        assert!(!has("──────\n❯ hi\n──────\n! ls\n──────\n  ⏸ manual mode on"));
+        assert!(!has("╭──────╮\n│ > hi │\n╰──────╯\n╭──────╮\n│ ! ls │\n╰──────╯"));
+    }
+
+    #[test]
+    fn codex_box_is_what_stands_between_the_last_two_lines() {
+        let box_of = |text: &str, below: &str| format!("* Done\n──────\n› {text}\n──────\n{below}");
+        assert!(codex(&box_of("one\n  two\n\n  three\n  four\n  five", "  gpt")), "several lines typed");
+        assert!(codex(&box_of("", "  gpt ·\n  a title that\n  is long\n  esc to interrupt")), "a narrow window");
+        assert!(!codex(&box_of("", "  Pick one\n  Photos\n  Music\n  Films\n  enter select")), "a box from before");
+        assert!(!codex(&box_of("", "  Pick one\n› 1. Photos\n  2. Music")));
+        assert!(!codex("──────\n› 1. Yes\n  2. No\n──────\n  enter to confirm"));
+        assert!(!codex("› hi\n\n* Done"), "a sent message, while no box is drawn");
+    }
+
+    #[test]
+    fn a_box_that_starts_with_a_command_is_no_box() {
+        for s in ["──────\n❯ ! ls\n──────", "──────\n❯ !ls\n──────", "╭──────╮\n│ > !ls │\n╰──────╯"]
+        {
+            assert!(!has(s), "{s}");
+        }
+        assert!(!codex("──────\n› !ls\n──────\n  gpt"));
+        assert!(codex("──────\n› hi!\n──────\n  gpt"));
+    }
+
+    #[test]
+    fn a_conversation_between_two_lines_is_no_box() {
+        let past = "──────\n› hi\n\n• Hi!\n\n──────";
+        assert!(!codex(past));
+        assert!(!codex(&format!("{past}\n  Pick one\n  Photos\n  Music")));
+        assert!(!codex(&format!("{past} 100% ─\n  up/down to scroll\n  q to quit")));
+    }
+
+    #[test]
+    fn a_choice_without_numbers_is_no_box() {
+        let pick = |m: &str| format!("──────\n{m} Photos\n  Music\n──────\n  enter to select · esc to cancel");
+        assert!(!has(&pick("❯")));
+        assert!(!codex(&pick("›")));
+    }
+
+    #[test]
+    fn the_box_of_an_agent_that_has_ended_is_no_box() {
+        assert!(!has("──────\n❯ \n──────\n  ? for shortcuts\nme@tower:~$ "));
+        assert!(!codex("──────\n› Ask Codex to do anything\n──────\n  gpt\nme@tower:~$ "));
+        for left in ["──────\n❯ \n──────\n", "╭──────╮\n│ >    │\n╰──────╯\n"]
+        {
+            assert!(has(left));
+            assert!(!has(&format!("{left}╭─me@tower ~\n╰─$ ")), "a prompt with two rows");
+        }
+        assert!(!codex("──────\n› Ask Codex to do anything\n──────\n  gpt\n╭─me@tower ~\n╰─$ "));
+    }
+
+    #[test]
+    fn a_hint_may_stand_under_the_row_with_the_mode() {
+        let on = "──────\n❯ \n──────\n  Opus\n  main\n  3 files\n  ⏸ manual mode on\n";
+        assert!(has(&format!("{on}                    ctrl+y to paste deleted text")));
+        assert!(!has(&format!("{on}  enter to confirm")));
+        assert!(!has(&format!("{on}                    Enter to confirm")));
+        assert!(!has(&format!("{on}                    one\n                    two")));
     }
 }

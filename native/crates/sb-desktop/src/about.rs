@@ -46,6 +46,37 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.30",
+        &[
+            Added(&[
+                "Set up Claude Code, Codex or Antigravity on several computers at once, and sign in to them from one. It's on a computer's page in Settings. New, and tested with made-up accounts only.",
+                "Find text inside a chat or a terminal with Cmd+F, or Ctrl+Shift+F on Windows and Linux. In a very long chat, only the newest part is searched. Not yet tried with real chats.",
+                "OpenCode chats on macOS and Linux. Turn them on in Settings, on a computer's page. They work with OpenCode's free models and haven't been tried with a paid provider.",
+                "In New chat and the model panel you can pick a model for Antigravity and OpenCode, and how hard Antigravity thinks. Not on Windows computers yet.",
+                "Windows: install and update Codex from Settings, to use it in a terminal. Not yet tried on a real Windows computer. Sign in there with codex login. Codex chats don't run on Windows computers yet.",
+                "Settings, Notifications lists phones that get notifications but aren't paired, so you can remove one you no longer have.",
+            ]),
+            Changed(&[
+                "Signing in with the browser on another computer can take 15 minutes now, not 5.",
+                "Picking another model for an Antigravity chat changes that chat. Before, the app offered a new chat that had to read the transcript first.",
+                "Server: update the home computer first and then your other computers. Setting up several computers from one, and OpenCode chats, need this version on both.",
+            ]),
+            Fixed(&[
+                "Ready-made answers on a question card can't run as shell commands. One that starts with an exclamation mark is left out, and the card shows its text.",
+                "Text you typed for a sleeping chat waits while the chat shows a shell line. If it starts with an exclamation mark, it stays on its card for you to copy.",
+                "Text you typed for a sleeping Codex chat no longer gets stuck when there are already several lines in Codex's box.",
+                "Claude chats in auto mode can start Codex chats again. If Codex refuses to start, you see why right away.",
+                "You can wake a chat again right after it was put to sleep. Before, nothing happened for up to a minute.",
+                "An Antigravity chat that was refused permission because answering is off now shows in Needs you.",
+                "New chat asks before it starts an Antigravity chat in a folder outside the Claude folder. Before, the start failed without asking.",
+                "A card waiting for your answer in a big chat that has gone cold no longer leaves out what the answer costs.",
+                "Switching a chat right after a reply no longer fails because of a background command that isn't there.",
+                "After a switch to Claude, or a start from a summary, your first message no longer shows a code of Switchboard's in front.",
+                "You can pick an account that's missing on one computer when another one hasn't said yet if it's signed in there.",
+            ]),
+        ],
+    ),
+    (
         "0.9.29",
         &[
             Changed(&["To get the Antigravity fix, update the helper on each computer where you run its chats."]),
@@ -1271,6 +1302,7 @@ const WORDING: &[(&str, &str, &str)] = &[
     ("(Cmd+K, Cmd+T)", "(Ctrl+K, Ctrl+T)", "(Ctrl+K, Ctrl+T)"),
     ("Cmd+1 to 9", "Ctrl+1 to 9", "Ctrl+1 to 9"),
     ("Cmd+Shift+Y", "Ctrl+Shift+Y", "Ctrl+Shift+Y"),
+    ("with Cmd+F, or Ctrl+Shift+F on Windows and Linux", "with Ctrl+Shift+F", "with Ctrl+Shift+F"),
     (
         "the View menu and Shift Cmd L",
         "the menu at the top right and Ctrl+Shift+L",

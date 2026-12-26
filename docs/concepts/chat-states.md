@@ -19,9 +19,9 @@ A chat is in <span class="sb-pill need">Needs you</span> when Claude has paused 
 That can be a question at the end of a reply, a question Claude asks in the middle of its work, or a request
 for permission to use a tool.
 
-A chat stays in **Needs you** until you answer it, dismiss it, or a day has passed. The counts, the widgets and
-Claude Code's status line follow the same rule. The rule holds when Switchboard has put the chat to sleep in the
-meantime.
+A chat stays in **Needs you** until you answer it, dismiss it, or a day has passed. The counts, the line
+at the top of the board and the widgets follow the same rule. The rule holds when Switchboard has put the chat to
+sleep in the meantime.
 
 Going cold doesn't change that. It means Claude no longer keeps a ready copy of the chat, so your answer reads the
 whole chat again. The row says **cold** next to the question, and for a big chat what the answer costs, such as

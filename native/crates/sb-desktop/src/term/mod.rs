@@ -15,6 +15,7 @@
 pub mod asleep;
 pub mod colors;
 pub mod exitline;
+pub(crate) mod finder;
 pub mod grid;
 pub mod links;
 pub mod local;
@@ -344,15 +345,15 @@ pub enum Start {
     Stopped(String),
     /// A job already started (New session with "Open its terminal").
     Job { id: String, machine: String, label: String, title: String },
-    /// An Antigravity chat the board doesn't have (from History): its page.
-    Talk { machine: String, sid: String, label: String, title: String },
+    /// An Antigravity or OpenCode chat the board doesn't have (from History): its page.
+    Talk { agent: sb_core::accounts::Agent, machine: String, sid: String, label: String, title: String },
     /// The same for a chat the board doesn't have.
     Asleep(crate::state::Asleep),
     /// A shell on this computer (local.rs): no chat, no server, never on the board.
     Local(Profile),
     /// An account's own sign-in or sign-out (Accounts window): the agent's login runs on its machine in this tab,
     /// from a one-use ticket. It never reconnects; when it ends, the account is read again.
-    Login { ticket: TermTicket, title: String, account: String, attempt: u64 },
+    Login { ticket: TermTicket, title: String, account: String, attempt: u64, far: bool },
 }
 
 /// What a local terminal's tab shows where a chat's shows its machine.
@@ -452,8 +453,11 @@ pub struct TermTab {
     prefer_bg: bool,
     /// A sign-in tab (Start::Login): the account it signs in, and the sign-in try that opened it.
     login: Option<(String, u64)>,
-    /// An Antigravity chat (#95): it has no terminal, so this tab shows its page and none of the rest runs.
-    talk: bool,
+    /// The window for several computers holds it and says how it goes: no card over the text.
+    far: bool,
+    /// An Antigravity (#95) or OpenCode (#715) chat: it has no terminal, so this tab shows its page and none of the rest
+    /// runs.
+    talk: Option<sb_core::accounts::Agent>,
     page: Option<Entity<ChatPage>>,
     /// The model it runs on, at the strip's right end, and what can be done from there.
     pub switch: Entity<crate::modelswitch::ModelSwitch>,
@@ -585,6 +589,9 @@ pub struct TermTab {
     /// What the chat runs with, in a few words ("Opus · High · Asks first"), read once it is attached.
     flags_sum: Option<String>,
     flags_asked: bool,
+    /// The bar that finds text, and what it needs of the terminal (finder.rs).
+    pub find: Entity<crate::find::FindBar>,
+    pub(crate) finding: finder::Finding,
     /// Files on their way to the chat's machine (upload.rs).
     pub(crate) uploads: Vec<upload::Upload>,
     pub(crate) up_seq: u64,
@@ -609,6 +616,10 @@ impl Focusable for TermTab {
     }
 }
 
+/// A made-up terminal's address in tests: nothing connects to it.
+#[cfg(test)]
+pub const TEST_WS: &str = "ws://127.0.0.1:1/term?t=fixture";
+
 impl TermTab {
     pub fn new(start: Start, cx: &mut Context<Self>) -> TermTab {
         let app = crate::state::app(cx);
@@ -628,6 +639,9 @@ impl TermTab {
             this.app.update(cx, |_, cx| cx.emit(AppEvent::SendAsleep(key)));
         });
         let foryou_line = cx.new(|cx| crate::foryou::Line::new(&foryou, cx));
+        let find = cx.new(|cx| crate::find::FindBar::new(app.clone(), cx));
+        let finds = cx.subscribe(&find, |this, bar, ev, cx| this.on_find(&bar, ev, cx));
+        let found = cx.observe(&find, |_, _, cx| cx.notify());
         let mut tab = TermTab {
             app: app.clone(),
             key: None,
@@ -639,7 +653,8 @@ impl TermTab {
             url: None,
             prefer_bg: false,
             login: None,
-            talk: false,
+            far: false,
+            talk: None,
             page: None,
             switch: cx.new(|cx| crate::modelswitch::ModelSwitch::new(app.clone(), cx)),
             foryou,
@@ -719,6 +734,8 @@ impl TermTab {
             colors_open: false,
             flags_sum: None,
             flags_asked: false,
+            find,
+            finding: Default::default(),
             uploads: Vec::new(),
             up_seq: 0,
             blink_on: true,
@@ -727,7 +744,7 @@ impl TermTab {
             park_task: None,
             waking: false,
             ended_at: None,
-            _subs: vec![sub, list, sends],
+            _subs: vec![sub, list, sends, finds, found],
         };
         match start {
             Start::Chat(key) | Start::Stopped(key) if app.read(cx).snap.session(&key).is_none() => {
@@ -740,8 +757,8 @@ impl TermTab {
             }
             Start::Stopped(key) => {
                 tab.fill(&key, cx);
-                // (Antigravity's own page: nothing starts there until a message does)
-                if tab.talk { tab.connect(cx) } else { tab.rest(true, cx) }
+                // (its own page: nothing starts there until a message does)
+                if tab.talk.is_some() { tab.connect(cx) } else { tab.rest(true, cx) }
             }
             Start::Asleep(c) => {
                 tab.key = Some(format!("{}:{}", c.machine, c.sid));
@@ -755,13 +772,14 @@ impl TermTab {
                 tab.talk = app.read(cx).talk_job(&id);
                 tab.phase = Phase::Job(id);
             }
-            Start::Talk { machine, sid, label, title } => {
+            Start::Talk { agent, machine, sid, label, title } => {
                 tab.key = Some(format!("{machine}:{sid}"));
                 (tab.machine, tab.sid, tab.label, tab.title) = (machine, Some(sid), label, title);
-                tab.talk = true;
+                tab.talk = Some(agent);
                 tab.connect(cx);
             }
-            Start::Login { ticket, title, account, attempt } => {
+            Start::Login { ticket, title, account, attempt, far } => {
+                tab.far = far;
                 tab.machine = ticket.machine.clone();
                 tab.label = ticket.label.clone().unwrap_or_default();
                 tab.title = title;
@@ -789,11 +807,11 @@ impl TermTab {
             self.bg = s.bg_id.clone();
             self.title = s.topic.clone();
             self.url = s.url.clone();
-            self.talk = s.is_antigravity();
+            self.talk = s.acp();
         }
     }
 
-    /// The chat's page in place of a terminal. Nothing starts there: Antigravity itself starts with a message.
+    /// The chat's page in place of a terminal. Nothing starts there: the agent itself starts with a message.
     fn open_page(&mut self, cx: &mut Context<Self>) {
         self.epoch += 1;
         self.reviving = false;
@@ -802,6 +820,9 @@ impl TermTab {
             (None, Some(sid)) => {
                 let (app, machine) = (self.app.clone(), self.machine.clone());
                 let page = cx.new(|cx| ChatPage::new(app, machine, sid, cx));
+                if let Some(agent) = self.talk {
+                    page.update(cx, |p, _| p.agent = agent);
+                }
                 if self.foryou.read(cx).opens_soon() {
                     page.read(cx).foryou.clone().update(cx, |l, cx| l.open_soon(cx));
                 }
@@ -885,6 +906,7 @@ impl TermTab {
     /// shows on the tab again. Hidden, it gets no frame to notice by itself.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.close_colors(cx);
+        self.find.update(cx, |b, _| b.hidden = true);
         if let Some(p) = &self.page {
             self.focused = false;
             return p.update(cx, |p, _| p.hide());
@@ -1166,7 +1188,7 @@ impl TermTab {
         if self.login.is_some() {
             return self.login_again(cx);
         }
-        if self.talk {
+        if self.talk.is_some() {
             return self.open_page(cx);
         }
         self.patient = false;
@@ -1431,6 +1453,11 @@ impl TermTab {
         self.in_snapshot = false;
         self.apply_size(false);
         // coming back with a screen: keep this view's own scrollback, the hub sends only the screen
+        #[cfg(test)]
+        if ticket.ws == TEST_WS {
+            self.phase = Phase::Dial;
+            return; // (a real connection's thread would wake the test's own scheduler)
+        }
         let conn = self.app.read(cx).core.term_connect(ticket, cols, rows, !self.has_output, self.login.is_some());
         self.conn = Some(conn.tx);
         self.fresh = true;
@@ -1895,6 +1922,37 @@ impl TermTab {
         self.detach();
     }
 
+    /// All the text so far, a line the terminal wrapped as one line. For reading a sign-in's link and code: never
+    /// log or keep it. (ConPTY doesn't always say that a line went on, so there a full one counts as wrapped.)
+    pub(crate) fn said(&self) -> Vec<String> {
+        let grid = self.term.grid();
+        let (cols, full) = (self.term.columns(), self.conpty());
+        let mut out = vec![String::new()];
+        for l in -(grid.history_size() as i32)..self.term.screen_lines() as i32 {
+            let row = &grid[Line(l)];
+            let last = &row[Column(cols - 1)];
+            let wraps = last.flags.contains(Flags::WRAPLINE) || full && last.c != ' ';
+            let line = out.last_mut().unwrap();
+            line.extend(
+                (0..cols).map(|c| &row[Column(c)]).filter(|c| !c.flags.contains(Flags::WIDE_CHAR_SPACER)).map(|c| c.c),
+            );
+            if !wraps {
+                line.truncate(line.trim_end().len());
+                out.push(String::new());
+            }
+        }
+        out
+    }
+
+    /// Made-up output, as if it came from the hub.
+    #[cfg(any(test, feature = "shots"))]
+    pub(crate) fn hear(&mut self, last: Vec<FromHub>, cx: &mut Context<Self>) {
+        let mut more = self.on_hub(self.epoch, last, cx);
+        while more {
+            more = self.work(self.epoch, cx); // all of it, as `read` does: one slice can end before the last event
+        }
+    }
+
     /// Detach: close the connection. The chat keeps running on its machine.
     pub fn detach(&mut self) {
         self.epoch += 1;
@@ -1963,6 +2021,9 @@ impl TermTab {
 
     /// A relaunch of this chat started: wait for its job, then attach to the chat's new background session.
     pub fn follow_job(&mut self, job: String, cx: &mut Context<Self>) {
+        if self.talk.is_some() {
+            return; // (this one keeps running: another model counts from its next message)
+        }
         self.epoch += 1;
         self.reviving = false;
         self.ended_at = None;
@@ -2126,8 +2187,21 @@ impl TermTab {
         self.app.read(cx).setup_asks_tab(&self.machine, account, *attempt).filter(|_| ended).cloned()
     }
 
+    #[cfg(test)]
+    pub fn is_try(&self, n: u64) -> bool {
+        self.login.as_ref().is_some_and(|l| l.1 == n)
+    }
+
+    #[cfg(test)]
+    pub fn press_enter(&mut self, cx: &mut Context<Self>) {
+        self.primary(cx)
+    }
+
     /// What Enter (or the card's main button) does when the terminal is not attached.
     fn primary(&mut self, cx: &mut Context<Self>) {
+        if self.far {
+            return; // (its window has the buttons, and a new try from here would open on the board)
+        }
         if self.reconnect.is_some() {
             return self.reconnect_now(cx);
         }
@@ -2471,6 +2545,11 @@ impl TermTab {
         if !self.focus.is_focused(window) {
             return;
         }
+        if k.key == "escape" && self.rest_of_escape(ev.is_held) {
+            cx.stop_propagation();
+            return;
+        }
+        (self.finding.esc, self.finding.hold) = (None, false);
         // Ctrl+C with text selected copies it, as in Windows Terminal; the selection goes, so the next one interrupts.
         if m.control && !m.shift && !m.alt && !m.platform && k.key == "c" && self.copy_selection(true, cx) {
             cx.stop_propagation();
@@ -2636,6 +2715,7 @@ impl TermTab {
     }
 
     fn page(&mut self, up: bool, cx: &mut Context<Self>) {
+        self.finding.hold = false;
         self.term.scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
         cx.notify();
     }
@@ -2943,6 +3023,7 @@ impl TermTab {
         }
         self.scroll_px -= lines as f32 * lh;
         self.hover = None;
+        self.finding.hold = false;
         let mode = *self.term.mode();
         let up = lines > 0;
         let n = lines.unsigned_abs().min(50);
@@ -2994,6 +3075,7 @@ impl TermTab {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.finding.hold = false;
                     this.term.scroll_display(Scroll::Bottom);
                     cx.notify();
                 }))
@@ -3028,6 +3110,9 @@ impl TermTab {
     }
 
     fn card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.far {
+            return None;
+        }
         let label = if self.label.is_empty() { self.machine.clone() } else { self.label.clone() };
         if self.reconnect.is_some() {
             // coming back by itself: the screen stays in view, the bar says what is happening
@@ -3084,7 +3169,7 @@ impl TermTab {
                 let body = if self.reviving {
                     reviving_text(self.ahead.state(Instant::now()), &step)
                 } else {
-                    let what = if self.talk { "chat" } else { "terminal" };
+                    let what = if self.talk.is_some() { "chat" } else { "terminal" };
                     format!("{}. The {what} opens as soon as it's running.", step.trim_end_matches('.'))
                 };
                 (title, body, None)
@@ -3111,6 +3196,10 @@ impl TermTab {
                 format!("Switchboard can't reach {label} right now. Its chats open here again once it's back."),
                 Some("Try again"),
             ),
+            // (there is no chat to open: only New chat can try that again)
+            Phase::Failed(m) if self.talk.is_some() && self.sid.is_none() => {
+                ("The chat didn't start".into(), ensure_stop(m), None)
+            }
             Phase::Failed(m) => ("Couldn't open the terminal".into(), ensure_stop(m), Some("Try again")),
         };
         // keys that waited for a resume that did not bring the chat back: said here, never dropped in silence
@@ -3737,6 +3826,8 @@ impl Render for TermTab {
                 page.update(cx, |p, cx| p.focus(window, cx));
             }
             let question = self.question(&Theme::get(cx), cx);
+            let source = self.find_source(cx);
+            page.update(cx, |p, _| p.find = Some((self.find.clone(), source, 0.)));
             return div()
                 .id("term-tab")
                 .track_focus(&self.focus)
@@ -3962,6 +4053,7 @@ impl Render for TermTab {
                 .child(self.switch.clone())
         });
         let barred = strip.is_some();
+        self.find_sync(ct, cx);
         let question = self.question(&ct, cx);
         let back = self.term.grid().display_offset();
         if self.phase == Phase::Open && !self.flags_asked {
@@ -4006,6 +4098,11 @@ impl Render for TermTab {
             .key_context("Terminal")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .on_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _, _| {
+                if ev.keystroke.key == "escape" {
+                    this.finding.esc = None;
+                }
+            }))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_paste))
             // The Mac's Edit menu sends the text fields' Copy and Paste: they mean the same here.
@@ -4070,11 +4167,12 @@ impl Render for TermTab {
                     .when_some(tip.filter(|_| card.is_none()), |d, c| d.child(c))
                     .when_some(card, |d, c| d.child(c))
                     .children(self.uploads_el(&t, cx))
+                    .children(self.find_over(cx))
                     .child(self.drop_hint(&t)),
             )
             // (a chat that isn't running has no bar at the top, and can still need something)
             .when(!barred, |d| d.child(div().absolute().top(px(8.)).right(px(14.)).child(self.foryou.clone())))
-            .child(self.strip(&ct, wide, cont, colors_btn, cx))
+            .when(!self.far, |d| d.child(self.strip(&ct, wide, cont, colors_btn, cx)))
             .children(pop)
             .into_any_element()
     }
@@ -4619,18 +4717,19 @@ mod login_tests {
 
     #[gpui::test]
     fn antigravitys_sign_in_opens_one_tab(cx: &mut TestAppContext) {
+        const AGY: sb_core::accounts::Agent = sb_core::accounts::Agent::Antigravity;
         let (app, tab) = signing_in(cx);
         let agy = |s: &mut AppState, cx: &mut Context<AppState>| {
-            s.agy_open("studio".into(), sb_core::talk::AgyRun::SignIn, cx);
-            s.agy_opening("studio")
+            s.acp_open("studio".into(), AGY, sb_core::talk::AgyRun::SignIn, cx);
+            s.setup_opening("studio", AGY)
         };
         tab.update(cx, |t, _| t.login = Some((sb_core::talk::ANTIGRAVITY.into(), 1)));
         app.update(cx, |s, cx| {
             s.login_opened("studio", sb_core::talk::ANTIGRAVITY);
-            assert!(!agy(s, cx) && s.agy_signing("studio") && !s.agy_signing("laptop"));
+            assert!(!agy(s, cx) && s.acp_signing("studio", AGY) && !s.acp_signing("laptop", AGY));
         });
         tab.update(cx, |t, cx| t.closed(cx));
-        app.update(cx, |s, cx| assert!(!s.agy_signing("studio") && agy(s, cx), "and again once that tab is over"));
+        app.update(cx, |s, cx| assert!(!s.acp_signing("studio", AGY) && agy(s, cx), "and again once that tab is over"));
 
         // an installer, the same
         let run = |s: &mut AppState, cx: &mut Context<AppState>| {
@@ -4639,9 +4738,10 @@ mod login_tests {
         };
         app.update(cx, |s, cx| {
             s.login_opened("studio", "setup:codex");
-            assert_eq!(run(s, cx), 0);
+            let before = s.test_setup.len();
+            assert_eq!(run(s, cx), before);
             s.login_closed("studio", "setup:codex", 3, cx);
-            assert_eq!(run(s, cx), 1);
+            assert_eq!(run(s, cx), before + 1);
         });
     }
 
@@ -4714,7 +4814,7 @@ mod login_tests {
         // it ran to its end: said, and no second one
         app.update(cx, |s, cx| {
             s.setup_from.insert("studio:claude".into(), Some("2.1.4".into()));
-            s.setup_looked("studio".into(), Agent::Claude, Op::Update, Some("2.1.5".into()), cx);
+            s.setup_looked("studio".into(), Agent::Claude, Op::Update, Some("2.1.5".into()), false, cx);
             assert!(s.test_setup.is_empty());
             let said = s.login_refused("studio", "setup:claude", 3).unwrap();
             assert!(!said.again && said.why.contains("2.1.5"), "{said:?}");
@@ -4723,7 +4823,7 @@ mod login_tests {
             for now in [Some("2.1.4".to_string()), None] {
                 s.test_setup.clear();
                 s.agy_busy.clear();
-                s.setup_looked("studio".into(), Agent::Claude, Op::Update, now, cx);
+                s.setup_looked("studio".into(), Agent::Claude, Op::Update, now, false, cx);
                 assert!(s.test_setup.len() == 1 && s.test_setup[0].get("anyway").is_none());
             }
         });
@@ -4773,7 +4873,7 @@ mod held_paste_tests {
     use gpui::{ClipboardItem, TestAppContext};
 
     /// An attached chat's tab, and what it sends to the hub.
-    fn attached(cx: &mut TestAppContext) -> (Entity<TermTab>, Receiver<ToHub>) {
+    pub(super) fn attached(cx: &mut TestAppContext) -> (Entity<TermTab>, Receiver<ToHub>) {
         cx.update(init_for_test);
         let (tx, rx) = smol::channel::unbounded();
         let tab = cx.update(|cx| {
@@ -4789,7 +4889,7 @@ mod held_paste_tests {
         (tab, rx)
     }
 
-    fn sent(rx: &Receiver<ToHub>) -> String {
+    pub(super) fn sent(rx: &Receiver<ToHub>) -> String {
         let mut out = vec![];
         while let Ok(m) = rx.try_recv() {
             if let ToHub::Input(b) | ToHub::Paste(b) = m {
@@ -4814,7 +4914,7 @@ mod held_paste_tests {
     }
 
     /// `attached`, on a chat with everything that has buttons, and the app's own keys.
-    fn attached_chat(cx: &mut TestAppContext) -> (Entity<TermTab>, Receiver<ToHub>) {
+    pub(super) fn attached_chat(cx: &mut TestAppContext) -> (Entity<TermTab>, Receiver<ToHub>) {
         let (tab, rx) = attached(cx);
         cx.update(crate::view::bind_keys);
         let ask = serde_json::json!({"id": "q-1", "by": "switchboard", "asked": 100.0, "kind": "question",
@@ -4840,10 +4940,11 @@ mod held_paste_tests {
     fn a_key_on_a_button_never_reaches_the_program(cx: &mut TestAppContext) {
         type Set = fn(&mut TermTab, &mut Window, &mut Context<TermTab>);
         // what is up, and the fewest buttons it has
-        let up: [(&str, usize, Set); 5] = [
+        let up: [(&str, usize, Set); 6] = [
             ("the bar", 1, |_, _, _| {}),
             ("the model panel", 3, |t, window, cx| t.switch.update(cx, |s, cx| s.show(window, cx))),
             ("the colors", 3, |t, _, _| t.colors_open = true),
+            ("the find bar", 5, |t, window, cx| t.find_in(window, cx)),
             ("a file that wasn't sent", 2, |t, _, cx| t.send_bytes("notes.txt".into(), vec![], cx)),
             ("the card over it", 2, |t, _, _| t.phase = Phase::Failed("No answer.".into())),
         ];

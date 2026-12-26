@@ -339,6 +339,8 @@ pub fn build(
     };
     let mut cur_line = usize::MAX;
     let mut s = String::new();
+    // What the find bar found, on the rows in view.
+    let marks = t.finding.marks.as_ref().map(|m| (m.in_view(&t.term), m.theme));
     for cell in content.display_iter {
         let p = cell.point;
         let Some(vp) = term::point_to_viewport(offset, p) else { continue };
@@ -370,6 +372,14 @@ pub fn build(
         let selected = sel.is_some_and(|r| r.contains(p));
         if selected {
             bg = mix(bg, pal.sel, 0.85);
+        }
+        if let Some((rows, theme)) = &marks
+            && let Some(&(.., current)) =
+                rows.get(line).and_then(|r| r.iter().find(|(from, last, _)| (*from..=*last).contains(&(col as u32))))
+        {
+            let (over, ink) = crate::find::mark(theme, current);
+            bg = mix(bg, over.opacity(1.), over.a);
+            fg = ink.unwrap_or(fg);
         }
         let look = Look {
             fg,

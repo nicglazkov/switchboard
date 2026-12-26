@@ -319,7 +319,7 @@ pub struct Session {
     /// The account it runs on (None: the default one).
     #[serde(default)]
     pub account: Option<String>,
-    /// The agent it runs: "codex", "antigravity", or None for Claude Code.
+    /// The agent it runs: "codex", "antigravity", "opencode", or None for Claude Code.
     #[serde(default)]
     pub agent: Option<String>,
     /// Antigravity: messages that wait on its computer until its answer is done.
@@ -484,26 +484,31 @@ impl Reaped {
 }
 
 impl Session {
-    /// Who answers in it, for a sentence: "Claude", "Codex" or "Antigravity".
+    /// Who answers in it, for a sentence: "Claude", "Codex", "Antigravity" or "OpenCode".
     pub fn who(&self) -> &'static str {
         if self.is_codex() {
             "Codex"
-        } else if self.is_antigravity() {
-            "Antigravity"
+        } else if let Some(a) = self.acp() {
+            a.name()
         } else {
             "Claude"
         }
     }
 
-    /// An Antigravity chat: no terminal, so opening it shows its messages (talk.rs). Of the actions it has only
-    /// Stop (its answer), Rename and Dismiss, and nobody sees it start or stop.
-    pub fn is_antigravity(&self) -> bool {
-        self.agent.as_deref() == Some(crate::talk::ANTIGRAVITY)
+    /// An Antigravity or OpenCode chat: no terminal, so opening it shows its messages (talk.rs). Of the actions it has
+    /// only Stop (its answer), Rename and Dismiss, and nobody sees it start or stop.
+    pub fn is_acp(&self) -> bool {
+        self.acp().is_some()
+    }
+
+    /// Which of those it runs on. None: another agent.
+    pub fn acp(&self) -> Option<crate::accounts::Agent> {
+        crate::accounts::Agent::known(self.agent.as_deref()).filter(|a| a.is_acp())
     }
 
     /// A Claude Code chat: the only kind with a cache, its flags, Switchboard's tools, handoffs and fresh starts.
     pub fn is_claude(&self) -> bool {
-        !self.is_codex() && !self.is_antigravity()
+        !self.is_codex() && !self.is_acp()
     }
 
     /// A Codex chat: no fresh start, handoff, compact, summary or Continue on.
@@ -827,7 +832,7 @@ impl Session {
     /// A parked chat can still be answered, so this does not go by the lamp.
     pub fn ask_now(&self, _now: f64) -> Option<crate::ask::Ask> {
         // (Antigravity's questions are answered on its own page, with its own answers)
-        if self.held || !self.asked() || self.is_antigravity() || self.starts_only {
+        if self.held || !self.asked() || self.is_acp() || self.starts_only {
             return None;
         }
         Some(self.ask.clone().unwrap_or_else(|| crate::ask::Ask::open(self.needs.as_deref())))
@@ -871,8 +876,7 @@ impl Session {
         let codex = self.is_codex();
         let who = self.who();
         let mut r = Runs::default();
-        if self.ctx == 0 && !self.asked() && !self.is_antigravity() && matches!(l, Lamp::Run | Lamp::Warm | Lamp::Idle)
-        {
+        if self.ctx == 0 && !self.asked() && !self.is_acp() && matches!(l, Lamp::Run | Lamp::Warm | Lamp::Idle) {
             r.t(&if l == Lamp::Run {
                 format!("Starting. {who} is working on the first reply.")
             } else {
@@ -905,7 +909,7 @@ impl Session {
                 "It says it's working, but nothing's happened for {quiet}. It might be stuck, so open it to check{}.",
                 if self.background() && self.alive { ", or stop it" } else { "" }
             ));
-        } else if self.is_antigravity() {
+        } else if self.is_acp() {
             r.t(if l == Lamp::Run {
                 "Working now. A message you send waits until it's done."
             } else {
@@ -1189,7 +1193,10 @@ pub struct Machine {
     pub computer_use: Option<crate::api::ApiComputerUse>,
     /// Antigravity there, when the setting is on and its helper can do it.
     #[serde(default)]
-    pub antigravity: Option<crate::talk::ApiAntigravity>,
+    pub antigravity: Option<crate::talk::ApiAcp>,
+    /// OpenCode there, the same way.
+    #[serde(default)]
+    pub opencode: Option<crate::talk::ApiAcp>,
     /// Whether Claude Code and Codex can be installed or updated there from here.
     #[serde(default)]
     pub agent_setup: Option<crate::setup::ApiSetups>,
@@ -1235,6 +1242,15 @@ impl Mem {
 }
 
 impl Machine {
+    /// How `agent` (Antigravity, OpenCode) stands there, while it is on.
+    pub fn acp(&self, agent: crate::accounts::Agent) -> Option<&crate::talk::ApiAcp> {
+        match agent {
+            crate::accounts::Agent::Antigravity => self.antigravity.as_ref(),
+            crate::accounts::Agent::OpenCode => self.opencode.as_ref(),
+            _ => None,
+        }
+    }
+
     /// "Claude is using 3.1 GB on Studio, 410 MB of it in a process nothing is using", only above 2 GB.
     pub fn mem_line(&self) -> Option<String> {
         let m = self.mem.as_ref().filter(|m| m.claude_mb > MEM_WARN)?;
@@ -1583,8 +1599,9 @@ pub fn session_at(
 ) -> Session {
     let local = |t: Option<f64>| t.filter(|t| *t > 0.0).map(|t| t + offset);
     let ctx = s.ctx.unwrap_or(0.0).max(0.0) as u64;
-    // a limit outside what Claude Code can have (100k to 1M) is not believed; Antigravity's models have a little more
-    let most = if s.agent.as_deref() == Some(crate::talk::ANTIGRAVITY) { 10_000_000 } else { 1_000_000 };
+    // a limit outside what Claude Code can have (100k to 1M) is not believed; Antigravity's and OpenCode's can have more
+    let acp = crate::accounts::Agent::known(s.agent.as_deref()).is_some_and(|a| a.is_acp());
+    let most = if acp { 10_000_000 } else { 1_000_000 };
     let ctx_limit = s.limit.filter(|l| l.is_finite()).map(|l| l as u64).filter(|l| (100_000..=most).contains(l));
     let mtime = local(s.mtime).unwrap_or(0.0);
     let active_raw = local(s.active).unwrap_or(0.0);
@@ -1841,6 +1858,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
                 chrome: m.chrome.clone(),
                 computer_use: m.computer_use.clone(),
                 antigravity: m.antigravity.clone().filter(|_| !crate::talk::agy_held_back(m.os.as_deref())),
+                opencode: m.opencode.clone(),
                 agent_setup: m.agent_setup.clone(),
                 chrome_pref: m.chrome_pref == Some(true),
                 setup: m.setup.clone(),
@@ -2046,9 +2064,9 @@ impl Snapshot {
         self.machine(machine).is_some_and(|m| m.features.iter().any(|f| f == "fork"))
     }
 
-    /// Antigravity is on: some computer says how it stands there.
-    pub fn antigravity_on(&self) -> bool {
-        self.machines.iter().any(|m| m.antigravity.is_some())
+    /// This agent (Antigravity, OpenCode) is on: some computer says how it stands there.
+    pub fn acp_on(&self, agent: crate::accounts::Agent) -> bool {
+        self.machines.iter().any(|m| m.acp(agent).is_some())
     }
 
     /// Fork for one chat: Codex chats need the helper to know `codex fork` too.
@@ -2349,7 +2367,10 @@ mod tests {
 
     #[test]
     fn without_the_field_no_computer_has_antigravity() {
-        assert!(!fleet(&format!(r#"{{"sid":"c1","title":"a","active":{NOW}}}"#), true).antigravity_on());
+        assert!(
+            !fleet(&format!(r#"{{"sid":"c1","title":"a","active":{NOW}}}"#), true)
+                .acp_on(crate::accounts::Agent::Antigravity)
+        );
     }
 
     #[test]
@@ -2357,7 +2378,7 @@ mod tests {
         for os in ["mac", "linux", "windows"] {
             let raw = serde_json::json!({"machines": [{"name": "tower", "os": os, "antigravity": {"state": "ok"}}]});
             let snap = normalize(&serde_json::from_value(raw).unwrap(), NOW);
-            assert!(snap.antigravity_on(), "{os}");
+            assert!(snap.acp_on(crate::accounts::Agent::Antigravity), "{os}");
         }
     }
 

@@ -621,6 +621,14 @@ usage that will expire unused protects nothing.
 - 2026-12-25: The model of an Antigravity chat is set over the protocol before a message goes out, and the message stays unsent when
   agy doesn't take it (#638), so no answer ever comes from another model than the one picked. Without an effort agy picks it.
   The list of models comes by itself for somebody who is signed in, but only where agy can read its sign-in without a prompt.
+- 2026-12-26: OpenCode asks first because Switchboard gives it a settings file of its own through `OPENCODE_CONFIG` (#715). That
+  policy is experimental, so every start checks what this OpenCode says its rules are, and doesn't start when they aren't there.
+  The keeper is a second guard: a command, edit, web page or outside folder that has run without a question ends the turn.
+  The person's own global rules still count, but not for a chat that another chat started.
+- 2026-12-26: Before OpenCode starts in a folder that brings OpenCode settings of its own, the person says yes to it, also inside the
+  Claude folder (#715). Plugins and MCP servers run at once and nothing can ask about them. The yes is kept with a fingerprint of
+  those settings, so a change asks again. When Switchboard can't tell, it asks.
+- 2026-12-26: An agent the helper, the server or the app doesn't know is refused, never started as Claude Code (#715).
 - 2026-12-25: The server's updater checks that it belongs to the server installed here before it does anything: its state
   folder must be the default one, or the one named in `server.env` or `env`, and the services must run from its own home
   folder. systemd and launchd go by the user and not by `HOME`, so a made-up home alone doesn't keep a test away from the

@@ -50,8 +50,9 @@ def _size(n):
 
 def offers(agent, ctx=0, limit=None, warm=False, cost=None):
     """(ways to wake a sleeping chat, the one reason for the recommended way). cost: the row's own (agent/sb.py cost_model),
-    None for a chat whose computer doesn't say. Codex can't start from a summary, and Antigravity starts with a message."""
-    if agent == fleet_mod.AGY:
+    None for a chat whose computer doesn't say. Codex can't start from a summary, and Antigravity and OpenCode start
+    with a message."""
+    if agent in fleet_mod.ACP:
         return [], 'It starts again when you send it a message.'
     cost = cost if isinstance(cost, dict) else {}
     part = lambda a, b: _n((cost.get(a) or {}).get(b)) if isinstance(cost.get(a), dict) else None

@@ -111,6 +111,8 @@ class AgyServerTest(unittest.TestCase):
         r = app.get('/api/models', {'agent': [ME]})
         self.assertEqual(([m['id'] for m in r['models']], r['source']), (['gemini-4-neon'], 'antigravity'))
         self.assertNotIn('models', self.desk(app)[ME])
+        on = lambda name: [m['id'] for m in app.get('/api/models', {'agent': [ME], 'machine': [name]})['models']]
+        self.assertEqual((on('desk'), on('other')), (['gemini-4-neon'], []))
         app.post('/api/prefs', {'antigravity': False})
         self.assertEqual(app.get('/api/models', {'agent': [ME]})['models'], [])
 
@@ -179,7 +181,7 @@ class AgyServerTest(unittest.TestCase):
             r = self.m.got('resume')[-1]
             self.assertEqual((r['sid'], r['relaunch'], r['model'], r['effort'], r.get('cut')), (SID, True, *want))
             self.assertNotIn('prompt', r)
-        self.wait(app, app._agy_switch('desk', SID, 'gemini-4-neon', None, 'go on')['job'])
+        self.wait(app, app._acp_switch('desk', SID, 'gemini-4-neon', None, 'go on')['job'])
         self.assertEqual({k: self.m.got('resume')[-1].get(k) for k in ('model', 'prompt', 'cut')}, {'model': 'gemini-4-neon', 'prompt': 'go on', 'cut': None})
         self.assertEqual(self.m.got('busy'), [], 'it counts from the next message, so nothing is asked')
         n = len(self.m.got('resume'))
@@ -274,10 +276,10 @@ class AgyServerTest(unittest.TestCase):
         self.m.row.update(status='waiting')
         app.fleet.poll()
         with self.assertRaises(server.HttpError) as e:
-            app._agy_switch('desk', SID, 'gemini-4-neon', None, 'go on')
+            app._acp_switch('desk', SID, 'gemini-4-neon', None, 'go on')
         self.assertEqual((e.exception.code, 'Answer that first' in str(e.exception), self.m.got('resume')), (409, True, []))
-        self.wait(app, app._agy_switch('desk', SID, 'gemini-4-neon', None)['job'])
-        self.wait(app, app._agy_switch('desk', SID, 'gemini-4-neon', 'low', 'go on', 'now')['job'])
+        self.wait(app, app._acp_switch('desk', SID, 'gemini-4-neon', None)['job'])
+        self.wait(app, app._acp_switch('desk', SID, 'gemini-4-neon', 'low', 'go on', 'now')['job'])
         self.assertEqual(len(self.m.got('resume')), 2)
 
     def test_one_that_macos_would_ask_about_says_what_to_do(self):
@@ -457,12 +459,36 @@ class AgyServerTest(unittest.TestCase):
         self.assertEqual(app.post('/api/accounts', dict(body, op='install'))['need'], 'running')
         self.assertEqual(self.m.got('agent_install'), [])
 
-    def test_codex_on_windows_has_a_row_that_says_so(self):
+    def test_codex_installs_on_windows(self):
+        said = lambda **x: fleet.setup_view(fleet.clean_setup({'codex': dict({'here': False, 'version': None, 'update': None}, **x)}), 'windows')['codex']
+        self.assertEqual((said()['action'], said()['command'], 'state' in said()), ('install', 'irm https://chatgpt.com/codex/install.ps1 | iex', False))
+        there = said(here=True, version='0.180.0', update='codex update')
+        self.assertEqual((there['version'], there['action'], there['command']), ('0.180.0', 'update', 'codex update'))
+        old = said(here=True, version='0.130.0', update='codex update', old_copy=True)
+        self.assertEqual((old['version'], old['action'], old['command']), ('0.130.0', None, None))
+        self.assertIn('irm https://chatgpt.com/codex/install.ps1 | iex and answer y', old['why'])
+
+    def test_an_older_helper_on_windows_is_asked_to_update_first(self):
+        app = self.app(on=False)
+        app._os = lambda name: 'windows'
+        self.m.setup = {'claude': {'here': True, 'version': '2.1.300', 'update': 'claude update'}}
+        app.fleet.poll()
+        with self.assertRaisesRegex(Exception, 'Update Switchboard on'):
+            app.post('/api/accounts', {'op': 'install', 'machine': 'desk', 'agent': 'codex'})
+        self.m.setup = {}
+
+    def test_codex_on_windows_has_a_row_that_says_so_with_an_older_helper(self):
         said = fleet.clean_setup({'claude': {'here': True, 'version': '2.1.300', 'update': 'claude update'}})
         a = fleet.setup_view(said, 'windows')
-        self.assertEqual(a['codex'], {'version': None, 'action': None, 'command': None, 'page': fleet.SETUP_PAGES['codex'], 'state': 'unsupported'})
+        self.assertEqual({k: v for k, v in a['codex'].items() if k != 'why'}, {'version': None, 'action': None, 'command': None, 'page': fleet.SETUP_PAGES['codex'], 'state': 'unsupported'})
+        self.assertIn('Update Switchboard there first', a['codex']['why'])
         self.assertEqual(a['claude']['action'], 'update')
         self.assertEqual([list(fleet.setup_view(*x)) for x in ((said, 'mac'), ({}, 'windows'), (None, 'windows'))], [['claude'], [], []])
+
+    def test_a_key_set_for_every_program_reaches_the_apps(self):
+        says = lambda k: fleet.setup_view(fleet.clean_setup({'claude': {'here': True, 'version': '2.1.300', 'update': 'claude update', 'key_set': k}}), 'windows')['claude']
+        self.assertIs(says(True)['key_set'], True)
+        self.assertEqual([k in says(v) for k, v in (('key_set', False), ('key_set', 'sk-1'))], [False, False])
 
     def test_the_first_install_of_claude_code_does_not_ask(self):
         app = self.app(on=False)

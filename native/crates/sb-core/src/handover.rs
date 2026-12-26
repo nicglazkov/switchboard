@@ -17,8 +17,9 @@ pub const FEATURE: &str = "handover";
 
 /// The server's and the helper's word for: a chat can start under another one (#627).
 pub const SUB_FEATURE: &str = "sub_chats";
-/// A computer (and its server) that take a model for Antigravity.
+/// A computer (and its server) that take a model for Antigravity, and for OpenCode.
 pub const AGY_MODEL: &str = "agy_model";
+pub const OPENCODE_MODEL: &str = "opencode_model";
 /// The most the server takes, in characters.
 pub const SAY_MAX: usize = 18_000;
 pub const NOTE_MAX: usize = 100_000;
@@ -28,13 +29,16 @@ pub const NOTE_MAX: usize = 100_000;
 pub struct HandoverRequest {
     pub machine: String,
     pub sid: String,
-    /// claude | codex | antigravity
+    /// claude | codex | antigravity | opencode
     pub agent: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// For Antigravity only where the computer takes one (`AGY_MODEL`).
+    /// For Antigravity and OpenCode only where the computer takes one (`takes_model`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How hard it thinks: one of the model's `efforts`. Left out, the agent picks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub say: String,
     /// The note as the person edited it. Left out, the server's own goes.
@@ -120,11 +124,29 @@ pub struct Group {
     pub loading: bool,
     /// They couldn't be read, so nobody knows what it has.
     pub failed: bool,
+    /// Why there is only "Default" to pick.
+    pub note: Option<String>,
 }
 
 impl Group {
     pub fn login(&self) -> Option<&Login> {
         self.accounts.iter().find(|a| Some(&a.id) == self.account.as_ref())
+    }
+
+    /// The model the chat's next message goes to: the one picked for it, else the one it runs on.
+    pub fn next(&self, s: &Session) -> Option<&ModelChoice> {
+        let picked = s.flags.model.as_deref().and_then(|id| self.models.iter().find(|m| m.id == id));
+        picked.or_else(|| self.models.iter().find(|m| is_running(m, &s.model)))
+    }
+
+    /// The chat goes on with `m` if nothing is changed. Antigravity and OpenCode take another model at the chat's
+    /// next message, so until then that is the one picked, not the one it ran on.
+    pub fn is_on(&self, m: &ModelChoice, s: &Session) -> bool {
+        self.same
+            && match self.agent {
+                a if a.is_acp() => self.next(s).is_some_and(|n| n.id == m.id),
+                _ => is_running(m, &s.model),
+            }
     }
 }
 
@@ -141,8 +163,8 @@ pub struct Login {
 pub fn agent_of(s: &Session, accts: &[Account]) -> Agent {
     if s.is_codex() {
         Agent::Codex
-    } else if s.is_antigravity() {
-        Agent::Antigravity
+    } else if let Some(a) = s.acp() {
+        a
     } else if accts.iter().any(|a| a.metered && s.account.as_deref() == Some(a.id.as_str())) {
         Agent::Silk
     } else {
@@ -154,7 +176,10 @@ pub fn agent_of(s: &Session, accts: &[Account]) -> Agent {
 pub fn is_known(m: &Machine, s: &Session) -> bool {
     let account = s.account.as_deref().map(str::trim).filter(|a| !a.is_empty()).unwrap_or("default");
     !matches!(chat_runs(s.agent.as_deref(), Some(account), &m.accounts), Runs::Unknown(_))
-        && (account == "default" || m.accounts.iter().any(|a| a.id == account))
+        && (account == "default"
+            // (such a chat is listed under its agent's name, which is no account of the computer's)
+            || s.acp().is_some_and(|a| a.key() == account)
+            || m.accounts.iter().any(|a| a.id == account))
 }
 
 /// How the panel names a provider.
@@ -240,10 +265,10 @@ fn list_groups(
     let known = is_known(m, s);
     let mine = s.account.as_deref().unwrap_or("default");
     let mut out = Vec::new();
-    for agent in [Agent::Antigravity, Agent::Claude, Agent::Codex, Agent::Silk] {
+    for agent in [Agent::Antigravity, Agent::Claude, Agent::Codex, Agent::OpenCode, Agent::Silk] {
         let own = known && agent == now;
         let state = match agent {
-            Agent::Antigravity => antigravity(m),
+            Agent::Antigravity | Agent::OpenCode => acp(m, agent),
             Agent::Codex => codex(m, accts),
             Agent::Claude => claude(m, accts),
             _ => None, // (Silk Compute only for a chat that is on it)
@@ -254,8 +279,8 @@ fn list_groups(
             Some(v) => v,
             None => continue,
         };
-        let accounts: Vec<Login> = if agent == Agent::Antigravity {
-            Vec::new() // (it has one sign-in, and names no account)
+        let accounts: Vec<Login> = if agent.is_acp() {
+            Vec::new() // (it names no account)
         } else {
             there(m, accts, agent).into_iter().filter(|(_, s)| s.ok()).map(|(a, _)| login(a, at)).collect()
         };
@@ -273,9 +298,14 @@ fn list_groups(
         let list = if takes_model(m, agent) { lists.get(&list_key(agent, account.as_deref())) } else { Some(&None) };
         let loading = why.is_none() && list.is_none() && agent != Agent::Silk;
         let failed = why.is_none() && matches!(list, Some(None)) && takes_model(m, agent) && agent != Agent::Silk;
+        let note = match (failed, why.is_none() && !takes_model(m, agent)) {
+            (true, _) => Some(unread(agent)),
+            (_, true) => Some(no_pick(m, agent)),
+            _ => None,
+        };
         let list = list.and_then(|l| l.as_ref());
         let models = if why.is_some() || loading { Vec::new() } else { models(agent, s, accts, list) };
-        out.push(Group { agent, own, same, account, accounts, why, fix, loading, failed, models });
+        out.push(Group { agent, own, same, account, accounts, why, fix, loading, failed, note, models });
     }
     out
 }
@@ -310,22 +340,47 @@ pub fn too_old(m: &Machine) -> Option<String> {
         .then(|| format!("Update Switchboard on {} to switch between providers.", m.label))
 }
 
-/// Whether a chat of `agent` on `m` can be given a model. Antigravity's only where the computer says so.
+/// Whether a chat of `agent` on `m` can be given a model. Antigravity's and OpenCode's only where the computer says so.
 pub fn takes_model(m: &Machine, agent: Agent) -> bool {
-    agent != Agent::Antigravity || m.features.iter().any(|f| f == AGY_MODEL)
+    let need = match agent {
+        Agent::Antigravity => AGY_MODEL,
+        Agent::OpenCode => OPENCODE_MODEL,
+        _ => return true,
+    };
+    m.features.iter().any(|f| f == need)
+}
+
+/// Said where no model can be picked for a chat of `agent` on `m`: why, and what helps.
+pub fn no_pick(m: &Machine, agent: Agent) -> String {
+    let name = provider(agent);
+    if m.os.as_deref() == Some("windows") {
+        return format!("{name}'s model can't be picked on Windows yet. Its own default runs there.");
+    }
+    let note = m.acp(agent).and_then(|a| a.models_note.clone());
+    note.unwrap_or_else(|| {
+        format!(
+            "There is no list of {name}'s models on {0} yet, so its own default runs. Press Check again beside {name} on {0}'s page in Settings, or update Switchboard there.",
+            m.label
+        )
+    })
+}
+
+/// Said where the list didn't come.
+pub fn unread(agent: Agent) -> String {
+    format!("{}'s models couldn't be read. You can still use its default.", provider(agent))
 }
 
 /// Why it can't be used there, and what helps.
 type Usable = (Option<String>, Option<Fix>);
 
-fn antigravity(m: &Machine) -> Option<Usable> {
-    let a = m.antigravity.as_ref().filter(|_| !talk::agy_held_back(m.os.as_deref()))?;
+fn acp(m: &Machine, agent: Agent) -> Option<Usable> {
+    let a = m.acp(agent)?;
     let fix = a.fix().map(|(run, _, _)| match run {
         talk::AgyRun::SignIn => Fix::SignIn,
         talk::AgyRun::Install => Fix::Install,
         talk::AgyRun::Update => Fix::Update,
     });
-    let why = a.why_not(&m.label);
+    let why = a.why_not(agent, &m.label);
     let fix = fix.filter(|_| why.is_some());
     Some((why, fix))
 }
@@ -341,6 +396,9 @@ fn there<'a>(m: &Machine, accts: &'a [Account], agent: Agent) -> Vec<(&'a Accoun
 fn codex(m: &Machine, accts: &[Account]) -> Option<Usable> {
     if !m.features.iter().any(|f| f == "codex") {
         return None;
+    }
+    if m.os.as_deref() == Some("windows") {
+        return Some((Some("Codex chats don't run on Windows yet.".into()), None)); // (nothing to install or sign in for)
     }
     let all = there(m, accts, Agent::Codex);
     if all.iter().any(|(_, s)| s.ok()) {
@@ -364,16 +422,28 @@ fn claude(m: &Machine, accts: &[Account]) -> Option<Usable> {
     Some((Some(format!("Claude isn't signed in on {}.", m.label)), Some(Fix::SignIn)))
 }
 
-/// An agent's models for the panel. With no list there is one: whatever the agent itself starts with.
-fn models(agent: Agent, s: &Session, accts: &[Account], list: Option<&ApiModels>) -> Vec<ModelChoice> {
+/// What a model without a name of its own is called. OpenCode's keep the whole id: "opencode/claude-sonnet-5" and
+/// "anthropic/claude-sonnet-5" are paid for differently.
+pub fn id_name(agent: Agent, id: &str) -> String {
+    if agent == Agent::OpenCode { id.to_string() } else { fmt::model(id) }
+}
+
+/// The models of a list as it has them, for an agent other than Claude. None when it's another agent's list.
+pub fn listed(agent: Agent, l: &ApiModels) -> Vec<ModelChoice> {
     let plain = |v: &ApiModel| ModelChoice {
         id: v.id.clone(),
-        name: if v.label.is_empty() || v.label == v.id { fmt::model(&v.id) } else { v.label.clone() },
+        name: if v.label.is_empty() || v.label == v.id { id_name(agent, &v.id) } else { v.label.clone() },
         desc: v.description.clone(),
         version: v.version.clone(),
         more: false,
         about: v.about.clone(),
+        efforts: if agent == Agent::Antigravity { v.efforts.clone() } else { Vec::new() },
     };
+    if is_of(l, agent) { l.models.iter().filter(|v| !v.id.is_empty()).map(plain).collect() } else { Vec::new() }
+}
+
+/// An agent's models for the panel. With no list there is one: whatever the agent itself starts with.
+fn models(agent: Agent, s: &Session, accts: &[Account], list: Option<&ApiModels>) -> Vec<ModelChoice> {
     let list = list.filter(|l| is_of(l, agent));
     let rows: Vec<ModelChoice> = match agent {
         // (without a list the menu has built-in names, which may be wrong)
@@ -386,9 +456,7 @@ fn models(agent: Agent, s: &Session, accts: &[Account], list: Option<&ApiModels>
             .flat_map(|a| &a.models)
             .map(|(id, name)| ModelChoice { id: id.clone(), name: name.clone(), ..Default::default() })
             .collect(),
-        Agent::Codex | Agent::Antigravity => {
-            list.map(|l| l.models.iter().filter(|v| !v.id.is_empty()).map(plain).collect()).unwrap_or_default()
-        }
+        Agent::Codex | Agent::Antigravity | Agent::OpenCode => list.map(|l| listed(agent, l)).unwrap_or_default(),
         _ => Vec::new(),
     };
     if rows.is_empty() { vec![ModelChoice { name: "Default".into(), ..Default::default() }] } else { rows }
@@ -429,20 +497,36 @@ mod tests {
     }
 
     #[test]
+    fn codex_on_windows_says_why_and_offers_nothing() {
+        for setup in [
+            serde_json::json!({"codex": {"action": "install", "command": "get codex"}}),
+            serde_json::json!({"codex": {"version": "0.180.0", "action": "update", "command": "codex update"}}),
+        ] {
+            let s = studio(serde_json::json!({"os": "windows", "agent_setup": setup}));
+            let g = on(&s, "a1").into_iter().find(|g| g.agent == Agent::Codex).unwrap();
+            assert!(g.fix.is_none() && g.models.is_empty() && g.why.is_some_and(|w| w.contains("Windows")));
+        }
+    }
+
+    #[test]
     fn a_chat_is_kept_whole_only_when_its_provider_and_account_are_known() {
         let row = |id: &str, agent: &str| serde_json::json!({"id": id, "name": id, "agent": agent, "signed_in": true});
         let chat = |sid: &str, agent: &str, account: &str| serde_json::json!({"sid": sid, "title": sid, "agent": agent, "account": account, "status": "idle"});
         let s = studio(serde_json::json!({"accounts": [row("work", "claude"), row("codex", "codex")], "sessions": [
             {"sid": "plain", "title": "plain", "status": "idle"},
             chat("work", "claude", "work"), chat("codex", "codex", "codex"), chat("gone", "claude", "gone"),
-            chat("codex-gone", "codex", "codex-9"), chat("new", "newagent", "default")]}));
+            chat("codex-gone", "codex", "codex-9"), chat("new", "newagent", "default"),
+            // (as their computers list them)
+            chat("agy", "antigravity", "antigravity"), chat("oc", "opencode", "opencode")],
+            "antigravity": {"state": "ok"}, "opencode": {"state": "ok"}}));
         let kept = |sid: &str| on(&s, sid).into_iter().filter(|g| g.same).map(|g| g.agent).collect::<Vec<_>>();
         assert_eq!(kept("plain"), [Agent::Claude]);
         assert_eq!(kept("work"), [Agent::Claude]);
         assert_eq!(kept("codex"), [Agent::Codex]);
+        assert_eq!((kept("agy"), kept("oc")), (vec![Agent::Antigravity], vec![Agent::OpenCode]));
         for sid in ["gone", "codex-gone", "new"] {
             assert_eq!(kept(sid), [], "{sid}");
-            for g in on(&s, sid) {
+            for g in on(&s, sid).into_iter().filter(|g| !Agent::ACP.contains(&g.agent)) {
                 assert!(!g.own && g.account.as_deref().is_some_and(|a| a != "gone" && a != "codex-9"), "{sid}: {g:?}");
             }
         }
@@ -624,6 +708,105 @@ mod tests {
             );
             assert_eq!(g[0].models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), [want], "{features:?}");
         }
+    }
+
+    #[test]
+    fn an_antigravity_chat_goes_on_as_itself() {
+        let mut s =
+            studio(serde_json::json!({"features": [AGY_MODEL], "antigravity": {"state": "ok", "signed_in": true}}));
+        let chat = &mut s.machines[0].sessions[0];
+        (chat.agent, chat.account) = (Some("antigravity".into()), Some("antigravity".into())); // as the server sends it
+        let (m, chat) = (s.machine("studio").unwrap(), s.session("studio:a1").unwrap());
+        let g = groups(m, chat, &[], &HashMap::new(), &HashMap::new(), 1791782400.).remove(0);
+        assert!(g.agent == Agent::Antigravity && g.own && g.same, "a new chat would lose what it knows");
+    }
+
+    #[test]
+    fn each_agents_chat_shows_its_own_models_and_where_it_goes_on() {
+        let row = |id: &str, agent: &str| serde_json::json!({"id": id, "name": id, "agent": agent, "signed_in": true, "default": true});
+        let ids = |a: Agent| match a {
+            Agent::Claude => ["claude-opus-5-5", "claude-sonnet-5"],
+            Agent::Codex => ["gpt-5.5", "gpt-5.4"],
+            Agent::Antigravity => ["gemini-4-neon", "gemini-helium"],
+            _ => ["opencode/big-pickle", "opencode/grok-code"],
+        };
+        let all = [Agent::Claude, Agent::Codex, Agent::Antigravity, Agent::OpenCode];
+        let lists: Lists = all
+            .iter()
+            .map(|a| {
+                let models: Vec<_> =
+                    ids(*a).iter().map(|id| serde_json::json!({"id": id, "label": id, "efforts": ["low"]})).collect();
+                let l = serde_json::json!({"models": models, "agent": (*a != Agent::Claude).then_some(a.key())});
+                let account = (*a == Agent::Codex).then_some("codex");
+                (list_key(*a, account), Some(serde_json::from_value(l).unwrap()))
+            })
+            .collect();
+        for agent in all {
+            let [ran, picked] = ids(agent);
+            // None: nothing was picked. Else the other one was, and the chat hasn't run on it yet.
+            for pick in [None, Some(picked)] {
+                let s = studio(serde_json::json!({"features": [AGY_MODEL, OPENCODE_MODEL],
+                    "accounts": [row("codex", "codex")], "antigravity": {"state": "ok", "signed_in": true},
+                    "opencode": {"state": "ok", "signed_in": true},
+                    "sessions": [{"sid": "x", "title": "x", "status": "idle", "agent": agent.key(), "model": ran,
+                        "account": if agent == Agent::Claude { "default" } else { agent.key() },
+                        "flags": {"model": pick}}]}));
+                let (m, chat) = (s.machine("studio").unwrap(), s.session("studio:x").unwrap());
+                let src = crate::accounts::Sources {
+                    machines: &s.machines,
+                    listed: None,
+                    plan: &s.plan,
+                    default_usage: None,
+                };
+                let accts = crate::accounts::build(&src, 1791782400.);
+                let g = groups(m, chat, &accts, &lists, &HashMap::new(), 1791782400.);
+                for g in &g {
+                    let has: Vec<_> = g.models.iter().map(|m| m.id.as_str()).filter(|id| !id.is_empty()).collect();
+                    assert!(has.iter().all(|id| ids(g.agent).contains(id)), "{:?} shows {has:?}", g.agent);
+                    if g.agent.is_acp() {
+                        assert_eq!(has, ids(g.agent), "{agent:?}");
+                        let levels = g.models.iter().all(|m| m.efforts.is_empty());
+                        assert_eq!(levels, g.agent == Agent::OpenCode, "OpenCode's effort can't be picked");
+                    }
+                }
+                let own = g.iter().find(|g| g.same).unwrap_or_else(|| panic!("{agent:?} has no chat of its own"));
+                assert_eq!(own.agent, agent);
+                let on: Vec<_> = own.models.iter().filter(|m| own.is_on(m, chat)).map(|m| m.id.as_str()).collect();
+                assert_eq!(on, [if agent.is_acp() { pick.unwrap_or(ran) } else { ran }], "{agent:?} {pick:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_model_from_two_providers_has_two_names() {
+        let ids = ["opencode/claude-sonnet-5", "anthropic/claude-sonnet-5"];
+        let models = ids.map(|id| serde_json::json!({"id": id, "label": id}));
+        let l: ApiModels = serde_json::from_value(serde_json::json!({"agent": "opencode", "models": models})).unwrap();
+        assert_eq!(listed(Agent::OpenCode, &l).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn where_only_the_default_is_there_it_says_why() {
+        let group = |more: serde_json::Value, list: Option<Option<ApiModels>>| {
+            let mut v = serde_json::json!({"antigravity": {"state": "ok", "signed_in": true}});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let s = studio(v);
+            let lists = list.map(|l| (list_key(Agent::Antigravity, None), l)).into_iter().collect();
+            let (m, chat) = (s.machine("studio").unwrap(), s.session("studio:a1").unwrap());
+            groups(m, chat, &[], &lists, &HashMap::new(), 1791782400.).remove(0)
+        };
+        let note = |more, list| group(more, list).note.unwrap_or_default();
+        assert!(note(serde_json::json!({"os": "windows"}), None).contains("can't be picked on Windows"));
+        assert!(note(serde_json::json!({}), None).contains("Check again"));
+        let why = serde_json::json!({"antigravity": {"state": "ok", "signed_in": true, "models_note": "Ask it once."}});
+        assert_eq!(note(why, None), "Ask it once.");
+        let takes = || serde_json::json!({"features": [AGY_MODEL]});
+        assert_eq!(note(takes(), Some(None)), unread(Agent::Antigravity));
+        assert_eq!(note(takes(), None), "", "it is still being read");
+        let l = list(serde_json::json!({"agent": "antigravity", "models": [
+            {"id": "gemini-4-neon", "label": "Gemini 4 Neon", "efforts": ["low", "high"]}]}));
+        let g = group(takes(), Some(Some(l)));
+        assert_eq!((g.note, g.models[0].efforts.clone()), (None, vec!["low".to_string(), "high".to_string()]));
     }
 
     #[test]

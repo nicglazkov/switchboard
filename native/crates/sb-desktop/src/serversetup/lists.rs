@@ -140,16 +140,15 @@ impl BoardView {
     /// What there is to do before an agent's accounts here. None: it's known to be on this computer.
     fn first(app: &AppState, agent: Agent) -> Option<Next> {
         let m = Self::here_name(app).and_then(|h| app.snap.machine(&h));
+        if agent == Agent::Codex && m.is_some_and(|m| m.os.as_deref() == Some("windows")) {
+            return Some(Next::Never); // (it installs there, for a terminal: Settings has that)
+        }
         if let Some(of) = m.and_then(|m| m.agent_setup.as_ref()?.get(agent.key())) {
             return match of.action() {
-                _ if of.state.as_deref() == Some("unsupported") => Some(Next::Never),
                 _ if of.slow() => Some(Next::Ask(true)),
                 Some((Op::Install, cmd)) => Some(Next::Install(Some(cmd.to_string()))),
                 _ => of.version.is_none().then_some(Next::Ask(false)),
             };
-        }
-        if agent == Agent::Codex && m.is_some_and(|m| m.os.as_deref() == Some("windows")) {
-            return Some(Next::Never);
         }
         // The computer doesn't say, so its accounts do. Not for Claude Code: the helper goes on saying what it knew of
         // a sign-in when it can't ask.
@@ -546,11 +545,10 @@ impl BoardView {
     pub(super) fn setup_account(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
         let all: Vec<_> = SIGN_IN.into_iter().flat_map(|a| Self::accounts_here(c.app, a)).collect();
-        let agy = Self::agy_here(c.app);
-        let ready = all.iter().filter(|(a, st)| Self::ready(a, st)).count()
-            + usize::from(agy.as_ref().is_some_and(|a| a.ready()));
+        let acp = Self::acp_here(c.app);
+        let ready = all.iter().filter(|(a, st)| Self::ready(a, st)).count() + acp.iter().filter(|a| a.ready()).count();
         let mut cards: Vec<_> = SIGN_IN.map(|a| self.agent_card(c, s, a)).into();
-        cards.extend(agy.map(|a| self.agy_card(c, s, &a)));
+        cards.extend(acp.iter().map(|a| self.agy_card(c, s, a)));
         // The strip's own edges: setupscene.rs.
         let w = self.win_w - if self.win_w < 760. { 40. } else { 80. };
         let cards = div().grid().grid_cols(agy::across(cards.len(), w)).items_start().gap(px(agy::GAP)).children(cards);
@@ -571,6 +569,12 @@ impl BoardView {
                     .gap(px(12.))
                     .child(cards)
                     .children(Self::said_err(&t, s, c.app))
+                    .when(c.app.snap.machines.len() > 1, |d| {
+                        let many =
+                            |_: &ClickEvent, _: &mut Window, cx: &mut App| crate::agents_win::open(None, None, cx);
+                        let text = "Set up an agent on several computers";
+                        d.child(div().flex().child(ui::link(&t, "setup-acct-many", text).on_click(many)))
+                    })
                     .into_any_element(),
             ),
             buttons: vec![
@@ -1050,8 +1054,17 @@ impl BoardView {
                 Some(b.into_any_element()),
             ));
         }
-        if s.tried.iter().any(|t| t == sb_core::talk::ANTIGRAVITY) && Self::agy_here(c.app).is_some_and(|a| a.ready()) {
-            v.push(("Antigravity is signed in".into(), "Sign out in Antigravity itself.".into(), None));
+        for a in Self::acp_here(c.app) {
+            if a.ready() && s.tried.contains(&crate::state::setup_account(a.agent)) {
+                v.push(match a.agent {
+                    Agent::OpenCode => (
+                        "OpenCode is installed".into(),
+                        "Take it off with opencode uninstall in a terminal.".into(),
+                        None,
+                    ),
+                    _ => ("Antigravity is signed in".into(), "Sign out in Antigravity itself.".into(), None),
+                });
+            }
         }
         // Made and not signed in.
         for id in s.made.iter().rev() {

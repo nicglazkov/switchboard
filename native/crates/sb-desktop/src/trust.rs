@@ -5,6 +5,8 @@
 
 use gpui::{App, ClickEvent, Div, FontWeight, ParentElement, Styled, Window, div, prelude::*, px, relative};
 
+use sb_core::accounts::Agent;
+
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
@@ -31,17 +33,37 @@ pub fn words(shown: &str, declined: bool, on: &str, what: &str) -> Words {
     }
 }
 
-/// The same question for an Antigravity chat.
-pub fn antigravity(shown: &str, on: &str) -> Words {
+/// The same question for an Antigravity or OpenCode chat.
+pub fn acp(agent: Agent, shown: &str, on: &str, own: Option<&str>) -> Words {
     let folder = if shown.is_empty() { "this folder" } else { shown };
     Words {
-        title: format!("Let Antigravity work in {folder}?"),
-        body: format!(
-            "Antigravity hasn't worked in this folder on {on} yet. If you say yes, it can read and change the files in it. That covers only this folder and the ones inside it."
-        ),
+        title: format!("Let {} work in {folder}?", agent.name()),
+        body: acp_says(agent, on, own),
         declined: None,
         yes: "Yes, start the chat".into(),
     }
+}
+
+/// What yes means for such a chat: the same words in New chat, the switch panel and for a sub-chat. `own`:
+/// CoreError::Trust.
+pub fn acp_says(agent: Agent, on: &str, own: Option<&str>) -> String {
+    let name = agent.name();
+    let lead = match own {
+        Some("new") => format!("This folder on {on} has {name} settings of its own."),
+        Some("changed") => format!("The {name} settings in this folder on {on} have changed since you said yes."),
+        Some(_) => format!("Switchboard can't tell whether this folder on {on} has {name} settings of its own."),
+        None => format!("{name} hasn't worked in this folder on {on} yet."),
+    };
+    // (OC_RUNS in agent/sb.py says the same to other apps)
+    let runs = match agent {
+        Agent::OpenCode => {
+            " If this folder has OpenCode plugins or MCP servers of its own, they start right away. They are programs that can do anything you can on this computer, and Switchboard can't ask you first. Say yes only if you trust who made this project."
+        }
+        _ => "",
+    };
+    format!(
+        "{lead} If you say yes, {name} can read and change the files in this folder.{runs} That covers only this folder and the ones inside it."
+    )
 }
 
 /// The card itself, with its two buttons. The caller places it (over the board, or over the New sheet).
@@ -143,6 +165,25 @@ pub fn card(
 
 #[cfg(test)]
 mod tests {
+    use sb_core::accounts::Agent;
+
+    #[test]
+    fn opencode_says_that_a_folder_can_start_programs() {
+        for (own, first) in [
+            (None, "OpenCode hasn't worked in this folder on Studio yet."),
+            (Some("new"), "This folder on Studio has OpenCode settings of its own."),
+            (Some("changed"), "The OpenCode settings in this folder on Studio have changed since you said yes."),
+            (Some("unsure"), "Switchboard can't tell"),
+        ] {
+            let w = super::acp(Agent::OpenCode, "code/site", "Studio", own);
+            assert_eq!(w.title, "Let OpenCode work in code/site?");
+            assert!(w.body.starts_with(first), "{}", w.body);
+            assert!(w.body.contains("they start right away") && w.body.contains("Say yes only if you trust who made"));
+        }
+        let agy = super::acp_says(Agent::Antigravity, "Studio", None);
+        assert!(agy.starts_with("Antigravity hasn't worked") && !agy.contains("OpenCode"), "{agy}");
+    }
+
     #[test]
     fn the_question_names_the_folder_and_what_yes_means() {
         let w = super::words("~/Documents/site", false, "Studio", "start the chat");

@@ -139,6 +139,13 @@ def turn(rid, sid, text):
         (DIR / f'{sid}.model').write_text('gemini-helium-low')
         update(sid, 'config_option_update', configOptions=settings(sid))
         say(sid, 'On another one')
+    elif text.startswith('updates '):  # these, as JSON: [[kind, fields]]
+        for kind, kw in json.loads(text[8:]):
+            update(sid, kind, **kw)
+            if kind == 'wait':
+                stop.wait()
+                end = 'cancelled'
+        end = end if stop.is_set() else say(sid, 'Done') or end
     elif text in ('ask', 'ask and take it back'):
         got = ask(sid, 7)
         if text != 'ask':
@@ -308,7 +315,25 @@ def signed_in():
     return (DIR / ('in_file' if IN_FILE else 'signed_in')).exists()
 
 
+def opencode():
+    """What `opencode` answers besides `acp`. `debug config` reads OPENCODE_CONFIG as it does: a file named oc-old there is a version that
+    doesn't know the rule, oc-first is what comes before that file (JSON), and oc-mute says nothing."""
+    with open(DIR / 'cli.txt', 'a', encoding='utf-8') as f:
+        f.write(' '.join(sys.argv[1:]) + '\n')
+    if sys.argv[1:] == ['--version']:
+        print(f"opencode v{os.environ.get('FAKE_OC_VERSION', '2.6.7')}")
+    elif sys.argv[1:] == ['models', '--standalone']:
+        print('opencode/free-one\nacme/large')
+    elif sys.argv[1:] == ['debug', 'config', '--standalone'] and not (DIR / 'oc-mute').exists():
+        p = os.environ['OPENCODE_CONFIG']
+        info = json.loads(Path(p).read_text())
+        first = json.loads((DIR / 'oc-first').read_text()) if (DIR / 'oc-first').exists() else []
+        print(json.dumps([*first, {'type': 'directory', 'path': '/x'}, {'type': 'document', 'path': p, 'info': dict(info, policies=[]) if (DIR / 'oc-old').exists() else info}]))
+
+
 def main():
+    if BE == 'opencode' and sys.argv[1:2] != ['acp']:
+        return opencode()
     if sys.argv[1:] == ['--version']:
         return print(VERSION)
     signed = DIR / ('in_file' if IN_FILE else 'signed_in')

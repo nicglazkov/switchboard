@@ -282,6 +282,38 @@ class BusyReportTest(unittest.TestCase):
         for t in (s(['x'], ['c'], True, ['p']),):
             self.assertNotIn('\u2014', t)
 
+    def test_a_hook_or_the_status_line_is_no_command(self):  # (#732)
+        chat = {'ppid': 1, 'name': self.claude, 'age': 600}
+        shell = lambda age: {'ppid': 50, 'name': 'sh', 'age': age}
+        looks = []
+        self.sb.claude_procs = lambda: looks.pop(0)
+        self.sb.time = unittest.mock.Mock(wraps=time, sleep=lambda s: None)
+        self.sb.find_session = lambda sid: (self.t, {})
+        ask = lambda *procs: (looks.extend({**p, 50: chat} for p in procs),
+                              self.sb.rpc({'verb': 'busy', 'sid': SID}, self.now, agents=[{'sessionId': SID, 'pid': 50, 'status': 'idle'}]))[1]
+        self.assertFalse(ask({61: shell(0)}, {62: shell(0)})['live'], 'one ended, the next only began')
+        self.assertFalse(ask({61: shell(0)}, {61: shell(0)}, {61: shell(1)}, {})['live'], 'a slow one')
+        r = ask({61: shell(0)}, *[{61: shell(1)}] * 4)
+        self.assertEqual(r['summary'], '1 background command is still running.')
+        self.assertTrue(ask({61: shell(60)})['live'], 'an older one needs no second look')
+        self.assertEqual(looks, [])
+
+    def test_a_second_look_that_fails_changes_nothing(self):  # (#732)
+        chat = {'ppid': 1, 'name': self.claude, 'age': 7200}
+        first = {50: chat, 60: {'ppid': 50, 'name': 'sh', 'age': 3600}, 61: {'ppid': 50, 'name': 'sh', 'age': 0}}
+        good = {50: chat, 60: first[60]}
+        row = {'sessionId': SID, 'pid': 50, 'status': 'idle'}
+        self.sb.time = unittest.mock.Mock(wraps=time, sleep=lambda s: None)
+        self.sb.find_session = lambda sid: (self.t, {})
+        for procs, agents, n in ((good, [row], 1), (good, self.sb._NoAgents(), 2), ({}, [row], 2), (good, [], 2),
+                                 (good, [dict(row, pid=51)], 2), ({60: first[60]}, [row], 2)):
+            looks, lists = [first, procs], [[row], agents]
+            self.sb.claude_procs = lambda: looks.pop(0)
+            self.sb.claude_agents = lambda: lists.pop(0)
+            r = self.sb.rpc({'verb': 'busy', 'sid': SID}, self.now)
+            self.assertEqual((r['live'], len(r['commands'])), (True, n), (procs, agents))
+            self.assertEqual((looks, lists), ([], []))
+
     def test_the_busy_verb(self):
         self.sub('a1', 10)
         r = self.sb.rpc({'verb': 'busy', 'sid': SID}, self.now, agents=[])

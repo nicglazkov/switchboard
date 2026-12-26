@@ -92,6 +92,38 @@ class TermModeTest(unittest.TestCase):
         proc.wait.return_value = -9
         self.assertEqual(self.sb.attach_watch(['c'], {}, popen=lambda a, **kw: proc, children=self.fail, poll=0), 137)
 
+    @unittest.skipIf(os.name == 'nt', 'Windows closes the console, which ends what runs in it')
+    def test_a_sign_in_told_to_go_ends_even_when_it_wants_to_stay(self):
+        """The tab closed or the link dropped: what runs under it is told, and ended when it doesn't listen."""
+        import signal, sys, threading, time
+        stays = 'import signal,time; signal.signal(signal.SIGHUP, signal.SIG_IGN); print("up", flush=True); time.sleep(60)'
+        for gone_s, ends in ((0.2, 137), (None, 0)):
+            code = stays if gone_s else 'import signal,sys,time; signal.signal(signal.SIGHUP, lambda *a: sys.exit(0)); print("up", flush=True); time.sleep(60)'
+            r, w = os.pipe()
+
+            def popen(argv, **kw):
+                return self.sb.subprocess.Popen(argv, stdout=w, **kw)
+
+            def close():
+                os.read(r, 10)  # it is up
+                os.kill(os.getpid(), signal.SIGHUP)
+            threading.Thread(target=close, daemon=True).start()
+            began = time.monotonic()
+            self.assertEqual(self.sb.attach_watch([sys.executable, '-c', code], dict(os.environ), popen=popen, children=lambda pid: (),
+                                                  poll=0.05, gone_s=gone_s), ends)
+            self.assertLess(time.monotonic() - began, 20)
+            os.close(r)
+            os.close(w)
+
+    @unittest.skipIf(os.name == 'nt', 'Windows closes the console, which ends what runs in it')
+    def test_only_a_sign_in_or_out_is_cut_short(self):
+        import io
+        got = {}
+        for action in ('login', 'logout', 'install', 'update'):
+            with mock.patch.object(self.sb, 'attach_watch', side_effect=lambda *a, **kw: got.update({action: kw['gone_s']}) or 0):
+                self.sb._term_run(action, 'codex', ['x'], {}, None, None, io.StringIO())
+        self.assertEqual(got, {'login': self.sb.GONE_S, 'logout': self.sb.GONE_S, 'install': None, 'update': None})
+
     def test_only_claude_agents_counts_as_the_agent_list(self):
         def run(argv, **kw):
             if argv[0] == 'pgrep':

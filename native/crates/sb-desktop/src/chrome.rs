@@ -263,6 +263,9 @@ impl BoardView {
                 Box::new(crate::view::ToggleTheme)
             }))
             .child(rule())
+            .child(term_row(item("am-find", "search", "Find in this chat", ui::term_cap("F"), || {
+                Box::new(crate::find::FindInChat)
+            })))
             .child(term_row(item("am-bigger", "zoomin", "Bigger terminal text", ui::mod_cap("+"), || {
                 Box::new(crate::term::TermBigger)
             })))
@@ -1185,7 +1188,12 @@ impl BoardView {
             .and_then(|i| self.tabs.get(i))
             .and_then(|tb| tb.read(c.cx).key.clone())
             .or_else(|| self.sel.clone())?;
-        c.app.snap.session(&key).map(|s| sb_core::accounts::account_of(s).to_string())
+        let s = c.app.snap.session(&key)?;
+        // (somebody's own account may be called opencode, and this chat isn't on it)
+        Some(match s.acp() {
+            Some(agent) => format!("{}{}", sb_core::accounts::ACP_FOCUS, agent.key()),
+            None => sb_core::accounts::account_of(s).to_string(),
+        })
     }
 
     /// The usage chip: who the focused chat runs on (mark, name, plan), that account's windows as labeled meters,
@@ -1260,7 +1268,7 @@ impl BoardView {
                 row = row.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.bad).child(words.clone()))
             }
             ChipBody::Checking => row = row.child(div().text_color(t.dim).child("Checking limits")),
-            ChipBody::Unlisted if who.agent == sb_core::accounts::Agent::Antigravity => {}
+            ChipBody::Unlisted if who.agent.is_acp() => {}
             ChipBody::Unlisted => row = row.child(div().text_color(t.dim).child("Not in Accounts")),
         }
         if show_others && !chip.others.is_empty() {

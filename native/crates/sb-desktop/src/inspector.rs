@@ -352,8 +352,8 @@ impl BoardView {
                 let k = s.key.clone();
                 let can = !o.detached && c.app.snap.can_rename(&s.machine);
                 let runs = c.app.runs(s);
-                // (the line below says Antigravity in words)
-                let mark = if s.is_antigravity() {
+                // (the line below names the agent in words)
+                let mark = if s.is_acp() {
                     crate::acct_ui::chat_mark(&t, runs, TITLE).into_any_element()
                 } else {
                     crate::acct_ui::said_mark(&t, runs, TITLE).into_any_element()
@@ -383,7 +383,7 @@ impl BoardView {
                     .gap(px(6.))
                     .text_size(px(12.5))
                     .text_color(t.dim)
-                    .when(s.is_antigravity(), |d| d.child(div().flex_none().mr(px(6.)).child("Antigravity")))
+                    .children(s.acp().map(|a| div().flex_none().mr(px(6.)).child(a.name())))
                     .child(ui::icon("folder", 13., t.faint).flex_none())
                     .child(ui::wrap(format!("{}, {}", s.machine_label, s.folder)).flex_1()),
             )
@@ -459,7 +459,7 @@ impl BoardView {
             .child(self.ins_choice(c, s, offline))
             .child(self.ins_places(c, s, offline))
             .child(self.ins_facts(c, s))
-            .when(!s.is_antigravity(), |d| d.child(self.ins_flags(c, s)))
+            .when(!s.is_acp(), |d| d.child(self.ins_flags(c, s)))
             // (tools, Chrome and computer use are Claude Code's)
             .children(self.ins_tools(c, s).filter(|_| s.is_claude()))
             .children(self.ins_chrome(c, s).filter(|_| s.is_claude()))
@@ -494,7 +494,7 @@ impl BoardView {
         let wrap = |d: gpui::Div| {
             div().mt(px(16.)).p(px(14.)).rounded(px(ui::R_CARD)).bg(t.bg).border_1().border_color(t.line).child(d)
         };
-        if s.is_antigravity() {
+        if s.is_acp() {
             // One way on: its page. Offline too, where it says why nothing can be sent.
             let k = s.key.clone();
             let why = if offline {
@@ -804,7 +804,7 @@ impl BoardView {
     /// Where its terminal opens: a tab, a window of its own, or a floating sheet, with the shortcut for each.
     fn ins_places(&self, c: &Ctx, s: &Session, offline: bool) -> AnyElement {
         let t = c.t;
-        let agy = s.is_antigravity();
+        let agy = s.is_acp();
         if offline || !(s.alive && s.background()) && s.alive && !agy {
             return div().into_any_element();
         }
@@ -901,7 +901,7 @@ impl BoardView {
         };
         let mem = if !s.alive { "Not running".into() } else { mb.map(fmt::mem).unwrap_or_else(|| "Running".into()) };
         let row = |a: AnyElement, b: AnyElement| div().flex().gap(px(8.)).child(a).child(b);
-        if s.is_antigravity() {
+        if let Some(agent) = s.acp() {
             // (Switchboard is told neither its model nor what it keeps ready)
             let last = cell("Last active", txt(fmt::when(s.active, now))).into_any_element();
             return div()
@@ -911,7 +911,7 @@ impl BoardView {
                 .gap(px(8.))
                 .child(row(cell("Context", ctx).into_any_element(), last))
                 .child(row(
-                    cell("Agent", txt("Antigravity".into())).into_any_element(),
+                    cell("Agent", txt(agent.name().into())).into_any_element(),
                     cell("Computer", txt(machine)).into_any_element(),
                 ))
                 .into_any_element();
@@ -1362,7 +1362,7 @@ impl BoardView {
         let others = c.app.snap.other_machines(&s.machine).len();
         let mut more = div().mt(px(14.)).pt(px(8.)).border_t_1().border_color(t.line).flex().flex_col();
         // Codex chats have no handoff, so they neither continue elsewhere nor write one.
-        // (nor do Antigravity chats, which can't be forked either and hold no memory between answers)
+        // (nor do Antigravity and OpenCode chats, which can't be forked either and hold no memory between answers)
         let codex = !s.is_claude();
         if !offline && others > 0 && !codex {
             more = more.child(
@@ -1397,7 +1397,7 @@ impl BoardView {
                 ),
             );
         }
-        if !offline && !s.is_antigravity() && c.app.snap.can_fork_chat(s) {
+        if !offline && !s.is_acp() && c.app.snap.can_fork_chat(s) {
             let k4 = s.key.clone();
             more = more.child(
                 mrow(
@@ -1411,7 +1411,7 @@ impl BoardView {
                 ),
             );
         }
-        if s.alive && s.background() && !offline && !s.is_antigravity() {
+        if s.alive && s.background() && !offline && !s.is_acp() {
             let mb = c
                 .app
                 .snap

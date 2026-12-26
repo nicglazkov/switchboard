@@ -11,7 +11,7 @@ the built-in aliases stand in. Each model's effort levels and default effort com
 
 Codex accounts list their models the same way, from the machine's own Codex (app-server model/list), and API
 endpoint accounts (Silk Compute) from their API's GET /models: see account_view. Antigravity's are what its own
-`agy models` listed: see agy_view.
+`agy models` listed, and OpenCode's what `opencode models` did: see acp_view.
 
 A row carries `about`, what that model is good and bad at (model_notes.json, docs/model-notes.md), only when there
 is a note for exactly the model the row stands for."""
@@ -246,7 +246,7 @@ def view(machines):
             if isinstance(info.get('allowed'), list) and info['allowed']:
                 allowed_sets.append([a for a in info['allowed'] if isinstance(a, str)])
         for s in m.get('sessions') or []:
-            mid = s.get('model') if isinstance(s.get('model'), str) and s.get('agent') != 'antigravity' else ''  # (it has Claude models too, by its own names)
+            mid = s.get('model') if isinstance(s.get('model'), str) and s.get('agent') not in ('antigravity', 'opencode') else ''  # (they have Claude models too, by names of their own)
             fam, ver = _version(mid)
             if fam and (fam not in newest or ver > newest[fam][0]):
                 newest[fam] = (ver, re.sub(r'(-\d{8})?(-[a-z]+)?(\[1m\])?$', '', mid))
@@ -379,16 +379,17 @@ def codex_view(machines, account=None):
 AGY_EFFORT_RE = re.compile(r'(.+)-(low|medium|high|xhigh)$')
 
 
-def agy_view(machines):
-    """The picker for Antigravity, in codex_view's shape: the models `agy models` listed on the machines. agy names one
+def acp_view(machines, agent):
+    """The picker for Antigravity or OpenCode, in codex_view's shape: the models its program listed on the machines. agy names one
     model once per effort level (gemini-4-neon-high, "Gemini Neon (High)"); those are one row here, with its efforts,
-    and `id`-`effort` is the name agy takes. Before any machine has listed them: no models, and no list is made up."""
+    and `id`-`effort` is the name agy takes. OpenCode's have
+    no efforts to pick. Before any machine has listed them: no models, and no list is made up."""
     rows = {}
     for m in machines or []:
-        d = m.get('antigravity')
+        d = m.get(agent)
         for x in (d.get('models') if isinstance(d, dict) else None) or []:
             mid, label = x['id'], x['label']
-            effort = AGY_EFFORT_RE.fullmatch(mid)
+            effort = AGY_EFFORT_RE.fullmatch(mid) if agent == 'antigravity' else None
             if effort:
                 mid, label = effort.group(1), re.sub(r'\s*\((Low|Medium|High|XHigh)\)$', '', label)
             r = rows.setdefault(mid, {'id': mid, 'label': label, 'detail': '', 'description': '', 'version': mid, **_about(mid)})
@@ -398,22 +399,22 @@ def agy_view(machines):
         if r.get('efforts'):
             r['efforts'].sort(key=EFFORTS_STANDIN.index)
     return {'ok': True, 'models': list(rows.values()), 'more': [], 'efforts': [e for e in EFFORTS_STANDIN
-            if any(e in r.get('efforts', ()) for r in rows.values())], 'source': 'antigravity' if rows else 'fallback',
-            'agent': 'antigravity'}
+            if any(e in r.get('efforts', ()) for r in rows.values())], 'source': agent if rows else 'fallback',
+            'agent': agent}
 
 
-def agy_pick(d, model, effort=None):
-    """The model and effort somebody picked for an Antigravity chat, checked against what one computer's agy listed (d, clean_agy's
-    answer): {'model', 'effort'?}. ValueError says what is wrong. The helper checks again (agent/sb.py agy_pick); without an
-    effort agy picks one."""
+def acp_pick(d, model, effort, agent, name):
+    """The model and effort somebody picked for a chat of an ACP agent (name: as people read it), checked against what that program
+    listed on one computer (d, clean_acp's answer): {'model', 'effort'?}. ValueError says what is wrong. The helper checks again (agent/sb.py AcpAgent.pick);
+    without an effort agy picks one."""
     if not isinstance(model, str) or not isinstance(effort, (str, type(None))):
         raise ValueError('Pick a model too, not only an effort.' if model is None else 'unknown model or effort')
-    rows = {r['id']: r.get('efforts') or [] for r in agy_view([{'antigravity': d}])['models']}
-    full = AGY_EFFORT_RE.fullmatch(model)
+    rows = {r['id']: r.get('efforts') or [] for r in acp_view([{agent: d}], agent)['models']}
+    full = AGY_EFFORT_RE.fullmatch(model) if agent == 'antigravity' else None
     if model not in rows and full and full.group(2) in rows.get(full.group(1), []) and effort in (None, '', full.group(2)):
         model, effort = full.groups()  # a whole name, as agy lists it
     if model not in rows:
-        raise ValueError(f"Antigravity has no model {model[:60]} on that computer. It has {', '.join(rows)}.")
+        raise ValueError(f"{name} has no model {model[:60]} on that computer. It has {', '.join(list(rows)[:20])}{' and more' if len(rows) > 20 else ''}.")
     if effort and effort not in rows[model]:
         raise ValueError(f"{model} takes {' or '.join(rows[model])} as its effort." if rows[model] else f'{model} has no effort to pick.')
     return {'model': model, **({'effort': effort} if effort else {})}

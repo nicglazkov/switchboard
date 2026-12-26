@@ -1465,9 +1465,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "percent-encoding",
  "time",
@@ -6945,7 +6945,7 @@ dependencies = [
 
 [[package]]
 name = "sb-core"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "alacritty_terminal",
  "async-tungstenite",
@@ -6967,7 +6967,7 @@ dependencies = [
 
 [[package]]
 name = "sb-desktop"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "alacritty_terminal",
  "chrono",
@@ -6992,7 +6992,7 @@ dependencies = [
 
 [[package]]
 name = "sb-hub"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "alacritty_terminal",
  "axum",
@@ -7011,7 +7011,7 @@ dependencies = [
 
 [[package]]
 name = "sb-install"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "dirs",
  "flate2",
@@ -7032,7 +7032,7 @@ dependencies = [
 
 [[package]]
 name = "sb-link"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -7056,7 +7056,7 @@ dependencies = [
 
 [[package]]
 name = "sb-mobile"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -7080,7 +7080,7 @@ dependencies = [
 
 [[package]]
 name = "sb-node"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "axum",
  "futures-util",
@@ -7098,7 +7098,7 @@ dependencies = [
 
 [[package]]
 name = "sb-scene"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "bytemuck",
  "image",

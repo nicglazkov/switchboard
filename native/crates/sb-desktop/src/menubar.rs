@@ -41,6 +41,8 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
             MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find in Chat\u{2026}", crate::find::FindInChat),
         ]),
         Menu::new("View").items([
             MenuItem::action("Command Palette", view::TogglePalette),
@@ -138,7 +140,7 @@ mod tests {
         for want in wanted {
             assert!(app.iter().any(|t| t == want), "the app menu has no {want}");
         }
-        assert_eq!(titles(&all[2]), ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"]);
+        assert_eq!(titles(&all[2]), ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "Find in Chat\u{2026}"]);
         assert_eq!(titles(&all[5]), ["Minimize", "Zoom"]);
     }
 

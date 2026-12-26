@@ -196,6 +196,9 @@ impl Render for TermWindow {
                     window.remove_window();
                 }
             }))
+            .on_action(cx.listener(|this, _: &crate::find::FindInChat, window, cx| {
+                this.tab.update(cx, |t, cx| t.find_in(window, cx))
+            }))
             .on_action(cx.listener(|this, _: &crate::view::WhatForMe, window, cx| {
                 this.tab.read(cx).for_you(cx).update(cx, |l, cx| l.toggle(window, cx))
             }))
@@ -268,6 +271,20 @@ impl BoardView {
         }
         self.tab = self.tab.min(self.tabs.len());
         self.remember_tabs(cx);
+    }
+
+    /// Opens the find bar of the terminal in front. On the board there is nothing to find in, and with a question in
+    /// front the keyboard stays with it.
+    pub fn find_in_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.float.clone().or_else(|| self.tab.checked_sub(1).and_then(|i| self.tabs.get(i).cloned()));
+        let asked = {
+            let app = self.app.read(cx);
+            app.trust_ask.is_some() || app.busy_ask.is_some()
+        };
+        let front = self.overlay.is_none() && self.confirm.is_none() && self.setup.is_none() && !asked;
+        if let Some(tab) = tab.filter(|_| front) {
+            tab.update(cx, |t, cx| t.find_in(window, cx));
+        }
     }
 
     /// Moves terminal tab `i` (of `tabs`) to a window or the floating sheet, still attached.

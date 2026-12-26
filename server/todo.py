@@ -10,7 +10,7 @@ Items are kept under the chat that made them. A chat that carries on another one
 shows that one's items too, so they are never moved or copied: where() finds the newest chat."""
 import json, os, re, threading
 import durable
-from subchats import CODEX, AGY, SID_RE, ck
+from subchats import CODEX, ACP, SID_RE, ck
 
 FEATURE = 'todo'          # the server says it in GET /api/sessions
 HELPER = 'user_todo'      # and a helper that can deliver what the person did, in its own list
@@ -470,14 +470,14 @@ class Todo:
 
     def push(self, key, now=False):
         """Give a chat's helper what its agent has to be told, for the next message typed in its terminal. Also when that is
-        nothing anymore. An Antigravity chat has no terminal: its messages all come through the server (attach)."""
+        nothing anymore. An Antigravity or OpenCode chat has no terminal: its messages all come through the server (attach)."""
         name, sid = key.split('/', 1)
         with self.pushing.setdefault(name, threading.Lock()):
             try:
                 m, s = self.app._session(name, sid)
             except self.HttpError:
                 return
-            if not m.get('online') or HELPER not in ((self.app.fleet.state.get(name) or {}).get('features') or []) or s.get('agent') == AGY:
+            if not m.get('online') or HELPER not in ((self.app.fleet.state.get(name) or {}).get('features') or []) or s.get('agent') in ACP:
                 return
             heads = self.where()
             with self.lock:
@@ -519,7 +519,7 @@ class Todo:
         field = 'text' if req.get('verb') == 'say' else 'prompt'
         sid = req.get('sid')
         if plan.get('said') and isinstance(sid, str) and req.get('verb') == 'say':
-            self.turns[ck(name, sid)] = self.app.clock()  # (Antigravity has no hook that says it)
+            self.turns[ck(name, sid)] = self.app.clock()  # (Antigravity and OpenCode have no hook that says it)
         if not self.lists or not plan.get('said') or not isinstance(sid, str) or not isinstance(req.get(field), str):
             return req
         if req[field].lstrip().startswith('/'):

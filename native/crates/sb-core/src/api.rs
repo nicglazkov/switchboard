@@ -358,7 +358,10 @@ pub struct ApiMachine {
     pub computer_use: Option<ApiComputerUse>,
     /// Antigravity there. Missing while the setting is off, and from a helper that can't do it yet.
     #[serde(default, deserialize_with = "lenient_opt")]
-    pub antigravity: Option<crate::talk::ApiAntigravity>,
+    pub antigravity: Option<crate::talk::ApiAcp>,
+    /// OpenCode there, the same way.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub opencode: Option<crate::talk::ApiAcp>,
     /// Claude Code and Codex there: whether they can be installed or updated from here. Missing from an older server.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub agent_setup: Option<crate::setup::ApiSetups>,
@@ -538,6 +541,9 @@ pub struct ApiPrefs {
     /// Google Antigravity chats, on every computer (#95). None from a server that does not know them.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub antigravity: Option<bool>,
+    /// OpenCode chats, the same way (#715).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub opencode: Option<bool>,
     /// The opt-in switches (server/options.py): features that send chat text to Claude, and changes to each
     /// machine's own Claude setup. All off for a new server. Shown as the server words them.
     #[serde(default, deserialize_with = "lenient_vec")]
@@ -2383,7 +2389,10 @@ pub struct ApiMachineRow {
     /// The questions of its Antigravity chats may be answered from Switchboard. None from an older server.
     #[serde(default)]
     pub agy_answers: Option<bool>,
-    /// The file answer.on is there: they may be answered whatever `agy_answers` says.
+    /// The same for its OpenCode chats.
+    #[serde(default)]
+    pub opencode_answers: Option<bool>,
+    /// The file answer.on is there: they may be answered whatever the two say.
     #[serde(default)]
     pub answer_file: bool,
 }

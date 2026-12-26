@@ -4,7 +4,7 @@ description: Open any Claude Code chat's terminal in the Switchboard app, whiche
 
 # Terminals
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+<p class="sb-meta">Last validated: Dec 26, 2026</p>
 
 !!! note ""
     A chat's terminal needs a Mac or Linux home computer. Your own shells work with any home computer.
@@ -133,6 +133,12 @@ The name changes everywhere the chat shows. See [Chats and what they cost](chats
 
 A program that uses the mouse gets your clicks and drags. Hold ++shift++ to select text and to right-click as
 usual.
+
+### Find text
+
+Press ++cmd+f++ on a Mac, or ++ctrl+shift+f++ on Windows and Linux. In your own shell it looks through the lines the
+terminal still has, up to 5,000 above the screen. In a chat it also looks through the older messages. See
+[Find text in a chat](chats.md#find-text-in-a-chat).
 
 ### Drag files in
 

@@ -419,6 +419,24 @@ class LaunchTest(AccountsBase):
         self.assertIsNone(self.sb.login_take(tok))  # one use only
         self.assertIsNone(self.sb.login_take('0' * 32))
 
+    def test_a_sign_in_from_another_computer_opens_no_browser_here(self):
+        import time
+        self.add_work()
+        for win in (False, True):
+            tok = self.sb.rpc({'verb': 'account_login', 'account': 'work', 'method': 'device'}, time.time(), agents=[])['token']
+            ran = []
+            with mock.patch.object(self.sb, 'IS_WIN', win), mock.patch.object(self.sb.os, 'chdir'):
+                self.assertEqual(self.sb.run_term(f'term {tok}', isatty=lambda: True, watch=lambda argv, env: ran.append((argv, env)) or 0,
+                                                  run=lambda argv, env, cwd: ran.append((argv, env)) or subprocess.CompletedProcess(argv, 0)), 0)
+            argv, env = ran[0]
+            self.assertEqual(argv[1:], ['auth', 'login', '--claudeai'])
+            self.assertTrue(env['BROWSER'].endswith('where.exe' if win else 'true'), env['BROWSER'])
+            self.assertEqual(env['FORCE_HYPERLINK'], '0')
+            self.assertEqual(env['CLAUDE_CONFIG_DIR'], str(self.work_home()))
+        here = self.sb.login_env({'account': 'work', 'action': 'login', 'method': None})
+        self.assertEqual(here.get('BROWSER'), os.environ.get('BROWSER'), 'a sign-in at the computer itself still opens its page')
+        self.assertIn('sign_in_far', self.sb.AGENT_FEATURES)
+
     def test_old_tokens_do_not_open(self):
         self.add_work()
         tok = self.sb.rpc({'verb': 'account_logout', 'account': 'work'}, NOW, agents=[])['token']

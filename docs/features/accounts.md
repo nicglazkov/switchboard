@@ -67,6 +67,26 @@ If the sign-in doesn't finish within five minutes, the window says so and offers
 drops first, the tab says so and its Try again starts over. Closing the tab ends the sign-in. The account stays
 added either way.
 
+### Set up an agent on several computers
+
+Click **Several computers** in the Accounts window, or **Choose computers** under Agents in Settings, Computers. It's
+there once you have two computers.
+
+1. Pick Claude Code, Codex or Antigravity and tick the computers. Each one says what it has now. The commands that will
+   run show before you start.
+2. The installers run on all of them at the same time. One that fails leaves the others alone and can be tried again.
+3. You sign in on one computer after the other. The maker's page opens in the browser in front of you. Claude and
+   Google give you a code to paste. For Codex you type the code from the window on ChatGPT's page, and the next
+   computer has its turn as soon as this one says it's signed in.
+4. A list at the end shows which ones are ready. A computer that was skipped or away can be finished from there.
+
+For Codex, turn on device codes in ChatGPT's security settings first, or ChatGPT refuses the code
+([how](https://learn.chatgpt.com/docs/auth)).
+
+Switchboard only opens a page whose address is the maker's own. When a sign-in shows anything else, you get its terminal. Links
+and codes stay in the window's memory until that sign-in is over. Cancelling or closing the window ends the sign-in on the
+other computer too. Antigravity can't be signed in to on a Windows computer that's connected over SSH, so link that one with the node.
+
 ### Pick an account for a new chat
 
 With more than one account, New chat shows one button for the account and model, such as Work, Opus 5.5. It

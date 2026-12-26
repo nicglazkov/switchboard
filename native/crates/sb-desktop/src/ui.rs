@@ -549,6 +549,41 @@ pub fn seg_box(t: &Theme) -> Div {
     div().flex_none().flex().items_center().gap(px(2.)).p(px(2.)).rounded(px(R_CTRL)).bg(t.press)
 }
 
+/// How hard a model should think: a button for each of its levels, with Default before them when `default`.
+/// `stop`: the focus each button takes, where arrows walk through them.
+#[allow(clippy::too_many_arguments)]
+pub fn effort_seg<V: 'static>(
+    t: &Theme,
+    cx: &gpui::Context<V>,
+    id: &'static str,
+    levels: &[String],
+    default: bool,
+    cur: &str,
+    off: bool,
+    stop: impl Fn() -> Option<gpui::FocusHandle>,
+    pick: fn(&mut V, String, &mut gpui::Window, &mut gpui::Context<V>),
+) -> Div {
+    let cur = if levels.iter().any(|l| l == cur) { cur } else { "" };
+    let all = default.then(String::new).into_iter().chain(levels.iter().cloned());
+    all.fold(seg_box(t).flex_shrink(1.).max_w_full().flex_wrap(), |row, v| {
+        let (on, word) = (v == cur, sb_core::actions::effort_word(&v));
+        let b = seg_btn(t, SharedString::from(format!("{id}-{v}")), on, off)
+            .role(gpui::Role::Button)
+            .aria_label(format!("Effort: {word}"))
+            .aria_selected(on)
+            .child(word);
+        let b = match stop() {
+            Some(f) => b.track_focus(&f),
+            None => b,
+        };
+        row.child(if off {
+            b
+        } else {
+            b.on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| pick(this, v.clone(), window, cx)))
+        })
+    })
+}
+
 /// Splits a sentence of runs into text plus bold ranges for StyledText.
 pub fn runs_text(runs: &[sb_core::TextRun], bold_color: Hsla) -> gpui::StyledText {
     let mut text = String::new();

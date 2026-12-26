@@ -2,7 +2,7 @@
 import json, threading, unittest, urllib.error, urllib.request
 from tests.test_server import sess
 from tests.test_server_jobs import Machine, ServerJobTest, SID
-import server
+import features, fleet, server
 
 QID = 'q-' + 'a' * 32
 APP = 'Mozilla/5.0 SwitchboardApp/1'
@@ -53,6 +53,30 @@ class AnswerServerTest(unittest.TestCase):
             self.fails(400, app, '/api/answer', dict(body, **bad))
         self.m.said['answer'] = {'ok': False, 'error': "That isn't open anymore, so nothing was sent."}
         self.assertIn("isn't open", self.fails(400, app, '/api/answer', body))
+
+    def test_a_card_from_an_older_helper_carries_no_keys_and_no_command(self):
+        keys = 'Go on.\x1b[201~\x15!pwd\x9b0m\ra\tb\nc'
+        clean = 'Go on.[201~!pwd0m\na\tb\nc'
+        for bad in ('!pwd', '\x1b!pwd', '\r!pwd', '\x9b!pwd', '\u200b!pwd'):
+            app = self.chat(agent='codex', ask={'kind': 'choose', 'summary': 'Pick', 'options': [{'label': 'Look', 'reply': bad}, {'label': 'Go', 'reply': keys}],
+                                                'done_reply': bad, 'fix': {'action': 'x', 'alt_reply': bad}, 'questions': [{'q': 'Which?', 'options': [keys]}]})
+            row = next(s for m in app.sessions()['machines'] for s in m['sessions'] if s['sid'] == SID)
+            a = row['ask']
+            self.assertEqual([o['reply'] for o in a['options']], [clean], ascii(bad))
+            self.assertEqual((a['done_reply'], a['fix'], a['questions'][0]['options']), ('Done.', {'action': 'x'}, [clean]))
+            self.assertIn('would run it as a command: !pwd)', a['summary'])
+        fine = {'kind': 'choose', 'summary': 'Pick', 'options': [{'label': 'Go on!', 'reply': 'Go on!'}]}
+        self.assertEqual(fleet.clean_ask(fine), fine)
+        self.assertIsNone(fleet.clean_ask('text'))
+        self.assertEqual(features.clean_note({'kind': 'asked', 'text': 'x', 'ask': {'kind': 'open', 'done_reply': keys}}, 1)['ask']['done_reply'], clean)
+
+    def test_a_message_carries_no_keys(self):
+        app = self.chat(status='stopped')
+        r = app.post('/api/message', {'machine': 'desk', 'sid': SID, 'text': 'one\r\ntwo\rthree\tx\x1b[201~\x15!pwd\x9b'}, APP)
+        self.wait(app, r['job'])
+        sent = next(json.dumps(c) for c in self.m.calls if 'three' in json.dumps(c))
+        self.assertIn(json.dumps('one\ntwo\nthree\tx[201~!pwd'), sent)
+        self.fails(400, app, '/api/message', {'machine': 'desk', 'sid': SID, 'text': '\x1b'})
 
     def test_an_older_helper_or_a_codex_chat_is_refused(self):
         app = self.chat(agent='codex')

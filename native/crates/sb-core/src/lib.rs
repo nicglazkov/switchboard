@@ -26,6 +26,8 @@ pub mod cache;
 pub mod compact;
 pub mod discover;
 pub mod durable;
+pub mod far;
+pub mod find;
 pub mod firstrun;
 pub mod flags;
 pub mod fmt;
@@ -203,6 +205,16 @@ impl Core {
     /// ... and the names of the computers that were removed and that the hub has not forgotten yet.
     pub fn keys_devices_and_removing(&self) -> Result<(Vec<keys::Device>, Vec<String>), CoreError> {
         self.client.keys_devices_and_removing()
+    }
+
+    /// The phones that get notifications and aren't paired.
+    pub fn unpaired_phones(&self) -> Result<Vec<keys::PushPhone>, CoreError> {
+        self.client.unpaired_phones()
+    }
+
+    /// Its notifications, or its widget updates, stop until its app signs up again.
+    pub fn remove_phone(&self, id: &str) -> Result<(), CoreError> {
+        self.client.remove_phone(id)
     }
 
     /// Turns one device's key off.
@@ -631,9 +643,9 @@ impl Core {
         self.client.models_of(account).ok().filter(|m| !m.models.is_empty())
     }
 
-    /// What any computer's Codex lists (GET /api/models?agent=), or None when the server has none for it.
-    pub fn models_for(&self, agent: &str) -> Option<api::ApiModels> {
-        self.client.models_for(agent).ok().filter(|m| !m.models.is_empty())
+    /// What an agent on `machine` lists (GET /api/models?agent=), or None when the server has none for it.
+    pub fn models_for(&self, agent: &str, machine: &str) -> Option<api::ApiModels> {
+        self.client.models_for(agent, machine).ok().filter(|m| !m.models.is_empty())
     }
 
     pub fn handover_preview(&self, req: &handover::HandoverRequest) -> Result<handover::Preview, CoreError> {

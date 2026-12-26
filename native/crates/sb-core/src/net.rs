@@ -116,8 +116,9 @@ pub enum CoreError {
     Busy { message: String, busy: Vec<BusyInfo> },
     /// Nothing was done: the chat would start in a folder Claude was never let into (the server's 409 with need
     /// "trust"). Ask, naming the folder, then send the same request again with `trust: true`. `declined`: the user
-    /// once said no to it in Claude's own prompt.
-    Trust { message: String, folder_shown: String, declined: bool },
+    /// once said no to it in Claude's own prompt. `own`: what the settings that the folder brings for the agent have to
+    /// do with it: "new", "changed" since the yes, or "unsure" (nobody can tell).
+    Trust { message: String, folder_shown: String, declined: bool, own: Option<String> },
     /// Nothing was done: another chat of the same line of switches works in the folder (need "other_chat"). `key` is
     /// that chat.
     OtherChat { message: String, key: String },
@@ -1185,9 +1186,10 @@ impl Client {
         self.get_json::<crate::api::ApiModels>(&format!("/api/models?account={}", enc(account)))
     }
 
-    /// GET /api/models?agent=<codex|antigravity>: what any computer's agent of that kind lists.
-    pub fn models_for(&self, agent: &str) -> Result<crate::api::ApiModels, CoreError> {
-        self.get_json::<crate::api::ApiModels>(&format!("/api/models?agent={}", enc(agent)))
+    /// GET /api/models?agent=<codex|antigravity>&machine=<name>: what that computer's agent of that kind lists. (An older
+    /// server, and Codex, answer for every computer.)
+    pub fn models_for(&self, agent: &str, machine: &str) -> Result<crate::api::ApiModels, CoreError> {
+        self.get_json::<crate::api::ApiModels>(&format!("/api/models?agent={}&machine={}", enc(agent), enc(machine)))
     }
 
     /// v2: POST /api/prefs with only the fields that change (chrome_machine, presets, last).
@@ -1283,6 +1285,26 @@ impl Client {
         let devices = crate::keys::read_devices(&v)
             .ok_or_else(|| CoreError::Bad("Unexpected reply: no list of devices".into()))?;
         Ok((devices, crate::keys::read_removing(&v)))
+    }
+
+    /// GET /api/push/devices: the phones that get notifications and aren't paired. None from a server without the route.
+    pub fn unpaired_phones(&self) -> Result<Vec<crate::keys::PushPhone>, CoreError> {
+        match self.get_json::<serde_json::Value>("/api/push/devices") {
+            Ok(v) => crate::keys::read_unpaired_phones(&v)
+                .ok_or_else(|| CoreError::Bad("Unexpected reply: no list of phones".into())),
+            Err(CoreError::Server { status: 404, .. }) => Ok(vec![]),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// POST /api/push/devices {"remove": id}: what that row stands for (notifications or widget updates) stops until
+    /// the phone's app signs up again.
+    pub fn remove_phone(&self, id: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({ "remove": id });
+        match self.with_base(|base| self.post_json(base, "/api/push/devices", &body).map(|_| ())) {
+            Err(CoreError::Server { status: 404, .. }) => Ok(()), // gone already
+            r => r,
+        }
     }
 
     /// POST /api/keys/devices {"remove": id}: turns one device's key off.
@@ -1790,6 +1812,7 @@ fn trust_of(body: &[u8]) -> Option<CoreError> {
         message,
         folder_shown,
         declined: v.get("declined").and_then(|d| d.as_bool()) == Some(true),
+        own: v.get("own").and_then(|o| o.as_str()).map(str::to_string),
     })
 }
 
@@ -2338,15 +2361,17 @@ mod tests {
             br#"{"ok": false, "error": "Claude hasn't worked in ~/Documents/site yet. Allow it to start a chat there.",
             "need": "trust", "folder_shown": "~/Documents/site", "declined": false}"#;
         match check(409, body) {
-            Err(CoreError::Trust { message, folder_shown, declined }) => {
+            Err(CoreError::Trust { message, folder_shown, declined, own }) => {
                 assert_eq!(folder_shown, "~/Documents/site");
-                assert!(!declined);
+                assert!(!declined && own.is_none());
                 assert!(message.starts_with("Claude hasn't worked in"));
             }
             other => panic!("expected Trust, got {other:?}"),
         }
         let said_no = br#"{"ok": false, "error": "You said no", "need": "trust", "folder_shown": "@Data/work", "declined": true}"#;
         assert!(matches!(check(409, said_no), Err(CoreError::Trust { declined: true, .. })));
+        let own = br#"{"ok": false, "error": "x", "need": "trust", "folder_shown": "code/site", "own": "changed"}"#;
+        assert!(matches!(check(409, own), Err(CoreError::Trust { own: Some(o), .. }) if o == "changed"));
         // Only the words: still a trust question.
         let bare = br#"{"ok": false, "need": "trust", "folder_shown": "~/x"}"#;
         let e = check(409, bare).unwrap_err();

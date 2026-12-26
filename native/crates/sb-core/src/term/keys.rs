@@ -236,6 +236,16 @@ pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// Pasted into an empty box, `text` would turn that into a line for the shell. Claude Code and Codex look only at the
+/// first letter, and `paste` drops an escape character before it. What doesn't show doesn't count as one, to be safe.
+pub fn is_command(text: &str) -> bool {
+    let unseen = |c: char| {
+        c.is_control() && !c.is_whitespace()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+    };
+    text.trim_start_matches(unseen).starts_with('!')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

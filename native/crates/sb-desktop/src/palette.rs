@@ -293,7 +293,7 @@ impl BoardView {
                     s.folder,
                     s.tag.as_deref().unwrap_or(""),
                     chips.join(" "),
-                    if s.is_antigravity() { " Antigravity" } else { "" }
+                    s.acp().map(|a| format!(" {}", a.name())).unwrap_or_default()
                 );
                 let sc = search::score(&text, q);
                 (sc > 0).then_some((sc, s))
@@ -318,7 +318,7 @@ impl BoardView {
             .map(|(sc, s)| {
                 let under = app.parent_name(s).map(|p| format!("Under {p}, ")).unwrap_or_default();
                 let (sub, run) = if term {
-                    let how = if s.is_antigravity() || s.background() && s.alive {
+                    let how = if s.is_acp() || s.background() && s.alive {
                         ""
                     } else if s.alive {
                         ", open on its computer"

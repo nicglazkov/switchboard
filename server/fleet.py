@@ -118,14 +118,15 @@ def clean_machine(m):
         out['root'] = m['root']
     if isinstance(m.get('roam'), bool):  # may chats start anywhere in home, or only in the Claude folder. Missing: nobody chose it on this server
         out['roam'] = m['roam']
-    if m.get('agy_answers') is True:  # its Antigravity chats' questions may be answered from Switchboard. Missing: off
-        out['agy_answers'] = True
+    for k in ANSWERS:  # the questions of its Antigravity or OpenCode chats may be answered from Switchboard. Missing: off
+        if m.get(k) is True:
+            out[k] = True
     return out
 
 
 def limited(m):
     """A machine from a copy that may be old: what someone may have turned off since then is off."""
-    m = {k: v for k, v in m.items() if k != 'agy_answers'}
+    m = {k: v for k, v in m.items() if k not in ANSWERS}
     return dict(m, roam=False) if 'roam' in m else m
 
 
@@ -232,7 +233,7 @@ class FleetConfig:
                 return rows
             log('fleet.json could not be read: its last good copy is in use, and the damaged file is kept beside it. '
                 'Computers with "Anywhere in home" set here are kept to their Claude folder until you turn it on again in Settings. '
-                'Answering Antigravity\'s questions is off on every computer until you turn it on again there. '
+                'Answering the questions of Antigravity and OpenCode chats is off on every computer until you turn it on again there. '
                 'Changes made to the file by hand since that copy are not in use: set them again in Settings.')
             try:
                 self.save(rows)  # written down, so a restart does not turn it back on
@@ -288,6 +289,53 @@ def clean_times(s):
         except (AttributeError, ValueError, OverflowError):
             bad[k] = None
     return dict(s, **bad)
+
+
+# What agent/sb.py takes out of a question's card (ASK_HIDDEN_RE there), done here too for a computer whose helper is older.
+ASK_BREAK_RE = re.compile('\r\n?|[\x0b\x0c\x1c-\x1f\x85\u2028\u2029]')
+ASK_HIDDEN_RE = re.compile('[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f'
+                           '\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]')
+ASK_COMMAND_RE = re.compile(r'[\s\u200c\u200d\ufe00-\ufe0f]*!')
+
+
+def _ask_clean(v):
+    if isinstance(v, str):
+        return ASK_HIDDEN_RE.sub('', ASK_BREAK_RE.sub('\n', v))
+    return [_ask_clean(x) for x in v] if isinstance(v, list) else {k: _ask_clean(x) for k, x in v.items()} if isinstance(v, dict) else v
+
+
+def clean_ask(ask):
+    """A question's card as the apps may have it. They paste a ready-made answer into the chat and press Enter: so there are no
+    keys in it, and none starts with '!', which Claude Code and Codex would run as a command. The card says when one is
+    missing (#728). None for what is no card."""
+    try:
+        ask, out = _ask_clean(ask), []
+    except RecursionError:
+        return None
+    if not isinstance(ask, dict):
+        return None
+
+    def bad(text):
+        if isinstance(text, str) and ASK_COMMAND_RE.match(text):
+            out.append(' '.join(text.split())[:60])
+            return True
+        return False
+    if isinstance(ask.get('options'), list):
+        ask['options'] = [o for o in ask['options'] if not (isinstance(o, dict) and bad(o.get('reply') or o.get('label')))]
+        if ask.get('kind') == 'choose' and not ask['options']:
+            ask['kind'] = 'open'
+    if bad(ask.get('done_reply')):
+        ask['done_reply'] = 'Done.'
+    if isinstance(ask.get('fix'), dict) and bad(ask['fix'].get('alt_reply')):
+        del ask['fix']['alt_reply']
+    if out:
+        ask['summary'] = f"{ask.get('summary') or 'A question is waiting.'} (One answer is left out, because the chat would run it as a command: {out[0]})"
+    return ask
+
+
+def clean_row(s):
+    s = clean_times(s)
+    return dict(s, ask=clean_ask(s['ask'])) if s.get('ask') is not None else s
 
 
 def plain_count(v):
@@ -424,7 +472,9 @@ class Fleet:
         self._spend_saving = threading.Lock()  # one writer of the file at a time, each writing what is true then
         self._save_lock = threading.Lock()  # saves go out one at a time, each with the list as it is then
         self._stopped = {}  # (machine, sid): when Stop succeeded; shown stopped at once, not at the next poll
+        self._slept = {}  # the same, kept for STOP_KEEP seconds whatever the lists say (stopped_at)
 
+    STOP_KEEP = 120  # seconds the time of a stop is known (sleep.py JUST looks back 60)
     STOP_HOLD = 20  # seconds a stop shows before the machine's own list agrees (claude stop can lag a poll)
 
     def mark_stopped(self, name, sid, on=True):
@@ -435,13 +485,17 @@ class Fleet:
                 del self._stopped[k]
             if on:
                 self._stopped[(name, sid)] = now
+                self._slept = {k: t for k, t in self._slept.items() if now - t <= self.STOP_KEEP}
+                self._slept[(name, sid)] = now
             else:
                 self._stopped.pop((name, sid), None)
+                self._slept.pop((name, sid), None)
 
     def stopped_at(self, name, sid):
-        """When a stop of this chat went through here, while that is still remembered."""
+        """When a stop of this chat went through here, while that is still remembered: also after its computer's own list
+        says so too (_overlay forgets it then)."""
         with self.lock:
-            return self._stopped.get((name, sid))
+            return self._slept.get((name, sid))
 
     def _overlay(self, n, s, now):
         t = self._stopped.get((n, s.get('sid')))
@@ -542,17 +596,17 @@ class Fleet:
         self._saved()
         return True
 
-    def set_agy_answers(self, name, on, by_user=True):
-        """Whether the questions of the machine's Antigravity chats may be answered from Switchboard. Off until a person
-        turns it on for that one machine."""
+    def set_answers(self, name, key, on, by_user=True):
+        """Whether the questions of the machine's chats of one agent (key: one of ANSWERS) may be answered from Switchboard. Off until
+        a person turns it on for that one machine and agent."""
         if not isinstance(on, bool):
-            raise FleetError('agy_answers is true or false')
+            raise FleetError(f'{key} is true or false')
         with self.lock:
             old = self.machines.get(name)
-            if old is None or bool(old.get('agy_answers')) is on:
+            if old is None or bool(old.get(key)) is on:
                 return False
-            new = {k: v for k, v in old.items() if k != 'agy_answers'}
-            self.machines = dict(self.machines, **{name: dict(new, agy_answers=True) if on else new})
+            new = {k: v for k, v in old.items() if k != key}
+            self.machines = dict(self.machines, **{name: dict(new, **{key: True}) if on else new})
         self._saved(by_user)
         return True
 
@@ -610,8 +664,7 @@ class Fleet:
             req['root'] = m['root']
         if isinstance(m.get('roam'), bool):  # nobody chose it here: the computer keeps the limit it has (#597)
             req['roam'] = m['roam']
-        if m.get('agy_answers') is True:  # a helper that isn't told so has it off
-            req['agy_answers'] = True
+        req.update({k: True for k in ANSWERS if m.get(k) is True})  # a helper that isn't told so has it off
         servers = helper_servers(self.servers, getattr(self, 'keys', 'off'), getattr(self, 'port', 8130))
         if servers:
             req['servers'] = servers
@@ -749,7 +802,7 @@ class Fleet:
             got = self.clock()
             sent = _num(r.get('clock')) or _num(r.get('now'))  # the machine's own clock as it answered
             # only rows and limits of the right shape: one machine's odd answer never breaks the list for the others
-            rows = lambda k: [clean_times(s) for s in r[k] if isinstance(s, dict)] if isinstance(r.get(k), list) else []
+            rows = lambda k: [clean_row(s) for s in r[k] if isinstance(s, dict)] if isinstance(r.get(k), list) else []
             upd = {'online': True, 'error': None, 'sessions': rows('sessions'), 'replaced': rows('replaced'),
                    'limits': r.get('limits') if isinstance(r.get('limits'), dict) else None,
                    'account': clean_account(r.get('account')),
@@ -767,7 +820,7 @@ class Fleet:
                    # anything (a chat with neither is not a stopped one). An agent that never says is believed.
                    'agents_ok': r.get('agents_ok') is not False,
                    'accounts': clean_accounts(r.get('accounts')),
-                   'antigravity': clean_agy(r.get('antigravity')), 'agent_setup': clean_setup(r.get('agent_setup')),
+                   **{a: clean_acp(r.get(a), a) for a in ACP}, 'agent_setup': clean_setup(r.get('agent_setup')),
                    'boot': self._boot(name, got, r.get('up'))}
         except Exception as e:
             r = None
@@ -1425,28 +1478,38 @@ def clean_accounts(rows):
     return out
 
 
-AGY = 'antigravity'
+AGY, OPENCODE = 'antigravity', 'opencode'
+# The agents reached over ACP (agent/sb.py ACP_AGENTS). An id is also the name of the setting that turns the agent on, of the feature a
+# helper that can run it says, and of what a poll says about it. feature: what the apps get where its model can be picked. need: the
+# helper's own word for that. answers: the setting that lets its questions be answered, and the feature that needs.
+ACP = {AGY: {'name': 'Antigravity', 'cmd': 'agy', 'page': 'https://antigravity.google/docs/getting-started?tab=cli', 'update': 'agy update',
+             'feature': 'agy_model', 'need': 'agy_pick', 'answers': 'agy_answers', 'can_answer': 'agy_answers'},
+       OPENCODE: {'name': 'OpenCode', 'cmd': 'opencode', 'page': 'https://opencode.ai/v2/docs', 'update': 'opencode upgrade',
+                  'feature': 'opencode_model', 'need': OPENCODE, 'answers': 'opencode_answers', 'can_answer': OPENCODE}}
+ANSWERS = tuple(a['answers'] for a in ACP.values())
+AGENTS_ARE = 'agent is claude, codex, antigravity or opencode'
 OPTIONS_PART = 'options_part'  # a helper that leaves the opt-in settings a poll doesn't name as they are
 AGY_FAR = "Windows doesn't let Antigravity use a sign-in over SSH. Link that computer with the Switchboard node first."  # = talk.rs NO_SIGN_IN
-AGY_PAGE = 'https://antigravity.google/docs/getting-started?tab=cli'
-# Google's own commands, to show before Install or Update is pressed. The helper has its own copy of what it runs (agent/sb.py
+# The makers' own commands, to show before Install or Update is pressed. The helper has its own copy of what it runs (agent/sb.py
 # setup_argv), so nothing sent to it is ever run.
-AGY_INSTALL = {'windows': 'irm https://antigravity.google/cli/install.ps1 | iex'}
-AGY_INSTALL_SH = 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+ACP_INSTALL_PS = {AGY: 'irm https://antigravity.google/cli/install.ps1 | iex'}
+ACP_INSTALL_SH = {AGY: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', OPENCODE: 'curl -fsSL https://opencode.ai/v2/install | bash'}
 
 
 AGY_NO_ASK = ("Asking for Antigravity's models could bring up a password prompt on that computer, so Switchboard didn't. "
               "Press Check again beside Antigravity in Accounts while you're at that computer.")
-AGY_MODEL_RE = re.compile(r'[a-z0-9][a-z0-9._-]{1,63}')  # = agent/sb.py AGY_MODEL_LINE's id
+ACP_MODEL_RE = {AGY: re.compile(r'[a-z0-9][a-z0-9._-]{1,63}'),  # = agent/sb.py AGY_MODEL_LINE's id
+                OPENCODE: re.compile(r'[A-Za-z0-9][A-Za-z0-9_./:@+-]{0,199}')}  # = AcpAgent.model_id
+ACP_MODELS_MAX = {AGY: 100, OPENCODE: 1000}
 
 
-def clean_agy(d):
-    """What a computer said of Antigravity on it (agent/sb.py agy_wire), checked. None: nothing, or nothing usable."""
+def clean_acp(d, agent):
+    """What a computer said of an agent of ACP on it (agent/sb.py agy_wire, oc_wire), checked. None: nothing, or nothing usable."""
     if not isinstance(d, dict) or d.get('state') not in ('ok', 'signed_out', 'missing', 'old', 'unknown'):
         return None
     ver = lambda v: v if isinstance(v, str) and re.fullmatch(r'\d{1,6}(\.\d{1,6}){1,3}', v) else None
     models = [{'id': m['id'], 'label': m['label'][:60]} for m in d.get('models') if isinstance(m, dict)
-              and isinstance(m.get('id'), str) and AGY_MODEL_RE.fullmatch(m['id']) and isinstance(m.get('label'), str)][:100] \
+              and isinstance(m.get('id'), str) and ACP_MODEL_RE[agent].fullmatch(m['id']) and isinstance(m.get('label'), str)][:ACP_MODELS_MAX[agent]] \
         if isinstance(d.get('models'), list) else []
     far = d['state'] == 'ok' and d.get('can_sign_in') is False and d.get('signed_in') is not True  # (an older helper calls that ok)
     return {**({'models': models} if models else {'models_why': 'prompt'} if d.get('models_why') == 'prompt' else {}), **({'held': True} if d['state'] == 'unknown' and d.get('held') is True else {}), 'state': 'signed_out' if far else d['state'], 'signed_in': d['signed_in'] if isinstance(d.get('signed_in'), bool) else None, 'checked': _num(d.get('checked')),
@@ -1457,10 +1520,11 @@ def clean_agy(d):
 
 SETUP_PAGES = {'claude': 'https://code.claude.com/docs/en/setup', 'codex': 'https://learn.chatgpt.com/docs/codex/cli'}
 SETUP_SH = {'claude': 'curl -fsSL https://claude.ai/install.sh | bash', 'codex': 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'}
-SETUP_PS = {'claude': 'irm https://claude.ai/install.ps1 | iex'}
+SETUP_PS = {'claude': 'irm https://claude.ai/install.ps1 | iex', 'codex': 'irm https://chatgpt.com/codex/install.ps1 | iex'}
 SETUP_UPDATE_RE = re.compile(r'(claude|codex) update|brew upgrade --(cask|formula) [a-z0-9][a-z0-9@._+-]{0,80}|winget upgrade --exact --id Anthropic\.ClaudeCode')
 
 
+CODEX_OLD_COPY = 'An older copy of Codex is there, and its installer replaces that only after a yes. Open PowerShell there, run {cmd} and answer y.'  # = agent/sb.py
 OPEN_ONCE = 'macOS may ask before it opens {name}: open Terminal on that Mac, run {cmd} once and choose Open, then press Check again.'  # = agent/sb.py
 
 
@@ -1470,38 +1534,45 @@ def clean_setup(d):
     for agent in SETUP_PAGES:
         x = d.get(agent) if isinstance(d, dict) else None
         if isinstance(x, dict) and isinstance(x.get('here'), bool):
-            out[agent] = {'here': x['here'], 'slow': x.get('slow') is True, 'held': x.get('held') is True, 'version': x['version'] if isinstance(x.get('version'), str) and re.fullmatch(r'[0-9][0-9A-Za-z.+-]{0,31}', x['version']) else None,
-                          'update': x['update'] if isinstance(x.get('update'), str) and SETUP_UPDATE_RE.fullmatch(x['update']) else None}
+            out[agent] = {'here': x['here'], 'slow': x.get('slow') is True, 'held': x.get('held') is True, 'old_copy': x.get('old_copy') is True, 'version': x['version'] if isinstance(x.get('version'), str) and re.fullmatch(r'[0-9][0-9A-Za-z.+-]{0,31}', x['version']) else None,
+                          'update': x['update'] if isinstance(x.get('update'), str) and SETUP_UPDATE_RE.fullmatch(x['update']) else None, 'key_set': x.get('key_set') is True}
     return out
 
 
 def setup_view(d, os):
     """clean_setup's answer for the apps. action: what can be done there, with the command it runs. None: only what `page` says.
-    state 'unknown': it's there and was too slow to say its version. 'unsupported': Switchboard doesn't install it there
-    or run its chats yet, and the helper doesn't look for it (Codex on Windows, #178)."""
-    out = {'codex': {'version': None, 'action': None, 'command': None, 'page': SETUP_PAGES['codex'], 'state': 'unsupported'}} if d and os == 'windows' else {}
+    state 'unknown': it's there and was too slow to say its version. 'unsupported': the helper there is from
+    before Switchboard installed Codex on Windows (#613) and doesn't look for it."""
+    out = {'codex': {'version': None, 'action': None, 'command': None, 'page': SETUP_PAGES['codex'], 'state': 'unsupported',
+                      'why': 'Update Switchboard there first. Then Codex can be installed from here.'}} if d and os == 'windows' else {}
     for agent, x in (d or {}).items():
         if x['here'] and not x['version'] and x.get('held'):  # nothing there starts it by itself, and installing it again is no help
             out[agent] = {'version': None, 'action': None, 'command': None, 'page': SETUP_PAGES[agent], 'state': 'unknown',
-                          'why': OPEN_ONCE.format(name={'claude': 'Claude Code', 'codex': 'Codex'}[agent], cmd=agent)}
+                          'why': OPEN_ONCE.format(name={'claude': 'Claude Code', 'codex': 'Codex'}[agent], cmd=agent),
+                          **({'key_set': True} if x.get('key_set') else {})}
+            continue
+        if x.get('old_copy'):  # neither Install nor Update can do anything with it
+            out[agent] = {'version': x['version'], 'action': None, 'command': None, 'page': SETUP_PAGES[agent], 'why': CODEX_OLD_COPY.format(cmd=SETUP_PS['codex'])}
             continue
         there = x['here'] and x['version']  # (one that doesn't run can be installed again)
         command = x['update'] if there else (SETUP_PS if os == 'windows' else SETUP_SH).get(agent)
         out[agent] = {'version': x['version'], 'action': ('update' if there else 'install') if command else None, 'command': command, 'page': SETUP_PAGES[agent],
-                      **({'state': 'unknown'} if x['here'] and not x['version'] and x.get('slow') else {})}
+                      **({'state': 'unknown'} if x['here'] and not x['version'] and x.get('slow') else {}),
+                      **({'key_set': True} if x.get('key_set') else {})}
     return out
 
 
-def agy_view(d, os):
-    """clean_agy's answer for the apps, with the command that Install or Update would run there."""
+def acp_view(d, os, agent):
+    """clean_acp's answer for the apps, with the command that Install or Update would run there."""
     out = {k: v for k, v in (d or {}).items() if k not in ('brew', 'models', 'models_why', 'held')}  # (models: GET /api/models has them)
     if (d or {}).get('models_why'):
         out['models_note'] = AGY_NO_ASK
     if (d or {}).get('held'):
-        out['why'] = OPEN_ONCE.format(name='Antigravity', cmd='agy')
+        out['why'] = OPEN_ONCE.format(name=ACP[agent]['name'], cmd=ACP[agent]['cmd'])
     elif out.get('state') in ('missing', 'old', 'unknown'):
-        out['install'] = {'page': AGY_PAGE, 'command': AGY_INSTALL.get(os, AGY_INSTALL_SH) if out['state'] != 'old' else
-                          d['brew'] or 'agy update'}
+        install = (ACP_INSTALL_PS if os == 'windows' else ACP_INSTALL_SH).get(agent)
+        new = out['state'] != 'old' or agent == OPENCODE and str(d['version']).startswith('1.')  # (1.x doesn't update to what is needed)
+        out['install'] = {'page': ACP[agent]['page'], 'command': install if new else d['brew'] or ACP[agent]['update']}
     return out
 
 

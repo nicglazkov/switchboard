@@ -4,7 +4,9 @@ import errno, json, os, signal, subprocess, sys, tempfile, threading, time, unit
 from pathlib import Path
 from unittest import mock
 from tests.helpers import fresh_sb, shut_dir, until
+import tests.test_server  # noqa: F401 (finds the server)
 from tests.test_rpc import RpcBase, NOW
+import fleet
 
 FAKE = str(Path(__file__).with_name('fake_acp.py'))
 
@@ -1075,6 +1077,37 @@ class CardTest(ChatBase):
         self.assertFalse(self.answer(sid, card, 'allow')['ok'])
         self.assertEqual(self.said(sid), 'o-reject_once')
         self.assertEqual((f'note: {self.sb.ACP_GATE_OFF}' in self.lines(sid), f'note: {self.sb.ACP_TOLD_NO}' in self.lines(sid)), (False, True))
+
+    def test_a_chat_told_no_because_answering_is_off_needs_the_person(self):
+        marked = lambda sid: (lambda r: (r['status'], r['state'], r.get('needs')))(self.row(sid))  # noqa: E731
+        yes, no = ('idle', 'blocked', self.sb.ACP_OFF_LINE), ('idle', None, None)
+        sid = self.start('ask')  # answering is on, and the person says no
+        first = self.card(sid)
+        self.assertTrue(self.answer(sid, first, 'deny')['ok'])
+        self.quiet(sid)
+        self.assertEqual(marked(sid), no)
+        self.ok('say', sid=sid, text='ask')  # turned off while it waits
+        card = self.card(sid, but=first['id'])
+        (self.sb.SB_HOME / 'answer.on').unlink()
+        self.assertFalse(self.answer(sid, card, 'allow')['ok'])
+        self.quiet(sid)
+        self.assertEqual(marked(sid), yes)
+        self.ok('say', sid=sid, text='hello')
+        self.quiet(sid)
+        self.assertEqual(marked(sid), no, 'the next message ends it')
+        self.ok('say', sid=sid, text='ask')  # off from the start
+        self.quiet(sid)
+        self.assertEqual(marked(sid), yes)
+        self.assertEqual(fleet.derive(self.row(sid), time.time())['activity'], 'needs')
+        with mock.patch.object(self.sb, 'acp_running', lambda sid: False):
+            self.assertEqual(marked(sid), yes, 'also once its program has left')
+        self.ok('stop', sid=sid)
+        self.assertEqual(marked(sid), ('stopped', None, None))
+        self.ok('say', sid=sid, text='ask')
+        self.quiet(sid)
+        self.assertEqual(marked(sid), yes)
+        self.ok('dismiss', sid=sid)
+        self.assertIsNone(self.row(sid))
 
     def test_the_switch_in_settings_is_enough_and_claudes_stays_off(self):
         (self.sb.SB_HOME / 'answer.on').unlink()

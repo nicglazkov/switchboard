@@ -98,6 +98,14 @@ class GuardInjectedTest(unittest.TestCase):
             self.assertEqual(self.run_hook(p)['decision'], 'block', p)
             self.sb.held_clear('S1')
 
+    def test_our_own_code_before_a_first_message_is_not_shown(self):  # (#731)
+        for p in ('In one line: what now?', '<div>mine</div>'):
+            coded = f'[switchboard:cfffaa93d2ec] {p}'
+            self.assertEqual(self.sb.typed_text(coded), p)
+            self.assertEqual(self.sb._chat_user(user('2026-10-10T01:00:00Z', coded), coded)['text'], p)
+        p = 'why [switchboard:cfffaa93d2ec] here?'
+        self.assertEqual(self.sb.typed_text(p), p)
+
     def test_every_tag_claude_code_writes_is_its_own_in_both_places(self):
         for t in ('wake', 'relay', 'system-note', 'skill-watcher-idle-wake', 'artifact-room-event'):
             self.assertIn(t, self.sb.CLAUDE_TAGS)

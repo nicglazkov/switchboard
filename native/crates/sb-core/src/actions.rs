@@ -99,9 +99,9 @@ fn a(id: ActionId, title: &str, note: &str, icon: &str) -> Action {
     }
 }
 
-/// An Antigravity chat has no terminal, cache or saved notes, and nobody sees it start or stop: it opens as a page
+/// An Antigravity or OpenCode chat has no terminal, cache or saved notes, and nobody sees it start or stop: it opens as a page
 /// with its messages (`Terminal` is the one way in, whether it runs or not), and Stop ends only its answer.
-fn for_antigravity(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
+fn for_acp(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     let mut open = a(ActionId::Terminal, "Open chat", "Read it and write to it here", "reply");
     open.primary = true;
     open.key = Some("Enter".into());
@@ -128,8 +128,8 @@ fn for_antigravity(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
 }
 
 pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
-    if s.is_antigravity() {
-        return for_antigravity(s, snap, now);
+    if s.is_acp() {
+        return for_acp(s, snap, now);
     }
     let l = s.lamp(now);
     let bg = s.background();
@@ -518,6 +518,9 @@ pub struct ModelChoice {
     pub more: bool,
     /// What it's good and bad at, when there's a note for exactly this model.
     pub about: Option<crate::api::ApiModelAbout>,
+    /// How hard it can think, the least first. Only for Antigravity (`handover::listed`): Claude's and Codex's come from
+    /// `effort_choices`.
+    pub efforts: Vec<String>,
 }
 
 /// The model menu from GET /api/models: Default, the main list with descriptions, then the older versions the
@@ -536,6 +539,7 @@ pub fn model_menu(list: Option<&crate::api::ApiModels>) -> Vec<ModelChoice> {
                 id,
                 name,
                 more: false,
+                efforts: Vec::new(),
             }
         })
         .collect();
@@ -551,6 +555,7 @@ pub fn model_menu(list: Option<&crate::api::ApiModels>) -> Vec<ModelChoice> {
             version: m.version.clone(),
             more: true,
             about: m.about.clone(),
+            efforts: Vec::new(),
         });
     }
     out

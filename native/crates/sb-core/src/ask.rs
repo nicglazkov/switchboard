@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiAsk, ApiAskQuestion};
+use crate::term::keys::is_command;
 
 /// The fix actions the app can really run (v1). Any other fix becomes `open`.
 pub const FIXES: [&str; 1] = ["relaunch_chrome"];
@@ -99,7 +100,16 @@ pub enum Quick {
     List,
 }
 
+/// Control characters, and those that don't show. An answer is pasted into the chat, where they could work as keys. The two
+/// joiners (200c, 200d) stay: some scripts and emoji need them. The same as ASK_HIDDEN_RE in agent/sb.py.
+fn hidden(c: char) -> bool {
+    c.is_control() && !c.is_whitespace()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
 fn one_line(s: &str) -> String {
+    let s: String = s.chars().filter(|c| !hidden(*c)).collect();
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -212,7 +222,35 @@ impl Ask {
             }
             _ => {}
         }
-        k
+        k.no_command()
+    }
+
+    /// Claude wrote these answers, and the app presses Enter after them: one that the chat would run as a command isn't
+    /// offered, and the card says so. (What the person types goes in as it is.)
+    fn no_command(mut self) -> Ask {
+        let mut out: Vec<String> = vec![];
+        self.options.retain(|o| {
+            let bad = is_command(&o.reply);
+            out.extend(bad.then(|| o.reply.clone()));
+            !bad
+        });
+        if self.kind == AskKind::Choose && self.options.is_empty() {
+            self.kind = AskKind::Open;
+        }
+        if is_command(&self.done_reply) {
+            out.push(std::mem::replace(&mut self.done_reply, "Done.".into()));
+        }
+        if let Some(f) = &mut self.fix {
+            out.extend(f.alt_reply.take_if(|r| is_command(r)));
+        }
+        if let Some(first) = out.first() {
+            let first = cap(first, 60);
+            self.summary = format!(
+                "{} (One answer is left out, because the chat would run it as a command: {first})",
+                self.summary
+            );
+        }
+        self
     }
 
     /// The option picked at first: the recommended one, else the first.
@@ -391,6 +429,44 @@ pub mod tests {
             "Option 1. These assumptions are wrong: Songs added by search have no tags; Saving again only adds songs. Also show the total time."
         );
         assert_eq!(compose_choose(&a, 7, &[], ""), None);
+    }
+
+    #[test]
+    fn an_answer_that_would_run_as_a_command_is_not_offered() {
+        let bad = ["!pwd", "  ! pwd", "\u{1b}!pwd"];
+        for bad in bad {
+            let of = |j: serde_json::Value| Ask::from_api(&serde_json::from_value(j).unwrap(), None);
+            let a = of(serde_json::json!({"kind": "choose", "summary": "Pick one", "options": [
+                {"label": "Look first", "reply": bad, "recommended": true}, {"label": "Go on"}]}));
+            assert_eq!(a.options.iter().map(|o| o.reply.as_str()).collect::<Vec<_>>(), ["Go on"]);
+            assert_eq!(a.quick().1, Quick::Answer, "the one it recommends is gone");
+            assert!(a.summary.starts_with("Pick one (One answer is left out, ") && a.summary.contains("pwd"));
+            let a = of(serde_json::json!({"kind": "choose", "options": [{"label": bad}]}));
+            assert_eq!((a.kind, a.options.len()), (AskKind::Open, 0));
+            let a = of(serde_json::json!({"kind": "task", "steps": ["Sign in"], "done_reply": bad}));
+            assert_eq!((a.quick().1, a.summary.contains("pwd")), (Quick::Send("Done.".into()), true));
+            let a = of(serde_json::json!({"kind": "fix", "fix": {"action": "relaunch_chrome", "alt_reply": bad}}));
+            assert_eq!((compose_fix_alt(&a), a.summary.contains("pwd")), (None, true));
+            // an answer to a question has its number in front
+            let a = of(serde_json::json!({"kind": "questions", "questions": [{"q": "Which?", "options": [bad]}]}));
+            assert!(compose_questions(&a, &[vec![0]], &[]).unwrap().starts_with("1) "));
+        }
+        let of = |j: serde_json::Value| Ask::from_api(&serde_json::from_value(j).unwrap(), None);
+        for bad in ["\u{9b}!pwd", "\u{200b}!pwd", "\u{feff} !pwd", "\u{200d}!pwd"] {
+            assert!(
+                of(serde_json::json!({"kind": "choose", "options": [{"label": "Look", "reply": bad}]}))
+                    .options
+                    .is_empty()
+            );
+        }
+        // keys of its own don't get into the chat either
+        let a = of(
+            serde_json::json!({"kind": "choose", "options": [{"label": "Go", "reply": "Go on.\u{1b}[201~\u{15}!pwd"}]}),
+        );
+        assert_eq!(a.options[0].reply, "Go on.[201~!pwd");
+        let a = choose();
+        assert_eq!(a.summary, "Pick option 1 or 2");
+        assert_eq!(compose_free("!pwd").as_deref(), Some("!pwd"), "typed by the person");
     }
 
     #[test]

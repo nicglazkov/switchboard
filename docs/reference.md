@@ -196,7 +196,7 @@ computer's command. An app that's still there moves to its new name by itself th
 update, or when you install the server. The old name stays as a link to it until the server needs the name.
 
 The app draws a shape with a letter for each agent. To see icons of your own, put PNG files in a folder named
-`provider-icons` beside `settings.json`: `claude.png`, `codex.png` and `antigravity.png`. An account on another
+`provider-icons` beside `settings.json`: `claude.png`, `codex.png`, `antigravity.png` and `opencode.png`. An account on another
 API works the same way, with the name of its preset. In lists of that API's models, the maker's icon shows beside a
 model when there is a file for it. Add `-dark` to a name for the dark look and `-small` for small sizes (`codex-dark.png`, `antigravity-small.png`,
 `antigravity-small-dark.png`). A file can be up to 512 x 512 pixels and 256 KB, best with a clear background. The app

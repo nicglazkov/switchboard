@@ -18,11 +18,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[path = "settings_agents.rs"]
-mod agents_ui;
+pub(crate) mod agents_ui;
 #[path = "settings_devices.rs"]
 mod devices_ui;
 #[path = "settings_library.rs"]
 mod library_ui;
+#[path = "settings_phones.rs"]
+mod phones_ui;
 #[path = "settings_server.rs"]
 mod server_ui;
 
@@ -205,14 +207,14 @@ pub fn open_machine(name: String, cx: &mut App) {
     open_with(Section::Machines, Some(name), None, cx)
 }
 
-/// Opens a machine's page at the row for answering Antigravity's questions there.
-pub fn open_answers(name: String, cx: &mut App) {
+/// Opens a machine's page at the row for answering that agent's questions there.
+pub fn open_answers(name: String, agent: sb_core::accounts::Agent, cx: &mut App) {
     open_machine(name, cx);
     if let Some(h) = crate::state::app(cx).read(cx).settings_win {
         let _ = h.update(cx, |v, _, cx| {
             if let Ok(v) = v.downcast::<SettingsView>() {
                 v.update(cx, |s, cx| {
-                    s.answers_reveal = true;
+                    s.answers_reveal = Some(agent);
                     cx.notify();
                 });
             }
@@ -330,8 +332,8 @@ pub struct SettingsView {
     removing: Option<(String, f64)>,
     /// The computer and agent whose Install or Update shows its command (settings_agents.rs).
     agent_ask: Option<(String, sb_core::accounts::Agent)>,
-    /// Turning Google Antigravity chats off waits for a word, because there are some.
-    agy_off_ask: bool,
+    /// Turning this agent's chats off waits for a word, because there are some.
+    agy_off_ask: Option<sb_core::accounts::Agent>,
     adding: bool,
     add_os: &'static str,
     field: Entity<InputState>,
@@ -344,8 +346,8 @@ pub struct SettingsView {
     /// "Keep model notes up to date" is being saved.
     notes_saving: bool,
     scroll: ScrollHandle,
-    /// The row for answering Antigravity's questions is still to be brought into sight.
-    answers_reveal: bool,
+    /// The row for answering this agent's questions is still to be brought into sight.
+    answers_reveal: Option<sb_core::accounts::Agent>,
     nav_scroll: ScrollHandle,
     /// The sidebar line last brought into sight (its place in the list, and how long the list was), and how many
     /// more frames to try for it: the list must be laid out once before it can be scrolled to a line.
@@ -379,6 +381,7 @@ pub struct SettingsView {
     srv: server_ui::Pane,
     /// Settings > Devices (settings_devices.rs).
     dev: devices_ui::Pane,
+    phones: phones_ui::Pane,
     _subs: Vec<Subscription>,
 }
 
@@ -453,7 +456,7 @@ impl SettingsView {
             edit: None,
             removing: None,
             agent_ask: None,
-            agy_off_ask: false,
+            agy_off_ask: None,
             addr,
             dev_relay,
             addr_err: None,
@@ -469,7 +472,7 @@ impl SettingsView {
             starts_saving: false,
             notes_saving: false,
             scroll: ScrollHandle::new(),
-            answers_reveal: false,
+            answers_reveal: None,
             nav_scroll: ScrollHandle::new(),
             nav_reveal: (None, 0),
             dir_scroll: ScrollHandle::new(),
@@ -485,6 +488,7 @@ impl SettingsView {
             drop: Default::default(),
             srv: Default::default(),
             dev: Default::default(),
+            phones: Default::default(),
             _subs: subs,
         };
         v.load(cx);
@@ -493,6 +497,9 @@ impl SettingsView {
         }
         if section == Section::Devices {
             v.devices_open(cx);
+        }
+        if section == Section::Notifications {
+            v.phones_load(cx);
         }
         // How each computer is connected, for the Machines list, and whether Devices belongs in the sidebar.
         v.app.update(cx, |s, cx| s.load_keys(cx));
@@ -516,14 +523,18 @@ impl SettingsView {
             self.devices_open(cx);
         }
         self.section = s;
+        if s == Section::Notifications {
+            self.phones.forget();
+            self.phones_load(cx);
+        }
         if s == Section::Terminal {
             crate::state::find_shells(cx);
         }
         self.machine = None;
         self.picker = None;
         self.edit = None;
-        self.agy_off_ask = false;
-        self.answers_reveal = false;
+        self.agy_off_ask = None;
+        self.answers_reveal = None;
         self.scroll.scroll_to_item(0);
         if s == Section::Library {
             self.app.update(cx, |s, cx| s.load_library(cx));
@@ -538,8 +549,8 @@ impl SettingsView {
         }
         self.section = Section::Machines;
         self.edit = None;
-        self.agy_off_ask = false;
-        self.answers_reveal = false;
+        self.agy_off_ask = None;
+        self.answers_reveal = None;
         self.error = None;
         if self.picker.as_ref().is_some_and(|p| p.machine != name) {
             self.picker = None;
@@ -2528,6 +2539,7 @@ impl SettingsView {
                 Some("Sent by the server to iPhones signed in to Switchboard, even when the app is closed."),
                 phone,
             ))
+            .children(self.phones_group(t, cx))
             .child(div().h(px(18.)))
             .child(self.push_block(t, "st-n-push", true, cx))
             .into_any_element()

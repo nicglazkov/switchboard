@@ -56,6 +56,12 @@ from the app and leave it off there.
 The iPhone switches do nothing until the home computer has a push key. Until then the page says **iPhone
 notifications aren't set up**. See [Notifications](features/notifications.md).
 
+**Phones that aren't paired** lists the phones that get notifications or widget updates and aren't on the list of
+paired devices: ones that connect by address, and old ones. It shows only when there are any. A phone that gets
+both has a row for each. **Remove** asks you to click again, and stops what that row names. If the app is still in
+use, it signs up again the next time it opens. Removing a paired phone under [Devices](#devices) stops its
+notifications too.
+
 ## Chats
 
 | Setting | Choices | Default | What it does |
@@ -195,8 +201,10 @@ page.
 | Group | Setting | Default | What it does |
 |---|---|---|---|
 | **About this computer** | **Rename** | The name it was added with | Changes the name shown on the board. Its **Id** never changes |
-| **Agents** | **Install**, **Update**, **Sign in** | | Installs, updates or signs in to Claude Code, Codex and Antigravity on that computer, in a terminal tab. Install and Update show the command first, and ask when chats are running there |
+| **Agents** | **Install**, **Update**, **Sign in** | | Installs, updates or signs in to Claude Code, Codex, Antigravity and OpenCode on that computer, in a terminal tab. Install and Update show the command first, and ask when chats are running there |
+| **Agents** | **Several computers** | | Opens the window that installs an agent on the computers you pick and signs in to each from this one. It's there once you have two computers |
 | **Agents** | **Google Antigravity chats** | Off | Starts and follows chats with Google's Antigravity, on all your computers. A Windows computer has to be linked with the node for this, because SSH can't use its sign-in. When you turn it off, Antigravity chats stay in the list but take no new messages. A running answer goes on, but any question it asks gets a no. Messages that already wait in a chat still go out |
+| **Agents** | **OpenCode chats** | Off | The same for [OpenCode](https://opencode.ai), on macOS and Linux. It needs OpenCode 2.6.7 or newer. It has free models, so it works without a sign-in. **Add a provider** opens OpenCode's own sign-in in a terminal tab. A folder with OpenCode settings of its own can start programs, so you're asked before the first chat there and again when those settings change. A rule of your own such as `git *` counts for a single command: a line with several, or one that sends its output somewhere, ends the chat |
 | **Claude folder** | **Choose**, **Type a path** | Not picked, so chats start in the home folder | Sets where new chats start on that computer |
 | **Beyond the Claude folder** | **Anywhere in home** | On | Lets chats and Files use any folder in that computer's home folder. Claude still asks before it works in a folder for the first time |
 | **Capabilities** | **Let Auto send work here** | | Lets Auto count this computer in, with the tools Switchboard found there |

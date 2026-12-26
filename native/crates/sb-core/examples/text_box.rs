@@ -9,8 +9,16 @@ use sb_core::term::textbox::has_box;
 const AGENTS: [&str; 2] = ["claude", "codex"];
 const SIZES: [&str; 2] = ["wide", "narrow"];
 /// The states, and whether text may go in.
-const STATES: [(&str, bool); 6] =
-    [("trust", false), ("empty", true), ("typed", true), ("working", true), ("menu", false), ("permission", false)];
+const STATES: [(&str, bool); 8] = [
+    ("trust", false),
+    ("empty", true),
+    ("typed", true),
+    ("pasted", true),
+    ("shell", false),
+    ("menu", false),
+    ("working", true),
+    ("permission", false),
+];
 
 fn main() {
     let Some(dir) = std::env::args().nth(1).map(std::path::PathBuf::from) else {
@@ -31,7 +39,8 @@ fn main() {
                         (word(found), if found == want { "ok" } else { "WRONG" })
                     }
                     Err(_) => {
-                        wrong += 1;
+                        // (not every agent asks whether the folder is trusted)
+                        wrong += usize::from(state != "trust");
                         ("-", "no screen")
                     }
                 };

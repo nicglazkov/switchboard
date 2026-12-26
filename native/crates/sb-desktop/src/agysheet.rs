@@ -1,5 +1,5 @@
-//! The New sheet's Antigravity side (#95): the agent to start, shown only while the server offers Antigravity, what
-//! stands in the way on the computer picked, and the button that would clear it.
+//! The New sheet's side for Antigravity (#95) and OpenCode (#715): the agent to start, shown only while the server
+//! offers one of them, what stands in the way on the computer picked, and the button that would clear it.
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
@@ -27,30 +27,42 @@ fn start_id(last: Option<&UnsureStart>, body: &str, now: f64) -> String {
 }
 
 impl NewSheet {
-    /// The chat starts in Antigravity. Never true where the server doesn't offer it.
+    /// The chat starts in this one (Antigravity, OpenCode). Never where the server doesn't offer it.
+    pub(super) fn acp(&self, cx: &App) -> Option<Agent> {
+        self.agy.filter(|a| self.app.read(cx).snap.acp_on(*a))
+    }
+
     pub(super) fn agy_on(&self, cx: &App) -> bool {
-        self.agy && self.app.read(cx).snap.antigravity_on()
+        self.acp(cx).is_some()
     }
 
-    /// Antigravity on the computer picked, as the server has it.
-    fn agy_here(&self, cx: &App) -> Option<talk::ApiAntigravity> {
-        self.app.read(cx).snap.machine(&self.machine).and_then(|m| m.antigravity.clone())
+    /// That agent on the computer picked, as the server has it.
+    fn agy_here(&self, cx: &App) -> Option<talk::ApiAcp> {
+        self.app.read(cx).snap.machine(&self.machine)?.acp(self.agy?).cloned()
     }
 
-    /// Why Antigravity can't start on the computer picked, when it can't.
+    /// Why that agent can't start on the computer picked, when it can't.
     pub(super) fn agy_why_not(&self, cx: &App) -> Option<String> {
-        let label = self.label(cx);
+        let (label, agent) = (self.label(cx), self.agy?);
         match self.agy_here(cx) {
-            Some(a) => a.why_not(&label),
-            None => Some(format!("Antigravity can't run on {label}.")),
+            Some(a) => a.why_not(agent, &label),
+            None if self.agy_never(cx) => Some(format!("{} chats run on macOS and Linux for now.", agent.name())),
+            None => Some(format!("{} can't run on {label}.", agent.name())),
         }
+    }
+
+    /// Its system is one that agent's chats don't run on, so looking again is no help.
+    fn agy_never(&self, cx: &App) -> bool {
+        let os = self.app.read(cx).snap.machine(&self.machine).and_then(|m| m.os.as_deref());
+        self.agy == Some(Agent::OpenCode) && sb_core::talk::held_back(Agent::OpenCode, os)
     }
 
     pub fn pick_agent(&mut self, agent: Agent, cx: &mut Context<Self>) {
         self.error = None;
-        self.agy = agent == Agent::Antigravity;
+        self.agy = agent.is_acp().then_some(agent);
+        self.agy_pick.is_for(self.agy);
         cx.notify();
-        if !self.agy {
+        if self.agy.is_none() {
             let have = if self.codex_account(cx).is_some() { Agent::Codex } else { Agent::Claude };
             if have != agent {
                 let accts = self.app.read(cx).accounts();
@@ -65,12 +77,11 @@ impl NewSheet {
         // (it has no Auto: a computer where it is ready, else the first that knows of it)
         let next = {
             let snap = &self.app.read(cx).snap;
-            let known = |m: &&sb_core::Machine| m.antigravity.is_some() && !m.is_offline();
+            let known = |m: &&sb_core::Machine| m.acp(agent).is_some() && !m.is_offline();
             if snap.machine(&self.machine).is_some_and(|m| known(&m)) {
                 None
             } else {
-                let ready =
-                    |m: &&sb_core::Machine| m.antigravity.as_ref().is_some_and(|a| a.state() == AgyState::Ready);
+                let ready = |m: &&sb_core::Machine| m.acp(agent).is_some_and(|a| a.state() == AgyState::Ready);
                 let all = || snap.machines.iter().filter(known);
                 all().find(ready).or_else(|| all().next()).map(|m| m.name.clone())
             }
@@ -80,22 +91,27 @@ impl NewSheet {
         }
     }
 
-    /// Claude, Codex, Antigravity. None while the server doesn't offer Antigravity: the sheet is as it always was.
+    /// Claude, Codex, Antigravity, OpenCode. None while the server offers neither of the last two: the sheet is as it
+    /// always was.
     pub(super) fn agent_row(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         let app = self.app.read(cx);
-        if !app.snap.antigravity_on() {
+        if !Agent::ACP.iter().any(|a| app.snap.acp_on(*a)) {
             return None;
         }
         let codex = app.accounts().iter().any(|a| a.agent == Agent::Codex);
-        let now = if self.agy {
-            Agent::Antigravity
+        let now = if let Some(a) = self.acp(cx) {
+            a
         } else if self.codex_account(cx).is_some() {
             Agent::Codex
         } else {
             Agent::Claude
         };
-        let agents = [Agent::Claude, Agent::Codex, Agent::Antigravity];
-        let row = agents.into_iter().filter(|a| codex || *a != Agent::Codex).fold(ui::seg_box(t), |row, a| {
+        let there = |a: &Agent| match a {
+            Agent::Codex => codex,
+            a => !a.is_acp() || app.snap.acp_on(*a),
+        };
+        let agents = [Agent::Claude, Agent::Codex, Agent::Antigravity, Agent::OpenCode];
+        let row = agents.into_iter().filter(there).fold(ui::seg_box(t), |row, a| {
             let on = a == now;
             // (the sheet's own word for Claude Code is Claude)
             let name = if a == Agent::Claude { "Claude" } else { a.name() };
@@ -114,16 +130,15 @@ impl NewSheet {
         if self.offline(cx) {
             return None; // (the foot says so)
         }
-        let why = self.agy_why_not(cx)?;
+        let (why, agent) = (self.agy_why_not(cx)?, self.agy?);
         let here = self.agy_here(cx).unwrap_or_default();
         let app = self.app.read(cx);
-        let (opening, checking) =
-            (app.agy_opening(&self.machine), app.setup_checking(&self.machine, Agent::Antigravity));
+        let (opening, checking) = (app.setup_opening(&self.machine, agent), app.setup_checking(&self.machine, agent));
         let mut acts = div().flex().flex_wrap().items_center().gap(px(8.));
         let mut command = None;
         if let Some((run, label, cmd)) = here.fix() {
             command = cmd.map(str::to_string);
-            let signing = app.agy_signing(&self.machine);
+            let signing = app.acp_signing(&self.machine, agent);
             let word = match run {
                 sb_core::talk::AgyRun::SignIn if signing => "Signing in",
                 _ if signing && !opening => "In a tab",
@@ -135,29 +150,29 @@ impl NewSheet {
             } else {
                 b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let m = this.machine.clone();
-                    this.app.update(cx, |s, cx| s.agy_open(m, run, cx));
+                    this.app.update(cx, |s, cx| s.acp_open(m, agent, run, cx));
                 }))
             });
         }
         let b = ui::ghost(t, "nw-agy-check", Some(if checking { "Checking" } else { "Check again" }), None);
-        acts = acts.child(b.when(checking, |b| b.opacity(ui::OFF)).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
-                let m = this.machine.clone();
-                this.app.update(cx, |s, cx| s.setup_check(m, Agent::Antigravity, cx));
-            },
-        )));
+        let b = b.when(checking, |b| b.opacity(ui::OFF)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let m = this.machine.clone();
+            this.app.update(cx, |s, cx| s.setup_check(m, agent, cx));
+        }));
+        acts = acts.children((!self.agy_never(cx)).then_some(b));
         if let Some(page) = here.install.as_ref().and_then(|i| i.page.clone()).filter(|p| p.starts_with("https://")) {
+            let word = if agent == Agent::Antigravity { "Google's instructions" } else { "Instructions" };
             acts = acts.child(
-                ui::ghost(t, "nw-agy-page", Some("Google's instructions"), None)
+                ui::ghost(t, "nw-agy-page", Some(word), None)
                     .on_click(move |_: &ClickEvent, _, cx| crate::state::open_link(cx, &page)),
             );
         }
-        let asked = app.setup_asks(&self.machine, Agent::Antigravity).cloned();
+        let asked = app.setup_asks(&self.machine, agent).cloned();
         if let Some(op) = asked.as_ref().map(|a| a.op) {
             acts = acts.child(ui::line_btn(t, "nw-agy-anyway", 30.).child(op.anyway()).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     let m = this.machine.clone();
-                    this.app.update(cx, |s, cx| s.setup_run(m, Agent::Antigravity, op, true, cx));
+                    this.app.update(cx, |s, cx| s.setup_run(m, agent, op, true, cx));
                 },
             )));
         }
@@ -185,7 +200,16 @@ impl NewSheet {
         )
     }
 
-    pub(super) fn agy_request(&self, folder: String, create: bool, prompt: String, trust: bool) -> NewRequest {
+    pub(super) fn agy_request(
+        &self,
+        agent: Agent,
+        folder: String,
+        create: bool,
+        prompt: String,
+        trust: bool,
+        cx: &App,
+    ) -> NewRequest {
+        let (model, effort) = self.agy_sends(cx);
         NewRequest {
             machine: self.machine.clone(),
             folder,
@@ -193,7 +217,9 @@ impl NewSheet {
             prompt,
             mode: "normal".into(),
             trust,
-            agent: Some(talk::ANTIGRAVITY.into()),
+            model,
+            effort,
+            agent: Some(agent.key().into()),
             ..Default::default()
         }
     }
@@ -204,15 +230,14 @@ impl NewSheet {
         (start_id(self.app.read(cx).settings.unsure_start.as_ref(), &body, AppState::now()), body)
     }
 
-    /// `msg` went out as an Antigravity start and nobody knows if it arrived: starting it again counts once.
-    pub(super) fn agy_doubt(&self, msg: &str, cx: &App) -> bool {
+    /// `msg` went out as a start of this agent's and nobody knows if it arrived: starting it again counts once.
+    pub(super) fn agy_doubt(&self, msg: &str, cx: &App) -> Option<Agent> {
         let app = self.app.read(cx);
         let now = AppState::now();
-        app.snap.antigravity_on()
-            && app.settings.unsure_start.as_ref().is_some_and(|u| {
-                let body = serde_json::from_str::<serde_json::Value>(&u.body).unwrap_or_default();
-                now >= u.at && now - u.at < SAME_START && body["prompt"].as_str().map(str::trim) == Some(msg.trim())
-            })
+        let u = app.settings.unsure_start.as_ref()?;
+        let body = serde_json::from_str::<serde_json::Value>(&u.body).unwrap_or_default();
+        let same = now >= u.at && now - u.at < SAME_START && body["prompt"].as_str().map(str::trim) == Some(msg.trim());
+        Agent::known(body["agent"].as_str()).filter(|a| same && a.is_acp() && app.snap.acp_on(*a))
     }
 }
 
@@ -252,7 +277,7 @@ mod tests {
         w.update(cx, |s, _, cx| {
             let t = Theme::dark();
             assert!(s.agent_row(&t, cx).is_none());
-            s.agy = true; // (it was picked, and then the server's switch went off)
+            s.agy = Some(Agent::Antigravity); // (it was picked, and then the server's switch went off)
             assert!(!s.agy_on(cx));
         })
         .unwrap();
@@ -284,13 +309,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn opencode_is_offered_only_where_the_server_has_it(cx: &mut gpui::TestAppContext) {
+        let w = sheet(serde_json::json!({"state": "ok", "signed_in": true}), cx);
+        w.update(cx, |s, _, cx| {
+            // (Studio's helper is an older one, so the server says nothing of OpenCode there)
+            s.pick_agent(Agent::OpenCode, cx);
+            assert!(!s.agy_on(cx) && s.acp(cx).is_none());
+            let tower = serde_json::from_value(serde_json::json!({"state": "ok"})).ok();
+            s.app.update(cx, |a, _| a.snap.machines.iter_mut().find(|m| m.name == "tower").unwrap().opencode = tower);
+            s.set_machine("studio".into(), cx);
+            assert_eq!(s.agy_why_not(cx).as_deref(), Some("OpenCode can't run on Studio."));
+            let os = |s: &NewSheet, os: &str, cx: &mut Context<NewSheet>| {
+                let os = Some(os.to_string());
+                s.app.update(cx, |a, _| a.snap.machines.iter_mut().find(|m| m.name == "studio").unwrap().os = os);
+            };
+            os(s, "windows", cx);
+            assert_eq!(s.agy_why_not(cx).as_deref(), Some("OpenCode chats run on macOS and Linux for now."));
+            os(s, "mac", cx);
+            s.pick_agent(Agent::OpenCode, cx);
+            assert_eq!((s.machine.as_str(), s.acp(cx), s.agy_why_not(cx)), ("tower", Some(Agent::OpenCode), None));
+            let req = s.agy_request(Agent::OpenCode, "~/code".into(), false, "hello".into(), false, cx);
+            assert_eq!(req.agent.as_deref(), Some("opencode"));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn a_start_with_no_answer_is_not_made_twice(cx: &mut gpui::TestAppContext) {
         let w = sheet(serde_json::json!({"state": "ok", "signed_in": true}), cx);
         let app = w.update(cx, |s, _, _| s.app.clone()).unwrap();
         let once = |w: &gpui::WindowHandle<NewSheet>, cx: &mut gpui::TestAppContext| {
             w.update(cx, |s, _, cx| {
                 s.set_machine("studio".into(), cx);
-                let req = s.agy_request("~/code".into(), false, "hello".into(), false);
+                let req = s.agy_request(Agent::Antigravity, "~/code".into(), false, "hello".into(), false, cx);
                 assert_eq!(req.agent.as_deref(), Some("antigravity"));
                 s.agy_once(&req, cx)
             })
@@ -308,13 +359,14 @@ mod tests {
         let w = cx.add_window(|window, cx| NewSheet::new(app.clone(), None, window, cx));
         cx.run_until_parked();
         assert_eq!(once(&w, cx).0, first.0);
-        w.update(cx, |s, _, cx| assert!(s.agy_doubt("hello", cx) && !s.agy_doubt("other", cx))).unwrap();
+        w.update(cx, |s, _, cx| assert!(s.agy_doubt("hello", cx).is_some() && s.agy_doubt("other", cx).is_none()))
+            .unwrap();
         // and so does the harbor's small box: Enter there leaves it alone
         let q = cx.add_window(|window, cx| NewSheet::quick(app.clone(), window, cx));
         cx.run_until_parked();
         q.update(cx, |s, window, cx| {
             s.set_machine("studio".into(), cx);
-            s.agy = true;
+            s.agy = Some(Agent::Antigravity);
             s.msg.update(cx, |m, cx| m.set_value("hello", window, cx));
             assert!(s.in_doubt(cx));
             s.start_quick(false, window, cx);

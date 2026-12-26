@@ -29,6 +29,10 @@ pub struct ApiSetup {
     /// With "unknown": what somebody has to do there first.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub why: Option<String>,
+    /// An API key is set there for every program: outside Switchboard the agent uses it before a plan. Not said means
+    /// not seen, never that there is none.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub key_set: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +61,12 @@ impl Op {
             Op::Update => "Update anyway",
         }
     }
+}
+
+/// The agent's own sign-in there. (Antigravity's keeps the words an older server knows.)
+pub fn login(machine: &str, agent: Agent) -> serde_json::Value {
+    let who = if agent == Agent::Antigravity { "account" } else { "agent" };
+    serde_json::json!({"op": "login", "machine": machine, who: agent.key(), "method": "device"})
 }
 
 /// The server's answer to Install or Update.
@@ -109,6 +119,9 @@ impl ApiSetup {
         if self.slow() {
             return self.why.clone().unwrap_or_else(|| "Installed, but it didn't answer in time.".into());
         }
+        if let (Some(why), None) = (&self.why, &self.action) {
+            return self.version.iter().map(|v| format!("Version {v}. ")).chain([why.clone()]).collect();
+        }
         match (&self.version, self.action.as_deref()) {
             (_, Some("install")) => "Not installed, or it doesn't start.".into(),
             (Some(v), Some("update")) => format!("Version {v}."),
@@ -131,6 +144,8 @@ mod tests {
         assert_eq!(s(serde_json::json!({"action": "install", "command": " "})).action(), None);
         assert_eq!(s(serde_json::json!({"action": "remove", "command": "rm"})).action(), None);
         assert_eq!(s(serde_json::json!({"action": null, "version": "1.0", "command": null})).action(), None);
+        assert_eq!(s(serde_json::json!({"version": "1.0", "why": "Do this."})).line(), "Version 1.0. Do this.");
+        assert_eq!(s(serde_json::json!({"state": "unsupported", "why": "Do this."})).line(), "Do this.");
     }
 
     #[test]
@@ -150,12 +165,15 @@ mod tests {
         let b = look("studio", Agent::Claude);
         assert_eq!(b, serde_json::json!({"op": "status", "machine": "studio", "agent": "claude", "refresh": true}));
         assert_eq!(look("studio", Agent::Antigravity)["account"], "antigravity");
+        // (somebody may have an account named opencode)
+        assert_eq!(look("studio", Agent::OpenCode)["agent"], "opencode");
         let r: crate::accounts::ApiAccountReply = serde_json::from_value(serde_json::json!({
-            "ok": true, "agent_setup": {"claude": {"version": "2.1.5"}}, "antigravity": {"version": "1.6.4"}}))
+            "ok": true, "agent_setup": {"claude": {"version": "2.1.5"}}, "antigravity": {"version": "1.6.4"}, "opencode": {"version": "2.6.7"}}))
         .unwrap();
         assert_eq!(r.setup_version(Agent::Claude).as_deref(), Some("2.1.5"));
         assert_eq!(r.setup_version(Agent::Codex), None);
         assert_eq!(r.setup_version(Agent::Antigravity).as_deref(), Some("1.6.4"));
+        assert_eq!(r.setup_version(Agent::OpenCode).as_deref(), Some("2.6.7"));
     }
 
     #[test]

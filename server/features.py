@@ -207,7 +207,7 @@ def clean_note(n, now):
     text = lambda v, k: (' '.join(v.split()) if k else v.strip())[:k or 600] if isinstance(v, str) else ''
     out = {'kind': n['kind'], 'at': now, 'text': text(n.get('text'), 300), 'last': text(n.get('last'), 0)}
     if n['kind'] == 'asked':
-        ask = n.get('ask')
+        ask = fleet_mod.clean_ask(n.get('ask'))
         if isinstance(ask, dict) and len(json.dumps(ask)) <= 12000:
             out['ask'] = ask
         out['needs'] = text(n.get('needs'), 300) or out['text']
@@ -3204,7 +3204,7 @@ class Dispatch:
             self._ask(rec, now, kind, words, last_use(row))
             poll_soon(rec['machine'])
             return
-        replied = (row.get('ctx') or 0) > 0 or row.get('agent') == fleet_mod.AGY  # (busy there from the first message on)
+        replied = (row.get('ctx') or 0) > 0 or row.get('agent') in fleet_mod.ACP  # (busy there from the first message on)
         if (status == 'idle' and replied) or (status not in LIVE and (replied or now - rec['launched'] > 60)):
             left = self._still_working(rec, row, now) if status == 'idle' else None
             if left:
@@ -3368,7 +3368,7 @@ class Browse:
                 rows = {k: v for k, v in rows.items() if k in alive}
                 for row in r.get('rows') or []:
                     if isinstance(row, dict) and isinstance(row.get('sid'), str) and (row['sid'] in alive or not own_codex(row)):
-                        rows[row['sid']] = fleet_mod.clean_times(row)
+                        rows[row['sid']] = fleet_mod.clean_row(row)
                 since = max([v.get('mtime') or 0 for v in rows.values()] + [0]) if not r.get('partial') else cur.get('since') or 0
                 if any(k not in rows for k in alive):  # chats it did not list before, older than the last ask (an update
                     since = 0                          # that reads Codex's chats, a folder that came back): all of it again

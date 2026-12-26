@@ -14,8 +14,8 @@ page that covers the subject in full.
 ### Is Switchboard made by Anthropic?
 
 No. Switchboard is an independent open source project that works with
-[Claude Code](https://claude.com/claude-code), Codex and Antigravity. It isn't made by, affiliated with or endorsed by
-Anthropic, OpenAI or Google. Their product names are their trademarks.
+[Claude Code](https://claude.com/claude-code), Codex, Antigravity and OpenCode. It isn't made by, affiliated with or endorsed by
+Anthropic, OpenAI, Google or OpenCode's makers. Their product names are their trademarks.
 
 ### What does it cost?
 

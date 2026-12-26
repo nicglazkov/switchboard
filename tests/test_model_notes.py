@@ -137,18 +137,18 @@ AGY = [('gemini-4-neon-high', 'Gemini Neon (High)'), ('gemini-4-neon-low', 'Gemi
 
 class AgyViewTest(unittest.TestCase):
     def test_one_row_a_model_with_its_efforts_and_notes(self):
-        d = fleet.clean_agy({'state': 'ok', 'models': [{'id': i, 'label': n} for i, n in AGY] + [{'id': '--x', 'label': 'x'}, 5]})
-        r = models.agy_view([{'antigravity': d}, {'antigravity': d}, {}])
+        d = fleet.clean_acp({'state': 'ok', 'models': [{'id': i, 'label': n} for i, n in AGY] + [{'id': '--x', 'label': 'x'}, 5]}, 'antigravity')
+        r = models.acp_view([{'antigravity': d}, {'antigravity': d}, {}], 'antigravity')
         self.assertEqual([(m['id'], m['label'], m.get('efforts')) for m in r['models']], [
             ('gemini-4-neon', 'Gemini Neon', ['low', 'high']), ('gemini-pro-orchestrator', 'Orchestrator (Carbon)', None),
             ('claude-opus-5-5', 'Claude Opus 5.5', ['medium']), ('gemini-5-neon', 'Gemini 5 Neon', ['high'])])
         self.assertEqual([m['id'] for m in r['models'] if 'about' in m], ['gemini-4-neon', 'claude-opus-5-5'])
         self.assertEqual((r['ok'], r['source'], r['agent'], r['more'], r['efforts']),
                          (True, 'antigravity', 'antigravity', [], ['low', 'medium', 'high']))
-        self.assertNotIn('models', fleet.agy_view(d, 'darwin'))
+        self.assertNotIn('models', fleet.acp_view(d, 'darwin', 'antigravity'))
 
     def test_no_list_is_an_empty_one(self):
-        r = models.agy_view([{'antigravity': fleet.clean_agy({'state': 'ok'})}])
+        r = models.acp_view([{'antigravity': fleet.clean_acp({'state': 'ok'}, 'antigravity')}], 'antigravity')
         self.assertEqual((r['models'], r['source']), ([], 'fallback'))
 
 

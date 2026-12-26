@@ -220,6 +220,7 @@ pub fn bind_keys(cx: &mut App) {
     crate::files::bind_keys(cx);
     // Last, so the terminal's own keys win over the board's.
     crate::term::bind_keys(cx);
+    crate::find::bind_keys(cx);
     // Once the key or the menu row is done with its window: the board window may have a question first.
     cx.on_action(|_: &Quit, cx: &mut App| cx.defer(request_quit));
     cx.on_action(|_: &Settings, cx: &mut App| crate::settings::open(cx));
@@ -703,12 +704,13 @@ impl BoardView {
                     this.open_new_in(machine.clone(), folder.clone(), window, cx);
                     window.activate_window();
                 }
-                AppEvent::OpenLogin { ticket, title, account, attempt } if this.solo.is_none() => {
+                AppEvent::OpenLogin { ticket, title, account, attempt, far: false } if this.solo.is_none() => {
                     let start = Start::Login {
                         ticket: ticket.clone(),
                         title: title.clone(),
                         account: account.clone(),
                         attempt: *attempt,
+                        far: false,
                     };
                     let tab = cx.new(|cx| TermTab::new(start, cx));
                     if this.setup.is_some() {
@@ -719,13 +721,13 @@ impl BoardView {
                     this.add_tab(tab, cx);
                     window.activate_window();
                 }
-                AppEvent::OpenTalk { machine, sid, label, title } if this.solo.is_none() => {
+                AppEvent::OpenTalk { agent, machine, sid, label, title } if this.solo.is_none() => {
                     let key = format!("{machine}:{sid}");
                     if this.tab_for(&key, cx).is_some() {
                         this.open_terminal(key, false, cx);
                     } else {
-                        let (machine, sid) = (machine.clone(), sid.clone());
-                        let start = Start::Talk { machine, sid, label: label.clone(), title: title.clone() };
+                        let (agent, machine, sid) = (*agent, machine.clone(), sid.clone());
+                        let start = Start::Talk { agent, machine, sid, label: label.clone(), title: title.clone() };
                         let tab = cx.new(|cx| TermTab::new(start, cx));
                         this.add_tab(tab, cx);
                     }
@@ -1379,7 +1381,7 @@ impl BoardView {
         let tab = {
             let app = self.app.read(cx);
             match app.snap.session(&key) {
-                Some(s) if s.is_antigravity() => Some(false),
+                Some(s) if s.is_acp() => Some(false),
                 Some(s) if s.alive && s.background() => Some(false),
                 Some(s) if !s.alive && can_resume(s, &app.snap) => Some(true),
                 _ => None,
@@ -1685,8 +1687,7 @@ impl BoardView {
     /// A click on a chat's count: the chat opens with its list. One that isn't running isn't started for that; its
     /// items are in the list of all chats.
     pub fn open_list(&mut self, key: String, cx: &mut Context<Self>) {
-        let runs =
-            self.app.read(cx).snap.session(&key).is_some_and(|s| s.is_antigravity() || s.alive && s.background());
+        let runs = self.app.read(cx).snap.session(&key).is_some_and(|s| s.is_acp() || s.alive && s.background());
         if !runs {
             return self.foryou.update(cx, |l, cx| l.open_soon(cx));
         }
@@ -1802,7 +1803,7 @@ impl BoardView {
     pub fn close_stops(&self, key: &str, tab: gpui::EntityId, cx: &App) -> bool {
         let app = self.app.read(cx);
         app.close_stops_on()
-            && app.snap.session(key).is_some_and(|s| s.background() && s.alive && !s.keep && !s.is_antigravity())
+            && app.snap.session(key).is_some_and(|s| s.background() && s.alive && !s.keep && !s.is_acp())
             && !self.shown_elsewhere(key, tab, cx)
     }
 
@@ -2425,14 +2426,19 @@ impl BoardView {
                     }
                 }
                 "new" => self.open_new(None, window, cx),
-                // An Antigravity chat's page ("chat=<machine>/<sid>"), and the sheet on that agent.
+                // An Antigravity or OpenCode chat's page ("chat=<machine>/<sid>"), and the sheet on that agent.
                 "chat" => self.open_terminal(arg.replacen('/', ":", 1), false, cx),
-                "antigravity" => {
+                "antigravity" | "opencode" => {
+                    let agent = sb_core::accounts::Agent::parse(Some(what));
                     if let Overlay::New(s) = &self.overlay {
                         s.update(cx, |s, cx| {
-                            s.pick_agent(sb_core::accounts::Agent::Antigravity, cx);
-                            if !arg.is_empty() {
-                                s.set_machine(arg.to_string(), cx);
+                            s.pick_agent(agent, cx);
+                            let mut arg = arg.split('/');
+                            if let Some(m) = arg.next().filter(|m| !m.is_empty()) {
+                                s.set_machine(m.to_string(), cx);
+                            }
+                            if let Some(model) = arg.next() {
+                                s.shot_agy(model, arg.next().unwrap_or_default(), cx);
                             }
                         });
                     }
@@ -2729,6 +2735,13 @@ impl BoardView {
                     };
                     cx.defer(move |cx| crate::accounts::open_with(focus, show, cx));
                 }
+                // agents=<step>: the window that sets an agent up on several computers, at that step with made-up
+                // progress (pick, codexpick, install, sign, code, refused, done).
+                #[cfg(feature = "shots")]
+                "agents" => {
+                    let step = arg.to_string();
+                    cx.defer(move |cx| crate::agents_win::shot(&step, cx));
+                }
                 // choose: the New sheet's folder chooser; choose=add, adding an extra folder.
                 "choose" => {
                     if let Overlay::New(s) = &self.overlay {
@@ -2811,6 +2824,7 @@ fn shot_window(which: &str, app: &Entity<AppState>, cx: &App) -> Option<gpui::An
     match which {
         "about" => app.read(cx).about_win,
         "accounts" => app.read(cx).accounts_win,
+        "agents" => app.read(cx).agents_win,
         "files" => app.read(cx).files_win,
         "pair" => app.read(cx).pair_win,
         "history" => app.read(cx).browser_win,
@@ -3421,6 +3435,7 @@ impl Render for BoardView {
                 let sw = tb.read(cx).switcher(cx);
                 sw.update(cx, |s, cx| s.toggle(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &crate::find::FindInChat, window, cx| this.find_in_front(window, cx)))
             .on_action(cx.listener(|this, _: &WhatForMe, window, cx| {
                 let list = match this.tab.checked_sub(1).and_then(|i| this.tabs.get(i)) {
                     Some(tb) => tb.read(cx).for_you(cx),
@@ -4193,7 +4208,7 @@ impl BoardView {
                                 ) {
                                     // A fresh start, a resume or a new session is ready: its terminal, one click away.
                                     let jid = j.id.clone();
-                                    let (icon, label) = if c.app.talk_job(&j.id) {
+                                    let (icon, label) = if c.app.talk_job(&j.id).is_some() {
                                         ("reply", "Open chat")
                                     } else {
                                         ("term", "Open terminal")
@@ -4688,8 +4703,8 @@ fn stopped_tab_stays(star: bool, cut: bool, auto_stopped: bool) -> bool {
 }
 
 fn tab_stays(s: &sb_core::Session) -> bool {
-    // (an Antigravity chat's page starts nothing, so it always comes back)
-    s.is_antigravity() || stopped_tab_stays(s.star, s.cut, s.auto_stopped())
+    // (an Antigravity or OpenCode chat's page starts nothing, so it always comes back)
+    s.is_acp() || stopped_tab_stays(s.star, s.cut, s.auto_stopped())
 }
 
 /// `known`: the chat as the board has it (running; its tab stays when it is not, `tab_stays`), or None when it is

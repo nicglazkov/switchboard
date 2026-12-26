@@ -1048,6 +1048,11 @@ impl BoardView {
         let quick = ask.as_ref().map(|a| self.card_quick(c, s, a, t.ink2));
         let state_len = state.to_string();
         let list = self.list_chip(c, s, false);
+        // Where the badge has no room beside the state it is left out, except what an answer to a cold chat costs: that
+        // gets a line of its own.
+        let beside = |e: &String| list.is_none() && cost_fits(c.card_w - tag_room, &state_len, e, stale);
+        let cost_below = cost.clone().filter(|e| needs && s.asked_cold(now) && !beside(e));
+        let cost_beside = cost.clone().filter(beside);
         // The size shows where the whole line fits: it never breaks the state in two ("Cache good for" over "22:59").
         let size = Some(s.ctx_label()).filter(|l| {
             cost.is_none()
@@ -1183,10 +1188,7 @@ impl BoardView {
                     )
                     // The context size goes on narrow windows (the state line says what matters), as in the design.
                     // A big chat's badge takes its place: it names the cost the size stands for.
-                    .when_some(
-                        cost.clone().filter(|e| list.is_none() && cost_fits(c.card_w - tag_room, &state_len, e, stale)),
-                        |d, e| d.child(crate::chrome::cost_badge(&t, &e, stale)),
-                    )
+                    .when_some(cost_beside, |d, e| d.child(crate::chrome::cost_badge(&t, &e, stale)))
                     .when_some(size, |d, l| d.child(div().whitespace_nowrap().child(l)))
                     // (the tag pushes itself to the right: a spacer before it would cost the state one more gap)
                     .when(!by_claude, |d| d.child(ui::spacer()))
@@ -1194,6 +1196,7 @@ impl BoardView {
                     .children(list)
                     .child(div().flex_none().child(self.flags_btn(c, s))),
             )
+            .when_some(cost_below, |d, e| d.child(div().flex().child(crate::chrome::cost_badge(&t, &e, stale))))
             .when_some(quick, |d, q| d.child(div().mt(px(2.)).child(q)))
             // What the server asks about a chat this one wants to start. It shows once: in the details while they're open.
             // (the list of sub-chats takes their place, and has no buttons for it)

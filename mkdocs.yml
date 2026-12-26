@@ -24,6 +24,7 @@ exclude_docs: |
   /measurements.md
   /model-notes.md
   /rebuild.md
+  /release-by-hand.md
   /requirements.txt
   /overrides/
   /diagrams/README.md

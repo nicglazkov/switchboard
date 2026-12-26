@@ -1,20 +1,25 @@
-//! The page of a chat that has no terminal (Antigravity, #95): its messages and tools, the questions it asks with
-//! exactly the answers it offers, a box to write in, and Stop. It sits in a tab as a terminal does (term/mod.rs
-//! `page`), so tabs, windows and the floating sheet work the same. What it may say and do is sb_core::talk.
+//! The page of a chat that has no terminal (Antigravity #95, OpenCode #715): its messages and tools, the questions
+//! it asks with exactly the answers it offers, a box to write in, and Stop. It sits in a tab as a terminal does
+//! (term/mod.rs `page`), so tabs, windows and the floating sheet work the same. What it may say and do is sb_core::talk.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, WindowId, div, prelude::*, px, relative,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, Focusable, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, Subscription, TextLayout, Window, WindowId, div, prelude::*, px, relative,
 };
 use gpui_base::input::{InputEvent, TextareaState};
 use sb_core::CoreError;
+use sb_core::accounts::Agent;
+use sb_core::find::{Hay, Hit, Hits};
 use sb_core::model::Lamp;
 use sb_core::talk::{self, ApiRequest, Choice, Outcome, Page, Row, SendState, ToolState};
 
+use crate::find::{FindBar, Source};
 use crate::state::{AppEvent, AppState};
 use crate::theme::{NUM, Theme};
 use crate::ui;
@@ -31,6 +36,35 @@ const COLUMN: f32 = 760.;
 const TOO_LONG: &str = "This text is too long to be kept. It's lost if you quit Switchboard before you send it.";
 /// While a sleeping chat starts.
 const STARTING: &str = "It's starting. What you type goes into its box when it's awake.";
+
+/// Above the messages while the find bar is open, so it covers none for good.
+const UNDER_BAR: f32 = 52.;
+/// At most this many older pieces are loaded to get to a match in them.
+const BACK: u8 = 20;
+
+/// The parts of a row that the find bar looks through, for its number in the text it gets.
+const PARTS: i64 = 4;
+const TEXT: i64 = 0;
+const CMD: i64 = 1;
+const OUT: i64 = 2;
+
+/// The matches on the page (find.rs).
+#[derive(Default)]
+struct Finding {
+    /// What the page held when its text was copied.
+    span: Option<(u64, u64, usize)>,
+    hay: Option<Arc<Hay>>,
+    /// The search the marks are of, and where the page began then: older messages move every row.
+    of: Option<(Arc<Hits>, Option<usize>, u64)>,
+    /// For each part of a row: the first and last letter of its matches, and which is the current one.
+    marks: HashMap<i64, Vec<(u32, u32, bool)>>,
+    /// The current one's text as it was drawn, and where in it.
+    at: RefCell<Option<(TextLayout, usize)>>,
+    /// Scroll to it after the next frame.
+    bring: bool,
+    /// Older pieces still to load on the way to it.
+    back: u8,
+}
 
 /// How one answer stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +110,8 @@ pub struct ChatPage {
     app: Entity<AppState>,
     pub machine: String,
     pub sid: String,
+    /// Whose chat it is, for its words, while the board doesn't have it.
+    pub agent: Agent,
     page: Page,
     asks: Vec<ApiRequest>,
     /// Why its question can't be answered from here.
@@ -100,6 +136,9 @@ pub struct ChatPage {
     /// Go to the end on the next frame, wherever the person was.
     to_end: bool,
     hidden: bool,
+    /// The find bar, whose chat this is, and how far below the top it goes. Its tab has it.
+    pub find: Option<(Entity<FindBar>, Option<Source>, f32)>,
+    finding: Finding,
     /// Ids this page sent or took over. Another window may have the same chat open and wait for others.
     mine: HashSet<String>,
     looks: u32,
@@ -140,10 +179,13 @@ impl ChatPage {
         let foryou_line = cx.new(|cx| crate::foryou::Line::new(&foryou, cx));
         let mut p = ChatPage {
             rest: None,
+            find: None,
+            finding: Finding::default(),
             hint: None,
             app,
             machine,
             sid,
+            agent: Agent::Antigravity,
             page: Page::default(),
             asks: Vec::new(),
             asks_why: None,
@@ -415,6 +457,162 @@ impl ChatPage {
         cx.notify();
     }
 
+    // ---------- finding ----------
+
+    /// There is no conversation to show.
+    pub fn unread(&self) -> bool {
+        self.page.is_empty() && self.read_error.is_some()
+    }
+
+    fn finds(&self, cx: &App) -> Option<Entity<FindBar>> {
+        self.find.as_ref().map(|f| f.0.clone()).filter(|b| b.read(cx).is_open())
+    }
+
+    /// The person is taken to the current match. `asked`: they went there, so older messages may be loaded for it.
+    pub fn find_go(&mut self, asked: bool, cx: &mut Context<Self>) {
+        self.finding.bring = true;
+        self.finding.back = if asked { BACK } else { 0 };
+        cx.notify();
+    }
+
+    /// On each frame while the bar is open: gives it the page's text, and takes the marks.
+    fn find_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = self.finds(cx) else {
+            self.finding = Finding::default();
+            return;
+        };
+        if !self.page.loaded || self.unread() {
+            return;
+        }
+        let span = self.page.span();
+        if self.finding.span.replace(span) != Some(span) {
+            let mut hay = Hay::default();
+            for (n, row) in self.page.rows().iter().enumerate() {
+                let n = n as i64 * PARTS;
+                match row {
+                    Row::You(t) | Row::Said(t) | Row::Thought(t) | Row::Note { text: t, .. } => hay.text(n + TEXT, t),
+                    Row::Tool { what, cmd, out, .. } => {
+                        hay.text(n + TEXT, first_line(what));
+                        // (the command is often the line itself)
+                        for (part, t) in [(CMD, cmd.filter(|c| c != what)), (OUT, *out)] {
+                            if let Some(t) = t {
+                                hay.text(n + part, t);
+                            }
+                        }
+                    }
+                }
+            }
+            self.finding.hay = Some(Arc::new(hay));
+        }
+        let source = self.find.as_ref().and_then(|f| f.1.clone());
+        let source = source.map(|s| Source { page: Some(self.page.before()), ..s });
+        let hay = self.finding.hay.clone();
+        bar.update(cx, |b, cx| {
+            (b.hidden, b.theme) = (false, None);
+            b.source(source, cx);
+            if let Some(h) = hay {
+                b.text(h, None, cx);
+            }
+        });
+        let found = &bar.read(cx).found;
+        let current = found.current();
+        let cur = found.current_here();
+        match &found.here {
+            None => (self.finding.of, self.finding.marks) = (None, HashMap::new()),
+            Some((hay, hits)) if self.finding.hay.as_ref().is_some_and(|h| Arc::ptr_eq(h, hay)) => {
+                let same = |o: &(Arc<Hits>, Option<usize>, u64)| Arc::ptr_eq(&o.0, hits) && o.1 == cur;
+                if !self.finding.of.as_ref().is_some_and(same) {
+                    self.finding.of = Some((hits.clone(), cur, span.0));
+                    self.finding.marks.clear();
+                    for (i, m) in hits.at.iter().enumerate() {
+                        for s in hay.spans(m) {
+                            self.finding.marks.entry(s.row).or_default().push((s.from, s.last, cur == Some(i)));
+                        }
+                    }
+                }
+            }
+            // (new messages are being looked through: the old marks are still right, unless the rows moved)
+            Some(_) if self.finding.of.as_ref().is_some_and(|o| o.2 != span.0) => {
+                (self.finding.of, self.finding.marks) = (None, HashMap::new())
+            }
+            Some(_) => {}
+        }
+        match current {
+            Some(Hit::Here(_)) => {
+                if self.finding.bring {
+                    self.unfold_current();
+                }
+                self.finding.back = 0;
+            }
+            Some(hit @ Hit::Past { .. }) => {
+                let at = found.block(hit).map(|(b, _)| b.at);
+                let older = at.is_some_and(|at| self.page.before().is_some_and(|start| at < start));
+                if older && self.finding.back > 0 && !self.reading_older && self.error.is_none() {
+                    self.finding.back -= 1;
+                    self.finding.bring = true;
+                    self.read_older(cx);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// A match in a tool's command or output that is folded: it opens.
+    fn unfold_current(&mut self) {
+        let part = self.finding.marks.iter().find(|(_, m)| m.iter().any(|m| m.2)).map(|(id, _)| *id);
+        let Some(part) = part.filter(|p| p % PARTS != TEXT) else { return };
+        let n = (part / PARTS) as usize;
+        if let Some(Row::Tool { id, .. }) = self.page.rows().get(n) {
+            let id = tool_id(*id, n);
+            self.open.insert(id);
+        }
+    }
+
+    /// A part of a row, with its matches marked.
+    fn marked(&self, t: &Theme, part: i64, text: &str) -> StyledText {
+        let styled = StyledText::new(text.to_string());
+        let Some(marks) = self.finding.marks.get(&part) else { return styled };
+        let mut looks = Vec::with_capacity(marks.len());
+        let mut current = None;
+        for &(from, last, on) in marks {
+            let (from, last) = (from as usize, last as usize);
+            let Some(c) = text.get(last..).and_then(|s| s.chars().next()) else { continue };
+            if !text.is_char_boundary(from) || from > last {
+                continue;
+            }
+            let (over, ink) = crate::find::mark(t, on);
+            let look = HighlightStyle { background_color: Some(over), color: ink, ..Default::default() };
+            looks.push((from..last + c.len_utf8(), look));
+            if on && current.is_none() {
+                current = Some(from);
+            }
+        }
+        let styled = styled.with_highlights(looks);
+        if let Some(from) = current {
+            *self.finding.at.borrow_mut() = Some((styled.layout().clone(), from));
+        }
+        styled
+    }
+
+    /// Scrolls to the current match, a third from the top, unless it shows already. Called when it has been drawn.
+    fn bring(&mut self, top: f32, cx: &mut Context<Self>) {
+        let Some(bar) = self.finds(cx) else { return };
+        let Some((layout, at)) = self.finding.at.borrow_mut().take() else { return };
+        let y = f32::from(layout.position_for_index(at).unwrap_or(layout.bounds().origin).y);
+        let area = self.scroll.bounds();
+        let (from, height) = (f32::from(area.top()), f32::from(area.size.height));
+        let covered = top + bar.read(cx).height() + 16.;
+        if (from + covered..from + height - 40.).contains(&y) {
+            return;
+        }
+        let want = from + (height / 3.).max(covered);
+        let mut offset = self.scroll.offset();
+        let most = f32::from(self.scroll.max_offset().y);
+        offset.y = px((f32::from(offset.y) + want - y).clamp(-most, 0.));
+        self.scroll.set_offset(offset);
+        cx.notify();
+    }
+
     // ---------- writing ----------
 
     pub(crate) fn send(&mut self, cx: &mut Context<Self>) {
@@ -632,12 +830,17 @@ impl ChatPage {
         }
         let hint = match &self.rest {
             Some(r) => r.no_message.unwrap_or("Write a message"),
+            None if self.whose(cx) == Agent::OpenCode => "Write to OpenCode",
             None => "Write to Antigravity",
         };
         if self.hint.replace(hint) != Some(hint) {
             input.update(cx, |i, cx| i.set_placeholder(hint, window, cx));
         }
         input
+    }
+
+    fn whose(&self, cx: &App) -> Agent {
+        self.app.read(cx).snap.session(&self.chat()).and_then(|s| s.acp()).unwrap_or(self.agent)
     }
 
     /// The bar on top: what it is doing, and Stop while there is something to stop.
@@ -659,8 +862,13 @@ impl ChatPage {
             .gap(px(10.))
             .border_b_1()
             .border_color(t.line)
-            .child(crate::acct_ui::outline_mark(t, sb_core::accounts::Agent::Antigravity, 18., t.dim))
-            .child(ui::line(format!("Antigravity on {}", self.label(cx))).flex_1().text_size(px(13.)).text_color(t.dim))
+            .child(crate::acct_ui::outline_mark(t, self.whose(cx), 18., t.dim))
+            .child(
+                ui::line(format!("{} on {}", self.whose(cx).name(), self.label(cx)))
+                    .flex_1()
+                    .text_size(px(13.))
+                    .text_color(t.dim),
+            )
             .when(!tight || ink == t.need, |d| {
                 d.child(div().flex_none().text_size(px(12.5)).text_color(ink).child(word))
             })
@@ -681,9 +889,11 @@ impl ChatPage {
             .child(self.switch.clone())
     }
 
-    fn you(&self, t: &Theme, text: &str) -> Div {
+    fn you(&self, t: &Theme, text: StyledText) -> Div {
         div().w_full().flex().justify_end().child(
-            ui::wrap(text.to_string())
+            div()
+                .min_w_0()
+                .child(text)
                 .max_w(relative(0.82))
                 .px(px(12.))
                 .py(px(8.))
@@ -697,8 +907,8 @@ impl ChatPage {
 
     fn tool(&self, t: &Theme, n: usize, row: &Row, cx: &Context<Self>) -> Option<Div> {
         let Row::Tool { id, verb, what, cmd, out, state } = row else { return None };
-        // (a tool with no id is known by its place)
-        let id = id.map(str::to_string).unwrap_or_else(|| format!("#{n}"));
+        let id = tool_id(*id, n);
+        let part = n as i64 * PARTS;
         let more = cmd.is_some() || out.is_some();
         let open = more && self.open.contains(&id);
         let (word, ink) = match state {
@@ -728,7 +938,11 @@ impl ChatPage {
                     .when(more, |d| d.child(ui::icon(if open { "down" } else { "chev" }, 11., t.dim))),
             )
             .child(div().flex_none().text_color(t.ink2).child(verb.to_string()))
-            .child(ui::line(what.lines().next().unwrap_or("").to_string()).flex_1())
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.marked(
+                t,
+                part + TEXT,
+                first_line(what),
+            )))
             .when(!word.is_empty(), |d| d.child(div().flex_none().text_color(ink).child(word)))
             .when(more, |d| {
                 d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(
@@ -744,17 +958,21 @@ impl ChatPage {
             d.child(
                 code(t)
                     .ml(px(28.))
-                    .when_some(*cmd, |d, c| d.child(ui::wrap(c.to_string()).text_color(t.ink)))
-                    .when_some(*out, |d, o| d.child(ui::wrap(o.to_string()))),
+                    .when_some(*cmd, |d, c| {
+                        // (the same words as the line above are marked there)
+                        d.child(div().min_w_0().text_color(t.ink).child(self.marked(t, part + CMD, c)))
+                    })
+                    .when_some(*out, |d, o| d.child(div().min_w_0().child(self.marked(t, part + OUT, o)))),
             )
         }))
     }
 
-    fn note(&self, t: &Theme, text: &str, sign_in: bool, answers: bool, cx: &Context<Self>) -> Div {
+    fn note(&self, t: &Theme, text: StyledText, sign_in: bool, answers: bool, cx: &Context<Self>) -> Div {
+        let who = self.whose(cx);
         let on = self.app.read(cx).snap.machine(&self.machine);
         // (nothing is known of the sign-in there, so no button)
-        let held = on.is_some_and(|m| talk::agy_held_back(m.os.as_deref()));
-        let agy = on.and_then(|m| m.antigravity.clone());
+        let held = on.is_some_and(|m| talk::held_back(who, m.os.as_deref()));
+        let agy = on.and_then(|m| m.acp(who).cloned());
         let signed_out = sign_in && agy.as_ref().is_none_or(|a| a.state() != talk::AgyState::Ready);
         let can = agy.is_none_or(|a| a.may_sign_in());
         div()
@@ -767,33 +985,36 @@ impl ChatPage {
             .flex_col()
             .items_start()
             .gap(px(10.))
-            .child(ui::wrap(text.to_string()).w_full().text_size(px(13.)).line_height(relative(1.5)).text_color(t.ink2))
-            .when(signed_out && held, |d| d.child(small(t, "Sign in to Antigravity on that computer.")))
+            .child(
+                div().min_w_0().child(text).w_full().text_size(px(13.)).line_height(relative(1.5)).text_color(t.ink2),
+            )
+            .when(signed_out && held, |d| d.child(small(t, format!("Sign in to {} on that computer.", who.name()))))
             .when(signed_out && can && !held, |d| {
-                let busy = self.app.read(cx).agy_signing(&self.machine);
+                let busy = self.app.read(cx).acp_signing(&self.machine, who);
                 let b = ui::line_btn(t, "chat-sign-in", 30.).child(if busy { "Signing in" } else { "Sign in" });
                 d.child(if busy {
                     b.opacity(ui::OFF)
                 } else {
-                    b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let m = this.machine.clone();
-                        this.app.update(cx, |s, cx| s.agy_open(m, talk::AgyRun::SignIn, cx));
+                        this.app.update(cx, |s, cx| s.acp_open(m, who, talk::AgyRun::SignIn, cx));
                     }))
                 })
             })
             .when(signed_out && !can && !held, |d| d.child(small(t, talk::NO_SIGN_IN)))
             // (it only leads there: turning it on is a click on the switch itself)
             .when(answers, |d| {
-                d.child(ui::line_btn(t, "chat-answers", 30.).child("Open Settings").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| crate::settings::open_answers(this.machine.clone(), cx)),
-                ))
+                d.child(ui::line_btn(t, "chat-answers", 30.).child("Open Settings").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| crate::settings::open_answers(this.machine.clone(), who, cx),
+                )))
             })
     }
 
     /// One question, its whole text, and exactly the answers it offers.
     fn card(&self, t: &Theme, r: &ApiRequest, cx: &Context<Self>) -> Div {
         let how = self.answers.get(&r.id);
-        let title = r.title.clone().or_else(|| r.line.clone()).unwrap_or_else(|| "Antigravity asks".into());
+        let title =
+            r.title.clone().or_else(|| r.line.clone()).unwrap_or_else(|| format!("{} asks", self.whose(cx).name()));
         let buttons = r.buttons();
         let mut row = div().flex().flex_wrap().items_center().gap(px(8.));
         match how {
@@ -863,24 +1084,30 @@ impl ChatPage {
             SendState::Unsure => "This message may not have arrived.",
         };
         let unsure = s.state == SendState::Unsure;
-        div().w_full().flex().flex_col().gap(px(4.)).child(self.you(t, &s.text).opacity(0.7)).child(
-            div()
-                .flex()
-                .justify_end()
-                .items_center()
-                .gap(px(6.))
-                .child(small(t, word).when(unsure, |d| d.text_color(t.bad)))
-                .when(unsure, |d| {
-                    d.child(
-                        ui::ghost(t, "chat-again", Some("Try again"), None)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_again(cx))),
-                    )
-                    .child(
-                        ui::ghost(t, "chat-back", Some("Put it back in the box"), None)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back_to_box(cx))),
-                    )
-                }),
-        )
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(self.you(t, StyledText::new(s.text.clone())).opacity(0.7))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(small(t, word).when(unsure, |d| d.text_color(t.bad)))
+                    .when(unsure, |d| {
+                        d.child(
+                            ui::ghost(t, "chat-again", Some("Try again"), None)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_again(cx))),
+                        )
+                        .child(
+                            ui::ghost(t, "chat-back", Some("Put it back in the box"), None)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back_to_box(cx))),
+                        )
+                    }),
+            )
     }
 
     fn messages(&self, t: &Theme, cx: &Context<Self>) -> Div {
@@ -896,8 +1123,9 @@ impl ChatPage {
         }
         let rows = self.page.rows();
         for (n, row) in rows.iter().enumerate() {
+            let part = n as i64 * PARTS + TEXT;
             col = match row {
-                Row::You(text) => col.child(self.you(t, text)),
+                Row::You(text) => col.child(self.you(t, self.marked(t, part, text))),
                 Row::Said(text) => {
                     let copy = text.to_string();
                     col.child(
@@ -908,7 +1136,9 @@ impl ChatPage {
                             .items_start()
                             .gap(px(6.))
                             .child(
-                                ui::wrap(text.to_string())
+                                div()
+                                    .min_w_0()
+                                    .child(self.marked(t, part, text))
                                     .flex_1()
                                     .text_size(px(13.5))
                                     .line_height(relative(1.55))
@@ -923,11 +1153,25 @@ impl ChatPage {
                             ),
                     )
                 }
-                Row::Thought(text) => col.child(small(t, text.to_string()).italic()),
+                Row::Thought(text) => col.child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .line_height(relative(1.45))
+                        .text_color(t.dim)
+                        .italic()
+                        .child(self.marked(t, part, text)),
+                ),
                 // (only the last thing in the chat offers to sign in: an older one is past)
                 Row::Note { text, sign_in, answers } => {
                     let last = !rows[n + 1..].iter().any(|r| matches!(r, Row::Note { answers: true, .. }));
-                    col.child(self.note(t, text, *sign_in && n + 1 == rows.len(), *answers && last, cx))
+                    col.child(self.note(
+                        t,
+                        self.marked(t, part, text),
+                        *sign_in && n + 1 == rows.len(),
+                        *answers && last,
+                        cx,
+                    ))
                 }
                 Row::Tool { .. } => col.children(self.tool(t, n, row, cx)),
             };
@@ -1040,6 +1284,16 @@ fn code(t: &Theme) -> Div {
         .text_color(t.ink2)
 }
 
+/// A tool with no id is known by its place.
+fn tool_id(id: Option<&str>, n: usize) -> String {
+    id.map(str::to_string).unwrap_or_else(|| format!("#{n}"))
+}
+
+/// What a tool's own line shows.
+fn first_line(what: &str) -> &str {
+    what.lines().next().unwrap_or("")
+}
+
 impl Render for ChatPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.hidden) {
@@ -1049,16 +1303,33 @@ impl Render for ChatPage {
         let input = self.text_box(window, cx);
         let focused = input.focus_handle(cx).is_focused(window);
         self.foryou.update(cx, |f, cx| f.home = Some(input.focus_handle(cx)));
-        // New messages are followed only while the person is at the end (as the last frame had it).
+        self.finding.at.take();
+        self.find_sync(cx);
+        let bar = self.finds(cx);
+        let top = self.find.as_ref().map_or(0., |f| f.2);
+        let mut held = false;
+        if let Some(b) = &bar {
+            let home = input.focus_handle(cx);
+            b.update(cx, |b, _| b.home = Some(home));
+            held = b.read(cx).found.cur.is_some();
+        }
+        // New messages are followed only while the person is at the end (as the last frame had it), and not away from a match.
         let left = f32::from(self.scroll.max_offset().y) + f32::from(self.scroll.offset().y);
-        if std::mem::take(&mut self.to_end) || left <= 24. {
+        if std::mem::take(&mut self.to_end) || (left <= 24. && !held) {
             self.scroll.scroll_to_bottom();
         }
         let rest = self.rest.clone();
         // (no conversation to show: the last screen the tab had)
-        let unread = self.page.is_empty() && self.read_error.is_some();
+        let unread = self.unread();
         let screen = rest.as_ref().and_then(|r| r.screen.clone()).filter(|_| unread);
         let body: AnyElement = self.messages(&t, cx).into_any_element();
+        if self.finding.bring && self.finding.at.borrow().is_some() {
+            self.finding.bring = false;
+            let me = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = me.update(cx, |p, cx| p.bring(top, cx));
+            });
+        }
         div()
             .size_full()
             .flex()
@@ -1088,10 +1359,12 @@ impl Render for ChatPage {
                                 .flex()
                                 .flex_col()
                                 .items_center()
+                                .when(bar.is_some(), |d| d.pt(px(UNDER_BAR)))
                                 .child(body),
                         ),
                     })
-                    .children(rest.map(|r| r.over)),
+                    .children(rest.map(|r| r.over))
+                    .children(bar.map(|b| div().absolute().top(px(top + 8.)).right(px(14.)).child(b))),
             )
             .child(self.composer(&t, &input, focused, cx))
     }
@@ -1112,6 +1385,82 @@ mod tests {
             a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
         });
         cx.new(|cx| ChatPage::new(app, "studio".into(), "a".into(), cx))
+    }
+
+    #[gpui::test]
+    fn a_match_in_folded_output_opens_it_and_older_messages_are_loaded_for_one_in_them(cx: &mut TestAppContext) {
+        let p = page(true, "idle", cx);
+        cx.update(crate::view::bind_keys);
+        let said = |start: u64, more: bool, items: serde_json::Value| {
+            serde_json::from_value(serde_json::json!({"ok": true, "items": items, "start": start, "end": 900,
+                "more": more, "reset": false}))
+            .unwrap()
+        };
+        let bar = p.update(cx, |p, cx| {
+            p.page.take(
+                None,
+                said(
+                    500,
+                    true,
+                    serde_json::json!([
+                        {"k": "user", "text": "Look for the Needle, please", "o": 500},
+                        {"k": "tool", "id": "t1", "verb": "Ran", "arg": "ls", "cmd": "ls", "o": 600},
+                        {"k": "result", "id": "t1", "out": "a\nneedle.txt", "o": 700},
+                    ]),
+                ),
+            );
+            let bar = cx.new(|cx| FindBar::new(p.app.clone(), cx));
+            let (machine, sid) = (p.machine.clone(), p.sid.clone());
+            p.find = Some((bar.clone(), Some(Source { machine, sid, agent: "Antigravity", page: None }), 0.));
+            cx.subscribe(&bar, |p, _, ev: &crate::find::FindEvent, cx| {
+                if let crate::find::FindEvent::Go { asked } = ev {
+                    p.find_go(*asked, cx);
+                }
+            })
+            .detach();
+            cx.observe(&bar, |_, _, cx| cx.notify()).detach();
+            bar
+        });
+        let shown = p.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Shown(shown));
+        bar.update_in(cx, |b, window, cx| b.show(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("needle");
+        cx.run_until_parked();
+        let count = |cx: &gpui::VisualTestContext| bar.read_with(cx, |b, _| sb_core::find::count(&b.found));
+        assert_eq!(count(cx), "2 of 2");
+        p.read_with(cx, |p, _| {
+            assert!(p.open.contains("t1"), "the output is open");
+            assert_eq!(p.finding.marks[&(PARTS + OUT)], [(2, 7, true)]);
+            assert_eq!(p.finding.marks[&TEXT], [(13, 18, false)]);
+            assert_eq!(p.typed, "", "nothing went into the box");
+        });
+        // closed and opened again, the bar still knows which part of the chat is on the page
+        bar.read_with(cx, |b, _| assert_eq!(b.found.shown_from, Some(500)));
+        bar.update_in(cx, |b, window, cx| b.close(false, window, cx));
+        cx.run_until_parked();
+        bar.update_in(cx, |b, window, cx| b.show(window, cx));
+        cx.simulate_input("needle");
+        cx.run_until_parked();
+        bar.read_with(cx, |b, _| assert_eq!(b.found.shown_from, Some(500)));
+        assert_eq!(count(cx), "2 of 2");
+        // older ones come in above: the current match is the same words
+        p.update(cx, |p, cx| {
+            p.page
+                .take_older(500, said(0, false, serde_json::json!([{"k": "text", "text": "No needle here", "o": 10}])));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(count(cx), "3 of 3");
+        p.read_with(cx, |p, _| assert_eq!(p.finding.marks[&(PARTS * 2 + OUT)], [(2, 7, true)]));
+    }
+
+    struct Shown(Entity<ChatPage>);
+
+    impl Render for Shown {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
     }
 
     fn ask(choices: &[&str]) -> ApiRequest {

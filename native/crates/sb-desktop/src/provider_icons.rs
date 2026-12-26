@@ -1,5 +1,5 @@
 //! A provider's own icon in place of the built-in shape. None ship with the app: they're PNG files in the folder
-//! `provider-icons` beside settings.json, `<name>.png`: an agent's (claude, codex, antigravity, silk) or a model maker's
+//! `provider-icons` beside settings.json, `<name>.png`: an agent's (claude, codex, antigravity, opencode, silk) or a model maker's
 //! (accounts.rs, `MAKERS`). `<name>-dark.png` is the one for the dark look and `<name>-small.png` /
 //! `<name>-small-dark.png` the ones for small sizes, where there are any. They keep their own colors. No file, or one
 //! that can't be used: the built-in shape.

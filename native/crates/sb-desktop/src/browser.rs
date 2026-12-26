@@ -255,8 +255,8 @@ pub struct BrowserView {
 }
 
 /// It has a page in place of a terminal, and nothing to resume or start fresh.
-fn is_antigravity(r: &ApiBrowseRow) -> bool {
-    r.agent.as_deref() == Some(sb_core::talk::ANTIGRAVITY)
+fn acp(r: &ApiBrowseRow) -> Option<sb_core::accounts::Agent> {
+    sb_core::accounts::Agent::known(r.agent.as_deref()).filter(|a| a.is_acp())
 }
 
 impl BrowserView {
@@ -608,13 +608,13 @@ impl BrowserView {
         let k = key(&r.machine, &r.sid);
         let app = self.app.clone();
         let on_board = app.read(cx).snap.session(&k).map(|s| s.alive);
-        if is_antigravity(r) {
+        if let Some(agent) = acp(r) {
             // its page: nothing is brought back, whether the board has it or not
             let label = r.label.clone().unwrap_or_else(|| r.machine.clone());
             let title = r.title.clone().unwrap_or_else(|| "Untitled".into());
             let ev = match on_board {
                 Some(_) => AppEvent::OpenTerm { key: k, resume: false },
-                None => AppEvent::OpenTalk { machine: r.machine.clone(), sid: r.sid.clone(), label, title },
+                None => AppEvent::OpenTalk { agent, machine: r.machine.clone(), sid: r.sid.clone(), label, title },
             };
             return app.update(cx, |_, cx| cx.emit(ev));
         }
@@ -1135,7 +1135,8 @@ impl BrowserView {
         };
 
         let state = Self::state_word(&r).unwrap_or("");
-        let agy = is_antigravity(&r);
+        let acp = acp(&r);
+        let agy = acp.is_some();
         let mut facts = vec![Self::fact(
             t,
             "Where",
@@ -1144,8 +1145,8 @@ impl BrowserView {
                 r.folder.as_ref().filter(|f| !f.is_empty()).map(|f| format!(", {f}")).unwrap_or_default()
             ),
         )];
-        if agy {
-            facts.push(Self::fact(t, "Agent", "Antigravity".into()));
+        if let Some(a) = acp {
+            facts.push(Self::fact(t, "Agent", a.name().into()));
         }
         facts.push(Self::fact(
             t,
@@ -1291,8 +1292,8 @@ impl BrowserView {
                     ));
                 }
                 if let Some(a) = sum.answer.clone().filter(|x| !x.trim().is_empty()) {
-                    let head = if agy { "Antigravity's last answer" } else { "Claude's last answer" };
-                    body = body.child(Self::said(t, head, &a, None));
+                    let head = format!("{}'s last answer", acp.map_or("Claude", |a| a.name()));
+                    body = body.child(Self::said(t, &head, &a, None));
                 }
             }
             Some(Err(e)) => {

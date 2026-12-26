@@ -524,6 +524,15 @@ impl Render for AccountsView {
                         this.app.update(cx, |s, cx| s.refresh_accounts(cx));
                     })),
             )
+            .when(self.app.read(cx).snap.machines.len() > 1, |d| {
+                d.child(
+                    ui::line_btn(&t, "acct-many", 32.)
+                        .px(px(12.))
+                        .text_size(px(13.))
+                        .child("Several computers")
+                        .on_click(|_: &ClickEvent, _, cx| crate::agents_win::open(None, None, cx)),
+                )
+            })
             .child(
                 ui::primary_btn(&t, "acct-add", 32.)
                     .child(ui::icon("plus", 13., t.on_accent))

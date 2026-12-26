@@ -6,6 +6,7 @@
 mod about;
 mod accounts;
 mod acct_ui;
+mod agents_win;
 mod archive;
 mod askcard;
 mod assets;
@@ -15,6 +16,7 @@ mod chrome;
 mod claude_app;
 mod detached;
 mod files;
+mod find;
 mod firstrun;
 mod flagsui;
 mod foryou;

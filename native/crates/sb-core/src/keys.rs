@@ -324,6 +324,33 @@ pub fn read_devices(v: &Value) -> Option<Vec<Device>> {
     v.get("devices")?.as_array().map(|a| a.iter().filter_map(read_device).collect())
 }
 
+/// A phone that gets notifications and isn't on the list of paired devices, from `/api/push/devices`. The id is not its
+/// push token, which the server never tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushPhone {
+    pub id: String,
+    pub name: String,
+    /// What it gets, and since when.
+    pub line: String,
+}
+
+/// Those phones, newest first as the server sent them. One whose pairing the server couldn't look up is left out.
+pub fn read_unpaired_phones(v: &Value) -> Option<Vec<PushPhone>> {
+    let one = |d: &Value| {
+        if d.get("known").and_then(Value::as_bool) != Some(false) {
+            return None;
+        }
+        let gets = if text(d, "kind").as_deref() == Some("widgets") { "Widget updates" } else { "Notifications" };
+        let since = d.get("added").and_then(Value::as_f64).filter(|t| *t > 0.);
+        Some(PushPhone {
+            id: text(d, "id")?,
+            name: text(d, "name").unwrap_or_else(|| "iPhone".into()),
+            line: since.map_or(gets.into(), |t| format!("{gets} since {}", crate::fmt::date_year(t))),
+        })
+    };
+    Some(v.get("devices")?.as_array()?.iter().filter_map(one).collect())
+}
+
 /// `{"removing": ["Laptop"]}` in the same answer: computers that were removed and that the hub has not forgotten
 /// yet. Nothing from a server or a node that does not say.
 pub fn read_removing(v: &Value) -> Vec<String> {
@@ -1981,6 +2008,24 @@ mod tests {
         assert_eq!(one, ["Laptop"]);
         assert!(removing_line(&[]).is_none() && removing_line(&one).unwrap().starts_with("Laptop is removed"));
         assert!(removing_line(&["Laptop".into(), "Tower".into()]).unwrap().starts_with("Laptop, Tower are removed"));
+    }
+
+    #[test]
+    fn only_a_phone_that_is_surely_not_paired_is_listed() {
+        let noon = 1_760_184_000.; // October 11, 2025, 12:00 UTC: the same day nearly everywhere
+        let v = json!({"ok": true, "devices": [
+            {"id": "a1", "kind": "alerts", "name": "Old iPhone", "device": null, "known": false, "added": noon},
+            {"id": "b2", "kind": "widgets", "name": null, "device": null, "known": false, "added": null},
+            {"id": "c3", "kind": "alerts", "name": "iPhone", "device": "x", "known": true, "added": noon},
+            {"id": "d4", "kind": "alerts", "name": "iPhone", "device": "y", "known": null, "added": noon},
+            {"kind": "alerts", "name": "No id", "known": false},
+        ]});
+        let got = read_unpaired_phones(&v).unwrap();
+        let seen: Vec<_> = got.iter().map(|p| (p.id.as_str(), p.name.as_str(), p.line.as_str())).collect();
+        let since = format!("Notifications since {}", crate::fmt::date_year(noon));
+        assert_eq!(seen, [("a1", "Old iPhone", since.as_str()), ("b2", "iPhone", "Widget updates")]);
+        assert!(since.ends_with(", 2025"));
+        assert_eq!(read_unpaired_phones(&json!({"ok": true})), None);
     }
 
     #[test]

@@ -103,6 +103,35 @@ class ValidateTest(RpcBase):
         self.assertEqual(f['fix'], {'action': 'relaunch_chrome', 'label': 'Restart this chat with Chrome',
                                     'alt_reply': 'Open now.'})
 
+    def test_an_answer_that_would_run_as_a_command_is_left_out(self):
+        clean = lambda d: self.sb.ask_no_command(self.v(d))
+        for bad in ('!pwd', ' ! pwd', '\x1b!pwd'):
+            a = clean({'kind': 'choose', 'summary': 'Pick', 'options': [{'label': 'Look', 'reply': bad}, {'label': 'Go on'}]})
+            self.assertEqual([o['reply'] for o in a['options']], ['Go on'])
+            self.assertRegex(a['summary'], r'^Pick \(One answer is left out, .*pwd\)$')
+            self.assertEqual(clean({'kind': 'choose', 'options': [{'label': bad}, {'label': bad}]})['kind'], 'open')
+            a = clean({'kind': 'task', 'summary': 'Do it', 'steps': ['Sign in'], 'done_reply': bad})
+            self.assertEqual((a['done_reply'], 'pwd' in a['summary']), ('Done.', True))
+            a = clean({'kind': 'fix', 'summary': 'Chrome', 'fix': {'action': 'relaunch_chrome', 'alt_reply': bad}})
+            self.assertEqual((set(a['fix']), 'pwd' in a['summary']), ({'action', 'label'}, True))
+        a = self.v({'kind': 'choose', 'summary': 'Pick', 'options': [{'label': 'Go on!'}, {'label': 'Stop'}]})
+        self.assertEqual(self.sb.ask_no_command(a), a)
+
+    def test_an_answer_carries_no_keys_of_its_own(self):
+        keys = 'Go\ron.\x1b[201~\x15!pwd\x9b0m'
+        raw = {'choose': {'options': [{'label': 'Go', 'reply': keys}, {'label': 'Stop'}], 'assumptions': [keys]}, 'task': {'steps': [keys], 'done_reply': keys},
+               'questions': {'questions': [{'q': 'Which?', 'options': [keys, 'b']}]},
+               'fix': {'fix': {'action': 'relaunch_chrome', 'alt_reply': keys}}}
+        for kind, d in raw.items():
+            d = dict(d, kind=kind, summary='Pick', source='haiku')
+            for a in (self.v(d), self.sb.ask_no_command(d)):  # a new card, and one kept from before
+                self.assertIn('Go on.[201~!pwd0m', json.dumps(a).replace('\\n', ' '), kind)
+                self.assertNotRegex(json.dumps(a), r'\\u00', kind)
+        for bad in ('\u200b!pwd', '\ufeff !pwd', '\u200d!pwd', '\x9b!pwd'):
+            a = {'kind': 'choose', 'summary': 'Pick', 'options': [{'label': 'Look', 'reply': bad}, {'label': 'Go on', 'reply': 'Go on'}]}
+            self.assertEqual([o['label'] for o in self.sb.ask_no_command(a)['options']], ['Go on'], ascii(bad))
+        self.assertEqual(self.sb._ask_text('\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', 20), '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645')
+
     def test_invalid_becomes_open(self):
         sb = self.sb
         for bad in (None, 'x', [], {'kind': 'other', 'summary': 'x'}):
@@ -145,6 +174,12 @@ class BuildAskTest(RpcBase):
                 raise out
             return out
         return run
+
+    def test_a_card_kept_from_before_offers_no_command_either(self):
+        out = json.dumps({'kind': 'task', 'summary': 'Sign in', 'steps': ['Do it'], 'done_reply': '!pwd'})
+        self.sb.build_ask(self.path, SID_A, None, runner=self.runner(out))
+        got = self.sb.session_ask(SID_A, Path(self.path), RPC_NOW - 60, None, None, RPC_NOW)
+        self.assertEqual((got['kind'], got['done_reply'], '!pwd' in got['summary']), ('task', 'Done.', True))
 
     def test_haiku_card_is_cached_for_the_message(self):
         out = json.dumps({'kind': 'choose', 'summary': 'Pick an option',

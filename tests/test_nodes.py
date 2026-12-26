@@ -116,7 +116,7 @@ class NodesTest(unittest.TestCase):
         self.fleet.rename('lab', 'The lab')
         self.fleet.set_root('lab', '~/Work')
         self.fleet.set_roam('lab', False)
-        self.fleet.set_agy_answers('lab', True)
+        self.fleet.set_answers('lab', 'agy_answers', True)
         self.fleet.reorder(['lab', 'desk'])
         told = []
         self.fleet.on_change = told.append

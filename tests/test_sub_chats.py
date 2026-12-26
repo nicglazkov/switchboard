@@ -166,6 +166,13 @@ class StartTest(Base):
         self.assertEqual((d['report'], d['sub']), ('All good.', True))
         self.assertEqual(self.pushes, [])
 
+    def test_a_task_that_would_run_as_a_command_gets_words_in_front(self):
+        for task, first in (('!pwd', 'Your task: !pwd\n\n'), (' \x1b!pwd', 'Your task: \x1b!pwd\n\n'), ('Look !now', 'Look !now\n\n')):
+            for agent in ('claude', 'codex'):
+                self.make()
+                self.until(self.start(task=task, agent=agent)['id'], 'working')
+                self.assertTrue(self.starts()[-1]['prompt'].startswith(first), (agent, task))
+
     def test_the_link_outlives_a_restart(self):
         self.make()
         did, sid = self.child()
@@ -184,6 +191,17 @@ class StartTest(Base):
         self.assertEqual((agy['agent'], agy['folder']), ('antigravity', 'switchboard'))
         self.assertEqual(self.listed(FROM)['subs']['total'], 2)
         self.assertIn('antigravity', self.no(400, self.start, agent='gemini'))
+
+    def test_opencode_only_where_the_helper_knows_it(self):
+        app = self.make()
+        self.assertIn('turned off', self.no(409, self.start, agent='opencode'))
+        app.post('/api/prefs', {'opencode': True})
+        self.assertIn('Update Switchboard on', self.no(409, self.start, agent='opencode'))
+        self.assertEqual(self.starts(), [])
+        self.f.features = FEATURES + ['opencode']
+        app.fleet.poll()
+        self.child(agent='opencode')
+        self.assertEqual([(r['agent'], r['asks']) for r in self.starts()], [('opencode', True)], 'it only starts where it asks before each step')
 
     def test_antigravity_only_where_it_is_on_and_can_sign_in(self):
         self.make(agy=False)

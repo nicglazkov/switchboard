@@ -218,14 +218,18 @@ pub struct ApiAccountReply {
     #[serde(default, deserialize_with = "lenient_opt")]
     pub agent_setup: Option<crate::setup::ApiSetups>,
     #[serde(default, deserialize_with = "lenient_opt")]
-    pub antigravity: Option<crate::talk::ApiAntigravity>,
+    pub antigravity: Option<crate::talk::ApiAcp>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub opencode: Option<crate::talk::ApiAcp>,
 }
 
 impl ApiAccountReply {
     /// The version a status of this agent found.
     pub fn setup_version(&self, agent: Agent) -> Option<String> {
-        if agent == Agent::Antigravity {
-            return self.antigravity.as_ref()?.version.clone();
+        match agent {
+            Agent::Antigravity => return self.antigravity.as_ref()?.version.clone(),
+            Agent::OpenCode => return self.opencode.as_ref()?.version.clone(),
+            _ => {}
         }
         self.agent_setup.as_ref()?.get(agent.key())?.version.clone()
     }
@@ -247,6 +251,8 @@ pub enum Agent {
     /// Google's Antigravity, over ACP: its chats show as a page (talk.rs) and it has no account of its own in the
     /// Accounts window.
     Antigravity,
+    /// OpenCode, the same way. It needs no sign-in: it has free models, and a provider can be added in it.
+    OpenCode,
 }
 
 /// How an agent's mark is drawn: the shape is the agent, the letter inside says it again.
@@ -260,10 +266,17 @@ pub enum Shape {
 }
 
 impl Agent {
-    pub const ALL: [Agent; 5] = [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Silk, Agent::Antigravity];
+    pub const ALL: [Agent; 6] =
+        [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Silk, Agent::Antigravity, Agent::OpenCode];
+    /// The agents whose chats have a page in place of a terminal (talk.rs). Each is on only while its setting is.
+    pub const ACP: [Agent; 2] = [Agent::Antigravity, Agent::OpenCode];
     /// The agents the apps show: groups, the Add account choices and the switcher. Gemini CLI is left out while its
     /// support is on hold; its accounts are not listed.
     pub const SHOWN: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Silk];
+
+    pub fn is_acp(self) -> bool {
+        Agent::ACP.contains(&self)
+    }
 
     pub fn shown(self) -> bool {
         Agent::SHOWN.contains(&self)
@@ -280,6 +293,7 @@ impl Agent {
             "gemini" => Agent::Gemini,
             "silk" => Agent::Silk,
             crate::talk::ANTIGRAVITY => Agent::Antigravity,
+            crate::talk::OPENCODE => Agent::OpenCode,
             _ => return None,
         })
     }
@@ -290,6 +304,7 @@ impl Agent {
             Agent::Gemini => "gemini",
             Agent::Silk => "silk",
             Agent::Antigravity => crate::talk::ANTIGRAVITY,
+            Agent::OpenCode => crate::talk::OPENCODE,
         }
     }
     pub fn name(self) -> &'static str {
@@ -299,6 +314,7 @@ impl Agent {
             Agent::Gemini => "Gemini CLI",
             Agent::Silk => "Silk Compute",
             Agent::Antigravity => "Antigravity",
+            Agent::OpenCode => "OpenCode",
         }
     }
     pub fn letter(self) -> &'static str {
@@ -308,6 +324,7 @@ impl Agent {
             Agent::Gemini => "G",
             Agent::Silk => "S",
             Agent::Antigravity => "A",
+            Agent::OpenCode => "O",
         }
     }
     pub fn shape(self) -> Shape {
@@ -315,7 +332,7 @@ impl Agent {
             Agent::Claude => Shape::Circle,
             Agent::Codex => Shape::Hexagon,
             Agent::Gemini | Agent::Antigravity => Shape::Gem,
-            Agent::Silk => Shape::Square,
+            Agent::Silk | Agent::OpenCode => Shape::Square,
         }
     }
     /// Claude Code and Codex accounts can be added from the apps; the others come with their adapters.
@@ -330,6 +347,7 @@ impl Agent {
             Agent::Gemini => "https://github.com/google-gemini/gemini-cli",
             Agent::Silk => "https://silkcompute.com/docs/claude-code",
             Agent::Antigravity => "https://antigravity.google",
+            Agent::OpenCode => "https://opencode.ai",
         }
     }
 }
@@ -575,8 +593,8 @@ fn state_across(ms: &[OnMachine], api_key: bool) -> State {
         State::NoKey => 3,
         State::SignedOut => 4,
         State::Error(_) => 5,
-        State::NotInstalled => 6,
-        State::Unknown => 7, // (only when nothing is known on any of them)
+        State::Unknown => 6, // (it may work there: a computer that can't tell never says it isn't there)
+        State::NotInstalled => 7, // (only when every computer says so)
     };
     ms.iter().map(|m| &m.state).min_by_key(|s| rank(s)).cloned().unwrap_or(State::Unknown)
 }
@@ -1376,8 +1394,8 @@ impl Chip {
     }
     /// What a screen reader says for it, and its tooltip: the providers' names are nowhere else in it.
     pub fn label(&self) -> String {
-        if self.who.agent == Agent::Antigravity {
-            return "This chat runs on Antigravity. Open usage".into();
+        if self.who.agent.is_acp() {
+            return format!("This chat runs on {}. Open usage", self.who.agent.name());
         }
         if self.body == ChipBody::Unlisted {
             return format!("This chat runs on {}, an account not in the list. Open usage", self.who.name);
@@ -1390,17 +1408,20 @@ impl Chip {
     }
 }
 
+/// Before the agent's key, in place of an account's id: the chat in focus runs on an agent that has no accounts here.
+pub const ACP_FOCUS: &str = "acp:";
+
 pub fn chip(accts: &[Account], focus: Option<&str>, now: f64) -> Option<Chip> {
     let (who, listed) = match focused(accts, focus) {
         Some(a) => (a.clone(), true),
         None => (unlisted(focus.map(str::trim).filter(|f| !f.is_empty())?), false),
     };
-    // (Antigravity has one sign-in on each computer and is never in the list)
-    let who = if !listed && who.id == crate::talk::ANTIGRAVITY {
-        Account { name: Agent::Antigravity.name().into(), agent: Agent::Antigravity, ..who }
-    } else {
-        who
-    };
+    // (these have no accounts, so they are never in the list)
+    let who =
+        match Agent::known(Some(who.id.strip_prefix(ACP_FOCUS).unwrap_or(&who.id))).filter(|a| !listed && a.is_acp()) {
+            Some(agent) => Account { name: agent.name().into(), agent, ..who },
+            None => who,
+        };
     let body = match &who.state {
         _ if !listed => ChipBody::Unlisted,
         State::SignedOut => ChipBody::SignedOut,
@@ -1496,6 +1517,7 @@ mod tests {
             chrome: None,
             computer_use: None,
             antigravity: None,
+            opencode: None,
             agent_setup: Default::default(),
             chrome_pref: false,
             setup: vec![],
@@ -1579,7 +1601,7 @@ mod tests {
 
     #[test]
     fn a_computer_with_only_the_default_account_says_how_it_is() {
-        use State::{SignedIn, SignedOut, Unknown};
+        use State::{NotInstalled, SignedIn, SignedOut, Unknown};
         // studio's list and what each computer said, to the whole account and its computers
         let all = |studio: serde_json::Value, said: &[(&str, State)]| {
             let mut a = build_from(&[machine("studio", studio), machine("laptop", json!([]))], None);
@@ -1595,6 +1617,16 @@ mod tests {
             (SignedOut, Unknown, SignedOut),
             (SignedOut, SignedOut, SignedOut),
             (SignedOut, SignedIn, SignedIn),
+        ] {
+            let said = [("studio", s.clone()), ("laptop", l.clone())];
+            assert_eq!(all(json!([]), &said), (whole, on(s, l)));
+        }
+        // not installed as a whole only when every computer says so (#626)
+        for (s, l, whole) in [
+            (Unknown, NotInstalled, Unknown),
+            (NotInstalled, Unknown, Unknown),
+            (NotInstalled, NotInstalled, NotInstalled),
+            (SignedOut, NotInstalled, SignedOut),
         ] {
             let said = [("studio", s.clone()), ("laptop", l.clone())];
             assert_eq!(all(json!([]), &said), (whole, on(s, l)));
@@ -1677,6 +1709,25 @@ mod tests {
             assert_eq!(key.attention().len(), 1);
             assert_eq!(of("both").state, State::SignedOut);
             assert_eq!(of("both").attention().len(), 2);
+        }
+    }
+
+    #[test]
+    fn an_account_that_may_work_on_a_computer_that_has_not_said_can_be_picked() {
+        // (#626) Codex isn't on the laptop, and studio hasn't said how the account is there
+        let studio = machine("studio", json!([{"id":"cx","name":"Codex","agent":"codex"}]));
+        let laptop = machine("laptop", json!([{"id":"cx","name":"Codex","agent":"codex","installed":false}]));
+        for ms in [[studio.clone(), laptop.clone()], [laptop, studio]] {
+            let a = build_from(&ms, None);
+            let cx = a.iter().find(|x| x.id == "cx").unwrap();
+            assert_eq!(cx.state, State::Unknown);
+            assert!(cx.state.ok(), "the account menu lets you pick it");
+            let [need] = &cx.attention()[..] else { panic!("{:?}", cx.attention()) };
+            assert_eq!(
+                need.button.as_deref(),
+                Some("Get it on LAPTOP"),
+                "and what is wrong on the laptop is still said"
+            );
         }
     }
 
@@ -1896,6 +1947,12 @@ mod tests {
         let c = chip(&a, Some("antigravity"), NOW).unwrap();
         assert_eq!((c.who.agent, c.who.name.as_str()), (Agent::Antigravity, "Antigravity"));
         assert_eq!(c.label(), "This chat runs on Antigravity. Open usage");
+        // somebody's own account named opencode is itself, and an OpenCode chat isn't on it
+        let ms = [machine("desk", json!([{"id":"default","name":"Personal"},{"id":"opencode","name":"Mine"}]))];
+        let own = build_from(&ms, None);
+        let who = |id: &str| chip(&own, Some(id), NOW).unwrap().who;
+        assert_eq!((who("opencode").agent, who("opencode").name.as_str()), (Agent::Claude, "Mine"));
+        assert_eq!((who("acp:opencode").agent, who("acp:opencode").name.as_str()), (Agent::OpenCode, "OpenCode"));
         assert!(!c.alarm());
         assert!(c.others.is_empty());
         // The panel still lists the default first, but not as "This chat".

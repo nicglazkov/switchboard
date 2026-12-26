@@ -26,6 +26,7 @@ import features  # noqa: E402  (tab groups: the server's own store and rules, ke
 import options as options_mod  # noqa: E402  (the opt-in switches, as the server words them)
 import flags as flags_mod  # noqa: E402  (what a chat runs with, in the server's words)
 import models as models_mod  # noqa: E402  (the model menu, as the server builds it)
+import fleet as fleet_mod  # noqa: E402  (what a computer says of OpenCode, as the server passes it on)
 
 # The model catalog an agent reports (agent model_catalog), for GET /api/models: a new Fable the chats have not run on.
 CATALOG = {'fetched': 1, 'targets': {'fable': 'claude-fable-5-2', 'opus': 'claude-opus-5-5', 'sonnet': 'claude-sonnet-5-5',
@@ -87,6 +88,8 @@ def list_of(agent, *rows):
 
 CODEX_NOW = list_of('codex', ('gpt-6.3-astra', 'GPT-6.3 Astra'), ('gpt-6.2-sol', 'GPT-6.2 Sol'), ('gpt-6.1-terra', 'GPT-6.1 Terra'), ('gpt-6-luna', 'GPT-6 Luna'))
 AGY_NOW = list_of('antigravity', ('gemini-4-neon', 'Gemini 4 Neon'), ('gemini-4-carbon', 'Gemini 4 Carbon'), ('gemini-helium', 'Gemini Helium'))
+for _r in AGY_NOW['models'][:2]:
+    _r['efforts'] = ['low', 'medium', 'high']
 
 
 def with_about(v):
@@ -105,7 +108,7 @@ HANDOVER_VIEW = {
     'note': 'Goal: make the importer read last year\'s files without a second pass.\n\nDecided: keep the old date format for'
             ' reading only. Write the new one everywhere.\n\nWhere it stands: the parser is done and its tests pass. The'
             ' command line still uses the old reader.\n\nNext: switch the command line over, then remove the old reader.',
-    'carries': ['The full transcript, as a file it can read. It goes to OpenAI.', 'The folder and its files'],
+    'carries': ['The full transcript, as a file it can read.', 'The folder and its files'],
     'lost': ['Tools and connectors that were on in this chat', 'Permissions you gave in this chat']}
 
 
@@ -911,7 +914,7 @@ def flags_plan(body):
 
 def browse(q):
     d = shifted()
-    if AGY:
+    if ACP:
         agy_decorate(d)
     rows = []
     for m in d['machines']:
@@ -1355,6 +1358,7 @@ JOIN_ERRORS = {  # the node's own sentences (sb-link pairing.rs, sb-node keys.rs
 
 # SB_FIXTURE_ANTIGRAVITY=1: Antigravity (#95), with its setting on (=off: off). Studio can start it, Laptop is signed out, Tower doesn't have it. Studio
 # has three such chats: one asking, one working, one done. A message to the done one is answered a moment later.
+# With SB_FIXTURE_HANDOVER=1 their model can be picked. SB_FIXTURE_AGY_MODELS=fail: the list can't be read; =windows: Tower (Windows) has Antigravity too.
 AGY = bool(os.environ.get('SB_FIXTURE_ANTIGRAVITY'))
 AGY_ON = {
     'studio': {'state': 'ok', 'signed_in': True, 'version': '1.5.30', 'need': '1.5.28'},
@@ -1384,6 +1388,40 @@ AGY_ASK = {'id': 'q1', 'kind': 'permission', 'title': 'Antigravity wants to run 
 AGY_IDS, AGY_JOBS = set(), {}
 if AGY:
     PREFS['antigravity'] = os.environ['SB_FIXTURE_ANTIGRAVITY'] != 'off'
+# SB_FIXTURE_OPENCODE=1: OpenCode (#715), with its setting on (=off: off, =missing: on, and Studio doesn't have it, =refuse: on, and a new chat
+# is refused as it starts). Studio can start it, Laptop doesn't have it, and Tower runs Windows. Studio has two such chats, one asking.
+# The rows and the question are made by the server's and the helper's own code. Every folder but the Claude folder itself asks first if
+# OpenCode may work there: one in it brings settings of its own, one in ~/ has new ones since the yes, and ~/Documents was never used.
+OC_MODE = os.environ.get('SB_FIXTURE_OPENCODE') or ''
+OC_MODELS = [{'id': i, 'label': n} for i, n in (
+    ('opencode/north-3-free', 'OpenCode Zen: North 3 Free'), ('opencode/pebble-free', 'OpenCode Zen: Pebble Free'),
+    ('house/coder-large', 'House: Coder Large'), ('house/coder-small', 'House: Coder Small'))]
+OC_ON = {'studio': {'state': 'ok', 'version': '2.6.7', 'need': '2.6.7', 'models': OC_MODELS},
+         'laptop': {'state': 'missing', 'need': '2.6.7'}}
+if OC_MODE == 'missing':
+    OC_ON['studio'] = OC_ON['laptop']
+ACP = bool(AGY or OC_MODE)
+OC_CHATS = {'o1': ('Sort the seed list', 'waiting', 12_400), 'o2': ('Shorten the welcome page', 'idle', 8_100)}
+if OC_MODE:
+    AGY_CHATS.update(OC_CHATS)
+    PREFS['opencode'] = OC_MODE != 'off'
+    AGY_SAID.update({
+        'o1': [{'k': 'user', 'text': 'Sort seeds.csv by the month to sow in, and check that nothing got lost.'},
+               {'k': 'tool', 'id': '1', 'verb': 'Read', 'arg': 'seeds.csv'}, {'k': 'result', 'id': '1', 'out': '64 lines'},
+               {'k': 'text', 'text': 'The months are written in three ways. I will sort them with a short script and count the lines before and after.'}],
+        'o2': [{'k': 'user', 'text': 'Make the welcome page half as long.'},
+               {'k': 'tool', 'id': '1', 'verb': 'Edited', 'arg': 'welcome.md'}, {'k': 'result', 'id': '1', 'out': '1 file changed'},
+               {'k': 'text', 'text': 'Done. It went from 310 words to 150. I kept the three links and the opening hours.'}]})
+
+
+def oc_ask():
+    call = {'toolCallId': 'c1', 'title': 'Sort the seeds and count the lines', 'kind': 'execute',
+            'rawInput': {'command': 'python3 sort_seeds.py && wc -l seeds.csv sorted.csv', 'description': 'Sort the seeds and count the lines'}}
+    opts = [{'id': 'once', 'name': 'Allow once', 'kind': 'allow_once'}, {'id': 'always', 'name': 'Always allow', 'kind': 'allow_always'},
+            {'id': 'no', 'name': 'Reject', 'kind': 'reject_once'}]
+    return dict(sb.acp_card(call, opts, '/Users/you/code/garden', sb.acp_who('opencode')), id='q2')
+
+
 # SB_FIXTURE_SETUP=1: Install and Update of Claude Code and Codex. Studio has both and chats of Claude Code run there,
 # Laptop has no Codex, no sign-in starts, and Tower has a Claude Code that is slow to answer and a Codex that only its
 # own instructions can update. No installer runs: the tab of one says at once that its link is gone.
@@ -1475,22 +1513,37 @@ def asleep_get(p):
 def agy_decorate(d):
     now = time.time()
     for m in d['machines']:
-        if PREFS.get('antigravity'):
+        if AGY and PREFS.get('antigravity'):
             m['antigravity'] = AGY_ON.get(m['name'])
+            if m['name'] == 'tower' and os.environ.get('SB_FIXTURE_AGY_MODELS') == 'windows':
+                m['antigravity'] = AGY_ON['studio']
+                m['features'] = [f for f in m['features'] if f != 'agy_model']
+        if OC_MODE and m['name'] in OC_ON:
+            m['features'] = m['features'] + ['opencode', 'opencode_model']
+            m['opencode_answers'] = m['name'] == 'studio'
+            if PREFS.get('opencode'):
+                m['opencode'] = fleet_mod.acp_view(fleet_mod.clean_acp(OC_ON[m['name']], 'opencode'), m.get('os'), 'opencode')
         if m['name'] == 'studio':
             for i, (sid, (title, status, ctx)) in enumerate(AGY_CHATS.items()):
+                oc = sid in OC_CHATS
+                if not (OC_MODE if oc else AGY):
+                    continue
+                where = 'garden' if oc else 'photos'
                 m['sessions'].append({
-                    'sid': sid, 'title': title, 'cwd': '/Users/you/code/photos', 'folder': 'photos', 'mtime': now - 60 * i, 'active': now - 60 * i,
-                    'ctx': ctx, 'limit': 1_000_000, 'model': None, 'kind': 'background', 'status': status, 'agent': 'antigravity',
-                    'account': 'antigravity', 'url': None, 'needs': 'Run python3 -m unittest tests.test_export?' if status == 'waiting' else None})
+                    'sid': sid, 'title': title, 'cwd': f'/Users/you/code/{where}', 'folder': where, 'mtime': now - 60 * i, 'active': now - 60 * i,
+                    'ctx': ctx, 'limit': 200_000 if oc else 1_000_000, 'model': OC_MODELS[0]['id'] if oc else None, 'kind': 'background', 'status': status,
+                    'agent': 'opencode' if oc else 'antigravity', 'account': 'opencode' if oc else 'antigravity', 'url': None,
+                    'needs': ('Run python3 sort_seeds.py?' if oc else 'Run python3 -m unittest tests.test_export?') if status == 'waiting' else None})
+                if HANDOVER and sid == 'a3':
+                    m['sessions'][-1].update(model='gemini-4-neon', flags={'model': 'gemini-4-neon', 'effort': 'medium'})
 
 
 def agy_get(p):
     sid = p.rsplit('/', 1)[-1]
     if p.startswith('/api/asks/'):
-        return {'ok': True, 'asks': [AGY_ASK] if AGY_CHATS[sid][1] == 'waiting' else []}
+        return {'ok': True, 'asks': [oc_ask() if sid in OC_CHATS else AGY_ASK] if AGY_CHATS[sid][1] == 'waiting' else []}
     items = AGY_SAID[sid]
-    return {'ok': True, 'items': items, 'start': 0, 'end': len(items), 'more': False, 'reset': True, 'agent': 'antigravity',
+    return {'ok': True, 'items': items, 'start': 0, 'end': len(items), 'more': False, 'reset': True, 'agent': 'opencode' if sid in OC_CHATS else 'antigravity',
             'working': AGY_CHATS[sid][1] == 'busy'}
 
 
@@ -1505,7 +1558,13 @@ def agy_post(p, body):
         AGY_JOBS[job] = {'ok': True, 'state': 'done'}
         return {'ok': True, 'job': job}
     if p == '/api/new':
-        AGY_JOBS['n1'] = {'ok': True, 'state': 'done', 'sid': 'a3', 'machine': 'studio'}
+        oc, folder = body['agent'] == 'opencode', body.get('folder') or ''
+        if oc and folder and not body.get('trust'):  # (one in the Claude folder brings settings of its own)
+            return {'ok': False, 'error': f'OpenCode has not worked in {folder} yet. {sb.OC_RUNS}', 'need': 'trust',
+                    'folder_shown': folder, 'declined': False, **({'own': 'changed' if folder.startswith('~') else 'new'} if not folder.startswith(('~/D', '/')) else {})}
+        AGY_JOBS['n1'] = {'ok': True, 'state': 'done', 'sid': 'o2' if oc else 'a3', 'machine': 'studio'}
+        if OC_MODE == 'refuse' and oc:
+            AGY_JOBS['n1'] = {'ok': True, 'state': 'error', 'error': sb.OC_PROJECT}
         return {'ok': True, 'job': 'n1'}
     title, _, ctx = AGY_CHATS[sid]
     AGY_CHATS[sid] = (title, 'busy' if p == '/api/answer' and body.get('choice') == 'allow' else 'idle', ctx)
@@ -1541,7 +1600,7 @@ class H(BaseHTTPRequestHandler):
             d = shifted()
             GROUPS.decorate(d)
             acct_decorate(d)
-            if AGY:
+            if ACP:
                 agy_decorate(d)
                 d['summary']['note'] = notes.pick(d['machines'], d['summary'], d['now'])  # its chats count in the top line too
             if SETUP:
@@ -1551,9 +1610,9 @@ class H(BaseHTTPRequestHandler):
             return self._json(d)
         if ASLEEP and (p == '/api/job/server/s-asleep' or p.startswith('/api/transcript/') and p.endswith(ASLEEP_SID)):
             return self._json(asleep_get(p))
-        if AGY and p.startswith(('/api/transcript/', '/api/asks/')):
+        if ACP and p.startswith(('/api/transcript/', '/api/asks/')):
             return self._json(agy_get(p))
-        if AGY and p.startswith('/api/job/'):
+        if ACP and p.startswith('/api/job/'):
             return self._json(AGY_JOBS.get(p.rsplit('/', 1)[-1]) or {'ok': True, 'state': 'done'})
         if p == '/api/accounts':
             return self._json(accounts_view())
@@ -1591,7 +1650,11 @@ class H(BaseHTTPRequestHandler):
             return self._json(shifted()['summary'])
         if p == '/api/models':
             acct = (q.get('account') or [''])[0]
+            if OC_MODE and (q.get('agent') or [''])[0] == 'opencode':
+                return self._json(models_mod.acp_view([{'opencode': OC_ON['studio']}], 'opencode'))
             if HANDOVER and (q.get('agent') or [''])[0] == 'antigravity':
+                if os.environ.get('SB_FIXTURE_AGY_MODELS') == 'fail':
+                    return self._json({'ok': False, 'error': 'No answer'}, 502)
                 return self._json(with_about(copy.deepcopy(AGY_NOW)))
             if acct in ('codex', 'codex-2', 'codex-api') or (q.get('agent') or [''])[0] == 'codex':
                 return self._json(with_about(copy.deepcopy(CODEX_NOW if HANDOVER else CODEX_MODELS)))
@@ -1683,8 +1746,9 @@ class H(BaseHTTPRequestHandler):
             if START_DONE.setdefault(body['id'], body.get('answers')) != body.get('answers'):
                 return self._json({'ok': False, 'error': 'This was answered already.'}, 409)
             return self._json({'ok': True})
-        if AGY and (p in ('/api/message', '/api/answer', '/api/interrupt') or p == '/api/new' and body.get('agent') == 'antigravity'):
-            return self._json(agy_post(p, body))
+        if ACP and (p in ('/api/message', '/api/answer', '/api/interrupt') or p == '/api/new' and body.get('agent') in ('antigravity', 'opencode')):
+            said = agy_post(p, body)
+            return self._json(said, 200 if said['ok'] else 409)
         if ASLEEP and p == '/api/wake':
             return self._json(*asleep_wake(body))
         if ASLEEP and p == '/api/action' and body.get('sid') == ASLEEP_SID:
@@ -1759,6 +1823,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json({'ok': False, 'error': f'Claude has not worked in {f} on this machine yet.', 'need': 'trust',
                                    'folder_shown': shown_of(f), 'declined': trust_of(f) == 'no'}, 409)
         if HANDOVER and p == '/api/handover':
+            if body.get('agent') == 'opencode' and not body.get('preview') and not body.get('trust'):
+                return self._json({'ok': False, 'error': sb.OC_RUNS, 'need': 'trust', 'folder_shown': 'code/site', 'own': 'new'}, 409)
             return self._json(HANDOVER_VIEW if body.get('preview') else {'ok': True, 'job': 'h1'})
         if p == '/api/flags':
             return self._json(flags_plan(body))

@@ -27,6 +27,8 @@ use crate::state::AppState;
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
+#[path = "agymodel.rs"]
+mod agymodel;
 #[path = "agysheet.rs"]
 mod agysheet;
 #[path = "sheetmore.rs"]
@@ -159,8 +161,9 @@ pub struct NewSheet {
     model: String,
     /// The account picked in the switcher; None follows the folder's tie, else the default account.
     account: Option<String>,
-    /// Antigravity is picked (agysheet.rs), and its last start when nobody knows if it arrived.
-    agy: bool,
+    /// Antigravity or OpenCode is picked (agysheet.rs), and its last start when nobody knows if it arrived.
+    agy: Option<sb_core::accounts::Agent>,
+    agy_pick: agymodel::AgyPick,
     /// A Codex chat's model and effort ("" is Codex's own default), kept apart from Claude's.
     codex_model: String,
     codex_effort: String,
@@ -234,8 +237,9 @@ pub struct NewSheet {
     /// Whether Claude may work in the picked folder yet, asked once it is picked (outside the Claude folder only).
     check: Option<ApiFolderCheck>,
     check_seq: u64,
-    /// The trust question over the sheet: the folder as shown, and whether it was once declined.
-    trust_ask: Option<(String, bool)>,
+    /// The trust question over the sheet: the folder as shown, whether it was once declined, and what its own settings
+    /// have to do with it (CoreError::Trust).
+    trust_ask: Option<(String, bool, Option<String>)>,
     /// Choose... over the sheet: a Finder-like folder chooser on this machine, and whether it adds an extra folder
     /// (--add-dir) instead of picking the one to work in.
     chooser: Option<(Entity<FilesView>, bool, Subscription)>,
@@ -362,7 +366,8 @@ impl NewSheet {
             check_seq: 0,
             trust_ask: None,
             chooser: None,
-            agy: false,
+            agy: None,
+            agy_pick: Default::default(),
             more,
             quick: false,
             unsure: false,
@@ -388,6 +393,9 @@ impl NewSheet {
                 s.pick_folder(d.folder.clone(), cx);
             }
             s.agy = s.agy_doubt(&d.msg, cx);
+            if s.agy.is_some() {
+                s.agy_pick_back(cx);
+            }
             s.draft_saved = d;
         }
         s.app.update(cx, |st, cx| st.load_library(cx));
@@ -1115,6 +1123,8 @@ impl NewSheet {
         };
         let model = if !agy && !self.locked() && !self.model.is_empty() {
             format!(", {}", sb_core::actions::model_word(&self.model))
+        } else if agy {
+            self.agy_model_words(cx)
         } else {
             String::new()
         };
@@ -1130,7 +1140,7 @@ impl NewSheet {
             && !self.offline(cx)
             && self.target(cx).is_some()
             && if self.agy_on(cx) {
-                !self.is_auto() && self.agy_why_not(cx).is_none()
+                !self.is_auto() && self.agy_why_not(cx).is_none() && !self.agy_model_waits(cx)
             } else {
                 self.other_error().is_none() && self.more_error(cx).is_none()
             }
@@ -1141,10 +1151,10 @@ impl NewSheet {
         if let Some(c) = self.check.as_ref().filter(|c| c.needs_yes() && c.folder == self.folder)
             && self.can_start(cx)
             && self.new_name(cx).is_none()
-            // (that answer is about Claude: the server asks for Antigravity itself)
+            // (that answer is about Claude: the server asks for Antigravity and OpenCode itself)
             && !self.agy_on(cx)
         {
-            self.trust_ask = Some((c.shown.clone(), c.declined()));
+            self.trust_ask = Some((c.shown.clone(), c.declined(), None));
             cx.notify();
             return;
         }
@@ -1181,7 +1191,14 @@ impl NewSheet {
         let agy = self.agy_on(cx);
         let codex = self.codex_account(cx).filter(|_| !agy);
         let req = match &codex {
-            _ if agy => self.agy_request(folder, create, prompt, trust),
+            _ if agy => self.agy_request(
+                self.agy.unwrap_or(sb_core::accounts::Agent::Antigravity),
+                folder,
+                create,
+                prompt,
+                trust,
+                cx,
+            ),
             // A Codex chat: its account always, its own options, and none of Claude's flags, mode or tools.
             Some(a) => NewRequest {
                 machine: self.machine.clone(),
@@ -1276,16 +1293,17 @@ impl NewSheet {
                                 cx.emit(SheetEvent::Close)
                             }
                             // Claude was never let into the folder: ask, then send it again with the answer.
-                            Err(CoreError::Trust { folder_shown, declined, .. }) => {
+                            Err(CoreError::Trust { folder_shown, declined, own, .. }) => {
                                 let shown = if folder_shown.is_empty() {
                                     places::shown(&asked_folder, "Claude folder")
                                 } else {
                                     folder_shown.clone()
                                 };
                                 if s.quick {
-                                    s.quick_failed(format!("Claude needs your OK to work in {shown}. Open the harbor to answer."), cx);
+                                    let who = s.acp(cx).map_or("Claude", |a| a.name());
+                                    s.quick_failed(format!("{who} needs your OK to work in {shown}. Open the harbor to answer."), cx);
                                 }
-                                s.trust_ask = Some((shown, *declined));
+                                s.trust_ask = Some((shown, *declined, own.clone()));
                             }
                             Err(e) => {
                                 // (a dropped connection too: the server may have read it before that)
@@ -2435,9 +2453,9 @@ impl NewSheet {
 
     /// The trust question, over the whole sheet.
     fn trust_overlay(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
-        let (shown, declined) = self.trust_ask.clone()?;
-        let w = if self.agy_on(cx) {
-            crate::trust::antigravity(&shown, &self.label(cx))
+        let (shown, declined, own) = self.trust_ask.clone()?;
+        let w = if let Some(agent) = self.acp(cx) {
+            crate::trust::acp(agent, &shown, &self.label(cx), own.as_deref())
         } else {
             crate::trust::words(&shown, declined, &self.label(cx), "start the chat")
         };
@@ -2577,6 +2595,7 @@ impl Render for NewSheet {
         let h = f32::from(window.viewport_size().height);
         let sheet_max = (h - ui::header() - 24.).max(360.);
         self.keep_draft(cx);
+        self.agy_models_load(cx);
         // The message box grows until the rest of the sheet would no longer fit beside it, then scrolls.
         if !self.quick {
             self.fit_message((((sheet_max - 560.) / MSG_LINE) as usize).clamp(MSG_MIN_ROWS, 14), cx);
@@ -2624,7 +2643,7 @@ impl Render for NewSheet {
         for m in &snap.machines {
             let off = m.is_offline()
                 || codex_on.as_ref().is_some_and(|ok| !ok.contains(&m.name))
-                || agy && m.antigravity.is_none();
+                || self.acp(cx).is_some_and(|a| m.acp(a).is_none());
             let name = m.name.clone();
             let b = ui::seg_btn(&t, SharedString::from(format!("nm-{}", m.name)), m.name == self.machine, off)
                 .min_w_0()
@@ -2738,6 +2757,7 @@ impl Render for NewSheet {
             .children(self.agent_row(&t, cx).map(|row| Self::field(&t, "Agent", row)))
             .child(Self::field(&t, "Computer", machines).when(auto, |d| d.child(self.preview_line(&t, cx))))
             .children(self.agy_box(&t, cx).filter(|_| agy))
+            .children(self.agy_model_field(&t, cx).filter(|_| agy))
             .when(codex_on.is_none() && !agy, |d| {
                 d.child(Self::field(&t, "Mode", modes).when(!locked, |d| {
                     d.child(div().text_size(px(12.)).line_height(relative(1.35)).text_color(t.faint).child(mode_hint))
@@ -3000,7 +3020,10 @@ impl Render for NewSheet {
                                 Some(e) if e == sb_core::talk::MAYBE_STARTED => {
                                     ui::wrap(e.clone()).text_size(px(12.)).text_color(t.bad)
                                 }
-                                None if !self.sending && agy && self.agy_doubt(&self.msg.read(cx).value(), cx) => {
+                                None if !self.sending
+                                    && agy
+                                    && self.agy_doubt(&self.msg.read(cx).value(), cx).is_some() =>
+                                {
                                     ui::wrap(sb_core::talk::MAYBE_STARTED).text_size(px(12.)).text_color(t.bad)
                                 }
                                 Some(e) => div()

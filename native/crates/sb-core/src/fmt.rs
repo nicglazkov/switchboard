@@ -304,6 +304,12 @@ pub fn time_at_offset(epoch: f64, offset_secs: i32) -> String {
     ampm(&at(epoch, &FixedOffset::east_opt(offset_secs).unwrap_or(FixedOffset::east_opt(0).unwrap())), false)
 }
 
+/// "Oct 11, 2026", for something that can be years old. Local time.
+pub fn date_year(epoch: f64) -> String {
+    let t = at(epoch, &Local);
+    format!("{} {}, {}", MONTHS[t.month0() as usize], t.day(), t.year())
+}
+
 /// "Saturday, October 11"
 pub fn day(epoch: f64) -> String {
     let t = at(epoch, &Local);
