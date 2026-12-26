@@ -1278,7 +1278,7 @@ class Checksums(Scripts):
         self.assertFalse(self.share.exists())
 
 
-@unittest.skipUnless(sys.platform.startswith('linux'), 'only Linux shows what a program was started with')
+@unittest.skipIf(temproot.cannot(), temproot.cannot())
 class Leftovers(Installs):
     def test_nothing_of_a_box_runs_on_after_its_test(self):
         code, out = self.install('1.0.0', '--hub-binary', self.hub('A'))

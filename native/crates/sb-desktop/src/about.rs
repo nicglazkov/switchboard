@@ -46,6 +46,15 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.29",
+        &[
+            Changed(&["To get the Antigravity fix, update the helper on each computer where you run its chats."]),
+            Fixed(&[
+                "With Antigravity CLI 1.6.4 or newer, your first message goes to Antigravity without Switchboard's note about the list. Its model could take that note for an attack, so it's now part of Antigravity's own instructions.",
+            ]),
+        ],
+    ),
+    (
         "0.9.28",
         &[
             Added(&[

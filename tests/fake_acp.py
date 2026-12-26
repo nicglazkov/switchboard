@@ -260,6 +260,8 @@ def handle(d):
             stopped[sid].set()
     elif m in ('session/new', 'session/load', 'session/resume') and (DIR / 'locked').exists() and not signed_in():
         send(id=rid, error={'code': -32000, 'message': 'Authentication required'})
+    elif m in ('session/new', 'session/load', 'session/resume') and BE == 'no words' and '_meta' in p:
+        send(id=rid, error={'code': -32602, 'message': 'Invalid params'})
     elif m == 'session/new':
         if BE == 'mute':
             return

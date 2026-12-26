@@ -621,6 +621,17 @@ class Codex(CodexBase):
 
 
 class Antigravity(ChatBase):
+    def setUp(self):
+        """The made-up home may lie inside the real one, as Windows' temp folder does. What the real one has for Antigravity (or any
+        other folder above ours) isn't there for these tests. Inside our own folder everything is looked at as always."""
+        super().setUp()
+        above = set(Path(os.path.realpath(self.tmp)).parents)
+        listed, there = self.sb._agy_dir, os.path.lexists
+        self.sb._agy_dir = lambda p, *a: [] if Path(p).parent in above else listed(p, *a)
+        p = mock.patch.object(os.path, 'lexists', lambda p: not (Path(os.fsdecode(p)).name == '.gemini' and Path(os.fsdecode(p)).parent in above) and there(p))
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_the_tool_and_the_reply_of_an_antigravity_chat(self):
         self.here()
         pings = []
@@ -647,8 +658,8 @@ class Antigravity(ChatBase):
         p.write_text(d if isinstance(d, str) else json.dumps(d), encoding='utf-8')
         return p
 
-    def free(self):
-        return self.sb.agy_todo_free(str(self.root / 'proj'))
+    def free(self, folder='proj'):
+        return self.sb.agy_todo_free(str(self.root / folder))
 
     def told(self, call):
         """What a new chat's question about this call gets: the chosen option. Nobody can answer from Switchboard here."""
@@ -669,6 +680,44 @@ class Antigravity(ChatBase):
             items.update({'sessionUpdate': 'user_message_chunk', 'content': {'type': 'text', 'text': t}}, True)
         items.end()
         self.assertEqual([items.last()['k'], items.last()['text']], ['user', 'hello'])
+
+    def opens(self):
+        """What each start of a chat gave agy for its own instructions."""
+        got = [json.loads(x) for x in (self.fake / 'got.txt').read_text().splitlines()]
+        return [(m['method'], (m['params'].get('_meta') or {}).get('antigravity', {}).get('systemPrompt', {}).get('append')) for m in got
+                if m.get('method') in ('session/new', 'session/load', 'session/resume')]
+
+    def prompts(self):
+        return [[x['text'] for x in m['params']['prompt']] for m in self.got('session/prompt')]
+
+    def twice(self, **env):
+        """A chat with two messages, and asleep between them."""
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.sb, 'ACP_IDLE_S', 0.2):
+            self.here()
+            sid = self.start('hello')
+            self.quiet(sid)
+            until(lambda: not self.sb.acp_running(sid), 'the chat sleeps', 30)
+            self.ok('say', sid=sid, text='more')
+            self.quiet(sid)
+            until(lambda: not self.sb.acp_running(sid), 'the chat sleeps', 30)
+        return sid
+
+    def test_a_newer_antigravity_hears_of_it_with_its_own_instructions(self):
+        sid, say = self.twice(FAKE_ACP_VERSION='1.6.4'), self.sb.TODO_SAY_OWN
+        self.assertEqual([x for _, x in self.opens()], [say, say], 'each time the chat is opened')
+        self.assertEqual(self.prompts(), [['hello'], ['more']], 'and the messages are only what the person wrote')
+        self.assertNotIn('Switchboard keeps a list', json.dumps(self.lines(sid)) + json.dumps(self.sb.acp_get(sid)))
+
+    def test_one_that_refuses_them_still_starts_and_is_asked_once(self):
+        self.twice(FAKE_ACP_VERSION='1.6.4', FAKE_ACP_BE='no words')
+        self.assertEqual([x for _, x in self.opens()], [self.sb.TODO_SAY_OWN, None, None])
+        self.assertEqual(self.prompts(), [['hello', self.sb.TODO_SAY_ACP], ['more']])
+
+    def test_a_rule_of_the_persons_keeps_the_instructions_out(self):
+        self.agy('antigravity-cli/settings.json', {'permissions': {'ask': ['mcp(switchboard/user_todo)']}})
+        self.twice(FAKE_ACP_VERSION='1.6.4')
+        self.assertEqual([x for _, x in self.opens()], [None, None])
+        self.assertEqual(self.prompts(), [['hello'], ['more']])
 
     def test_only_our_list_gets_a_yes_by_itself_and_only_for_once(self):
         self.here()
@@ -733,27 +782,28 @@ class Antigravity(ChatBase):
             mine.write_text(text)
             self.assertEqual(self.free(), free, text)
         mine.unlink()
-        proj, home = self.root / 'proj', self.sb.user_home()
+        proj, home = self.root / 'one' / 'proj', self.sb.user_home()
+        proj.mkdir(parents=True)
         # whatever may hold a hook, a rule or a server and isn't known: the question comes, also for one with nothing in it
-        bad = [d / n / f for d in (proj, self.root) for n in ('.agents', '.agent', '_agents', '_agent')
+        bad = [d / n / f for d in (proj, proj.parent, self.root) for n in ('.agents', '.agent', '_agents', '_agent')
                for f in ('hooks.json', 'mcp_config.json', 'mcp.json', 'plugins.json', 'plugins/x/y', 'agents/a.md', 'new.json')]
-        bad += [proj / '.gemini' / 'config.json', self.root / '.gemini' / 'x', home / '.gemini' / 'config.json']
+        bad += [proj / '.gemini' / 'config.json', proj.parent / '.gemini' / 'x', self.root / '.gemini' / 'x', home / '.gemini' / 'config.json']
         bad += [home / '.gemini' / 'config' / f for f in ('hooks.json', 'plugins.json', 'plugins/x/hooks.json', 'new.json')]
         bad += [home / '.gemini' / 'antigravity-cli' / f for f in ('hooks.json', 'plugins.json', 'mcp_config.json', 'plugins/x/mcp.json')]
         for p in bad:
             made = [d for d in p.parents if not d.exists()]
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text('{}')
-            self.assertFalse(self.free(), p)
+            self.assertFalse(self.free('one/proj'), p)
             p.unlink()
             for d in made:
                 d.rmdir()
-            self.assertTrue(self.free(), p)
+            self.assertTrue(self.free('one/proj'), p)
         for d in (home / '.agents' / 'skills' / 'x', proj / '.agents' / 'rules', home / '.gemini' / 'config' / 'plugins'):
             d.mkdir(parents=True, exist_ok=True)
-        self.assertTrue(self.free(), 'skills and rules are only text for the model')
+        self.assertTrue(self.free('one/proj'), 'skills and rules are only text for the model')
         with mock.patch.object(self.sb, '_agy_rule_file', side_effect=PermissionError(13, 'no')):
-            self.assertFalse(self.free())
+            self.assertFalse(self.free('one/proj'))
 
     def test_an_agent_that_wants_no_tools_still_gets_its_chat(self):
         c = self.sb.AcpClient(['x'], '/', servers=[{'name': 'switchboard'}])

@@ -13,10 +13,11 @@ The programs a run started can outlast it too: an installer that a test runs goe
 the server and hub it starts are on their own from the start. A run ends the ones it still has as it ends, and those of
 runs that are gone as it begins. The proof is a mark in the environment they were started with, which says what run it
 was. A folder's name in a command line proves nothing: a chat can have it in its prompt. What isn't proven is left alone
-and named. Only Linux shows a program's environment for sure, so elsewhere nothing is ended here.
+and named. Only Linux shows a program's environment for sure, so elsewhere nothing is ended here (`cannot` says why).
 """
 import atexit
 import ctypes
+import errno
 import io
 import os
 import re
@@ -113,9 +114,51 @@ def _others():
     return out
 
 
+def _syscall(number, *args):
+    """One of Linux's own calls, which have the same number on these two. Python only has its own function for it when it
+    was built on a new enough Linux, and the 3.9 that uv installs was not."""
+    if os.uname().machine not in ('x86_64', 'aarch64'):
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    call = ctypes.CDLL(None, use_errno=True).syscall
+    call.restype = ctypes.c_long
+    got = call(*map(ctypes.c_long, (number, *args)))
+    if got < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    return got
+
+
+def _hold(pid):
+    """A handle on that process, which never becomes another one's as its number can."""
+    own = getattr(os, 'pidfd_open', None)
+    return own(pid) if own else _syscall(434, pid, 0)
+
+
+def _signal(fd, sig):
+    own = getattr(signal, 'pidfd_send_signal', None)
+    own(fd, sig) if own else _syscall(424, fd, sig, 0, 0)
+
+
+def cannot():
+    """Why nothing can be ended on this computer, or '' when it can: only what a run surely started is, and only through
+    a handle on it."""
+    if not sys.platform.startswith('linux'):
+        return 'only Linux shows what a program was started with'
+    if not new_mark() or not _env('self'):
+        return 'this computer does not show what a program was started with'
+    try:
+        fd = _hold(os.getpid())
+        try:
+            _signal(fd, 0)  # only asks whether it may
+        finally:
+            os.close(fd)
+    except OSError as e:
+        return f'this computer gives no handle on a process ({e.strerror}), so another one could be ended by mistake'
+    return ''
+
+
 def _end(ours):
     """End every process that `ours` is sure of, and what they start meanwhile."""
-    if not hasattr(os, 'pidfd_open'):
+    if cannot():
         return
     for _ in range(100):
         found = False
@@ -123,12 +166,12 @@ def _end(ours):
             try:
                 if not ours(pid):
                     continue
-                fd = os.pidfd_open(pid)
+                fd = _hold(pid)
             except OSError:
                 continue  # it's gone
             try:
                 if ours(pid):  # still the same one, and from here on it can't become another
-                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    _signal(fd, signal.SIGKILL)
                     found = True
             except OSError:
                 pass
@@ -240,6 +283,7 @@ def use():
     def remove():
         if os.getpid() == pid:  # not a forked child on its way out
             quiet()
+            sys.setswitchinterval(1e-5)  # threads still going would hold up each of the many small reads in stop()
             stop(mark)
             shutil.rmtree(root, ignore_errors=True)
 

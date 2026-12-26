@@ -43,10 +43,11 @@ class OwnBase(RpcBase):
         self.transcript(SID_A, str(self.root / 'proj'), NOW - 600, title='Older')
         self.transcript(SID_B, str(self.root), NOW - 60, title='Newer', ctx=40_000)
         self.transcript(SID_C, str(self.root), NOW - 30, title='Third', ctx=160_000)
+        # (process ids no system gives out: a real one brings its memory along, which changes between two looks)
         self.agents = [
-            {'sessionId': SID_A, 'id': 'aaaaaaaa', 'kind': 'background', 'status': 'idle', 'state': 'done', 'pid': 1},
-            {'sessionId': SID_B, 'id': 'bbbbbbbb', 'kind': 'background', 'status': 'busy', 'state': 'running', 'pid': 2},
-            {'sessionId': SID_C, 'id': 'cccccccc', 'kind': 'interactive', 'status': 'waiting', 'pid': 3},
+            {'sessionId': SID_A, 'id': 'aaaaaaaa', 'kind': 'background', 'status': 'idle', 'state': 'done', 'pid': 1073741825},
+            {'sessionId': SID_B, 'id': 'bbbbbbbb', 'kind': 'background', 'status': 'busy', 'state': 'running', 'pid': 1073741826},
+            {'sessionId': SID_C, 'id': 'cccccccc', 'kind': 'interactive', 'status': 'waiting', 'pid': 1073741827},
         ]
 
     def own(self, now=NOW, **req):

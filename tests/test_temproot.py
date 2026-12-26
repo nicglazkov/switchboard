@@ -1,11 +1,11 @@
 """The run's temp folder (tests/temproot.py): one a run, and what a killed run left behind goes at the next run."""
-import io, os, subprocess, sys, tempfile, time, unittest
+import errno, io, os, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 from tests import temproot
 
 WAITS = 'import time; print(1, flush=True); time.sleep(300)'
-LINUX = unittest.skipUnless(sys.platform.startswith('linux'), 'only Linux shows what a program was started with')
+ENDS = unittest.skipIf(temproot.cannot(), temproot.cannot())
 
 
 class TempRootTest(unittest.TestCase):
@@ -65,7 +65,7 @@ class TempRootTest(unittest.TestCase):
         return [self.runs(None, 'tail', '-f', str(d / 'log')), self.runs(None, sys.executable, '-u', str(d / 'waits.py')),
                 self.runs(None, sys.executable, '-uc', WAITS, f'Look at {d}/log and say what failed.')]
 
-    @LINUX
+    @ENDS
     def test_what_a_gone_run_left_running_ends_and_nothing_else(self):
         parent = Path(tempfile.mkdtemp()).resolve()
         over = self.over()
@@ -88,7 +88,7 @@ class TempRootTest(unittest.TestCase):
             self.assertIn(f'({p.pid})', said.getvalue())
         self.assertNotIn('Look at', said.getvalue(), 'never what a chat was asked')
 
-    @LINUX
+    @ENDS
     def test_a_program_in_a_container_is_left_alone(self):
         over = self.over()
         p, real = self.runs(over), temproot._space
@@ -97,14 +97,14 @@ class TempRootTest(unittest.TestCase):
             temproot.stop(over)
         self.assertIsNone(p.poll())
 
-    @LINUX
+    @ENDS
     def test_what_runs_in_a_terminal_is_left_alone(self):
         p, real = self.runs(self.over()), temproot._stat
         with mock.patch.object(temproot, '_stat', lambda pid: [*real(pid)[:4], '34816', *real(pid)[5:]] if pid == p.pid else real(pid)):
             temproot.stop_gone('/nowhere')
         self.assertIsNone(p.poll())
 
-    @LINUX
+    @ENDS
     def test_one_test_ends_only_its_own(self):
         mark = f'{os.getpid()}.1.{temproot._space()}.{"1" * 16}'
         named = self.names(Path(tempfile.mkdtemp()).resolve())
@@ -116,7 +116,26 @@ class TempRootTest(unittest.TestCase):
         temproot.stop(mark)
         self.assertEqual((other.wait(20), [p.poll() for p in named]), (-9, [None] * 3))
 
-    @LINUX
+    @ENDS
+    def test_a_python_without_the_calls_ends_the_same_ones(self):
+        mark = f'{os.getpid()}.1.{temproot._space()}.{"2" * 16}'
+        mine, other = self.runs(mark), self.runs(f'{mark[:-1]}3')
+        with mock.patch.object(os, 'pidfd_open', None, create=True), mock.patch.object(signal, 'pidfd_send_signal', None, create=True):
+            self.assertEqual(temproot.cannot(), '')
+            temproot.stop(mark)
+        self.assertEqual((mine.wait(20), other.poll()), (-9, None))
+
+    @ENDS
+    def test_a_computer_without_handles_ends_nothing_and_says_why(self):
+        mark = f'{os.getpid()}.1.{temproot._space()}.{"4" * 16}'
+        p = self.runs(mark)
+        for call in ('_hold', '_signal'):
+            with mock.patch.object(temproot, call, side_effect=OSError(errno.ENOSYS, 'Function not implemented')):
+                self.assertIn('no handle on a process (Function not implemented)', temproot.cannot())
+                temproot.stop(mark)
+            self.assertIsNone(p.poll())
+
+    @ENDS
     def test_a_run_ends_what_it_still_has_running(self):
         env = {k: v for k, v in os.environ.items() if k not in (temproot.KEY, temproot.MARK)}
         env['TMPDIR'] = tempfile.mkdtemp()

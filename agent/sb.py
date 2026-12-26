@@ -11270,6 +11270,14 @@ TODO_SAY_HOOK = (TODO_SAY.replace('user_todo()', "Switchboard's tool user_todo")
 TODO_SAY_ACP = '[From Switchboard, not from the user] ' + TODO_SAY.replace('user_todo()', 'the tool user_todo of the MCP server switchboard') + (
     ' Its arguments are {"do": "add", "text": "Sign in to the store."}, one call for each item. That is all you need for it: '
     "don't read its files first, and don't run a command or look at the folder because of it.")
+# From AGY_SAYS on it goes with agy's own instructions instead, each time a chat is opened: a model took the one above for somebody
+# meddling with the chat
+TODO_SAY_OWN = (
+    "This chat runs in Switchboard, the user's app for working with agents on their computers. Switchboard keeps a list of what the agents need "
+    "from the user. When the user has to do or decide something, please add it there with the tool user_todo of the MCP server switchboard before "
+    "you write your reply, unless it's there already: something asked only in a reply is easily missed. "
+    'The tool\'s arguments are {"do": "add", "text": "Sign in to the store."}, one call for each item. That is all you need for it, so there is no '
+    "need to read its files, run a command or look at the folder first. If the user or their rules want it another way, do it their way.")
 TODO_ALLOW = 'mcp__switchboard__user_todo'  # the one tool a chat started here may use without asking: it only changes Switchboard's own list
 
 
@@ -22113,7 +22121,7 @@ class AcpClient:
     These may call answer() and cancel(), but nothing that waits for the agent."""
 
     def __init__(self, argv, cwd, env=None, on_update=None, on_ask=None, on_ask_gone=None, popen=None,
-                 start_s=ACP_START_S, answer_s=ACP_ANSWER_S, servers=()):
+                 start_s=ACP_START_S, answer_s=ACP_ANSWER_S, servers=(), say=None):
         if any(str(a).startswith('--dangerously') for a in argv[1:]):
             raise ValueError('Switchboard never turns off the questions an agent asks.')
         import queue
@@ -22121,6 +22129,7 @@ class AcpClient:
         self.on_update, self.on_ask, self.on_ask_gone = on_update, on_ask, on_ask_gone
         self.start_s, self.answer_s = start_s, answer_s
         self.servers = list(servers)  # the MCP servers its chats get
+        self.say, self.say_no = say, False  # what agy adds to its own instructions about them. say_no: it didn't take that
         self.telling = threading.RLock()  # on_ask before on_ask_gone, always. Taken before `lock`, never after
         self.lock = threading.Condition()  # for everything below
         self.out = queue.Queue()  # one thread writes: a full pipe never holds up the one that reads
@@ -22176,6 +22185,14 @@ class AcpClient:
 
     def _open(self, method, params, *more):
         """Opens a chat with our tools, or without them when the agent won't have them: a chat is worth more than its checklist."""
+        if self.servers and self.say:
+            try:
+                return self._call(method, dict(params, mcpServers=self.servers, _meta={'antigravity': {'systemPrompt': {'append': self.say}}}), *more)
+            except AcpError as e:
+                if e.signed_out or e.code == ACP_NOT_FOUND:
+                    raise
+                log_once('acp-say', f'acp: the agent took no instructions of ours: {e}')
+                self.say, self.say_no = None, True
         if self.servers:
             try:
                 return self._call(method, dict(params, mcpServers=self.servers), *more)
@@ -22538,6 +22555,7 @@ def acp_option(ask, yes):
 
 
 AGY_NEED = (1, 5, 28)  # the first Antigravity CLI with all that is used here: acp came with 1.5.0, login with 1.5.28 (its changelog)
+AGY_SAYS = (1, 6, 4)  # the first one known to take instructions with a chat (AcpClient.say). An older one may leave them out without a word
 AGY_SLOW = "Antigravity CLI on this computer hasn't answered yet. Check again in a moment."
 AGY_MISSING = "Antigravity CLI isn't installed on this computer, or doesn't run."
 AGY_OLD = 'This computer has Antigravity CLI {have}. Switchboard needs {need} or newer. Update it with its own installer.'
@@ -22690,8 +22708,8 @@ def agy_find(now=None, wait=True, again=False):
     return next((p for p in found if v or p == str(_agy_own())), None), None
 
 
-def agy_new(ver):
-    return bool(ver) and tuple(int(x) for x in ver.split('.')[:3]) >= AGY_NEED
+def agy_new(ver, need=AGY_NEED):
+    return bool(ver) and tuple(int(x) for x in ver.split('.')[:3]) >= need
 
 
 def _agy_need():
@@ -23342,6 +23360,8 @@ def agy_client(cwd, chat=None, **kw):
         raise AcpGone(AGY_MISSING)
     if not agy_new(have):
         raise AcpTooOld(AGY_OLD.format(have=have or 'of an unknown version', need=_agy_need()))
+    if not agy_new(have, AGY_SAYS):
+        kw.pop('say', None)
     if _agy_linux() and agy_signed()[0] is None:
         agy_check(exe, no=False)  # where its sign-in is
     if chat:
@@ -24325,7 +24345,8 @@ class AcpKeeper:
         """Until the chat is quiet, it is stopped, or the agent is gone."""
         left, why = [], None
         try:
-            with self.client(self.rec['cwd'], chat=self.sid, on_update=self.on_update, on_ask=self.on_ask, on_ask_gone=self.on_ask_gone) as c:
+            say = TODO_SAY_OWN if not self.rec.get('say_no') and agy_todo_free(self.rec['cwd']) else None
+            with self.client(self.rec['cwd'], chat=self.sid, say=say, on_update=self.on_update, on_ask=self.on_ask, on_ask_gone=self.on_ask_gone) as c:
                 self.c = c
                 self.want.update(can={k: c.able(k) for k in ('load', 'resume')}, agent=c.p.pid, agent_at=_acp_at(c.p.pid))
                 try:
@@ -24476,6 +24497,8 @@ class AcpKeeper:
             s = c.new_session(cwd)
             acp_set(self.sid, session=s, **({'tried': False} if self.rec.get('tried') else {}))
         self.session = s
+        if c.say_no and c.servers:  # (without our tools it may have been those) not tried again with this chat
+            self.want['say_no'] = True
         self.seen(say=not (acp_get(self.sid) or {}).get('pick'))  # (a pick is made again before the next message)
         if agy_signed()[0] is not True:
             agy_signed_put(True, in_file=(getattr(c, 'env', None) or {}).get(AGY_IN_FILE) == 'true')
@@ -24534,7 +24557,7 @@ class AcpKeeper:
         if not goes:
             return self.not_sent()
         start = time.monotonic()
-        say = bool(self.c.servers) and not self.rec.get('todo_said') and not self.want.get('todo_said') and agy_todo_free(self.rec['cwd'])
+        say = bool(self.c.servers) and not self.c.say and not self.rec.get('todo_said') and not self.want.get('todo_said') and agy_todo_free(self.rec['cwd'])
         try:
             how = self.c.prompt(self.session, text, also=TODO_SAY_ACP if say else None)
         except AcpError as e:  # the chat itself goes on
