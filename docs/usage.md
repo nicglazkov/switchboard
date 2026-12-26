@@ -20,17 +20,21 @@ chat only knows what its last reply saw, so Switchboard takes the highest number
 current window, because use only goes up until a window resets. After a reset, a limit shows **--** until the
 next reply brings a number.
 
-If your plan is reset early, the next usage report replaces the higher numbers seen before it. Today, the days and
+If your plan is reset early, the next usage report replaces the numbers seen before it. Today, the days and
 the pace then count from the reset.
 
 **From Claude Code's usage report.** The limits for one model, extra usage, the week by product and your
 plan's name come from Claude Code's own usage report. One of your computers asks its Claude Code for it:
 
-- Every 15 minutes while chats are replying.
+- Every 15 minutes while chats are replying, also chats in the background.
 - Every hour otherwise.
 - When you open the panel or select **Refresh**.
 
 Asking uses none of your plan.
+
+**When there is nothing newer.** Numbers older than 10 minutes say how old they are. Past 2 hours there is no pace,
+and numbers from before today don't count as today's. The `usage` tool in a chat then also says why, for example
+that no computer that can ask for new ones is online.
 
 **From the chats' history.** For **Most used this week**, the helper, the small program on each computer that
 reports its chats to the home computer, adds up the tokens of every reply since the weekly reset, from the

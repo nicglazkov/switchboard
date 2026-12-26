@@ -331,6 +331,18 @@ Problem: 127.0.0.1:8130 on this computer is in use by another program, so progra
 Another program holds the port the helper needs. Stop that program. The helper tries the port again every few
 seconds, and the message goes away by itself.
 
+### Another program uses the port where your devices look for this computer
+
+```text
+Problem: Another program uses UDP port 41641, where this computer's devices look for it, so it listens on 50123 instead. If a device can't find it, stop that program and start Switchboard again on this computer.
+```
+
+A computer listens for your other devices on one UDP port, and takes the same one again at each start. If another
+program has that port, the computer takes a different one and keeps to that until the first one is free at a start.
+With a relay your devices find it anyway. Without one, the home computer calls your other computers when it starts and
+every ten minutes, and those it reaches find it again. A phone, or a computer that it can't reach, goes on looking at
+the old port.
+
 ### A computer needs an update
 
 ```text

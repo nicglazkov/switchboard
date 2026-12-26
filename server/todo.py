@@ -400,7 +400,7 @@ class Todo:
         if not (said and self.lists or isinstance(found, list) and found):
             return
         heads = self.where()
-        if own not in heads or found and self.subs.of(own):  # (a sub-chat's reply is for the chat that started it)
+        if own not in heads or found and self.subs.maybe_one(name, body['session_id']):  # (a sub-chat's reply is for the chat that started it)
             found = None
         key, moved = heads.get(own, own), False
         with self.lock:

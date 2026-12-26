@@ -27,6 +27,10 @@ message reads all of it again.
 Start fresh opens a new chat in the same folder. The new chat reads only what every new chat reads, plus the
 summary. The old chat isn't deleted. It moves to **Replaced**, where you can still resume it.
 
+Claude Code doesn't run background chats in your home folder itself. A chat from there starts in your Claude folder and
+shares the home folder's memory. If that folder already has a memory of its own, Switchboard says so before it starts
+anything. Start fresh once more to go on without the home folder's memory.
+
 <figure class="sb-fig" markdown="0">
 --8<-- "docs/diagrams/fresh-start.svg"
 <figcaption>Figure 1(b). Start fresh replaces the history with a summary. The cost no longer depends on how

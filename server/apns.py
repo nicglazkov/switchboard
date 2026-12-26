@@ -138,6 +138,11 @@ class Apns:
                           f'{self._host(sandbox)}/3/device/{token}'])
 
 
+def phone_id(token):
+    """What stands for a phone's token in the log: the start of its SHA-256, as in the gateway's log. No part of the token shows."""
+    return hashlib.sha256(str(token).encode('utf-8', 'replace')).hexdigest()[:8]
+
+
 SENT, GONE, RETRY, FAILED = 'sent', 'gone', 'retry', 'failed'
 
 # Apple's reason for refusing a push, in words a person can act on. Anything else is shown as Apple gave it.
@@ -225,11 +230,11 @@ class Router:
         with self.lock:
             first = self.env.get(token, bool(self.apns.sandbox))
         status, resp = self._once(call, first)
-        log(f'{token[:8]} -> {status} {resp[:120]}')
+        log(f'{phone_id(token)} -> {status} {resp[:120]}')
         if status != 200 and 'BadDeviceToken' in resp:
             other = not first
             status, resp = self._once(call, other)
-            log(f'{token[:8]} -> {status} {resp[:120]} ({"development" if other else "released"} builds)')
+            log(f'{phone_id(token)} -> {status} {resp[:120]} ({"development" if other else "released"} builds)')
             if 'BadDeviceToken' in resp:
                 return GONE
             first = other

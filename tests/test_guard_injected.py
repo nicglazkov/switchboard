@@ -1,5 +1,6 @@
 import os, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 from tests.helpers import fresh_sb, user, assistant, entry, write_transcript
 
 BIG = {'input_tokens': 1, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 640_000, 'output_tokens': 1}
@@ -42,6 +43,12 @@ class GuardInjectedTest(unittest.TestCase):
                   'Another Claude session sent a message:\n<agent-message from="a5c7">[Subagent hand-back] done'):
             self.assertIsNone(self.run_hook(p), p)
         self.assert_untouched()
+
+    def test_the_log_holds_no_words_of_an_injected_prompt(self):
+        with mock.patch.object(self.sb, 'log') as log:
+            self.assertIsNone(self.run_hook('<agent-message from="a74">Rename the invoices'))
+        self.assertIn('injected prompt for S1', str(log.call_args_list))
+        self.assertNotRegex(str(log.call_args_list), 'agent-message|invoices')
 
     NOTICE = ('<task-notification>\n<task-type>artifact-watch-lifecycle</task-type>\n<summary>Replies to comments on '
               'https://example.com/a stopped at the restart; open the session and publish again to resume them.</summary>\n'

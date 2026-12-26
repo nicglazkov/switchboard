@@ -17,7 +17,7 @@ What a chat may do is decided here from the computers' own lists, never from wha
   nowhere, never to the old one;
 - a parent may answer an ordinary question at the end of a report, since that is what a conversation is. Never a permission
   prompt, nor a question the person was asked."""
-import hashlib, json, os, re, threading
+import hashlib, json, os, re, threading, time
 
 import chatnames
 import durable
@@ -50,6 +50,20 @@ SWITCH_SLACK = 60       # seconds the old chat of a switch may look used after t
 WAKE_LOOKS, WAKE_EVERY = 20, 0.25  # a chat that asks right after it was woken is looked for this often, this many seconds apart
 WAKE_KEEP = 10          # seconds until what a finished job made is written down for sure
 NOT_YET = "Switchboard doesn't know yet whether this chat started that one, because it was only just woken."
+NOT_SURE = ("Switchboard can't tell yet which chat this is, because a chat on that computer was only just started or woken. Nothing was "
+            'done. Try again in a few seconds.')
+LOST, GUESS = 'lost', 'guess'
+IS_LOST = ("Switchboard can't tell whether another chat started this one: a chat was started or woken on that computer around the time this one "
+           'first showed up, and it never heard which chat that made. Until that is clear this one may not start chats or send tasks, so nothing '
+           'was done. If the user started this chat, they can write to it themselves, in the Switchboard app or in its own terminal, and then it '
+           'may. Or they start a new chat.')
+NO_SID = ("Could not tell which chat this is, and a chat that another chat started may be working on that computer. That one can't send tasks to other "
+          'computers, so nothing was sent. Do the work here, or tell the user what is left.')
+LAUNCH_MAX = 7200       # a launch can wait in its computer's queue and for its turn at a summary. After this many seconds of answers it can't start any more
+HEARD_GAP = 180         # two lists of a computer this close together: it was there in between
+ASK_EVERY, ASK_AT_ONCE = 60, 5  # a launch of which nobody heard the end is asked about this often, and so many at a time
+LANDED_FOR = 43200      # a computer that got a start knows its job at least this long
+LOST_KEEP, OWN_KEEP, MADE_KEEP = 500, 3000, 5000
 NO_CHAT = 'No sub-chat of this chat has that id.'
 NEWER = 'To answer, open the newest Switchboard app on a computer.'  # for apps that can't show the question: they show `needs` only
 
@@ -146,9 +160,39 @@ class SubChats:
         # parent's), 'needs': [[key, words]], 'q': {the question}, 'at', 'over'?: why nothing came of it}. And what they
         # said: {"<parent> <key>": {'yes', 'at'}}, and by the id of the question
         self.held, self.said, self.asksm = {}, {}, durable.Memory(app.state_dir / 'subasks.json', self._take_asks)
+        # Launches that ended without anyone knowing which chat they made, when that chat may have a sub-chat's limits: {job: as in
+        # _launches, 'closed': since when it can't start any more, 'settled': it has its answer now}. The answers of launches like that: {"machine/sid": {'old', 'start', 'at'}}.
+        # And the chats that are the person's own: {"machine/sid": at} (wrote, _keep_lost). None of it ends by itself: a chat doesn't
+        # become the person's by waiting
+        self.lost, self.made, self.own, self.lostm = {}, {}, {}, durable.Memory(app.state_dir / 'sublost.json', self._take_lost)
+        self.asking, self.asked_at = threading.Lock(), {}
         with self.lock:
             self.mem.open()
             self.asksm.open()
+            self.lostm.open()
+
+    def _take_lost(self, d, status):
+        good = lambda k, *keys: {a: b for a, b in ((d or {}).get(k) or {}).items() if isinstance(b, dict) and all(x in b for x in keys)}
+        self.lost, self.made = good('lost', 'machine', 'old', 'start', 'out', 'over', 'bg_id'), good('made', 'old', 'start', 'at')
+        self.own = {k: at for k, at in ((d or {}).get('own') or {}).items() if isinstance(at, (int, float))}
+
+    def _save_lost(self):  # caller holds lock
+        while True:  # too many: two become one that stands for both, so nothing gets through for being forgotten
+            left = [(k, j) for k, j in self.lost.items() if not j.get('settled')]
+            on = [j['machine'] for _, j in left]
+            if len(left) <= LOST_KEEP:
+                break
+            (a, x), (b, y) = sorted((kv for kv in left if kv[1]['machine'] == max(on, key=on.count)), key=lambda kv: kv[1]['out'])[:2]
+            closed = x.get('closed'), y.get('closed')
+            both = dict(x, old=None, start={'link': {'by': 'chat'}, 'origin': {'sent': True}}, over=max(x['over'], y['over']), bg_id=None, job=None,
+                        closed=None if None in closed else max(closed), heard=0)
+            self.lost = {**{k: j for k, j in self.lost.items() if k not in (a, b)}, a: both}
+        self.own = dict(sorted(self.own.items(), key=lambda kv: -kv[1])[:OWN_KEEP])
+        self.made = dict(sorted(self.made.items(), key=lambda kv: -kv[1]['at'])[:MADE_KEEP])
+        try:
+            self.lostm.save({'lost': self.lost, 'made': self.made, 'own': self.own})
+        except OSError:
+            self.log('could not save sublost.json')
 
     def _take_asks(self, d, status):
         good = lambda k, *keys: {a: b for a, b in ((d or {}).get(k) or {}).items() if isinstance(b, dict) and all(x in b for x in keys)}
@@ -192,7 +236,8 @@ class SubChats:
                                                         'at': rec.get('created') or self.app.clock()})
 
     def job_done(self, job):
-        """A chat that a person started under another one is there."""
+        """A chat that a person started under another one is there. And what a launch made, or that nobody knows it, is remembered."""
+        self.catch_up()
         up = (job.get('plan') or {}).get('parent')
         if not isinstance(up, dict) or job.get('kind') != 'start' or job.get('state') != 'done':
             return
@@ -211,6 +256,7 @@ class SubChats:
                     and ck(r['machine'], r['sid']) not in self.links]
         for did, r in recs:
             self.born(did, r)
+        self._keep_lost()
 
     def _line(self, key, parents):
         """This chat and those it carries on (Start fresh, Resume, Continue, compact), the newest first."""
@@ -343,6 +389,272 @@ class SubChats:
                 n['working'] += s.get('activity') in ('working', 'stalled')
                 n['asking'] += s.get('activity') in ('needs', 'parked')
 
+    # ---- whose limits a chat has. Every call that a sub-chat may not make asks limited(), and nothing else.
+    # The rule: a launch is a start or wake that went out. Only its own answer says which chat it made: its job, or its computer
+    # by the background id. Until then every chat that it could have made is in doubt, when it may have made one with the limit.
+    # The person ends the doubt about a chat by writing in it. Nothing else does, and no time.
+    def limited(self, what, name, sid):
+        """Does this chat have the limit `what`? 'send': tasks to other computers (run_on), 'start': chats of its own (start_chat),
+        'under': chats that a person starts under it. A chat is started, or goes on under a new id, before the server hears which id that is,
+        and it may ask something meanwhile. So as long as it may be such a chat this waits a moment, with nothing locked, and then
+        refuses. sid None: a caller that couldn't say which chat it is (run_on)."""
+        self.app.need_jobs()
+        with self.dispatch.lock:
+            self.dispatch._need()
+        with self.lock:
+            self.mem.need()
+            self.lostm.need()
+        self.catch_up()
+        seen = lambda: self.dispatch.threads and self.dispatch.threads.observe(self.app.fleet.snapshot()['machines'], save=False)
+        seen()  # it is there from now on, whatever is started or woken after this
+        if not sid:  # any chat that runs there now may be the one that asks, so an old list won't do
+            since = self.app.fleet.clock()
+            self.app.fleet.look(name)
+            seen()
+            st = self.app.fleet.state.get(name) or {}
+            if not st.get('online') or st.get('agents_ok') is False or (st.get('asked') or 0) < since or self._limit(what, name, None) is not False:
+                raise self.HttpError(409, NO_SID)
+            return False
+        until = time.monotonic() + WAKE_LOOKS * WAKE_EVERY
+        for n in range(WAKE_LOOKS + 1):
+            is_ = self._limit(what, name, sid)
+            if is_ in (True, GUESS, False):
+                return is_ is not False
+            if n == 0:  # the computer may know already which chat goes on from which
+                self.app.fleet.look(name, timeout=3)
+                seen()
+            elif is_ == LOST or time.monotonic() > until:
+                break
+            else:
+                self.app.sleep(WAKE_EVERY)
+        raise self.HttpError(409, IS_LOST if is_ == LOST else NOT_SURE)
+
+    def _limit(self, what, name, sid):
+        """limited() as far as it can be said now: True, GUESS (its name says so), False, None while a launch is on its way that could have made
+        this chat, or LOST when its job has ended and didn't say."""
+        verdict, rows, may, _, _ = self._judge(what)
+        if sid:
+            return verdict(ck(name, sid))
+        on = [k for k, s in rows.items() if k.split('/', 1)[0] == name and s.get('status') not in (None, 'stopped')]
+        return None if any(j['machine'] == name and j.get('closed') is None for j in may) or any(verdict(k) is not False for k in on) else False
+
+    def _judge(self, what):
+        """(verdict(chat) -> as _limit, {chat: its row}, the launches without an answer that may have made a chat with this limit, all without an
+        answer, {chat: (the one it goes on from, what started it, is it a copy)} as the launches themselves say)."""
+        launches = self._launches()  # (before the links are read: what a job has made is in one of the two)
+        threads, parents = self.dispatch.threads, self.dispatch._parents()
+        store, chats = threads.store() if threads else {'auto': {}, 'unlinked': {}}, dict(threads.chats) if threads else {}
+        with self.dispatch.lock:
+            origins = dict(self.dispatch.o)
+        with self.lock:
+            links, lost, own, was = self.links, dict(self.lost), dict(self.own), dict(self.made)
+        machines, rows, bgs, marks, made, still = self.app.fleet.snapshot()['machines'], {}, {}, {}, {}, []
+        skew, now = {m['name']: abs(m.get('skew') or 0) for m in machines}, self.app.clock()
+        for m in machines:
+            for part in ('replaced', 'sessions'):
+                for s in m.get(part) or []:
+                    if isinstance(s.get('sid'), str):
+                        rows[ck(m['name'], s['sid'])] = s
+                        if s.get('bg_id') and not s.get('unsent'):  # (unsent: a Codex chat without an id of its own yet)
+                            bgs.setdefault((m['name'], s['bg_id']), []).append(ck(m['name'], s['sid']))
+        for k, c in chats.items():  # what the computers themselves say goes on from what. Threads.parents also guesses, from names
+            by = c.get('by') or {}
+            if by.get('sid'):
+                marks.setdefault(ck(by.get('machine') or c['machine'], by['sid']), []).append(k)
+            if c.get('handover_of'):
+                marks.setdefault(k, []).append(ck(c['machine'], c['handover_of']))
+        for j in [*(dict(lost.get(j['id']) or {}, **j) for j in launches), *(dict(j, id=k) for k, j in lost.items() if k not in {x['id'] for x in launches})]:
+            j['bg_id'] = j['bg_id'] or (lost.get(j['id']) or {}).get('bg_id')  # (its computer may have told it only later)
+            there = bgs.get((j['machine'], j['bg_id']), []) if j['bg_id'] else []
+            for k in [*([j['new']] if j.get('new') else []), *there]:
+                if k != j['old']:  # (else it went on under its own id, which says nothing about where it is from)
+                    made.setdefault(k, (j['old'], j['start'], j.get('fork')))
+            if not there and not j.get('new') and not j.get('settled'):
+                still.append(j)
+        says = {**{k: (v['old'], v['start'], None) for k, v in was.items()}, **made}
+
+        def has(link, origin):
+            return bool(link and link['by'] == 'chat' if what == 'send' else link if what == 'under' else link or origin and not origin.get('mine'))
+
+        def walk(me, guess):
+            """(Is there such a limit on this chat, or on one it goes on from? The first chats on the way of which nobody knows where they are
+            from: [(chat, when it was first listed, when it began)].) guess: also go by names. A link counts as soon as it is known, also
+            while the computers don't list both chats."""
+            todo, done, ends = [(me, now, None, None, None, False)], set(), []
+            while todo:
+                k, seen, began, link, origin, sure = todo.pop()
+                if (k, sure) in done:
+                    continue
+                done.add((k, sure))
+                c = chats.get(k)
+                at = (rows.get(k) or {}).get('started') or (0 if not c or c.get('start_guess') else c.get('started')) or 0  # (it may be off the list)
+                at = max(0, at) - skew.get(k.split('/', 1)[0], 0)
+                if c or k == me:  # one that goes on from another was there no earlier than that one. (No `seen`: listed long ago)
+                    seen, began = min(seen, c.get('seen') or 0) if c else seen, at if began is None else min(began, at)
+                old, start, _ = says.get(k) or (None, None, None)
+                link, origin = link or links.get(k) or (start or {}).get('link'), origin or origins.get(k) or (start or {}).get('origin')
+                if has(link, origin):
+                    return True, []
+                up = parents.get(k)
+                cut = k in store['unlinked'] or bool(up) and up[1] == 'linked'  # the person said what it belongs to
+                on = [] if cut else [x for x in (old, (store['auto'].get(k) or {}).get('to'), *marks.get(k, [])) if x and x != k]
+                sure = sure or k in own or k in links or k in origins or start is not None  # the person or its own start says what it is
+                if not on and not sure:
+                    ends.append((k, seen, began))
+                    if guess and not cut and up and up[1] in self.dispatch.LINKS:
+                        on = [up[0]]
+                todo += [(x, seen, began, link, origin, sure) for x in on]
+            return False, ends
+
+        def could(end, j):
+            k, seen, began = end
+            return j['machine'] == k.split('/', 1)[0] and seen >= j['out'] and (j.get('closed') is None or began <= j['closed'])
+
+        olds = {j['old']: walk(j['old'], True) for j in still if j['old']}
+        may = [j for j in still if has((j['start'] or {}).get('link'), (j['start'] or {}).get('origin')) or j['old'] and olds[j['old']][0]]
+        while True:  # and those that went on from a chat that one of these could have made
+            ids = {j['id'] for j in may}
+            more = [j for j in still if j['id'] not in ids and j['old'] and any(could(e, x) for e in olds[j['old']][1] for x in may)]
+            if not more:
+                break
+            may += more
+
+        def verdict(me):
+            is_, ends = walk(me, False)
+            if is_:
+                return True
+            if walk(me, True)[0]:
+                return GUESS
+            by = [j for j in may if any(could(e, j) for e in ends)]
+            return False if not by else LOST if all(j['over'] is not None for j in by) else None
+        return verdict, rows, may, still, made
+
+    @staticmethod
+    def _starts(job):
+        """What a start makes: {'link'} or {'origin'}, {} for a person's own chat. None for a job that is no start."""
+        plan = job.get('plan') or {}
+        if job.get('kind') != 'start':
+            return None
+        if plan.get('sub') or plan.get('parent'):
+            return {'link': {'by': 'chat' if plan.get('sub') else 'you'}}
+        return {'origin': {'sent': True}} if plan.get('sent') else {}
+
+    def _launches(self):
+        """What the jobs say about new chats. `new`: the chat, None while nobody knows. `old`: the one it goes on from. `over`: when the job
+        ended. `job`: its id on its computer, `there` when that computer has said it has it."""
+        out = []
+        with self.app.jobs_lock:
+            for jid, j in self.app.jobs.items():
+                kind, state = j.get('kind'), j.get('state')
+                if kind != 'start' and kind not in WAKES:
+                    continue
+                new = ck(j['machine'], j['sid']) if state == 'done' and isinstance(j.get('sid'), str) else None
+                if not new and not ((j.get('out') or j.get('inner')) and (state != 'error' or j.get('unclear') or j.get('maybe_sent'))):
+                    continue
+                out.append({'id': jid, 'machine': j.get('machine'), 'old': None if kind == 'start' else ck(*self.app._chat_of(kind, j.get('machine'), j.get('plan'))),
+                            'start': self._starts(j), 'out': j.get('out') or 0, 'bg_id': j.get('bg_id'), 'new': new,
+                            'over': (j.get('finished') or 0) if state in ('done', 'error') else None, 'job': j.get('inner') or j.get('want'),
+                            'there': bool(j.get('inner')), 'fork': ((j.get('plan') or {}).get('req') or {}).get('fork') is True})
+        return out
+
+    def _keep_lost(self):
+        """Jobs are forgotten after an hour. What they say about a chat that has limits or may have them is kept here, and a launch that ended
+        without an answer until it has one."""
+        jobs = {j['id']: j for j in self._launches()}
+        if not self.lost and not jobs:
+            return
+        verdict, _, may, still, made = self._judge('start')
+        with self.lock:
+            if not self.lostm.open():
+                return
+            lost, was, own = dict(self.lost), self.made, self.own
+        now, threads = self.app.clock(), self.dispatch.threads
+        for k, (old, start, fork) in made.items():
+            if old and not fork and threads and k not in threads.store()['auto'] and any(old == j['old'] for j in lost.values()):
+                threads.record(k, old, 'resumed')
+        plain = lambda j, **kw: dict({x: v for x, v in j.items() if x not in ('id', 'new')}, **kw)
+        new, open_ = {j['id']: plain(j) for j in may if j['over'] is not None and j['id'] not in lost}, {j['id'] for j in still}
+        # one that its computer listed: its job doesn't know it, and the chat may be off the list at the next look
+        new.update({k: plain(lost.get(k) or j, settled=True) for k, j in jobs.items()
+                    if j['over'] is not None and not j['new'] and k not in open_ and not (lost.get(k) or {}).get('settled')})
+        gone = set(lost) - open_ - set(jobs)
+        says = {k: {'old': old, 'start': start, 'at': now} for k, (old, start, _) in made.items()
+                if k not in was and (start or old and verdict(old) is not False)}
+        mine = {k: now for k, (old, start, _) in made.items() if start == {} and k not in own}
+        if new or gone or says or mine:
+            with self.lock:
+                self.lost = {k: j for k, j in {**self.lost, **new}.items() if k not in gone}
+                self.made, self.own = {**self.made, **says}, {**self.own, **mine}
+                self._save_lost()
+
+    def ask_lost(self):
+        """After a poll: what became of the launches that ended without an answer? Their computer is asked, and as long as it says
+        nothing final, the time it was there is counted."""
+        if not self.lost or not self.asking.acquire(blocking=False):
+            return
+        try:
+            left = ASK_AT_ONCE
+            for jid, j in list(self.lost.items()):
+                st, now = self.app.fleet.state.get(j['machine']) or {}, self.app.clock()
+                at = st.get('as_of')
+                if j.get('closed') is not None or j.get('settled') or not st.get('online') or not at:
+                    continue
+                gap, heard = at - (j.get('last') or 0), j.get('heard') or 0
+                more = {'last': at, 'heard': heard + gap if 0 < gap <= HEARD_GAP else heard}
+                if more['heard'] >= LAUNCH_MAX:
+                    more['closed'] = now
+                elif j.get('job') and left and now - self.asked_at.get(jid, 0) >= ASK_EVERY:
+                    left, self.asked_at[jid] = left - 1, now
+                    more.update(self._ask_one(j, now))
+                self._heard(jid, more, save=len(more) > 2 or more['heard'] // 600 != heard // 600)
+        finally:
+            self.asking.release()
+
+    def _ask_one(self, j, now):
+        """What its computer says about one launch: {} while it can still start, else {'closed'} with what came of it."""
+        try:
+            r = self.app._call(j['machine'], {'verb': 'job', 'id': j['job'], 'drop': True}, timeout=10)
+        except self.HttpError as e:
+            if 'unknown job' not in str(e):
+                return {}
+            return {'closed': self.app.clock(), 'settled': not j.get('there') and now - j['out'] < LANDED_FOR}  # it is called off now (drop)
+        if not r.get('finished'):  # ("took too long" isn't the end: it may start all the same)
+            return {}
+        return {'closed': self.app.clock(), 'settled': r.get('unstarted') is True or isinstance(r.get('sid'), str), **({'bg_id': r['bg_id']} if r.get('bg_id') else {}),
+                **({'new': ck(j['machine'], r['sid'])} if isinstance(r.get('sid'), str) else {})}
+
+    def _heard(self, jid, more, save):
+        with self.lock:
+            j = self.lost.get(jid)
+            if not j:
+                return
+            new = more.pop('new', None)
+            self.lost = dict(self.lost, **{jid: dict(j, **more)})  # (one that is settled now goes with its job, _keep_lost)
+            if new and new != j['old']:
+                self.made = {new: {'old': j['old'], 'start': j['start'], 'at': self.app.clock()}, **self.made}
+            if save:
+                self._save_lost()
+
+    def wrote(self, name, sid, typed=False):
+        """The person wrote in this chat: from an app or (typed) in the terminal it is open in. One that nobody can place, or that only its
+        name makes a sub-chat, is their own then. A known sub-chat stays one."""
+        if typed:
+            row = next((s for m in self.app.fleet.snapshot()['machines'] if m['name'] == name for s in m.get('sessions') or [] if s.get('sid') == sid), {})
+            if row.get('kind') != 'interactive' or row.get('status') not in RUNS:  # what a chat sends another one is a prompt there too
+                return
+        try:
+            if self._limit('start', name, sid) in (None, LOST, GUESS):
+                with self.lock:
+                    if self.lostm.open() and ck(name, sid) not in self.own:
+                        self.own[ck(name, sid)] = self.app.clock()
+                        self._save_lost()
+        except Exception as e:  # the message goes out all the same
+            self.log(f'could not note whose chat this is: {e!r}')
+
+    def maybe_one(self, name, sid):
+        """Is this a sub-chat, or may it be one? For what can't wait."""
+        return self._limit('under', name, sid) is not False
+
     # ---- who may do what
     def _caller(self, src):
         """(computer, chat) a request says it comes from, its shape checked."""
@@ -358,7 +670,7 @@ class SubChats:
             return {}
         name, sid = self._caller(body['parent'])
         self.app._session(name, sid, look=True)
-        if self.of(ck(name, sid)):
+        if self.limited('under', name, sid):
             raise self.HttpError(409, "This chat belongs to another chat, so it can't have chats of its own.")
         return {'parent': {'machine': name, 'sid': sid}}
 
@@ -429,8 +741,7 @@ class SubChats:
     def _parent(self, src):
         """(computer, row) of the chat that asks for a sub-chat. Only a person started it."""
         name, s = self._live(src)
-        k = ck(name, s['sid'])
-        if self.of(k) or self.dispatch.origin(k):
+        if self.limited('start', name, s['sid']):
             raise self.HttpError(409, "Another chat started this one, so it can't start chats of its own. Do the work here, or say in your report what is left.")
         if s.get('agent') in ACP:  # it has no tools of Switchboard's, and what it follows can't be read
             raise self.HttpError(409, f"An {AGENT_WORD[s['agent']]} chat can't start other chats.")
@@ -438,8 +749,7 @@ class SubChats:
 
     def may_send(self, name, sid):
         """run_on from a chat. One that a chat started doesn't send tasks on: they'd have their computer's own permissions."""
-        link = self.of(ck(name, sid)) if isinstance(sid, str) else None
-        if link and link['by'] == 'chat':
+        if self.limited('send', name, sid):
             raise self.HttpError(409, "Another chat started this one, so it can't send tasks to other computers.")
 
     def mine(self, did, src):
@@ -484,16 +794,19 @@ class SubChats:
         if not self._askers(did):
             return True
         name, sid = self._caller(src)
+        until = time.monotonic() + WAKE_LOOKS * WAKE_EVERY  # (a look at a slow computer takes a while too)
         for _ in range(WAKE_LOOKS):
             waking = self._waking(did, name, sid)
             if not waking:
                 return True
             if waking == 'made':  # a link counts once both chats have been listed
-                self.app.fleet.look(name)
+                self.app.fleet.look(name, timeout=3)
                 if self.dispatch.threads:
                     self.dispatch.threads.observe(self.app.fleet.snapshot()['machines'], save=False)
                 if not self._waking(did, name, sid):
                     return True
+            if time.monotonic() > until:
+                break
             self.app.sleep(WAKE_EVERY)
         return not self._waking(did, name, sid)
 

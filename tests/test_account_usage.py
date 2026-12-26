@@ -282,6 +282,35 @@ class ServerTest(unittest.TestCase):
         self.f.poll()
         self.assertEqual(self.asked()['desk'], {'max_age': fleet.ACCOUNT_EVERY})
 
+    def test_a_chat_that_brings_no_newer_number_still_counts_as_a_reply(self):
+        # No status line (in the background), or a number under the last report's: the merged one doesn't move (#847).
+        row = {'sid': 'aaaaaaaa-1111-2222-3333-444444444444', 'agent': 'claude', 'account': 'default'}
+        self.f.poll()
+        self.m.account['desk'] = report(NOW)
+        self.f.poll()
+        for chat, want in (({'last_ts': NOW - 5}, fleet.ACCOUNT_IDLE), ({'last_ts': NOW + 60}, fleet.ACCOUNT_EVERY),
+                           ({'last_ts': NOW + 60, 'agent': 'codex'}, fleet.ACCOUNT_IDLE),
+                           ({'last_ts': NOW + 60, 'account': 'work'}, fleet.ACCOUNT_IDLE)):
+            self.f.store('desk', {'sessions': [dict(row, **chat)]})
+            with self.subTest(chat):
+                self.assertEqual(self.f._account_ask('desk'), want)
+
+    def test_a_chat_on_another_computer_counts_whatever_its_clock_says(self):
+        chat = {'sid': 'aaaaaaaa-1111-2222-3333-444444444444', 'agent': 'claude'}
+        lim = {'seven_day': 60, 'seven_day_reset': WEEK_RESET, 'updated': NOW - 100}
+        acct = lambda usage: [{'id': 'work', 'name': 'Work', 'limits': dict(lim), 'usage': usage}]
+        self.f.poll()
+        self.f.store('desk', {'account': report(NOW), 'accounts': acct(report(NOW)), 'features': ['account_usage', 'accounts']})
+        for off in (-1200, 0, 1200):         # the laptop's clock is behind, right, ahead
+            for ago, want in ((-60, fleet.ACCOUNT_EVERY), (60, fleet.ACCOUNT_IDLE)):
+                ts = NOW - ago + off
+                self.f.store('laptop', {'skew': -off, 'limits': dict(lim, updated=NOW - 100 + off), 'accounts': [
+                    dict(acct(None)[0], limits=dict(lim, updated=NOW - 100 + off))],
+                    'sessions': [dict(chat, account='default', last_ts=ts), dict(chat, account='work', last_ts=ts)]})
+                with self.subTest(off=off, ago=ago):
+                    self.assertEqual(self.f._account_ask('desk'), want)
+                    self.assertEqual(self.f._account_ask_others('desk'), {'work': want})
+
     def test_the_next_machine_takes_over_when_the_asker_is_away_or_failing(self):
         self.f.poll()
         self.m.down.add('desk')

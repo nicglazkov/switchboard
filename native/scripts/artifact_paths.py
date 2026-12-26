@@ -34,7 +34,7 @@ import zlib
 OK_NAMES = {'you', 'yourname', 'shared', 'public', 'example', 'foo', 'runner', 'linuxbrew', 'administrator', 'admini~1'}
 # Not folders: the helper's own API for the home computer. Rust packs its texts together with nothing between
 # them, so the next text can follow straight after ("/home/backup" and then "--undo").
-OK_ROUTES = ('status', 'move', 'backup', 'restore', 'receive', 'commit', 'discard', 'holds', 'left')
+OK_ROUTES = ('status', 'move', 'stay', 'backup', 'restore', 'receive', 'commit', 'discard', 'holds', 'left')
 # What the Python in the kit has in it, as its makers publish it (python-pins.txt has the checksums).
 OK_TEXTS = ('Vinay\\Projects\\simple_launcher\\', 'MyUser\\Common\\.venv', 'd/doe/Mail/letter', 'dt.resources')
 # The owners a tar may name.

@@ -56,6 +56,14 @@ class TempRootTest(unittest.TestCase):
         self.assertTrue(temproot._gone(mark))
         return mark
 
+    def over_here(self):
+        """The same, but only in this test: any other run that starts meanwhile would rightly end what has over()'s."""
+        mark, real = f'{os.getpid()}.{temproot._stat("self")[19]}.{temproot._space()}.{"5" * 16}', temproot._gone
+        patch = mock.patch.object(temproot, '_gone', lambda m: m == mark or real(m))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return mark
+
     def names(self, parent):
         """Programs that only name a run's folder: a reader of its log, a chat with it in its prompt, a script that is in there."""
         d = parent / f'{temproot.PREFIX}x'
@@ -90,7 +98,7 @@ class TempRootTest(unittest.TestCase):
 
     @ENDS
     def test_a_program_in_a_container_is_left_alone(self):
-        over = self.over()
+        over = self.over_here()
         p, real = self.runs(over), temproot._space
         with mock.patch.object(temproot, '_space', lambda pid='self': '1' if pid == p.pid else real(pid)):
             temproot.stop_gone('/nowhere')
@@ -99,7 +107,7 @@ class TempRootTest(unittest.TestCase):
 
     @ENDS
     def test_what_runs_in_a_terminal_is_left_alone(self):
-        p, real = self.runs(self.over()), temproot._stat
+        p, real = self.runs(self.over_here()), temproot._stat
         with mock.patch.object(temproot, '_stat', lambda pid: [*real(pid)[:4], '34816', *real(pid)[5:]] if pid == p.pid else real(pid)):
             temproot.stop_gone('/nowhere')
         self.assertIsNone(p.poll())

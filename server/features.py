@@ -1536,12 +1536,16 @@ class Threads:
                            'kind': s.get('kind'), 'status': s.get('status'), 'warm': warm(s),
                            'by': s.get('by') if isinstance(s.get('by'), dict) else was.get('by'),
                            'rhow': s.get('how') or was.get('rhow')}
+                    if not was or was.get('seen'):  # when it was listed for the first time (subchats.py goes by it). None: long ago
+                        row['seen'] = was.get('seen') or now
                     if s.get('handover_of') or was.get('handover_of'):  # its computer says which chat it took over from
                         row['handover_of'] = s.get('handover_of') or was['handover_of']
                     if own_codex(s):
                         if not own_on:  # asked for before it was turned off
                             continue
                         row['own_codex'] = True
+                    if not s.get('started') and (not row['started'] or was.get('start_guess')):  # when it was used, not when it began
+                        row['start_guess'] = True
                     if not row['started']:
                         row['started'] = min(row['ended'] or 0, s.get('mtime') or row['ended'] or 0) or None
                     if k not in self.chats and (now - (row['ended'] or now) >= CHATS_DAYS * 86400 or
@@ -2367,7 +2371,8 @@ SHOW_LIST_S = 120  # a launched chat shows up in its machine's list within a pol
 ORIGINS_KEEP = 3000   # chats remembered as sent by a chat (far past the week a task's report is kept)
 SENT_STOP_AFTER = 120  # a finished task's process is stopped this long after its report was kept
 ASK_GRACE = 300       # a question nobody read goes to the person once the chat that sent the task sat idle this long
-ASK_KEYS = ('asked', 'asked_at', 'asked_read_at', 'question', 'passed_on', 'seen_use')  # what a task keeps of its question
+ASK_KEYS = ('asked', 'asked_at', 'asked_read_at', 'question', 'passed_on', 'seen_use', 'blocked')  # what a task keeps of its question
+BLOCKED_NEEDS = 'It stopped, and it may need something. Its last message says more.'
 ARRIVE_WAIT = 60  # how long a repeat waits for the same task's first request
 LOST = 'Switchboard lost track of the launch, so it may have started. Ask the user before you send the task again.'
 DISPATCH_RE = re.compile(r'd-[0-9a-f]{12}')
@@ -2838,7 +2843,7 @@ class Dispatch:
                     if t.get('state') in ('failed', 'stopped'):
                         out['failed'] = True  # either way it ended without a report
                     if t.get('state') == 'asked':
-                        out.update(asked_at=t.get('asked_at'), question=t.get('question') or '')
+                        out.update(asked_at=t.get('asked_at'), question='' if t.get('blocked') else t.get('question') or '')
                 s['sent'] = out
 
     def surface(self, machines):
@@ -2857,7 +2862,7 @@ class Dispatch:
                     if not r.get('sub'):  # (a sub-chat stays idle: the chat that started it may answer too, with tell_chat)
                         s['status'] = 'waiting'
                     s.update(activity='parked' if late else 'needs',
-                             needs=s.get('needs') or ' '.join((r.get('question') or '').split())[:300])
+                             needs=s.get('needs') or (BLOCKED_NEEDS if r.get('blocked') else ' '.join((r.get('question') or '').split())[:300]))
 
     @staticmethod
     def _persons(rec, machines, now):
@@ -3122,8 +3127,10 @@ class Dispatch:
             if rec.get(k):
                 out[k] = rec[k]
         if rec['state'] == 'asked':
-            out.update(question=rec.get('question') or None, question_read=seen, asked=rec.get('asked'))
+            blocked = bool(rec.get('blocked'))
+            out.update(question=None if blocked else rec.get('question') or None, question_read=seen, asked=rec.get('asked'), **({'blocked': True} if blocked else {}))
             out['note'] = (f'Waiting for an answer or a permission on {label}. The user sees it in Needs you.' if rec.get('asked') != 'report' else
+                           self._blocked_note(rec, label) if blocked else
                            f"It ended with a question and is still open on {label}. " +
                            ('The user was asked, so only they can answer it.' if rec.get('passed_on') and rec.get('sub') else
                             'Answer it with tell_chat, or ask the user, who sees it in Needs you too.' if rec.get('sub') else
@@ -3133,20 +3140,32 @@ class Dispatch:
             out['note'] = ' '.join(x for x in (self.subs.switch_note(rec), out.get('note')) if x)
         return out
 
+    @staticmethod
+    def _blocked_note(rec, label):
+        """For the chat that sent it. Only what is known: `blocked` doesn't say if it wants something or couldn't do everything."""
+        return (f'It stopped and is still open on {label}. It may want something, or it may not have finished: Claude Code only says that it is '
+                'blocked. Read the end of its report and decide. ' +
+                ('The user was told, so only they can answer it.' if rec.get('passed_on') and rec.get('sub') else
+                 "If it asks for something, answer it with tell_chat, or ask the user. If it doesn't, don't tell the user that it asked a question." if rec.get('sub') else
+                 'The user sees it in Needs you.' if rec.get('passed_on') else
+                 "If it asks for something that you can't settle, call check with pass_on and the user sees it in Needs you. If it doesn't, don't pass it on."))
+
     def _reader(self, did, src):
         with self.lock:
             sub = (self.d.get(did) or {}).get('sub')
         if sub and self.subs:
             self.subs.mine(did, src)
 
-    def _ask(self, rec, now, kind, question, use):
-        """The task waits for an answer. The same question found again keeps who read it and since when it waits."""
+    def _ask(self, rec, now, kind, question, use, blocked=False):
+        """The task waits for an answer. The same question found again keeps who read it and since when it waits. blocked: nobody knows
+        if it asked anything. `question` is then only how the same report is known again, and no one is shown it."""
         if rec['state'] != 'asked' or (rec.get('question'), rec.get('asked')) != (question, kind):
             for k in ASK_KEYS:
                 rec.pop(k, None)
             rec['asked_at'] = now
         rec.pop('unread', None)
-        rec.update(state='asked', asked=kind, question=question, seen_use=use)
+        rec.pop('blocked', None)
+        rec.update(state='asked', asked=kind, question=question, seen_use=use, **({'blocked': True} if blocked else {}))
 
     def _still_working(self, rec, row, now):
         """Its turn is over, but the work may not be: subagents and background commands it started can still run, and
@@ -3306,11 +3325,12 @@ class Dispatch:
         elif cut:
             self._over(rec, 'stopped', now)
             rec.update(seen_use=last_use(row), note='It was stopped before it finished. The report is the last thing it wrote.')
-        elif (closing_question(last) or (live and state == 'blocked')  # blocked: Claude Code's own word for it
+        elif (closing_question(last) or (live and state == 'blocked')  # blocked: it wants something, or it couldn't do everything
               or (rec['state'] == 'asked' and rec.get('question') and last.strip().endswith(rec['question']))):
             told = row.get('needs') if row.get('agent') in fleet_mod.ACP and state == 'blocked' else None  # it was refused something
-            words = closing_question(last) or told or last.strip().rsplit('\n\n', 1)[-1][-QUESTION_MAX:]
-            self._ask(rec, now, 'report', words, last_use(row))
+            sure = closing_question(last) or told
+            self._ask(rec, now, 'report', sure or last.strip().rsplit('\n\n', 1)[-1][-QUESTION_MAX:], last_use(row),
+                      blocked=not sure and (live and state == 'blocked' or bool(rec.get('blocked'))))
         else:
             self._over(rec, 'done', now)
 
@@ -3986,6 +4006,11 @@ class Features:
             self.threads.observe(self.app.fleet.snapshot()['machines'])
         except Exception:
             log('threads failed: ' + traceback.format_exc())
+        try:
+            self.subs.catch_up()
+            self.subs.ask_lost()
+        except Exception:
+            log('sub-chats failed: ' + traceback.format_exc())
         try:  # who started each chat is decided when it is first listed, whether or not an app is looking
             self.started.apply(self.app.fleet.snapshot(), show=True)
         except Exception:

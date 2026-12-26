@@ -140,4 +140,7 @@ def pick(machines, sm, now=None, held=lambda m, sid: False):
         return {'kind': 'pace', 'tone': 'ok', 'text': 'Usage shows up once a chat replies.'}
     if proj is not None:
         return {'kind': 'pace', 'tone': 'ok', 'text': aged(f"At this rate you'll end the week around {proj}%." + (' Plenty of room.' if proj <= 60 else ''))}
+    if old:  # too old for a pace (fleet.PACE_OLD): say how old, and what keeps new ones away
+        why = sm.get('limits_why')
+        return {'kind': 'pace', 'tone': 'ok', 'text': f'Your usage numbers are from {_left(age)} ago.' + (f' {why}' if why else '')}
     return None

@@ -64,6 +64,7 @@ These files are in `~/.config/switchboard/`.
 | `apns.json` and `apns/` | The key for iPhone notifications, when you set one |
 | `term.key` | The key the server and the hub share for terminals |
 | `device.key` | This computer's device key, with `keys.lock` and `keys-next.lock` beside it |
+| `node-port.json` | The UDP port this computer listens on for your other devices, with device keys |
 | `blocked.json` | The devices blocked on this computer, with device keys |
 | `backup.key` | The key that seals backups of the home computer, made from the recovery code, with device keys |
 | `home-move.json`, `home-stepdown.json` | A move of the home computer that is under way, and the note that this computer was the home computer and has stopped answering as it, with device keys |
@@ -264,9 +265,10 @@ your home folder as `~`. See [Get help](support.md).
 | `SWITCHBOARD_NODE_HUB_TARGET` | On the home computer, where connections for the hub are handed. | `127.0.0.1:8136` |
 | `SWITCHBOARD_NODE_API_FORWARD` | On a paired computer, the address that leads to the home computer's server, or `off`. | `127.0.0.1:8130` |
 | `SWITCHBOARD_NODE_HUB_FORWARD` | On a paired computer, the address that leads to the home computer's hub, or `off`. | `127.0.0.1:8132` |
+| `SWITCHBOARD_NODE_BIND` | The one address and UDP port where this computer listens for your other devices, such as `0.0.0.0:41641`. | Every network, on the port it had last time |
 
-Each of the five addresses, from `SWITCHBOARD_NODE_CONTROL` down, has to be on the computer itself, such as
-`127.0.0.1` and a port.
+Each of the five addresses, from `SWITCHBOARD_NODE_CONTROL` to `SWITCHBOARD_NODE_HUB_FORWARD`, has to be on the
+computer itself, such as `127.0.0.1` and a port.
 
 ### The installers
 

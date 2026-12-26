@@ -138,8 +138,8 @@ If it is broken for good, bring the home computer back from a backup, on this co
 switchboard-node home restore home.sbk
 ```
 
-That ends the move. If the other computer works again after all, it steps back when it reaches this one or one of your
-other computers, and pairs nobody before it has looked for them.
+That ends the move. If the other computer works again after all, it steps back when it reaches this one, and pairs
+nobody before it has looked for it.
 
 ## Back up the home computer
 
@@ -174,6 +174,9 @@ another computer or disk. A backup that stays on the home computer is lost with 
 Restore on a computer that has the home computer's parts (a standby install, as above) and isn't a home
 computer already.
 
+If you only want to try a backup out, do it on a computer that can't reach your home computer. Your home computer
+stops when it reaches a restored one.
+
 ```text
 switchboard-node home restore home.sbk
 ```
@@ -193,9 +196,26 @@ made on another restored home computer, for example in a trial.
 
 **Never start the old home computer after a restore**, and never restore one backup on two computers. If two
 computers do answer as the home computer, the one you restored last stays, also when the other one took over in a
-move the backup knows nothing of. The other one steps back when it hears of it, and says "This computer was the home
+move the backup knows nothing of. The other one steps back once it reaches it, and says "This computer was the home
 computer until it moved. It isn't answering as home." Work done on the one that steps back isn't merged. It's kept on
 that computer, in `~/.local/share/switchboard`.
+
+### If the restore was only a trial
+
+Turn Switchboard off on the computer you tried it on. Your other computers may already have heard of that home
+computer and tell your real one about it. The real one doesn't stop for that. It goes on as the home computer, adds no
+devices for now, and `switchboard-node home status` there says that another computer was made home and can't be
+reached. Until that's settled, your other computers may still let in a device you remove on the home computer. To
+settle it, run this on the computer that should stay home:
+
+```text
+switchboard-node home stay
+```
+
+Your devices follow it again as soon as they reach it, and the computer from the trial steps back if the two ever reach
+each other. A device that can reach both but is connected to the trial stays there for now and tells it: then
+`switchboard-node home status` on that computer says that another one was made home. If your real home
+computer has already stepped back, because the two reached each other, restore a backup there.
 
 ## After a move
 
@@ -214,13 +234,19 @@ a new home computer and pair every device again.
 
 - The apps have no screens for this, and there are no scheduled backups.
 - A backup made before a move must not be restored while the newer home computer still runs. Stop the newer one for
-  good first. It steps back only once the two can reach each other or the same computer. Until then both answer.
+  good first. It steps back only once the two can reach each other. Until then both answer.
+- An old home computer that's started again learns of the new one only from the new one itself or from a device that
+  has been on both. If neither can reach it, both go on and neither says so, and a device stays with the one it finds.
+- A computer that was off for more than seven days says so in `switchboard-node status`, and answers no device until it
+  has reached the home computer. If it's on that one's list, it connects by itself. If its status says that the home
+  computer no longer lists it, or can't be reached although it's on, pair it again with a new link from the home
+  computer.
 - If you restore on two computers that know nothing of each other, the one whose clock says the later time stays. If
   a clock is wrong, that can be the wrong one. Restore again on the computer that stepped back, and it stays.
 - A home computer on version 0.9.22 or older doesn't always step back at once. It does when it hears of a list with a
   higher number, which the restored one makes as soon as it has seen the other's list.
-- An old home computer that starts from an old copy answers as home until it reaches one of your computers or a
-  device reaches it. Until then, a device that reaches only that computer sees old chats.
+- An old home computer that starts from an old copy answers as home until it reaches the new one. Until then, a
+  device that reaches only that computer sees old chats.
 - After a move, the old home computer's chat history, library and settings stay on its disk. Only the keys are
   wiped.
 - A computer that took no part in the move keeps showing the home computer under its old name.

@@ -236,6 +236,24 @@ pub fn with_copies(path: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// What a program that was killed while it wrote `path` left beside it: "<name>.<pid>.<n>.tmp" (sb-core durable.rs).
+pub fn half_written(path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return vec![] };
+    let start = format!("{}.", name.to_string_lossy());
+    let ours = |n: &str| {
+        n.strip_prefix(&start)
+            .and_then(|r| r.strip_suffix(".tmp"))
+            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    };
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| ours(&n.to_string_lossy())))
+        .collect()
+}
+
 /// Runs a command with its arguments: what it printed, or why it failed.
 pub type Sh<'a> = &'a dyn Fn(&str, &[String]) -> Result<String, String>;
 
@@ -580,6 +598,17 @@ mod tests {
             assert_eq!(said.len(), usize::from(!purge), "only node.json, the first time: {said:?}");
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_half_written_file_is_found_and_nothing_else() {
+        let dir = crate::testdir::path("sb-node-uninstall-half");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["node-port.json", "node-port.json.812.3.tmp", "node-port.json.mine.tmp", "node.json.812.3.tmp"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        assert_eq!(half_written(&dir.join("node-port.json")), [dir.join("node-port.json.812.3.tmp")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const SHOWN: &str = "KillMode=process\nMainPID=77\nDropInPaths=\n";

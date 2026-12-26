@@ -160,14 +160,17 @@ def when(ts, now, tz):
     return clock if t.date() == today else f'{t.strftime("%a")} {clock}'
 
 
-def compute(settings, week, week_reset, five, five_reset, today, now, tz, updated=None, since=None):
+def compute(settings, week, week_reset, five, five_reset, today, now, tz, updated=None, since=None, why=None):
     """The budget's status from the plan limits (pure: the tests drive it directly).
-    since: when the plan was reset inside this week, if it was."""
+    since: when the plan was reset inside this week, if it was. updated: when the numbers were last seen. Ones from before
+    today say nothing of today, and ones older than fleet.PACE_OLD nothing of a pace. why: what keeps new ones away."""
     s, h = settings, settings['hard']
     known = week is not None and bool(week_reset) and week_reset > now
     week_over = week is not None and bool(week_reset) and week_reset <= now
     if not known:
         week, today = None, None
+    if fleet_mod.before_today(updated, now, tz):
+        today = None
     # The 5-hour number counts only while its window is open. One from a window that has reset is not true any
     # more, and a blocked prompt brings no reply to replace it, so it must never keep a cap or the hard limit tripped.
     if five is not None and five_reset and five_reset > now:
@@ -178,7 +181,7 @@ def compute(settings, week, week_reset, five, five_reset, today, now, tz, update
         five_state = 'reset' if five is not None and five_reset else 'none' if five is None and known else 'unknown'
         five, five_reset = None, None
     lifted = bool(s.get('lifted_until')) and now < s['lifted_until']
-    pace = fleet_mod._projected(week, week_reset, now, since=since) if known else None
+    pace = fleet_mod._projected(week, week_reset, now, since=since, seen=updated) if known else None
     # Near the weekly reset, and only there, a day may use whatever the week still has left.
     room = room_today(week, today, week_reset, now) if known and week_reset - now <= ROOM_NEAR else None
     daily = _with_room(s['daily'], room)
@@ -191,7 +194,7 @@ def compute(settings, week, week_reset, five, five_reset, today, now, tz, update
     day = datetime.fromtimestamp(now, fleet_mod._zone(tz)).date().isoformat()
     st = {'known': known, 'day': day, 'tz': tz if isinstance(tz, str) else str(tz), 'now': now,
           'today': today, 'room': room, 'daily': daily, 'hard_daily': hard_cap, 'week': week, 'week_reset': week_reset if known else None, 'projected': pace,
-          'week_over': week_over, 'five_hour': five, 'five_hour_reset': five_reset, 'five_hour_state': five_state, 'updated': updated,
+          'week_over': week_over, 'five_hour': five, 'five_hour_reset': five_reset, 'five_hour_state': five_state, 'updated': updated, 'why_old': why,
           'over_daily': over_daily, 'over_five_hour': over_five, 'over_budget': over_daily or over_five,
           'over_hard': over_hard, 'hard_reason': 'daily' if hard_daily else 'five_hour' if hard_five else None,
           'lifted': lifted, 'blocking': over_hard and not lifted}
@@ -206,9 +209,15 @@ def _hit(used, cap):
     return '' if used is None or cap is None or used < cap else ', reached' if used == cap else ', over'
 
 
+WHY_OLD = 'New ones come with a reply or the next usage report, which is asked for at least once an hour.'
+
+
 def summary_text(s, st, tz=None):
     """What the usage MCP tool says: one short paragraph. Reset times are in `tz`, the server's zone."""
     now, tz = st['now'], st['tz'] if tz is None else tz
+    age = now - st['updated'] if isinstance(st['updated'], (int, float)) and st['updated'] > 0 else None
+    old = age is not None and age > fleet_mod.PACE_OLD
+    used = 'used at least' if old else 'used'  # use only grows inside a week
     if not st['known'] and st['five_hour'] is None:
         if st['week_over']:
             return ('The week has reset and no chat has replied since, so Switchboard has no new plan numbers yet. '
@@ -217,18 +226,18 @@ def summary_text(s, st, tz=None):
     parts = []
     raised = ', raised to use what is left before the reset'
     if st['today'] is None:
-        parts.append('Today: not known yet' + (f' (daily budget {fmt(s["daily"])}).' if s['daily'] is not None else '.'))
+        parts.append(('Today: not known, the numbers are from before today' if st['week'] is not None and fleet_mod.before_today(st['updated'], now, tz) else 'Today: not known yet') + (f' (daily budget {fmt(s["daily"])}).' if s['daily'] is not None else '.'))
     elif s['daily'] is None:
-        parts.append(f'Today used {fmt(st["today"])} of the weekly limit (no daily budget).')
+        parts.append(f'Today {used} {fmt(st["today"])} of the weekly limit (no daily budget).')
     else:
         a, b = fmt_pair(st['today'], st['daily'])
-        parts.append(f'Today used {a} of the weekly limit (daily budget {b}' + (raised if st['daily'] > s['daily'] else '')
+        parts.append(f'Today {used} {a} of the weekly limit (daily budget {b}' + (raised if st['daily'] > s['daily'] else '')
                      + _hit(st['today'], st['daily']) + ').')
     if st['week'] is None:
         parts.append('Week: the week has reset; new numbers come with the next reply.' if st['week_over'] else 'Week: not known.')
     else:
         at = when(st['week_reset'], now, tz)
-        parts.append(f'Week: {fmt(st["week"])} used' + (f', on pace for {fmt(st["projected"])}' if st['projected'] is not None else '')
+        parts.append(f'Week: {"at least " if old else ""}{fmt(st["week"])} used' + (f', on pace for {fmt(st["projected"])}' if st['projected'] is not None else '')
                      + (f', resets {at}' if at else '') + '.')
     h = s['hard']
     unchecked = st['five_hour_state'] == 'none'  # a 5-hour cap with no 5-hour number to hold it against
@@ -258,9 +267,9 @@ def summary_text(s, st, tz=None):
             parts.append(f'Hard limit: {lim}, reached; new prompts are blocked.')
         else:
             parts.append(f'Hard limit: {lim}.')
-    age = now - st['updated'] if isinstance(st['updated'], (int, float)) and st['updated'] > 0 else None
     if age is not None and age >= OLD_NUMBERS:
-        parts.append(f'These numbers are from {notes._left(age)} ago; they update when a chat replies.')
+        parts.append(f'These numbers are from {notes._left(age)} ago' + (', too old to work out a pace. ' if old else '. ')
+                     + (st.get('why_old') or WHY_OLD))
     return ' '.join(parts)
 
 
@@ -312,6 +321,7 @@ class Budget:
         # again by the thread that holds it). Two devices changing the budget, or a lift during a check, each read
         # the file, changed their part and wrote all of it back, and one of the two changes was lost.
         self.lock, self.busy = threading.RLock(), threading.Lock()
+        self.kept = self._state().get('kept')  # the numbers that reached the hard limit (_keep)
         self.hard = None  # the day the hard limit was last acted on, also when that could not be written down
 
     # ---- settings
@@ -363,6 +373,8 @@ class Budget:
         f = self.app.fleet
         other = self.account != ACCOUNT_DEFAULT
         lim = (f.limits(now, account=self.account) if other else f.limits(now)) if hasattr(f, 'limits') else {}
+        s = self.settings()
+        lim = self._keep(s, lim, now)
         week, reset = lim.get('seven_day'), lim.get('seven_day_reset')
         h = f.history_for(self.account) if other and hasattr(f, 'history_for') else getattr(f, 'history', None)
         today = since = None
@@ -371,14 +383,59 @@ class Budget:
             since = h.since(reset) if hasattr(h, 'since') else None
         except Exception:  # today is unknown then; the 5-hour limit does not need the history
             log('usage history failed: ' + traceback.format_exc())
-        st = compute(self.settings(), week, reset, lim.get('five_hour'), lim.get('five_hour_reset'), today, now,
-                     self._tz(), lim.get('updated'), since)
+        st = compute(s, week, reset, lim.get('five_hour'), lim.get('five_hour_reset'), today, now,
+                     self._tz(), lim.get('updated'), since, self._why())
+        self._keep_put(s, st, lim)
         if other and hasattr(f, 'metered') and f.metered(self.account):
             # An API account (Silk Compute) pays by credit: no plan limits, so no budget by them and no hard stop.
             st.update(metered=True, blocking=False, over_budget=False, over_hard=False, notice=None, block=None,
                       summary='This account pays by credit on its API, so it has no plan limits to budget. '
                               'Its balance is on its usage page.')
         return st
+
+    def _keep(self, s, lim, now):
+        """The plan numbers, with the ones that reached the hard limit in place of any that is lower by no more than
+        rounding (fleet.SAID_ROUND). A point taken off a number that was rounded up, or was old, must not let the limit
+        go. A number lower than that does, and so does a window that ended. The week's is kept for its day."""
+        kept = self.kept if s['hard']['on'] and isinstance(self.kept, dict) else {}
+        out, num = dict(lim), fleet_mod._isnum
+        for k in ('seven_day', 'five_hour'):
+            was, v, end = kept.get(k), lim.get(k), lim.get(k + '_reset')
+            if k == 'seven_day' and kept.get('day') != self._day(now):
+                continue
+            if isinstance(was, list) and len(was) == 2 and all(map(num, (*was, v, end))) \
+                    and abs(end - was[1]) <= fleet_mod.RESET_SLACK and 0 < was[0] - v <= fleet_mod.SAID_ROUND:
+                out[k] = was[0]
+        return out
+
+    def _keep_put(self, s, st, lim):
+        """Remember the numbers that reached the hard limit, also over a restart, and forget them once they don't."""
+        if st['over_hard']:
+            new = dict({k: [lim[k], lim[k + '_reset']] for k in ('seven_day', 'five_hour')
+                        if lim.get(k) is not None and lim.get(k + '_reset')}, day=st['day'])
+        elif s['hard']['on'] and lim.get('seven_day') is None and lim.get('five_hour') is None:
+            return  # nothing is known right now (the server just started)
+        else:
+            new = None
+        with self.lock:
+            if new == self.kept:
+                return
+            self.kept = new
+            state = self._state()
+            state['kept'] = new
+            try:
+                _jsave(self.state_path, state)
+            except (durable.Broken, OSError) as e:  # kept in memory
+                log(f'budget: {e}')
+
+    def _day(self, now):
+        return datetime.fromtimestamp(now, fleet_mod._zone(self._tz())).date().isoformat()
+
+    def _why(self):
+        try:
+            return fleet_mod.why_old(*self.app.fleet.account(account=self.account))
+        except Exception:  # only the reason is missing then
+            return None
 
     def agent_view(self):
         """What every poll tells the agents (fleet.Fleet._list_req), for their hooks and the usage MCP tool."""

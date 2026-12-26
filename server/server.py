@@ -565,22 +565,23 @@ class App:
 
     def _push(self, title, body, url, kind='jobs', group=None):
         """One notification to every iPhone, unless its kind is turned off in Settings. `group`: pushes with the same
-        one replace each other on the phone instead of piling up."""
+        one replace each other on the phone instead of piling up. The log gets only the kind: a title can be a chat's name or a
+        question, and the link names the chat."""
         if not options_mod.notify_clean(self._prefs_raw().get('notify')).get(kind, True):
-            log(f'push {title!r} {url} not sent: {kind} notifications are off')
+            log(f'push {kind} not sent: these notifications are off')
             return
-        log(f'push {title!r} {url}')
         p = self.prefs()
         if options_mod.quiet_now(p['quiet_hours'], self.clock()):
-            log('push not sent: quiet hours')
+            log(f'push {kind} not sent: quiet hours')
             return
+        log(f'push {kind}')
         if p['hide_alert_text']:
             title, body = 'Switchboard', options_mod.HIDDEN.get(kind, 'A chat needs you.')
             url = re.sub(r'^/s/[^/]+/', '/s/-/', url)  # Apple can read it, and it names the computer
         try:
             self.pusher(title, body, url, kind, group)
         except Exception:
-            log('push failed: ' + traceback.format_exc())
+            log(f'push {kind} failed: ' + traceback.format_exc())
 
     def _push_guard(self, evt):
         num = lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e12 else 0  # a hook's own words
@@ -1413,6 +1414,8 @@ class App:
             return {'ok': False, 'need': 'terminal', 'error': f'This chat is open in a terminal on {self._label(name)}. Type your message there.'}
         if s.get('status') == 'waiting':
             raise HttpError(409, 'This chat is asking something. Answer that first, then send your message.')
+        if origin in features_mod.APP_ORIGINS:
+            self.feat.subs.wrote(name, sid)
         if s.get('agent') in fleet_mod.ACP:  # nothing is resumed there: that computer takes it, and it waits its turn
             return self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {}), **(agreed or {})},
                                                   # the same message always goes under the same id there, and is taken once
@@ -1920,6 +1923,8 @@ class App:
                         del self.overlay[k]
                 self.overlay[(name, sid)] = dict(self.overlay.get((name, sid)) or {}, **o, at=self.clock())
             self.bump()
+        if why == 'prompt':
+            self.feat.subs.wrote(name, sid, typed=True)
         if why in ('prompt', 'stop'):
             self.feat.todo.heard(name, body)
         if why != 'status':  # the status line changes all the time; its numbers need no confirming
@@ -4351,13 +4356,13 @@ class Pushers:
             seen.append(self.apns.push(tok, title, body, url, thread=kind, collapse=group, sandbox=sb))
             return seen[-1]
         try:
-            got = self.router.send(tok, call, lambda line: log('apns ' + line))
+            got = self.router.send(tok, call, lambda line: log(f'apns {kind} {line}'))
             status, resp = seen[-1] if seen else (0, '')
             why = None if got == self.m.SENT else self.m.why(status, resp or '')
             if got == self.m.GONE:
                 self.app.token_gone('devices.json', tok)
         except Exception as e:
-            log(f'apns {str(tok)[:8]} failed: {e}')
+            log(f'apns {kind} {self.m.phone_id(tok)} failed: {e}')
             got, why = self.m.FAILED, f'The home computer could not send it: {e}'
         return got, why
 
@@ -4402,7 +4407,7 @@ class Pushers:
                 if got == self.m.GONE:
                     self.app.token_gone('widget_tokens.json', tok)
             except Exception as e:
-                log(f'widget push {str(tok)[:8]} failed: {e}')
+                log(f'widget push {self.m.phone_id(tok)} failed: {e}')
 
     def clear(self, group, before):
         """The alert sent with this `group` is answered or dismissed: every phone whose app can take it off its screen
@@ -4416,7 +4421,7 @@ class Pushers:
                 if got == self.m.GONE:
                     self.app.token_gone('devices.json', tok)
             except Exception as e:
-                log(f'clear push {str(tok)[:8]} failed: {e}')
+                log(f'clear push {self.m.phone_id(tok)} failed: {e}')
 
     def live(self, tok, state, end, dismiss_after):
         """True: the token is gone. 'retry': Apple was not reached, worth another try (App._live). Else False."""

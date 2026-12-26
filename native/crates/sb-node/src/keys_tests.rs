@@ -213,6 +213,7 @@ async fn computer_at(dir: &Path, hub: SocketAddr, server: SocketAddr, bind: Sock
         server_json: dir.join("server.json"),
         roster: dir.join("roster.json"),
         blocked: dir.join("blocked.json"),
+        port: dir.join("node-port.json"),
         roster_state: dir.join("roster-state.json"),
     };
     let ports = Ports {
@@ -452,6 +453,7 @@ async fn a_computer_pairs_with_a_link_reaches_home_and_is_cut_off_when_removed()
     assert_eq!((status, v["ok"].as_bool(), v["role"].as_str()), (200, Some(true), Some("home")), "{v}");
     assert!(v["machine"].is_null() && v["devices"] == 0, "{v}");
     assert!(hd.join("device.key").exists() && hd.join("keys.lock").exists());
+    assert!(!hd.join("node-port.json").exists(), "it was told where to listen");
     let mut c = TcpStream::connect(home.ports.control).await.unwrap();
     let req = format!(
         "GET /status HTTP/1.1\r\nHost: {}\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n",
@@ -531,9 +533,27 @@ async fn a_computer_pairs_with_a_link_reaches_home_and_is_cut_off_when_removed()
     assert_eq!((status, v["ok"].as_bool()), (200, Some(true)), "{v}");
     assert_eq!(*hub.unpaired.lock().unwrap(), vec!["laptop".to_string()]);
     until("the member hears it", || member.status().is_ok_and(|s| s.home.is_some_and(|h| h.refused))).await;
-    assert_eq!(get_through(member.ports.api_forward.unwrap()).await, None);
-    let s = member.status().unwrap();
-    assert!(s.problems.iter().any(|p| p.contains("no longer lists this computer")), "{:?}", s.problems);
+    // It goes on dialing. Nothing from home comes through, and it never counts as connected: a request here gets no
+    // answer, or this computer's own one that home is away (standin.rs), which begins after `away_after`.
+    let end = tokio::time::Instant::now() + Duration::from_secs(4);
+    let looks = async {
+        while tokio::time::Instant::now() < end {
+            let s = member.status().unwrap();
+            assert!(!s.home.unwrap().connected, "it was turned down");
+            assert!(s.problems.iter().any(|p| p.contains("no longer lists this computer")), "{:?}", s.problems);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let asks = async {
+        while tokio::time::Instant::now() < end {
+            if let Some(a) = get_through(member.ports.api_forward.unwrap()).await {
+                assert!(a.starts_with("HTTP/1.1 503") && a.contains("home_away"), "{a}");
+                assert!(!a.contains("hello from home"), "{a}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::join!(looks, asks);
     let (status, _) = control(&home, "POST", "/devices/remove", Some(json!({"id": id}))).await;
     assert_eq!(status, 404);
     let (_, v) = control(&home, "GET", "/devices", None).await;
@@ -1104,6 +1124,40 @@ async fn the_key_is_free_as_soon_as_its_helper_lets_go_of_it() {
     k.shutdown().await;
     assert!(copy(&k.places.lock).try_lock().is_ok());
     drop(started);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_home_that_starts_at_another_address_is_found_there_by_the_computer_it_calls() {
+    let (_hub, hub_addr) = fake_hub().await;
+    let (hd, md) = (scratch("home"), scratch("member"));
+    let was = free_port().await;
+    let home = computer_at(&hd, hub_addr, hub_addr, was).await;
+    keys_on(&hd);
+    home.tick().await;
+    let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
+    let member = computer(&md, hub_addr, hub_addr).await;
+    member.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    member.tick().await;
+    let id = member.runtime().unwrap().id;
+    let knows_it = || {
+        let rt = home.runtime().unwrap();
+        let held = rt.home.as_ref().unwrap().held.get();
+        held.is_some_and(|h| h.body.devices.iter().any(|d| d.id == id && !d.addrs.is_empty()))
+    };
+    looking_at(&[&home, &member], || connected(&member) && knows_it()).await;
+    home.shutdown().await;
+    until("it hears that home is gone", || !connected(&member)).await;
+
+    let taken = tokio::net::UdpSocket::bind(was).await.unwrap();
+    let now = free_port().await;
+    let home = computer_at(&hd, hub_addr, hub_addr, now).await;
+    let home_id = member.status().unwrap().home.unwrap().id;
+    looking_at(&[&home, &member], || member.runtime().unwrap().ep.called_from(&home_id) == Some(now)).await;
+    looking_at(&[&home, &member], || connected(&member)).await;
+    drop(taken);
+    for k in [&home, &member] {
+        k.shutdown().await;
+    }
 }
 
 /// A home computer, and a computer linked to it only by key whose helper an update replaces once the flag is set,

@@ -47,6 +47,7 @@ class Base(unittest.TestCase):
         put(c / 'device.key.next', 'N' * 32)
         put(c / 'member.key.old', 'M' * 32)
         put(c / 'blocked.json', '{}')
+        put(c / 'node-port.json', '{}')
         put(c / 'home-move.json', '{}')
         put(c / 'home-other.json', '{}')
         put(c / 'home-change.lock', '')
@@ -96,7 +97,7 @@ class PackTest(Base):
             'config/server.json', 'config/fleet.json', 'config/term.key', 'config/stars.json', 'config/backup.key',
             'config/roster.json', 'state/paired.json', 'state/paired.json.bak', 'state/roster-state.json',
             'state/nodes.json', 'state/threads.json', 'state/library/tool/run.sh', 'state/library.json'})
-        for never in ('node.json', 'device.key', 'keys.lock', 'server.log', 'browse_index', 'machines.json',
+        for never in ('node.json', 'node-port', 'device.key', 'keys.lock', 'server.log', 'browse_index', 'machines.json',
                       '.bad-', '.tmp', 'home-move', 'blocked', 'member.key', 'app/', 'python/', 'downloads/'):
             self.assertFalse([n for n in names if never in n], never)
 

@@ -489,7 +489,7 @@ EOF
   else uninstall_hub; uninstall_last; uninstall_node; fi
   if [ "$purge" = 1 ]; then
     # (the node's own files: an older one leaves some, and one that still ran makes its locks again)
-    [ "$node" = 2 ] || rm -f "$CFG"/{node,roster,blocked}.json{,.bak,.bad-*} "$CFG"/device.key{,.bak,.bad-*} "$CFG"/{keys,node}.lock \
+    [ "$node" = 2 ] || rm -f "$CFG"/{node,node-port,roster,blocked}.json{,.bak,.bad-*} "$CFG"/device.key{,.bak,.bad-*} "$CFG"/{keys,node}.lock \
       "$SHARE"/{paired,roster-state}.json{,.bak,.bad-*}
     rmdir "$SHARE" "$CFG" 2>/dev/null
     for d in "$SHARE" "$CFG"; do

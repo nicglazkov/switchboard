@@ -280,6 +280,8 @@ switchboard-node home status
 
 Other forms:
 
+- `home stay`: keeps this computer as the home computer when `home status` says that another one was made home and
+  can't be reached. That one steps back when it comes back.
 - `home move COMPUTER`: moves the home computer to that paired computer. Add `--retire` to have the old one
   keep no key and leave the list. The move goes on if you close the command, and `home status` says how far it
   is.

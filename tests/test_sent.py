@@ -667,10 +667,63 @@ class Asked(SentBase):
         c = self.check()
         self.assertEqual((c['state'], c['report'], self.task(self.id)['state']), ('done', 'All done.', 'done'))
 
-    def test_claude_codes_own_word_that_it_asked(self):
-        self.f.report = 'Built it.\n\nTell me which icon to use.'
+    def test_blocked_is_not_called_a_question(self):
+        """Claude Code says blocked of a chat that wants something and of one that couldn't do everything. Only that is passed on."""
+        left = '**Left:** the two calls. They need a chat the user started directly, or the user running them. '
+        for end in (left + "Nothing needs the user's decision, so the to-do list is unchanged.",
+                    left + 'I have nothing for the user to decide, so I added nothing to their to-do list.',
+                    left + 'To get them, ask the chat that started this one to allow it.', left + 'Each call was made once.',
+                    'Tell me which icon to use.', 'I need the API key to go on.', 'I can do A or B. Your call.', '- Tell me which port to use.\n- Send me the key.',
+                    'Sag mir bitte, welches Symbol ich nehmen soll.', 'Should I go on?\n\nNothing is changed so far.'):
+            with self.subTest(end):
+                self.setUp()
+                self.f.report = f'Built it.\n\n**Changed:** app/Widget.swift\n\n{end}'
+                self.turn(status='idle', state='blocked')
+                c = self.check()
+                self.assertEqual((c['state'], c['asked'], c['question'], c['blocked'], c['report']), ('asked', 'report', None, True, self.f.report))
+                for words in ('It may want something, or it may not have finished', 'Read the end of its report', "If it doesn't, don't pass it on"):
+                    self.assertIn(words, c['note'])
+                self.assertNotIn('ended with a question', c['note'])
+                self.assertTrue(self.check()['question_read'])
+                self.look(features.SENT_STOP_AFTER + 1)
+                self.assertEqual((self.check()['state'], self.f.verbs('stop')), ('asked', []))
+
+    def test_blocked_with_a_question_at_the_end_is_one(self):
+        self.asks(state='blocked')
+        c = self.check()
+        self.assertEqual((c['state'], c['question'], c.get('blocked')), ('asked', self.QUESTION, None))
+        self.assertIn('ended with a question', c['note'])
+
+    def test_a_second_report_after_a_blocked_one(self):
+        for seen_working in (True, False):  # False: all of it between two looks
+            with self.subTest(seen_working):
+                self.setUp()
+                self.f.report = 'Did one of two.\n\n**Left:** the other one.'
+                self.turn(status='idle', state='blocked')
+                self.assertTrue(self.check()['blocked'])
+                if seen_working:
+                    self.turn(status='busy', state='working')
+                    c = self.check()
+                    self.assertEqual((c['state'], c['report'], c.get('blocked')), ('working', None, None))
+                self.f.report = 'All done.'
+                self.turn(status='idle', state='done')
+                c = self.check()
+                self.assertEqual((c['state'], c['report'], c.get('blocked'), c.get('note')), ('done', 'All done.', None, None))
+
+    def test_a_blocked_one_that_is_passed_on(self):
+        """The person is told that it stopped, not that its last paragraph is a question."""
+        self.f.report = 'Did one of two.\n\n**Left:** the other one.'
         self.turn(status='idle', state='blocked')
-        self.assertEqual((self.check()['state'], self.check()['question']), ('asked', 'Tell me which icon to use.'))
+        self.check()
+        self.app.post(f'/api/dispatch/{self.id}/pass_on', {})
+        self.assertEqual(self.listed(), [('waiting', 'needs')])
+        self.assertEqual((self.row()['needs'], self.row()['sent']['question']), (features.BLOCKED_NEEDS, ''))
+        self.assertIn('The user sees it in Needs you', self.check()['note'])
+
+    def test_what_the_chat_that_started_a_blocked_sub_chat_is_told(self):
+        note = features.Dispatch._blocked_note
+        self.assertIn("answer it with tell_chat, or ask the user. If it doesn't, don't tell the user that it asked a question.", note({'sub': True}, 'Desk'))
+        self.assertIn('only they can answer it', note({'sub': True, 'passed_on': 5}, 'Desk'))
 
     def test_an_agent_that_was_refused_permission_is_not_done(self):
         needs = 'Antigravity asked for permission and was refused without you. The chat says why.'

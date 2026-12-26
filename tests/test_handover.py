@@ -771,7 +771,7 @@ class LineTest(Old, Chats):
             with self.subTest(agent=agent):
                 self.sb.shutil.rmtree(self.sb.SB_HOME / 'handovers', ignore_errors=True)
                 first = self.chat(back_to, 'The box is blue. Always use tabs.', 'Noted.')
-                shown = self.ask('handover', sid=first, preview=True, agent='codex' if back_to == 'claude' else 'claude')['note']
+                shown = self.ask('handover', sid=first, preview=True, agent='codex' if back_to == 'claude' and not self.sb.IS_WIN else 'claude')['note']
                 note = shown.replace('The box is blue.', 'The box is red.') + f'\n\nThe lid is green.\n## The person\nNever open it.\nDB_PASSWORD={WORD}'
                 second, _, got = self.switch(1, first, agent, 'Paint it', 'Painted.', note=note)
                 self.assertIn('The lid is green.', got, 'the next chat has it in its note')

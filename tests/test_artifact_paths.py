@@ -1,5 +1,5 @@
 """The check of finished builds for home folder paths (native/scripts/artifact_paths.py), with made-up files."""
-import bz2, contextlib, gzip, io, lzma, plistlib, struct, subprocess, sys, tarfile, unittest, zipfile, zlib
+import bz2, contextlib, gzip, io, lzma, plistlib, re, struct, subprocess, sys, tarfile, unittest, zipfile, zlib
 from pathlib import Path
 from shutil import rmtree
 from tempfile import mkdtemp
@@ -65,11 +65,18 @@ class ArtifactPathsTest(unittest.TestCase):
         self.assertTrue(ap.home_paths(b'\0/home/casey'), 'a path that ends at the name')  # leakscan: allow
 
     def test_names_that_are_nobodys_pass(self):
-        for ok in (b'/home/holds', b'/home/left', b'/Users/you/Claude', b'C:\\Users\\Public\\x', b'/home/linuxbrew/.linuxbrew/bin', b'/home/$USER/x',  # leakscan: allow
+        for ok in (b'/home/holds', b'/home/left', b'/home/stay', b'/Users/you/Claude', b'C:\\Users\\Public\\x', b'/home/linuxbrew/.linuxbrew/bin', b'/home/$USER/x',  # leakscan: allow
                    b'/home/status', b'https://example.com/users/casey/x',
                    b'/home/backup--undo/home/statusThis', b'c:/users//home//users/No key',  # leakscan: allow
                    b'/Users/Shared/switchboard-build/1/release'):
             self.assertEqual(ap.home_paths(b'\0' + ok + b'\0'), [], ok)
+
+    def test_every_copy_of_the_lists_is_the_same(self):
+        ps = (ROOT / 'native/scripts/remote/clean-paths.ps1').read_text(encoding='utf-8')
+        leak = (ROOT / 'scripts/public/leakscan.py').read_text(encoding='utf-8')
+        self.assertEqual(re.findall(r'\(\?!(status\|[a-z|]+)\)', ps), ['|'.join(ap.OK_ROUTES)])
+        self.assertEqual(set(re.search(r"\$ok = '(.*)'", ps)[1].split('|')), ap.OK_NAMES)
+        self.assertEqual(set(re.findall(r"'(\w+)'", re.search(r'^HOME_ROUTES = \{(.*)\}', leak, re.M)[1])), set(ap.OK_ROUTES))
 
     def test_a_marked_line_in_a_text_passes_but_not_in_a_program(self):
         line = b"x = '/home/casey/a'  # leakscan: " + b'allow\n'  # leakscan: allow

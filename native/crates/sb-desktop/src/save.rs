@@ -123,6 +123,10 @@ impl Saver {
         self.wait(QUIT_WAIT)
     }
 
+    fn stay(&self) {
+        self.lock().quitting = false;
+    }
+
     /// What `path` will hold once its last write is done. The outer None: no write is under way, so the disk has it.
     fn unwritten(&self, path: &Path) -> Option<Option<Vec<u8>>> {
         let g = self.lock();
@@ -167,6 +171,13 @@ pub fn finish() {
         && !s.finish()
     {
         log::warn!("the disk is slow: quitting without the last save");
+    }
+}
+
+/// The restart `finish` was called for failed and the app stays open: saves are in the background again.
+pub fn stay() {
+    if let Some(Some(s)) = SAVER.get() {
+        s.stay();
     }
 }
 
@@ -263,6 +274,25 @@ mod tests {
         assert!(done.recv_timeout(Duration::from_millis(50)).is_err(), "this one is waited for too");
         go.send(()).unwrap();
         assert_eq!(done.recv_timeout(LONG).unwrap(), "saved");
+    }
+
+    #[test]
+    fn a_restart_that_failed_leaves_saving_in_the_background() {
+        let (s, started, go) = slow();
+        assert!(s.finish());
+        s.stay();
+        let (done_tx, done) = mpsc::channel();
+        let s2 = s.clone();
+        std::thread::spawn(move || {
+            s2.save(put("a", "1", true));
+            let _ = done_tx.send(());
+        });
+        started.recv_timeout(LONG).unwrap();
+        // the disk is stuck in that write, and the window goes on
+        let waited = done.recv_timeout(QUIT_WAIT / 2).is_err();
+        go.send(()).unwrap();
+        assert!(!waited, "the save waited for the disk");
+        assert!(s.wait(LONG));
     }
 
     #[test]

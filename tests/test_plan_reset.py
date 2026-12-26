@@ -72,6 +72,20 @@ class HelperTest(unittest.TestCase):
         self.report(rep(NOW - MIN, 40))
         self.assertEqual(self.week()[0], 41)
 
+    def test_an_old_number_a_point_higher_is_not_rounding(self):
+        # Seen before the reset, three days ago. Use has climbed back to a point under it (#847).
+        self.chat(0, 55, NOW - 3 * DAY)
+        self.chat(1, 53, NOW - 10)               # a reply since the report, a point behind it
+        self.report(rep(NOW - 6 * MIN, 54))
+        got = self.sb.latest_limits(NOW)
+        self.assertEqual((got['seven_day'], got['updated']), (54, NOW - 6 * MIN))
+
+    def test_a_report_confirms_a_number_rounded_up(self):
+        self.chat(0, 41, NOW - HOUR)
+        self.report(rep(NOW - MIN, 40))
+        got = self.sb.latest_limits(NOW)
+        self.assertEqual((got['seven_day'], got['updated']), (41, NOW - MIN))
+
     def test_a_computer_that_does_not_ask_learns_it_from_the_poll(self):
         self.chat(0, 90, NOW - 2 * HOUR)
         self.chat(1, 5, NOW - MIN)
@@ -137,6 +151,34 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((s['seven_day'], s['limits_updated']), (3, NOW + HOUR))
         self.assertEqual(self.poll(NOW + 2 * HOUR, laptop=old)['seven_day'], 3)   # and comes back
         self.assertEqual(self.f.usage()['week']['pct'], 3)
+
+    def test_a_number_from_before_the_reset_a_point_higher(self):
+        # What two helpers sent: one still has the 55 from before the reset (#847).
+        s = self.poll(NOW, desk={'limits': lim(55, NOW - 3 * DAY), 'account': rep(NOW - 6 * MIN, 54)},
+                      laptop={'limits': lim(54, NOW - 6 * MIN)})
+        self.assertEqual((s['seven_day'], s['limits_updated']), (54, NOW - 6 * MIN))
+
+    def test_another_accounts_newer_report_wins_whatever_the_clocks_say(self):
+        for skew in (-20 * MIN, 0, 20 * MIN):         # the desk's clock is ahead, right, behind
+            self.skew = {'desk': skew}
+            at = NOW - 10 * MIN - skew
+            self.poll(NOW, desk={'limits': None, 'accounts': [{'id': 'work', 'name': 'Work', 'limits': lim(90, at), 'usage': rep(at, 90)}]},
+                      laptop={'limits': None, 'accounts': [{'id': 'work', 'name': 'Work', 'limits': lim(3, NOW), 'usage': rep(NOW, 3)}]})
+            got = self.f.limits(account='work')
+            with self.subTest(skew):
+                self.assertEqual((got['seven_day'], got['updated']), (3, NOW))
+
+    def test_old_numbers_give_no_pace_and_no_today(self):
+        s = self.poll(NOW, desk={'limits': lim(50, NOW - 90 * MIN)})
+        self.assertIsNotNone(s['week_projected'])
+        self.assertIsNotNone(self.f.usage()['week']['pace'])
+        s = self.poll(NOW, desk={'limits': lim(50, NOW - 2 * DAY)})
+        self.assertEqual((s['seven_day'], s['week_projected']), (50, None))
+        self.assertEqual(notes.pick([], s, NOW)['text'], 'Your usage numbers are from 2 days ago. New ones come only with a reply, because no computer here can ask for a usage report.')
+        away = notes.pick([], self.poll(NOW, desk={'limits': lim(50, NOW - 2 * DAY), 'account': rep(None, error='Not signed in.'), 'features': ['account_usage']}), NOW)
+        self.assertEqual(away['text'], 'Your usage numbers are from 2 days ago. The last try to get new ones failed: Not signed in.')
+        u = self.f.usage()
+        self.assertEqual((u['week']['pct'], u['week']['pace'], u['days'][-1]['used']), (50, None, None))
 
     def test_an_old_helper_that_still_takes_the_highest(self):
         # It asked for the report itself, and its own merged number is still the one from before.

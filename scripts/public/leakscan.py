@@ -37,7 +37,7 @@ SKIP_DIRS = {'.git', 'target', 'node_modules', '__pycache__', '.pytest_cache', '
 DOC_IPS = re.compile(r'^(192\.0\.2|198\.51\.100|203\.0\.113)\.')
 PLACEHOLDER_USERS = {'you', 'yourname', 'shared', 'public', 'runner', 'example'}
 # Not folders: the paths of the helper's own API for the home computer (sb-node control.rs, own.rs).
-HOME_ROUTES = {'status', 'move', 'backup', 'restore', 'receive', 'commit', 'discard', 'holds', 'left'}
+HOME_ROUTES = {'status', 'stay', 'move', 'backup', 'restore', 'receive', 'commit', 'discard', 'holds', 'left'}
 OK_EMAIL_DOMAINS = ('example.com', 'example.org', 'example.net', 'users.noreply.github.com',
                     'anthropic.com', 'example', '.local', '.lan', '.internal', '.ts.net')
 # GitHub's own addresses: it commits pull request merge refs and web-UI merges, and Dependabot's update messages name

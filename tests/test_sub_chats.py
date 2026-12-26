@@ -90,6 +90,7 @@ class Base(unittest.TestCase):
         self.f, self.state, self.pushes = f or Three(), state or Path(mkdtemp()), []
         app = server.App(fleet.Fleet(MACH, self.f), state_dir=self.state, web_dir=self.state, sleep=lambda s: None, poll_every=0,
                          retry_waits=(0, 0), cfg_dir=Path(mkdtemp()), pusher=lambda *a: self.pushes.append(a), clock=clock)
+        app.fleet.clock = clock
         app._refresh_soon = lambda *a, **k: None
         app._poll_soon = lambda *a, **k: None
         app.post('/api/prefs', {'antigravity': agy})
@@ -392,6 +393,818 @@ class RightsTest(Base):
         self.no(404, self.app.post, f'/api/dispatch/{did}/pass_on', {'from': {'machine': 'desk', 'sid': OTHER}})
         task = self.app.post('/api/dispatch', {'from': {'machine': 'desk', 'sid': FROM}, 'machine': 'tower', 'task': 'x', 'folder': ''})['id']
         self.no(404, self.tell, task)  # a run_on task is no sub-chat
+
+
+class Limits(Base):
+    ASK = 'Try again in a few seconds'
+
+    def wakes(self, old, new=OTHER, jid='w1', at='desk', listed=True, **kw):
+        """`old` was just woken: it runs as `new`, and the job that woke it isn't done."""
+        job = dict({'kind': 'message', 'machine': at, 'plan': {'req': {'verb': 'say', 'sid': old}}, 'state': 'running', 'out': time.time()}, **kw)
+        self.app.jobs[jid] = job
+        if listed:
+            self.f.rows[at].append(chat(new, title='x'))
+            self.look()
+        return job
+
+    def look(self):
+        self.app.fleet.poll()
+        self.app.sessions()
+
+    def run_on(self, sid=OTHER, at='desk'):
+        return self.app.post('/api/dispatch', {'from': {'machine': at, 'sid': sid}, 'machine': 'tower', 'task': 'x', 'folder': ''})
+
+    def under(self, sid=OTHER):
+        return self.app.post('/api/new', {'machine': 'desk', 'folder': 'p', 'prompt': 'x', 'parent': {'machine': 'desk', 'sid': sid}}, APP)
+
+    def calls(self, sid=OTHER):
+        return (lambda: self.start(sid=sid)), (lambda: self.run_on(sid)), (lambda: self.under(sid))
+
+    def refused(self, sid=OTHER, words='another chat', calls=None):
+        n = len(self.starts())
+        for call in calls or self.calls(sid):
+            self.assertIn(words.lower(), self.no(409, call).lower())
+        self.assertEqual(len(self.starts()), n)
+
+    def at_once(self):
+        return mock.patch.object(self.app, 'sleep', lambda s: self.fail('it waited'))
+
+    def goes(self, call):
+        """The call is let through."""
+        r = call()
+        self.assertTrue(r['ok'])
+
+    LOST = "can't tell whether another chat started"
+
+    def lost(self, sid, new=OTHER, ago=0, **kw):
+        """`sid` was woken, and nobody heard which chat that made. It is there."""
+        now = time.time()
+        return self.wakes(sid, new, **dict({'state': 'error', 'error': 'x', 'unclear': True, 'out': now - ago - 5, 'finished': now - ago}, **kw))
+
+    def forget_jobs(self):
+        """More than an hour later, after a restart."""
+        self.app.feat.after_poll()
+        self.app.jobs.clear()
+        with self.app.jobs_lock:
+            self.app._jobs_save()
+        self.make(self.f, self.state, clock=self.app.clock)
+        self.look()
+
+
+class LimitTest(Limits):
+    """What a sub-chat may not do holds from its first moment on, under every id it gets."""
+    def test_nothing_gets_through_while_it_is_woken(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid)
+        self.refused(words=self.ASK)
+
+    def test_nor_before_its_computer_lists_it(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid, listed=False)
+        self.assertIn(self.ASK, self.no(409, self.run_on))
+
+    def test_the_job_says_it_first(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid, state='done', sid=OTHER, finished=time.time())  # (nothing else is written down yet)
+        with self.at_once():
+            self.refused()
+
+    def test_it_waits_for_the_answer(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        job, looks = self.wakes(sid), []
+
+        def sleep(s):
+            looks.append(s)
+            if len(looks) == 3:
+                job.update(state='done', sid=OTHER, finished=time.time())
+        with mock.patch.object(self.app, 'sleep', sleep):
+            self.refused()
+        self.assertEqual(len(looks), 3)
+
+    def test_it_holds_after_a_restart(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        job = self.wakes(sid, listed=False, state='done', sid=OTHER, finished=time.time())
+        self.app.feat.job_done(dict(job))
+        self.f.rows['desk'] = [chat(OTHER, title='x')]
+        state, _ = self.state, self.make(self.f, self.state)
+        self.app.jobs.clear()
+        with self.app.feat.threads.lock:
+            self.app.feat.threads.chats.clear()  # the old chat is long forgotten
+        self.look()
+        with self.at_once():
+            self.refused()
+
+    def test_a_restart_in_the_middle(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid)
+        with self.app.jobs_lock:
+            self.app._jobs_save()
+        self.make(self.f, self.state)
+        self.assertTrue(self.app.jobs['w1']['unclear'])
+        self.look()
+        self.refused(words=self.LOST)
+
+    def test_each_way_to_go_on(self):
+        for kind in subchats.WAKES:
+            self.make()
+            _, sid = self.child()
+            self.look()
+            plan = {'src': 'desk', 'sid': sid, 'dst': 'tower'} if kind == 'continue' else {'req': {'sid': sid}}
+            self.wakes(sid, kind=kind, plan=plan, at='tower' if kind == 'continue' else 'desk')
+            self.assertIn(self.ASK, self.no(409, self.run_on, at='tower' if kind == 'continue' else 'desk'), kind)
+
+    def test_a_new_one_asks_before_its_start_is_done(self):
+        self.make()
+        self.f.fate['job'] = {'state': 'running'}
+        self.start()
+        until(lambda: any(j.get('out') for j in self.app.jobs.values()))
+        self.f.rows['desk'].append(chat(OTHER))
+        self.look()
+        self.refused(words=self.ASK)
+        self.f.fate['job'] = {'state': 'done', 'sid': OTHER}
+        until(lambda: self.app.feat.subs.links)
+        self.refused()
+
+    def test_a_wake_that_ended_without_saying_which_chat_it_made(self):
+        for end in ({'state': 'error', 'error': 'x', 'unclear': True}, {'state': 'done', 'unchecked': True, 'bg_id': 'abcd1234'}):
+            self.make()
+            _, sid = self.child()
+            self.look()
+            job = self.wakes(sid)
+            job.update(end, finished=time.time())
+            with self.at_once():
+                self.refused(words=self.LOST)
+            self.f.chat(sid).update(by={'machine': 'desk', 'sid': OTHER}, how='resumed')  # its computer knows
+            with self.at_once():
+                self.refused()
+
+    def test_done_without_saying_which_chat(self):
+        for end in ({'bg_id': 'abcd1234'}, {}):
+            for new_one in (False, True):
+                self.make()
+                if new_one:
+                    self.look()
+                    self.wakes(None, kind='start', plan={'req': {'verb': 'start'}, 'sub': True, 'sent': True}, state='done', finished=time.time(), **end)
+                else:
+                    _, sid = self.child()
+                    self.look()
+                    self.wakes(sid, state='done', finished=time.time(), **end)
+                self.refused(words=self.LOST)
+                if end:  # its computer lists it with the id it has there
+                    self.f.chat(OTHER)['bg_id'] = 'abcd1234'
+                    self.look()
+                    self.refused()
+                    if not new_one:
+                        self.forget_jobs()
+                        self.refused()
+
+    def test_another_background_id_proves_nothing(self):  # a Codex chat gets a new one each time it goes on
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid, state='done', finished=time.time(), bg_id='abcd1234')
+        self.f.chat(OTHER)['bg_id'] = 'ffff1234'
+        self.look()
+        self.refused(words=self.LOST)
+
+    def test_a_name_that_looks_like_the_next_part(self):
+        self.make()
+        old = 'cd' * 4 + OTHER[8:]
+        self.f.rows['desk'].append(chat(old, title='Fix the login page', folder='a', cwd='/w/a', status='stopped', started=time.time() - 9000, mtime=time.time() - 8000))
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid, listed=False)
+        self.f.rows['desk'].append(chat(OTHER, title='Fix the login page (part 2)', started=time.time() + 1))
+        self.look()
+        self.assertEqual(self.app.feat.threads.graph()[1][f'desk/{OTHER}'], (f'desk/{old}', 'fresh'))
+        self.refused(words=self.ASK)
+
+    def test_a_computer_that_was_away(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.lost(sid, ago=900, listed=False)
+        self.f.rows['desk'].append(chat(OTHER, started=time.time() - 902))
+        self.look()
+        self.refused(words=self.LOST)
+
+    def test_no_id_while_a_sub_chat_is_woken(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.f.chat(sid)['status'] = 'stopped'
+        self.wakes(sid, listed=False)
+        self.assertIn('which chat', self.no(409, self.run_on, None))
+        self.f.rows['desk'].append(chat(OTHER))
+        self.look()
+        self.assertIn('which chat', self.no(409, self.run_on, None))
+
+    def test_it_never_becomes_the_persons_by_waiting(self):
+        now = [time.time()]
+        self.make(clock=lambda: now[0])
+        _, sid = self.child()
+        self.look()
+        self.lost(sid)
+        self.forget_jobs()
+        with self.at_once():
+            self.refused(words=self.LOST)
+        self.f.chat(sid).update(by={'machine': 'desk', 'sid': OTHER}, how='resumed')  # its computer says it days later
+        self.look()
+        self.refused()
+
+    def test_the_person_writes_in_it(self):
+        say = lambda ua: self.app.post('/api/message', {'machine': 'desk', 'sid': OTHER, 'text': 'Go on.', 'when': 'idle'}, ua)
+        ping = lambda: self.app.ping({'machine': 'desk', 'session_id': OTHER, 'why': 'prompt'})
+        for kind, act, helps in (('background', lambda: say(APP), True), ('background', lambda: say('python'), False), ('background', ping, False),
+                                 ('interactive', ping, True), ('interactive', lambda: say('python'), False)):
+            self.make()
+            _, sid = self.child()
+            self.look()
+            self.lost(sid)
+            self.f.chat(OTHER)['kind'] = kind
+            self.look()
+            self.refused(words=self.LOST)
+            with self.subTest(kind=kind, helps=helps):
+                act()
+                if not helps:
+                    self.refused(words=self.LOST)
+                    continue
+                self.goes(self.run_on)
+                self.forget_jobs()
+                self.goes(self.under)
+
+    def test_writing_in_a_sub_chat_does_not_free_it(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.lost(sid)
+        for x in (sid, OTHER):
+            self.app.post('/api/message', {'machine': 'desk', 'sid': x, 'text': 'Go on.', 'when': 'idle'}, APP)
+        self.refused(sid)
+        self.f.chat(sid).update(by={'machine': 'desk', 'sid': OTHER}, how='resumed')  # it was one after all
+        self.look()
+        self.refused()
+
+    def test_a_new_chat_of_the_person_stays_theirs(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.lost(sid, listed=False)
+        self.app.post('/api/new', {'machine': 'desk', 'folder': 'p', 'prompt': 'x'}, APP)
+        until(lambda: self.app.feat.subs.own)
+        new = next(iter(self.app.feat.subs.own)).split('/')[1]
+        self.look()
+        self.forget_jobs()
+        for call in self.calls(new):
+            self.goes(call)
+
+    def test_the_doubt_goes_along(self):  # to what a chat of which nobody knows where it is from goes on as
+        third = 'cd' * 4 + OTHER[8:]
+        for more, asks in (({'jid': 'w2', 'new': third, 'sid': third}, third), ({'jid': 'w2', 'listed': False, 'sid': OTHER}, OTHER)):
+            self.make()
+            _, sid = self.child()
+            self.look()
+            self.wakes(sid, state='error', unclear=True, finished=time.time())
+            self.wakes(OTHER, state='done', finished=time.time(), **more)
+            self.refused(asks, self.LOST)
+        self.make()  # and it is woken in turn, which isn't done
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid, state='error', unclear=True, finished=time.time() - 700, out=time.time() - 710)
+        with self.app.feat.threads.lock:
+            self.app.feat.threads.chats[f'desk/{OTHER}']['seen'] = time.time() - 705
+        self.wakes(OTHER, jid='w2', new=third)
+        self.refused(third, self.ASK)
+
+    def test_a_message_that_keeps_its_id_changes_nothing(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid, state='done', sid=OTHER, finished=time.time())
+        self.wakes(OTHER, jid='w2', listed=False, state='done', sid=OTHER, finished=time.time())
+        self.refused()
+
+    def test_reading_a_handoff_does_not_make_it_somebody_elses(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid)
+        self.f.chat(OTHER)['handoff_of'] = FROM
+        self.look()
+        self.refused(words=self.ASK)
+
+    def test_a_new_chat_of_the_person_while_a_sub_chat_is_woken(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid, new='cd' * 4 + OTHER[8:])
+        self.wakes(None, jid='w2', kind='start', plan={'req': {'verb': 'start'}, 'by': 'you'}, state='done', sid=OTHER, finished=time.time())
+        with self.at_once():
+            self.goes(self.run_on)
+
+    def test_an_ordinary_chat_goes_on_at_once(self):
+        def alone():  # it was woken itself, and no sub-chat was
+            self.child()
+            self.wakes(FROM)
+
+        def known():  # it was there before the sub-chat was woken
+            _, sid = self.child()
+            self.f.rows['desk'].append(chat(OTHER))
+            self.look()
+            self.wakes(sid, new='cd' * 4 + OTHER[8:])
+
+        def failed():
+            _, sid = self.child()
+            self.wakes(sid, state='error', error='no room', finished=time.time())
+
+        def elsewhere():
+            _, sid = self.child()
+            self.wakes(sid, at='tower')
+            self.f.rows['desk'].append(chat(OTHER))
+            self.look()
+
+        def later():  # started after a wake that ended unclear can't start any more
+            _, sid = self.child()
+            self.wakes(sid, listed=False, state='error', unclear=True, out=time.time() - 1000, finished=time.time() - 900)
+            self.app.feat.subs.catch_up()
+            self.app.feat.subs._heard('w1', {'closed': time.time() - 10}, True)
+            self.f.rows['desk'].append(chat(OTHER, started=time.time()))
+            self.look()
+        for case in (alone, known, failed, elsewhere, later):
+            for n in range(3):
+                self.make()
+                case()
+                with self.at_once(), self.subTest(case=case.__name__, call=n):
+                    self.goes(self.calls()[n])
+
+    def test_an_ordinary_chat_woken_at_the_same_time_waits_for_its_own_job_only(self):
+        self.make()
+        _, sid = self.child()
+        self.look()
+        self.wakes(sid, new='cd' * 4 + OTHER[8:])
+        mine = self.wakes(FROM, jid='w2')
+        with mock.patch.object(self.app, 'sleep', lambda s: mine.update(state='done', sid=OTHER, finished=time.time())):
+            self.goes(self.run_on)
+
+    def test_a_task_sent_with_run_on_keeps_its_own_limit(self):
+        self.make()
+        did = self.run_on(FROM)['id']
+        sid = self.until(did, 'working')['sid']
+        self.look()
+        self.wakes(sid, at='tower')
+        self.assertIn(self.ASK, self.no(409, self.start, sid=OTHER, at='tower'))
+        with self.at_once():
+            self.goes(lambda: self.run_on(at='tower'))  # it may send tasks on
+
+    def test_a_caller_that_does_not_say_which_chat_it_is(self):
+        self.make()
+        self.goes(lambda: self.run_on(None))
+        _, sid = self.child()
+        self.assertIn('which chat', self.no(409, self.run_on, None))
+        self.f.chat(sid)['status'] = 'stopped'
+        self.look()
+        self.goes(lambda: self.run_on(None))
+
+
+class RuleTest(Limits):
+    """The rule in subchats.py, one test for each way a chat can come up. X is the chat a launch made, Y that of a second one, P the person's own
+    chat that was there before, N one that came up beside it. Each is asked for a sub-chat and for a task sent with run_on."""
+    X, Y, P, N = (a * 4 + OTHER[8:] for a in ('b1', 'c2', 'd3', 'e4'))
+
+    def each(self):
+        for kind in ('sub-chat', 'task'):
+            with self.subTest(kind=kind):
+                self.now = [time.time()]
+                self.make(clock=lambda: self.now[0])
+                self.kind, self.at = kind, 'desk' if kind == 'sub-chat' else 'tower'
+                self.S = self.child()[1] if kind == 'sub-chat' else self.until(self.run_on(FROM)['id'], 'working')['sid']
+                self.up(self.P)
+                self.later(10)
+                yield kind
+
+    def later(self, s):
+        self.now[0] += s
+
+    def up(self, sid, at=None, **kw):
+        """This chat is listed from now on."""
+        self.f.rows[at or self.at].append(chat(sid, **dict({'title': sid[:4], 'started': self.now[0]}, **kw)))
+        self.look()
+
+    def launch(self, old, jid='w1', at=None, kind='message', **kw):
+        plan = {'req': {'sid': old}} if old else {'req': {'verb': 'start'}, **({'sent': True, 'sub': True} if self.kind == 'sub-chat' else {'sent': True})}
+        self.app.jobs[jid] = dict({'kind': kind if old else 'start', 'machine': at or self.at, 'plan': plan, 'state': 'running', 'out': self.now[0]}, **kw)
+
+    def ends(self, sid=None, jid='w1', **kw):
+        """Its job ends: it made `sid`, or it doesn't say."""
+        self.app.jobs[jid].update({'finished': self.now[0], **({'state': 'done', 'sid': sid} if sid else {'state': 'error', 'error': 'x', 'unclear': True})}, **kw)
+        self.app.feat.job_done(dict(self.app.jobs[jid]), jid)
+
+    def is_(self, sid, at=None):
+        """What each of the three calls gets, in one word when all that have the limit get the same."""
+        got = set()
+        for what in ('send', 'start', 'under') if self.kind == 'sub-chat' else ('start',):
+            try:
+                got.add('limited' if self.app.feat.subs.limited(what, at or self.at, sid) else 'free')
+            except server.HttpError as e:
+                self.assertEqual(e.code, 409)
+                got.add('ask' if self.ASK in str(e) else 'lost' if self.LOST in str(e) else 'no id' if 'which chat' in str(e) else str(e))
+        if self.kind == 'task' and sid:
+            self.assertFalse(self.app.feat.subs.limited('send', at or self.at, sid))  # it may send tasks on
+        return got.pop() if len(got) == 1 else got
+
+    def are(self, at=None, **want):
+        self.assertEqual({k: self.is_(getattr(self, k), at) for k in want}, want)
+
+    def ask(self, **job):
+        """After a poll the computer is asked about its launches."""
+        self.f.fate['job'] = job
+        self.later(100)
+        self.app.fleet.poll()
+        self.app.feat.subs.ask_lost()
+        self.f.fate.clear()
+
+    def answers_for(self, s):
+        for _ in range(s // 100):
+            self.ask(state='running')
+
+    def test_row_01_first_start_runs(self):
+        for _ in self.each():
+            self.launch(None)
+            self.up(self.X)
+            self.up(self.N)
+            self.are(X='ask', P='free', N='ask')
+
+    def test_row_02_first_start_answered(self):
+        for _ in self.each():
+            self.launch(None)
+            self.up(self.X)
+            self.up(self.N)
+            self.ends(self.X)
+            self.are(X='limited', P='free', N='free')
+
+    def test_row_03_wake_runs(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.up(self.X)
+            self.up(self.N)
+            self.are(X='ask', P='free', N='ask')
+
+    def test_row_04_wake_answered(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.up(self.X)
+            self.up(self.N)
+            self.ends(self.X)
+            self.are(X='limited', P='free', N='free')
+            self.forget_jobs()
+            self.are(X='limited', P='free', N='free')
+
+    def test_row_05_wake_of_an_ordinary_chat(self):
+        for _ in self.each():
+            self.launch(self.P)
+            self.up(self.X)
+            self.are(X='free', P='free')  # no other launch is on its way
+            self.launch(self.S, 'w2')
+            self.up(self.N)
+            self.launch(self.P, 'w1')
+            self.are(N='ask', P='free')
+            self.ends(self.N)
+            self.are(N='free', P='free')
+
+    def test_row_06_wake_ended_unclear(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.up(self.X)
+            self.ends()
+            self.up(self.N)
+            self.are(X='lost', P='free', N='lost')
+            self.later(4000)
+            self.forget_jobs()
+            self.are(X='lost', P='free', N='lost')
+            self.answers_for(7400)
+            self.later(5)
+            self.up(self.Y)  # began after it was over
+            self.are(X='lost', P='free', N='lost', Y='free')
+
+    def test_row_06_what_a_later_chat_goes_on_as(self):
+        for start, want in ((True, 'free'), (False, 'lost')):  # without a start nobody knows that it began later
+            for _ in self.each():
+                with self.subTest(start=start):
+                    self.launch(self.S)
+                    self.ends()
+                    self.answers_for(7400)
+                    self.later(5)
+                    self.up(self.N, started=self.now[0] if start else None)
+                    self.are(N=want)
+                    self.later(5)
+                    self.launch(self.N, 'w2')
+                    self.up(self.Y, started=self.now[0] if start else None)
+                    self.ends(self.Y, 'w2')
+                    self.forget_jobs()
+                    self.are(Y=want, P='free')
+                    self.f.rows[self.at] = [r for r in self.f.rows[self.at] if r['sid'] != self.N]  # the old one leaves the list
+                    self.look()
+                    self.are(Y=want, P='free')
+
+    def test_row_07_second_wake_answered(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.up(self.X)
+            self.ends()
+            self.later(5)
+            self.launch(self.S, 'w2')
+            self.up(self.Y)
+            self.ends(self.Y, 'w2')
+            self.f.chat(self.S).update(by={'machine': self.at, 'sid': self.Y}, how='resumed')  # its computer marks the old one
+            self.up(self.N)
+            self.are(X='lost', Y='limited', P='free', N='lost')
+            self.forget_jobs()
+            self.are(X='lost', Y='limited', P='free', N='lost')
+
+    def test_row_08_two_wakes_without_an_answer(self):
+        for _ in self.each():
+            for end in (False, True):
+                self.launch(self.S)
+                self.launch(self.S, 'w2')
+                if not end:
+                    self.up(self.X)
+                    self.up(self.Y)
+                    self.up(self.N)
+                    self.are(X='ask', Y='ask', P='free', N='ask')
+            self.app.jobs['w1']['out'] = self.app.jobs['w2']['out'] = self.now[0] - 5
+            self.ends()
+            self.are(X='ask', Y='ask', P='free', N='ask')
+            self.ends(jid='w2')
+            self.are(X='lost', Y='lost', P='free', N='lost')
+
+    def test_row_09_wake_of_an_unknown_chat(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.up(self.X)
+            self.ends()
+            self.later(5)
+            self.launch(self.X, 'w2')
+            self.up(self.Y)
+            self.ends(self.Y, 'w2')
+            self.are(X='lost', Y='lost', P='free')
+            self.forget_jobs()
+            self.are(X='lost', Y='lost', P='free')
+
+    def test_row_10_each_way_to_go_on(self):
+        for kind in ('fresh', 'compact', 'relaunch', 'fork', 'continue', 'handover'):
+            for how in self.each():
+                with self.subTest(way=kind):
+                    to = {'desk': 'tower', 'tower': 'desk'}[self.at] if kind == 'continue' else self.at
+                    plan = {'src': self.at, 'sid': self.S, 'dst': to} if kind == 'continue' else {'req': dict({'sid': self.S}, **({'fork': True} if kind == 'fork' else {}))}
+                    self.launch(self.S, at=to, kind='resume' if kind == 'fork' else kind, plan=plan)
+                    self.up(self.X, to)
+                    self.up(self.N, to)
+                    self.are(to, X='ask', N='ask')
+                    self.are(P='free')
+                    self.ends(self.X)
+                    self.forget_jobs()
+                    self.are(to, X='limited', N='free')
+                    self.later(5)
+                    self.launch(self.S, 'w2', at=to, kind='resume' if kind == 'fork' else kind, plan=plan)
+                    self.up(self.Y, to)
+                    self.ends(jid='w2')
+                    self.are(to, X='limited', N='free', Y='lost')
+
+    def test_row_11_its_computer_marks_it(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.up(self.X)
+            self.ends()
+            self.up(self.N)
+            self.f.chat(self.S).update(by={'machine': self.at, 'sid': self.X}, how='resumed')
+            self.look()
+            self.are(X='limited', P='free', N='lost')
+
+    def test_row_12_its_computer_was_away(self):
+        for _ in self.each():
+            self.launch(self.S)
+            began = self.now[0] + 1
+            self.f.down.add(self.at)
+            self.ends()
+            self.later(40000)
+            for _ in range(3):
+                self.app.feat.subs.ask_lost()
+            self.f.down.discard(self.at)
+            self.look()
+            self.up(self.X, started=began)
+            self.up(self.N)
+            self.are(X='lost', P='free', N='lost')
+
+    def test_row_13_it_started_hours_later(self):
+        for _ in self.each():
+            self.launch(self.S, inner='ab' * 6)
+            self.ends()
+            self.app.feat.subs.catch_up()
+            self.ask(state='error', error='The launch took too long.')  # not final
+            self.later(20000)
+            self.up(self.X)
+            self.up(self.N)
+            self.are(X='lost', P='free', N='lost')
+            self.ask(state='done', sid=self.X, finished=self.now[0])
+            self.are(X='limited', P='free', N='free')
+            self.forget_jobs()
+            self.are(X='limited', P='free', N='free')
+
+    def test_row_13_what_its_computer_says(self):
+        for say, x, y in (({'state': 'error', 'error': 'x', 'finished': 1}, 'lost', 'free'),  # over, and nobody knows what it made
+                          ({'state': 'error', 'error': 'x', 'finished': 1, 'unstarted': True}, 'free', 'free'),
+                          ({'ok': False, 'error': 'unknown job'}, 'free', 'free'),
+                          ({'ok': False, 'error': 'This start is just coming in. Ask again.'}, 'lost', 'lost')):
+            for _ in self.each():
+                with self.subTest(says=say):
+                    self.launch(self.S, want='ab' * 6)
+                    self.up(self.X)
+                    self.ends()
+                    self.app.feat.subs.catch_up()
+                    self.ask(**say)
+                    self.assertTrue(self.f.verbs('job')[-1][1]['drop'])
+                    self.later(5)
+                    self.up(self.Y)
+                    self.app.jobs.clear()
+                    self.are(X=x, P='free', Y=y)
+
+    def test_row_14_server_restart(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.up(self.X)
+            self.up(self.N)
+            self.app.feat.threads.observe(self.app.fleet.snapshot()['machines'])  # (after each poll)
+            with self.app.jobs_lock:
+                self.app._jobs_save()
+            self.make(self.f, self.state, clock=lambda: self.now[0])
+            self.look()
+            self.are(X='lost', P='free', N='lost')
+
+    def test_row_15_nothing_started(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.up(self.N)
+            self.ends(unclear=False)
+            self.are(P='free', N='free')
+
+    def test_row_16_a_caller_that_is_not_listed(self):
+        for _ in self.each():
+            self.are(X='free')
+            self.launch(self.S)
+            self.are(X='ask', P='free')
+            self.ends()
+            self.answers_for(7400)
+            self.are(X='lost', P='free')  # nobody knows when it began
+
+    def test_row_17_a_caller_without_an_id(self):
+        for kind in self.each():
+            if kind == 'task':
+                continue  # it may use run_on, and only that comes without an id
+            may = lambda: self.app.feat.subs.limited('send', 'desk', None)
+            self.assertIn('which chat', self.no(409, may))
+            self.f.chat(self.S)['status'] = 'strange'
+            self.assertIn('which chat', self.no(409, may))
+            self.f.chat(self.S)['status'] = 'stopped'
+            self.assertFalse(may())  # it asks for a new list itself
+            self.launch(self.S)
+            self.ends()
+            self.assertIn('which chat', self.no(409, may))  # not listed, and it can still start
+            self.f.rows['desk'].append(chat(self.X, started=self.now[0]))
+            self.answers_for(7400)
+            self.assertIn('which chat', self.no(409, may))
+            self.f.chat(self.X)['status'] = 'stopped'
+            self.assertFalse(may())
+            self.f.down.add('desk')
+            self.assertIn('which chat', self.no(409, may))
+
+    def test_row_18_the_persons_own_new_chat(self):
+        for _ in self.each():
+            for lost in (False, True):
+                self.launch(self.S, 'w3')
+                self.up(self.Y if lost else self.X)
+                if lost:
+                    self.ends(jid='w3')
+                was = set(self.app.feat.subs.own)
+                self.app.post('/api/new', {'machine': self.at, 'folder': 'p', 'prompt': 'x'}, APP)
+                until(lambda: set(self.app.feat.subs.own) - was)
+                self.N = (set(self.app.feat.subs.own) - was).pop().split('/')[1]
+                self.look()
+                self.are(N='free', X='lost' if lost else 'ask')
+            self.forget_jobs()
+            self.are(N='free', X='lost', Y='lost')
+
+    def test_row_18_it_ends_unclear_only_after_the_persons_start_is_forgotten(self):
+        for _ in self.each():
+            self.launch(self.S, 'w3')
+            self.launch(None, plan={'req': {'verb': 'start'}, 'by': 'you'})
+            self.up(self.N, title='Fix the login page (part 2)')
+            self.ends(self.N)
+            del self.app.jobs['w1']
+            self.ends(jid='w3')
+            self.are(N='free')
+
+    def test_row_19_the_persons_terminal_chat(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.ends()
+            self.up(self.N, kind='interactive')
+            self.up(self.X)
+            self.are(N='lost', X='lost')
+            for sid in (self.N, self.X):
+                self.app.ping({'machine': self.at, 'session_id': sid, 'why': 'prompt'})
+            self.are(N='free', X='lost')
+            self.forget_jobs()
+            self.are(N='free', X='lost')
+
+    def test_row_20_a_sent_task_is_known_from_its_own_start(self):
+        self.make()
+        self.kind, self.at, self.now = 'sub-chat', 'tower', [time.time() - 1]
+        self.launch(None)  # a sub-chat is just coming up there
+        self.kind = 'task'
+        sid = self.X = self.until(self.run_on(FROM)['id'], 'working')['sid']
+        self.look()
+        self.are(X='limited')  # no start_chat, and run_on at once (is_)
+        self.assertFalse(self.app.feat.subs.limited('send', 'tower', sid))
+
+    def test_row_21_the_person_writes_in_an_unknown_chat(self):
+        for _ in self.each():
+            for sid, end in ((self.X, False), (self.Y, True)):
+                self.launch(self.S)
+                self.up(sid)
+                if end:
+                    self.ends()
+                self.assertEqual(self.is_(sid), 'lost' if end else 'ask')
+                self.app.feat.subs.wrote(self.at, sid)
+                self.assertEqual(self.is_(sid), 'free')
+            self.launch(self.X, 'w2')
+            self.up(self.N)
+            self.ends(self.N, 'w2')
+            self.are(N='free')  # what it goes on as is the person's too
+            self.forget_jobs()
+            self.are(X='free', Y='free', N='free')
+            self.f.chat(self.S).update(by={'machine': self.at, 'sid': self.X}, how='resumed')
+            self.look()
+            self.are(X='limited', Y='free', N='limited')
+
+    def test_row_21_a_guess_from_the_name(self):
+        for _ in self.each():
+            old = self.f.chat(self.S)
+            old.update(title='Fix the login page', status='stopped', started=self.now[0] - 9000, mtime=self.now[0] - 8000, active=self.now[0] - 8000)
+            self.f.rows[self.at].append(chat(self.X, title='Fix the login page (part 2)', started=self.now[0]))
+            self.look()
+            up = self.app.feat.threads.graph()[1].get(f'{self.at}/{self.X}')
+            self.are(X='limited' if up else 'free')
+            self.app.feat.subs.wrote(self.at, self.X)
+            self.are(X='free')
+
+    def test_row_22_the_person_writes_in_a_limited_chat(self):
+        for _ in self.each():
+            self.app.feat.subs.wrote(self.at, self.S)
+            self.are(S='limited', P='free')
+
+    def test_row_23_more_than_are_kept(self):
+        for _ in self.each():
+            with mock.patch.object(subchats, 'LOST_KEEP', 2):
+                for n, sid in enumerate((self.X, self.Y, self.N)):
+                    self.launch(self.S, f'w{n}')
+                    self.up(sid)
+                    self.ends(jid=f'w{n}')
+                    self.later(5)
+                self.launch(self.S, 'w9', bg_id='abcd1234')  # this one has its answer, so it's none of the two
+                self.f.chat(self.S)['bg_id'] = 'abcd1234'
+                self.look()
+                self.ends(jid='w9')
+                self.assertTrue(self.app.feat.subs.lost['w9']['settled'])
+                self.forget_jobs()
+                self.assertEqual(len(self.app.feat.subs.lost), 2)
+                self.kind = 'sub-chat'  # nobody knows any more what was started, so all three calls are held up
+                self.are(X='lost', Y='lost', N='lost', P='free')
+
+    def test_a_stand_in_id_is_no_answer(self):
+        for _ in self.each():
+            self.launch(self.S)
+            self.ends(state='done', unclear=False, bg_id='abcd1234')
+            self.up(self.X, agent='codex', bg_id='abcd1234', unsent=True)
+            self.up(self.N)
+            self.are(N='lost', P='free')
+            self.f.rows[self.at] = [r for r in self.f.rows[self.at] if r['sid'] != self.X]
+            self.up(self.Y, agent='codex', bg_id='abcd1234')
+            self.are(Y='limited', N='free', P='free')
+            self.f.chat(self.Y).pop('bg_id')  # written down when it was seen
+            self.forget_jobs()
+            self.are(Y='limited', N='free', P='free')
 
 
 class TellTest(Base):

@@ -387,7 +387,7 @@ def handoff_is_fresh(session_id, transcript_path, last_reply=None):
 
 
 ON_MAC = sys.platform == 'darwin'
-OPEN_ONCE = 'macOS may ask before it opens {name}: open Terminal on that Mac, run {cmd} once and choose Open, then press Check again.'
+OPEN_ONCE = 'macOS may ask before it opens {name}: open Terminal on that Mac, run {cmd} once and choose Open, then try again.'  # (server/fleet.py has its own for the settings, where the button is)
 
 
 def _mac_mark(path):
@@ -422,19 +422,30 @@ def _mac_held(exe):
         return True
 
 
-def _claude_held():
+def _claude_held(exe=None):
     """A Claude Code that never answered here, and that macOS may ask about (_mac_held). One that ran before an update goes on:
-    without it nobody would know what the chats here do."""
-    exe = _claude_exe()
-    if not os.path.isfile(exe) or not _mac_held(exe):
-        return False
-    d = _jdict(paths()['state'] / 'claude_version.json')
-    return not (d.get('exe') == exe and d.get('version'))
+    without it nobody would know what the chats here do. exe: that one; the one that is used when not given."""
+    exe = str(exe or _claude_exe())
+    return os.path.isfile(exe) and _mac_held(exe) and not _claude_answers(_jdict(paths()['state'] / 'claude_version.json')).get(exe, {}).get('version')
+
+
+def _claude_answers(d):
+    """What claude_version.json says of each Claude Code that answered here: {its path: {'mtime', 'version'}}. A helper from
+    before 0.9.33 wrote down the last one only."""
+    old = {d['exe']: {k: d.get(k) for k in ('mtime', 'version')}} if isinstance(d.get('exe'), str) else {}
+    exes = d.get('exes') if isinstance(d.get('exes'), dict) else {}
+    return {**old, **{k: e for k, e in exes.items() if isinstance(e, dict)}}
 
 
 def _claude_exe():
-    return ((os.name == 'nt' and shutil.which('claude.exe')) or shutil.which('claude')  # never npm's claude.cmd when there is an .exe
-            or str(Path.home() / '.local' / 'bin' / ('claude.exe' if os.name == 'nt' else 'claude')))
+    exe = ((os.name == 'nt' and shutil.which('claude.exe')) or shutil.which('claude')  # never npm's claude.cmd when there is an .exe
+           or str(Path.home() / '.local' / 'bin' / ('claude.exe' if os.name == 'nt' else 'claude')))
+    if ON_MAC and _claude_held(exe):  # a second copy that nobody opened yet: the chats are asked of one that may run
+        for p in (*_claude_answers(_jdict(paths()['state'] / 'claude_version.json')), str(Path.home() / '.local' / 'bin' / 'claude'),
+                  '/opt/homebrew/bin/claude', '/usr/local/bin/claude'):
+            if os.access(p, os.X_OK) and os.path.isfile(p) and not _claude_held(p):
+                return p
+    return exe
 
 
 CMD_UNSAFE_RE = re.compile(r'["%!^&|<>\r\n]')
@@ -3605,8 +3616,7 @@ def _handle_hook(inp, now, claude_pid, spawn=None, notify=None):
                 log(f'guard: kept a restart notice from running a turn in cold chat {sid[:8]} ({stats["ctx_tokens"]} tokens)')
                 return {'decision': 'block', 'reason': note or 'A background helper of this chat stopped when the chat restarted.'}
     if ev == 'UserPromptSubmit' and sid and tp and (is_injected(inp.get('prompt')) or inp.get('agent_id')):
-        p = (inp.get('prompt') or '').lstrip()
-        log(f'guard: let through an injected prompt for {sid[:8]}: {p[:40]!r} (keys {sorted(inp)})')
+        log(f'guard: let through an injected prompt for {sid[:8]} (keys {sorted(inp)})')
         return None
     if ev == 'UserPromptSubmit' and sid and tp and scheduled_fire(tp, inp.get('prompt'), now):
         log(f'guard: let through a scheduled prompt for {sid[:8]}')
@@ -8589,7 +8599,8 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
 
 
 LIMITS_SLACK = 3600  # reset times this close are the same window
-SAID_ROUND = 1       # the account's report and a status line may round the same use a point apart
+SAID_ROUND = 1       # the account's report and a status line may round the same use a point apart,
+SAID_NEAR = 2 * 3600  # when they are this close in time
 
 
 def sane_limits(lim, now):
@@ -8612,9 +8623,11 @@ def sane_limits(lim, now):
 def settle_limits(rows):
     """The account's own report (a row marked `said`) is a direct answer at a known time, so what was seen before it
     can no longer be higher: the plan was reset inside the window, or that reading was wrong. Each window of an older
-    row that is higher (by more than SAID_ROUND, for rounding), or ends later than the report says, becomes what
-    the report said. A report of 0% with no reset time says no window is open: an older one is over. Only the newest
-    report counts. Changes the rows. The server's rule (fleet.settle_limits)."""
+    row that is as high or higher, or ends later than the report says, becomes what the report said. A report of 0%
+    with no reset time says no window is open: an older one is over. Only the newest report counts. Changes the rows. The server's rule (fleet.settle_limits).
+    A higher number within SAID_ROUND, seen up to SAID_NEAR before the report, is the same use rounded up: it stands,
+    and the report confirms it at its own time. An older one is not rounding. It is from before a reset that the plan
+    has since used its way back up to, and it used to stand with its old time (#847)."""
     num = lambda v: _acct_num(v) is not None
     for pct, reset in (('five_hour', 'five_hour_reset'), ('seven_day', 'seven_day_reset')):
         said = max((r for r in rows if r.get('said') and num(r.get('updated')) and num(r.get(pct)) and (num(r.get(reset)) or r[pct] == 0)),
@@ -8628,8 +8641,10 @@ def settle_limits(rows):
                 continue
             if not num(end):
                 r[reset] = min(r[reset], t)
-            elif r[reset] - end > LIMITS_SLACK or (end - r[reset] <= LIMITS_SLACK and r[pct] > p + SAID_ROUND):
-                r[pct], r[reset], r[pct + '_at'] = p, end, t
+            elif r[reset] - end > LIMITS_SLACK or (end - r[reset] <= LIMITS_SLACK and r[pct] >= p):
+                if r[reset] - end > LIMITS_SLACK or r[pct] > p + SAID_ROUND or seen < t - SAID_NEAR:
+                    r[pct], r[reset] = p, end
+                r[pct + '_at'] = t
                 if pct == 'seven_day':
                     r['updated'] = t
         if not num(end):
@@ -9144,18 +9159,83 @@ def launch_dir(cwd):
         return str(root)
     if not _is_home(cwd):
         return cwd
-    home = user_home()
-    d = root if root != home else home / home_standin()
+    d = _home_work()
     d.mkdir(parents=True, exist_ok=True)
     pretrust(d)
-    mem, link = _project_dir(home) / 'memory', _project_dir(d) / 'memory'
-    if mem.is_dir() and not os.path.lexists(link):
-        try:
-            link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to(mem, target_is_directory=True)
-        except OSError:
-            pass
+    why = share_memory(user_home(), d)
+    if why:
+        log(f"the home folder's memory isn't shared with {d}: {why}")
     return str(d)
+
+
+def _home_work():
+    """The folder that work from the home folder goes to (launch_dir)."""
+    root, home = machine_root(), user_home()
+    return root if root != home else home / home_standin()
+
+
+def _dir_link(target, link):
+    """Link a folder. On Windows a junction, because a normal account there may not make a symbolic link."""
+    if not IS_WIN:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    import _winapi
+    _winapi.CreateJunction(str(target), str(link))
+
+
+def share_memory(home, d):
+    """Give folder d the home folder's memory, by a link. None when it has it or there is nothing to share, else why not.
+    No memory file is ever changed or removed: only an empty folder makes room for the link."""
+    mem, link = _project_dir(home) / 'memory', _project_dir(d) / 'memory'
+    try:
+        if not mem.is_dir():
+            return None
+        if os.path.lexists(link):
+            if link.exists() and os.path.samefile(link, mem):
+                return None
+            st = os.lstat(link)
+            real = stat.S_ISDIR(st.st_mode) and not getattr(st, 'st_file_attributes', 0) & 0x400  # no link of any kind
+            if not real or os.listdir(link):
+                return 'that folder has a memory of its own'
+            os.rmdir(link)  # Claude Code makes it empty; rmdir refuses one with anything in it
+        link.parent.mkdir(parents=True, exist_ok=True)
+        _dir_link(mem, link)
+        if link.exists() and os.path.samefile(link, mem):
+            return None
+        os.rmdir(link) if IS_WIN else os.unlink(link)  # the link just made leads nowhere (a home folder on a network drive)
+        return 'the link does not work'
+    except (OSError, ValueError) as e:
+        return f'the link could not be made ({type(e).__name__})'
+
+
+def _any_file(d):
+    try:
+        return bool(os.listdir(d))
+    except OSError:
+        return True  # it can't be looked at, so nobody can say that it's empty
+
+
+MEMORY_TOLD_TTL = 60 * 60
+
+
+def memory_ask(sid, cwd, now):
+    """Before a chat from the home folder starts fresh in another one: RpcError, once, when its memory can't go along.
+    Starting it fresh again within the hour goes on without it."""
+    if not _is_home(cwd):
+        return
+    d = _home_work()
+    why = share_memory(user_home(), d)
+    if not why or not _any_file(_project_dir(user_home()) / 'memory'):
+        return
+    p = paths()['state'] / 'memory-told.json'
+    recent = lambda m: {k: t for k, t in m.items() if isinstance(t, (int, float)) and 0 <= now - t < MEMORY_TOLD_TTL}
+    if sid in recent(_jdict(p)):
+        return
+    locked_update(p, lambda m: dict(recent(m), **{sid: now}))
+    log(f"the home folder's memory isn't shared with {d}: {why}")
+    raise RpcError(f"What Claude remembers from your home folder can't come along: the new chat starts in {shown_path(d)}, and "
+                   + ('that folder has a memory of its own.' if 'of its own' in why else "the two couldn't be linked.")
+                   + ' Nothing was started and nothing is deleted. To go on without it, start fresh again.')
 
 
 # ---------------------------------------------------------------- Places: folders outside the Claude folder
@@ -10281,9 +10361,15 @@ def run_term(cmd, isatty=None, run=None, execve=None, watch=None):
     if login and acp_known(login.get('agent')):  # (first: an account of the person's own may have the agent's name)
         return acp_who(login['agent']).term(login, run, watch, out)
     if login and account_agent(login['account']) == AGENT_CODEX:  # Codex's own login, in its account's CODEX_HOME
+        if not codex_exe():  # (as for Claude Code below)
+            out.write(f'{codex_none()}\r\n')
+            return 2
         argv, env = login_argv(login), codex_env(login['account'], term=True)
         log(f'term {login["action"]} for codex account {login["account"]}')
     elif login:  # Sign in / Sign out from the apps: Claude Code's own login, in this terminal, for that account
+        if _claude_held():  # (the terminal may have another PATH than whoever asked)
+            out.write(f'{ClaudeHeld()}\r\n')
+            return 2
         argv, env = login_argv(login), login_env(login)
         log(f'term {login["action"]} for account {login["account"]}')
     elif codex_run:  # a Codex chat: the terminal Switchboard holds it in (tmux), attached here
@@ -10570,6 +10656,11 @@ def came_before(jid):
     return was == 'start'
 
 
+def _started(jid):
+    """Whether this start came in before: then it isn't refused for what is so by now."""
+    return bool(jid) and (paths_q()['queue'] / f'{jid}.start').exists()
+
+
 def _queue(job, now, jid=None):
     if came_before(jid):
         return {'ok': True, 'job': jid}
@@ -10616,6 +10707,8 @@ def message_ok(a, cut):
 
 def rpc_jobs(verb, req, now, get_agents):
     root = machine_root() if verb in ('start', 'resume', 'fresh') else None  # (refuses while the settings can't be read)
+    if verb in ('start', 'resume', 'fresh', 'compact') and _claude_held() and not _started(job_id(req)):
+        raise ClaudeHeld  # nothing is stopped, summed up or queued for a chat that can't start
     if verb == 'start':
         cwd = _job_dir(root, req.get('folder'))
         # the account: the one asked for, else the one the folder is tied to, else the default (never by usage)
@@ -10646,7 +10739,7 @@ def rpc_jobs(verb, req, now, get_agents):
         if '--chrome' in flags:
             chrome, flags = True, [f for f in flags if f != '--chrome']
         jid = job_id(req)
-        if not isinstance(jid, _Held) and not is_endpoint(acct) and not (jid and (paths_q()['queue'] / f'{jid}.start').exists()):
+        if not isinstance(jid, _Held) and not is_endpoint(acct) and not _started(jid):
             need_signed_in(acct, now)  # (a switch asked before it stopped the old chat, and a start that came before is not refused)
         if htext and via and type(jid) is str:
             handover_moved(jid, via, htext, acct, now)
@@ -10704,6 +10797,8 @@ def rpc_jobs(verb, req, now, get_agents):
             a = _agent_for(sid, sure_agents(get_agents())) or {}
             job['in_place'] = a.get('kind') == 'background' and a.get('status') == 'stopped'
         if verb == 'fresh':
+            with as_account(job['account']):
+                memory_ask(sid, home, now)
             job['name'] = compose_name(topic, f'part {fresh + 2}', name_stamp(now))
         return _queue(job, now)
     if verb == 'job':
@@ -11448,7 +11543,7 @@ class ClaudeSlow(RuntimeError):
     """It had to be ended, because it didn't finish in time."""
 
 
-class ClaudeHeld(RuntimeError):
+class ClaudeHeld(RpcError):
     def __init__(self):
         super().__init__(OPEN_ONCE.format(name='Claude Code', cmd='claude'))
 
@@ -11634,6 +11729,8 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
     live = live or wait_live
     verb = job['verb']
     carried = []  # flags nobody asked for just now: the old chat's own, brought along (dropped if they stop the launch)
+    if verb != 'handoff' and _claude_held():  # looked at here too: the launcher may have another PATH than whoever asked
+        return {'state': 'error', 'error': str(ClaudeHeld())}
     if verb == 'resume' and not job.get('relaunch') and not job.get('fork'):
         # Already running in the background (a second click, or another device got there first): open that one.
         # (A fork is a new chat from the same history, running or not.)
@@ -15357,20 +15454,23 @@ def claude_version(runner=None, again=False):
     except OSError:
         return None
     p = paths()['state'] / 'claude_version.json'
-    d = _jdict(p)
-    if not again and d.get('exe') == exe and d.get('mtime') == mt and d.get('version'):
-        return d['version']
+    e = _claude_answers(_jdict(p)).get(exe, {})
+    known = e.get('version') if e.get('mtime') == mt else None
+    if known and not again:
+        return known
     try:
         text = (runner or (lambda: run_claude_cmd(['--version'], timeout=20, **({'held': True} if again and _claude_held() else {}))))() or ''
     except ClaudeSlow:
         _CLAUDE_SLOW[0] = True
-        return d['version'] if d.get('exe') == exe and d.get('mtime') == mt and d.get('version') else None  # (as Codex)
+        return known or None  # (as Codex)
     except Exception:
         return None
     v = _ver(text)
     if v:
         try:
-            _jput(p, {'exe': exe, 'mtime': mt, 'version': v})
+            # exe, mtime and version: for a helper from before 0.9.33, which may still run
+            locked_update(p, lambda d: {'exe': exe, 'mtime': mt, 'version': v, 'exes': dict(
+                {k: x for k, x in _claude_answers(d).items() if os.path.isfile(k)}, **{exe: {'mtime': mt, 'version': v}})})
         except OSError:
             pass
     return v
@@ -16577,7 +16677,7 @@ MCP_TOOLS = [
      'description': 'How a task sent with run_on, or a chat started with start_chat, is going. Waits up to wait_s seconds (at most 240) for it to finish or '
                     'ask something, then returns its state (queued, working, asked, done, failed or stopped) and its report. '
                     "asked: `question` is what it wants to know. If you can't settle it, call check again with "
-                    'pass_on and the user sees it.',
+                    'pass_on and the user sees it. asked without a question: it stopped, and `note` says how to go on.',
      'inputSchema': {'type': 'object', 'required': ['id'], 'additionalProperties': False, 'properties': {
          'id': {'type': 'string', 'description': 'The id run_on or start_chat returned (d-...).'},
          'wait_s': {'type': 'integer', 'minimum': 0, 'maximum': CHECK_MAX, 'description': 'How long to wait for it to finish.'},
@@ -19180,9 +19280,11 @@ def account_login(req, now, action):
         if action == 'login' and any_account(aid).get('auth') == 'api_key':
             raise ValueError('This account uses an API key. Save the key instead of signing in.')
         if not codex_exe():
-            raise ValueError(CODEX_MISSING)
+            raise ValueError(codex_none())
     elif method is not None and method not in (*LOGIN_METHODS, FAR):
         raise ValueError('method must be claudeai, console or device')
+    elif _claude_held():
+        raise ClaudeHeld
     token = _login_token({'account': aid, 'action': action, 'method': method}, now)
     try:
         (paths()['state'] / f'auth_status{_acct_suffix(aid)}.json').unlink()  # asked again after this
@@ -20063,6 +20165,7 @@ CODEX_KEY_NAME = 'OPENAI_API_KEY'
 CODEX_PROVIDER = 'switchboard-openai'
 CODEX_LOGIN_METHODS = ('chatgpt', 'device')
 CODEX_MISSING = 'Codex is not installed on this computer. Install it with: npm i -g @openai/codex'
+CODEX_HELD = OPEN_ONCE.format(name='Codex', cmd='codex')
 CODEX_SIGNED_OUT = 'The account "{name}" isn\'t signed in to Codex on this computer. Sign it in from Accounts, then start the chat.'
 CODEX_NO_TMUX = 'Codex chats need tmux on this computer. Install it (brew install tmux, or your package manager).'
 CODEX_RUN_RE = re.compile(r'[0-9a-f]{20}')
@@ -20109,6 +20212,11 @@ def codex_exe():
             if _codex_probe(p) is not None:
                 return p
     return found[0] if found else None
+
+
+def codex_none():
+    """Why codex_exe found none: it isn't here, or macOS may ask before it opens the one that is."""
+    return CODEX_HELD if not os.environ.get('SB_CODEX_EXE') and any(_codex_held(p) for p in _codex_candidates()) else CODEX_MISSING
 
 
 def _codex_held(exe):
@@ -20443,7 +20551,7 @@ class CodexAppServer:
     def __enter__(self):
         import queue
         if not self.exe:
-            raise RuntimeError(CODEX_MISSING)
+            raise RuntimeError(codex_none())
         self.lines = queue.Queue()
         self.p = self.popen([self.exe, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, env=codex_env_home(self.home), cwd=str(codex_dir()),
@@ -20810,9 +20918,9 @@ def codex_report(resp, now):
 
 
 def codex_missing_clear(aid):
-    """Codex was installed after a usage try failed for want of it: that failure goes, and the next poll asks again."""
+    """Codex was installed or opened after a usage try failed for want of it: that failure goes, and the next poll asks again."""
     c = account_cached(aid)
-    if c.get('error') == CODEX_MISSING:
+    if c.get('error') in (CODEX_MISSING, CODEX_HELD):
         try:
             _jput(_account_file(aid), dict(c, error=None, tried=0))
         except OSError:
@@ -20820,11 +20928,12 @@ def codex_missing_clear(aid):
 
 
 def codex_wire_extra(a, wire):
-    """What a Codex account adds to account_wire: whether Codex is installed here, and for one on an API key, its
-    sign-in state is whether its key is kept."""
-    extra = {'installed': bool(codex_exe()), 'models': codex_models(a['id'])}
+    """What a Codex account adds to account_wire: whether Codex is installed here (left out while macOS may ask before it
+    opens it), and for one on an API key, its sign-in state is whether its key is kept."""
+    why = None if codex_exe() else codex_none()
+    extra = {**({} if why == CODEX_HELD else {'installed': not why}), 'models': codex_models(a['id'])}
     u = wire.get('usage') if isinstance(wire.get('usage'), dict) else None
-    if extra['installed'] and u and u.get('error') == CODEX_MISSING:  # installed since: that error no longer stands
+    if u and why != CODEX_MISSING and u.get('error') in {CODEX_MISSING, CODEX_HELD} - {why}:  # installed or opened since: that error no longer stands
         extra['usage'] = dict(u, error=None)
         codex_missing_clear(a['id'])
     if a.get('auth') == 'api_key':
@@ -21033,9 +21142,9 @@ def codex_chrome_flags(exe=None):
     """Claude in Chrome for a Codex chat: Claude Code serves the same browser tools a Claude chat gets
     (`claude --claude-in-chrome-mcp`, which talks to the Claude extension in Chrome through its native host), and the
     chat gets it as an MCP server for this run only. Nothing is written to the account's config.toml. Empty when
-    Claude Code is not on this computer."""
+    Claude Code is not on this computer, or macOS may ask before it opens it (_claude_held)."""
     exe = exe or _claude_exe()
-    if not exe or not Path(exe).exists():
+    if not exe or not Path(exe).exists() or _claude_held(exe):
         return []
     k = f'mcp_servers.{CODEX_CHROME}'
     return ['-c', f'{k}.command={json.dumps(str(exe))}', '-c', f'{k}.args=["--claude-in-chrome-mcp"]',
@@ -21114,7 +21223,7 @@ def codex_start(req, now, runner=None, trust=None, wait_sid=10.0):
     if req.get('model') and 'model' not in opts:
         opts.update(codex_opts({'model': req['model']}, account=acct))
     if not codex_exe():
-        raise ValueError(CODEX_MISSING)
+        raise ValueError(codex_none())
     codex_tmux()  # tmux is here, or the start says so
     a = any_account(acct)
     need_signed_in(acct, now)
@@ -21248,7 +21357,7 @@ def codex_run_main(run, out=None, run_proc=None):
     a = any_account(rec.get('account'))
     msg = None
     if not exe:
-        msg = CODEX_MISSING
+        msg = codex_none()
     elif not a or a.get('agent') != AGENT_CODEX:
         msg = 'This Codex account is no longer on this computer.'
     elif a.get('auth') == 'api_key' and not account_key_get(a['id']):
@@ -28064,7 +28173,7 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
         if not rec.get('cwd') or not Path(rec['cwd']).is_dir():
             raise ValueError('session folder unknown')
         if not codex_exe():
-            raise ValueError(CODEX_MISSING)
+            raise ValueError(codex_none())
         name = compose_name(rec.get('name') or rec.get('prompt') or 'Codex chat', 'fork', name_stamp(now))
         return codex_launch({'account': a['id'], 'cwd': rec['cwd'], 'name': name, 'opts': dict(rec.get('opts') or {}),
                              'fork': sid, 'prompt': ''}, now, runner, wait_sid=0 if runner else CODEX_REFUSES_S)
@@ -28298,7 +28407,8 @@ def _handover_can(agent, account, cwd, trust, now, ask=True, model=None, effort=
             raise ValueError('Codex chats run on macOS and Linux for now.')
         acct = resolve_account(account, cwd, AGENT_CODEX)
         if not codex_exe():
-            raise AgyNeeds('install', CODEX_MISSING)
+            why = codex_none()
+            raise ValueError(why) if why == CODEX_HELD else AgyNeeds('install', why)
         codex_tmux()
         if not codex_version(now):
             raise AgyNeeds('install', "Codex is on this computer, but it doesn't start.")
@@ -28311,6 +28421,8 @@ def _handover_can(agent, account, cwd, trust, now, ask=True, model=None, effort=
     acct = resolve_account(account, cwd)
     if not Path(_claude_exe()).exists():
         raise AgyNeeds('install', "Claude Code isn't installed on this computer.")
+    if _claude_held():
+        raise ClaudeHeld
     if not claude_version() and not _CLAUDE_SLOW[0]:
         raise AgyNeeds('install', "Claude Code is on this computer, but it doesn't start.")
     need_signed_in(acct, now, sure=ask)

@@ -81,6 +81,8 @@ pub struct Places {
     pub roster: PathBuf,
     /// The devices this computer refuses although the list names them: blocked.json next to node.json.
     pub blocked: PathBuf,
+    /// The port this computer listens on for the others (port.rs): node-port.json next to node.json.
+    pub port: PathBuf,
     /// Home: the two numbers the list is signed with, roster-state.json next to the paired list.
     pub roster_state: PathBuf,
 }
@@ -101,6 +103,7 @@ impl Places {
             next: config.with_file_name("keys-next.lock"),
             roster: config.with_file_name("roster.json"),
             blocked: config.with_file_name("blocked.json"),
+            port: config.with_file_name("node-port.json"),
             roster_state: paired.with_file_name("roster-state.json"),
             paired,
             server_json: env("SWITCHBOARD_SERVER_JSON")
@@ -336,6 +339,10 @@ struct Counters {
     /// The last list of another home computer that this one took changes from or went above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     above: Option<roster::Stamp>,
+    /// The other homes that a person put this one above (`home_stay`), the last ones. A device that still follows one
+    /// of them is answered with the list signed here (`home_shown`), however often that one has signed its own again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    over: Vec<Claim>,
 }
 
 /// A home computer up to the moment a backup of it was made, and what is known of it since.
@@ -347,6 +354,9 @@ struct Lineage {
     /// may take away. A device paired since is not among them, whatever the clock says.
     known: Vec<(DeviceId, u64)>,
 }
+
+/// So many homes that this one was put above are remembered.
+const OVER_MAX: usize = 8;
 
 /// So many homes before this one are remembered.
 const LINES_MAX: usize = 4;
@@ -603,6 +613,8 @@ pub struct Runtime {
     id: DeviceId,
     ep: Arc<LinkEndpoint>,
     relay: (Option<String>, &'static str),
+    /// The port its devices know, while another program has it.
+    port_in_use: Option<u16>,
     /// What it was started from: when this no longer matches the files, it is stopped and started again.
     print: String,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -1158,11 +1170,33 @@ impl Shared {
         Options {
             relay: relay.clone(),
             bind: self.ports.bind,
+            ports: (0, 0),
             relay_only: false,
             tunnel,
             pair,
             clocks: self.clocks.clone(),
         }
+    }
+
+    /// The endpoint the others reach this computer at, on the port it had before (port.rs). Some: that one is in use.
+    async fn listen(
+        &self,
+        key: &DeviceKey,
+        opts: Options,
+        gate: Arc<dyn sb_link::endpoint::Gate>,
+    ) -> std::io::Result<(Arc<LinkEndpoint>, Option<u16>)> {
+        if opts.bind.is_some() {
+            return Ok((LinkEndpoint::bind(key, opts, gate).await?, None));
+        }
+        port::take(&self.places.port, port::LET_GO_IN, |ports| {
+            let (opts, gate) = (Options { ports, ..opts.clone() }, gate.clone());
+            async move {
+                let ep = LinkEndpoint::bind(key, opts, gate).await?;
+                let ports = ep.ports();
+                Ok((ep, ports))
+            }
+        })
+        .await
     }
 
     async fn start(
@@ -1186,9 +1220,8 @@ impl Shared {
                 if let Some(t) = paired.trouble() {
                     log(format!("keys: {t}"));
                 }
-                let ep = LinkEndpoint::bind(&key, self.options(&relay.0, true, true), paired.clone())
-                    .await
-                    .map_err(bound)?;
+                let (ep, port_in_use) =
+                    self.listen(&key, self.options(&relay.0, true, true), paired.clone()).await.map_err(bound)?;
                 {
                     let me = Arc::downgrade(self);
                     ep.on_shown(Arc::new(move |list: Vec<u8>| me.upgrade().and_then(|s| s.home_shown(&list))));
@@ -1230,6 +1263,7 @@ impl Shared {
                     id,
                     ep: ep.clone(),
                     relay,
+                    port_in_use,
                     print,
                     tasks: Mutex::default(),
                     stopped: AtomicBool::new(false),
@@ -1271,7 +1305,7 @@ impl Shared {
                         // every ten minutes after that.
                         if !heard || round.is_multiple_of(10) {
                             let fresh = Duration::from_secs(if round == 0 { 60 } else { 0 });
-                            heard = me.look_around(&r, fresh).await && !me.in_doubt(&r);
+                            heard = me.look_around(&r, fresh).await && !me.in_doubt(&r) && me.other_claim(&r).is_none();
                             first_look.send_replace(true);
                         }
                         if round == 0 {
@@ -1309,7 +1343,8 @@ impl Shared {
                 }
                 let blocks = Arc::new(Blocks::load(&self.places.blocked));
                 let gate = Arc::new(RosterGate::new(cache.clone(), blocks.clone()));
-                let ep = LinkEndpoint::bind(&key, self.options(&relay.0, true, false), gate).await.map_err(bound)?;
+                let (ep, port_in_use) =
+                    self.listen(&key, self.options(&relay.0, true, false), gate).await.map_err(bound)?;
                 let peer = Peer { id: home.id, relay: relay.0.clone(), addrs: home.addrs.clone() };
                 let tunnel = Tunnel::new(ep.clone(), peer);
                 let mut tasks = vec![tokio::spawn(tunnel.clone().run())];
@@ -1385,6 +1420,7 @@ impl Shared {
                     id,
                     ep,
                     relay,
+                    port_in_use,
                     print,
                     tasks: Mutex::new(tasks),
                     stopped: AtomicBool::new(false),
@@ -1398,6 +1434,15 @@ impl Shared {
                         cache,
                         blocks,
                     }),
+                });
+                // The home computer before this one may be running again: it is told, as often as a home looks itself.
+                let (me, r) = (self.clone(), rt.clone());
+                rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    loop {
+                        me.tell_homes_before(&r).await;
+                        tokio::time::sleep(Duration::from_secs(600)).await;
+                    }
                 });
                 // The list is asked for each time the home computer is reached, and once a minute after that.
                 let (me, r) = (self.clone(), rt.clone());
@@ -1450,6 +1495,10 @@ impl Shared {
                 && let Some(r) = m.cache.get()
             {
                 let mut addrs = home.addrs.clone();
+                // (a home whose port is in use calls its computers from another one: `ask_witnesses`)
+                if let Some(a) = rt.ep.called_from(&home.id).filter(|a| !addrs.contains(a)) {
+                    addrs.insert(0, a);
+                }
                 for a in
                     r.body.devices.iter().filter(|d| d.kind == Kind::Computer && d.id != rt.id).flat_map(|d| &d.addrs)
                 {
@@ -1491,6 +1540,9 @@ impl Shared {
         }
         if self.in_doubt(&rt) {
             return Err(Refusal::new("unsure", home::UNSURE));
+        }
+        if self.other_claim(&rt).is_some() {
+            return Err(Refusal::new("unsure", home::CLAIMED));
         }
         let now = unix_now();
         let (secret, expires) = home.offers.mint_link(now);
@@ -1589,6 +1641,9 @@ impl Shared {
         }
         if self.in_doubt(rt) {
             return Err(home::UNSURE.into());
+        }
+        if self.other_claim(rt).is_some() {
+            return Err(home::CLAIMED.into()); // (the code was made before anybody told this home)
         }
         let before = home.paired.get(&req.id);
         let mut grant = Grant::default();
@@ -1765,7 +1820,7 @@ impl Shared {
             };
             let last = home.held.get();
             let peers = rt.ep.peers();
-            let here = |a: &SocketAddr| !a.ip().is_unspecified() && !a.ip().is_loopback();
+            let here = |a: &SocketAddr| !a.ip().is_unspecified() && (self.kit.one_machine() || !a.ip().is_loopback());
             let machine = self.config().map(|c| c.machine).filter(|m| !m.is_empty());
             // This computer is named as the server names it: the label the hub has for its machine. When the
             // hub does not say just now, the name on the last list stands, so the list is not signed again for
@@ -2420,6 +2475,7 @@ impl Shared {
             (Some(u), false, Some(e)) => problems.push(format!("Can't reach the relay at {u} ({e}).")),
             _ => {}
         }
+        problems.extend(rt.port_in_use.map(|p| port::taken_line(p, rt.ep.ports().0)));
         let refused = rt.member.as_ref().is_some_and(|m| m.tunnel.status().refused);
         problems.extend(same_key_line(relay.same_id, refused).map(str::to_string));
         let mut home = None;
@@ -2489,6 +2545,7 @@ impl Shared {
             if h.paired.unread() {
                 problems.push("The list of paired devices can't be read, so every device is refused.".into());
             }
+            problems.extend(self.other_claim(&rt).map(|_| home::CLAIMED.to_string()));
             problems.extend(self.removing().iter().map(|n| removing_line(n)));
             let asked = h.asked.lock().unwrap_or_else(|e| e.into_inner());
             updates = asked
@@ -2543,6 +2600,9 @@ impl Shared {
 
 #[path = "home.rs"]
 pub mod home;
+
+#[path = "port.rs"]
+mod port;
 
 #[cfg(test)]
 #[path = "keys_tests.rs"]

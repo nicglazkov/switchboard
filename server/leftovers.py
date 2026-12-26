@@ -29,9 +29,9 @@ SET_ASIDE = re.compile(r'(app|python)\.bad(-\d+)?')  # the new version, by an up
 # What the node removes itself: its link, and with --purge this computer's key and its lists of devices.
 _COPY = r'(\.bak|\.bad-[\d-]+)?'
 NODE_LINK = re.compile(r'node\.json' + _COPY + r'|node\.lock')
-NODE_KEYS = re.compile(r'(device\.key|roster\.json|blocked\.json|paired\.json|roster-state\.json)' + _COPY + r'|keys\.lock')
+NODE_KEYS = re.compile(r'(device\.key|node-port\.json|roster\.json|blocked\.json|paired\.json|roster-state\.json)' + _COPY + r'|keys\.lock')
 # In ~/.config/switchboard people keep files of their own, so only these names are Switchboard's.
-SETTINGS = re.compile(r'\.?((server|setup|fleet|apns|downloads|reaper|caps|stars|groups|projects|pull_requests|budget[\w.-]*?|node|nodes|roster|blocked|'
+SETTINGS = re.compile(r'\.?((server|setup|fleet|apns|downloads|reaper|caps|stars|groups|projects|pull_requests|budget[\w.-]*?|node|node-port|nodes|roster|blocked|'
                       r'home-[a-z]+)\.json|(term|device|backup)\.key(\.next|\.home|\.kept)?|(node|keys|keys-next|home-change|home-files)\.lock|home-step\.\d+)'
                       r'(\.bak|\.bad|\.lock|\.tmp|\.bad-[\d-]+|(\.\d+)+\.tmp)?')
 # The app's, in ~/.config/Switchboard on Linux. On a disk where that is the same folder, they are among the ones above.

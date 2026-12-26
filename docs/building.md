@@ -195,7 +195,8 @@ folder and somebody's username. Release builds keep that out in two steps.
 
 The check says which file has how many, and never prints the path, since a build log can end up anywhere. To see them on
 your own screen, add `--show`. If a dependency has a path that isn't anyone's, such as an example in its docs, add it
-to `OK_NAMES` or `OK_TEXTS` in that script.
+to `OK_NAMES` or `OK_TEXTS` in that script. The Windows build has its own copy of `OK_NAMES` and `OK_ROUTES` in
+`native/scripts/remote/clean-paths.ps1`, and a test checks that they're the same.
 
 ## License notices
 

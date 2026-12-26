@@ -70,6 +70,11 @@
 //! answering as home (`weigh`). The later restore wins, and any restore wins over none, so what a person brought back
 //! stays, whatever was moved without its knowledge. A move takes the restore along and raises the epoch.
 //!
+//! A list that somebody carries here says only that there was such a home once: it may come from a backup that was
+//! tried out on a computer that is off now. So a home steps back only for one that answers as home itself. Until then
+//! it goes on, asks for the other one, takes no new device, and says so (`other_claim`). A person can settle it:
+//! `home_stay` puts this one above.
+//!
 //! A clock only matters when two backups were restored on computers that know nothing of each other: the one with the
 //! later time stays, which may be the wrong one, but it is one. Restoring again on the computer that stepped back
 //! goes above what it stepped back for.
@@ -134,6 +139,13 @@ const NOBODY_HOME: &str = "This computer has stepped down and the other computer
                            switchboard-node home restore <file>";
 pub const UNSURE: &str = "This computer took over as the home computer, and the one before it hasn't confirmed that \
                           it stepped back. Turn that computer on, or remove it from your devices, then try again.";
+
+/// Another computer holds a higher claim, and nobody has reached it.
+pub const CLAIMED: &str = "Another computer was made the home computer from a backup or a move, and it can't be \
+                           reached. This one goes on as the home computer, but adds no devices until that's settled. \
+                           Until then, your other computers may still let in a device you remove here. \
+                           Turn the other computer on if it should be home. If it was only a trial, keep this one: \
+                           switchboard-node home stay";
 
 /// The two folders the server keeps its settings and its state in.
 #[derive(Debug, Clone)]
@@ -324,7 +336,7 @@ pub struct Kit {
     pub mover: Arc<dyn StateMover>,
     pub parts: Arc<dyn Parts>,
     /// Held by the one move, backup or restore that is under way.
-    one: tokio::sync::Mutex<()>,
+    pub(super) one: tokio::sync::Mutex<()>,
     /// The move, backup or restore somebody here asked for, while it runs.
     job: Mutex<Option<Job>>,
     /// What came of the last one when nobody was watching any more and it failed: (what, why).
@@ -338,6 +350,8 @@ pub struct Kit {
     recovering: AtomicBool,
     /// Held while this home computer's claim is looked at to change it or to step back.
     pub(super) claiming: Mutex<()>,
+    /// The highest claim of another home that somebody carried here, and where that home was last seen.
+    claimed: Mutex<Option<(Claim, Vec<SocketAddr>)>>,
     /// Another computer is home now, and the note that says so could not be saved: that home, and its claim.
     down: Mutex<Option<(DeviceId, Claim)>>,
     /// This computer just took over from a home computer that had stepped down.
@@ -357,6 +371,9 @@ pub struct Kit {
     /// Which save a test makes fail, as a full disk would.
     #[cfg(test)]
     pub full_at: Mutex<Option<&'static str>>,
+    /// The computers of a test are all on one machine, and its list says where this one is there.
+    #[cfg(test)]
+    pub one_machine: bool,
 }
 
 /// How long one process waits for another that changes the same files.
@@ -486,6 +503,7 @@ impl Kit {
             looked: AtomicBool::new(false),
             recovering: AtomicBool::new(false),
             claiming: Mutex::new(()),
+            claimed: Mutex::new(None),
             down: Mutex::new(None),
             arrived: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -497,12 +515,21 @@ impl Kit {
             hold_at: Mutex::new(None),
             #[cfg(test)]
             full_at: Mutex::new(None),
+            #[cfg(test)]
+            one_machine: false,
         }
     }
 
     /// Whether this computer could take over as the home computer.
     pub fn can_host(&self) -> bool {
         self.mover.present() && self.parts.present()
+    }
+
+    pub(super) fn one_machine(&self) -> bool {
+        #[cfg(test)]
+        return self.one_machine;
+        #[cfg(not(test))]
+        false
     }
 
     pub fn frozen(&self) -> bool {
@@ -1060,6 +1087,19 @@ struct Taking {
     leaves: Option<DeviceId>,
 }
 
+/// Where the home computers before the one in use were, one entry for each list held of them, the last one first.
+pub(super) fn homes_before(cache: &RosterCache) -> Vec<Vec<SocketAddr>> {
+    let Some(now) = cache.stamp().map(|s| s.claim()) else { return vec![] };
+    let mut places: Vec<Vec<SocketAddr>> = vec![];
+    for l in cache.all().iter().rev().filter(|l| l.stamp().claim() < now) {
+        let addrs = l.device(&cache.home()).map(|d| d.addrs.clone()).unwrap_or_default();
+        if !addrs.is_empty() && !places.contains(&addrs) {
+            places.push(addrs);
+        }
+    }
+    places
+}
+
 /// Another computer that may hold this home's key (`home-other.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Other {
@@ -1560,13 +1600,19 @@ impl Shared {
     /// A list of devices signed with this home computer's own key, shown to it by another device: whose it is
     /// decides who is home (`weigh`).
     pub(super) fn home_sees(self: &Arc<Shared>, envelope: &Envelope) -> Result<bool, RosterError> {
+        self.home_sees_from(envelope, false)
+    }
+
+    /// `live`: it comes from the computer itself that answers as home with this list.
+    fn home_sees_from(self: &Arc<Shared>, envelope: &Envelope, live: bool) -> Result<bool, RosterError> {
         // (stopping, or not started yet: nobody has looked at the list)
         let Some(rt) = self.runtime() else { return Err(RosterError::NotSaved) };
         // (a list from a computer whose clock is ahead says who is home as well as any other. Nothing else it says
         // is taken.)
         let theirs = roster::verify(envelope, &rt.id, None)?;
         let dated = roster::verify(envelope, &rt.id, Some(unix_now()));
-        self.weigh(&rt, theirs.stamp().claim(), dated.as_ref().ok())?;
+        let seen: Vec<_> = theirs.device(&rt.id).map(|d| d.addrs.clone()).unwrap_or_default();
+        self.weigh(&rt, theirs.stamp().claim(), dated.as_ref().ok(), (!live).then_some(seen))?;
         dated.map(|_| false)
     }
 
@@ -1576,9 +1622,18 @@ impl Shared {
     /// list says (`adopt`), if that comes from the home the backup was made on. Err(NotSaved): it could not, and has to
     /// be shown the list again. Err(NotUsed): the list comes from another restore, and nothing was taken from it.
     ///
+    /// `carried`: only its list got here, and that is where it was last seen. This computer never steps back for that
+    /// alone: it asks there, and says that it was told so.
+    ///
     /// Two can't both step back: a claim only ever rises, is on the disk before anybody is told, and stays as it is
     /// from the moment its computer steps back. All of that happens under `claiming`.
-    fn weigh(self: &Arc<Shared>, rt: &Arc<Runtime>, theirs: Claim, list: Option<&Roster>) -> Result<(), RosterError> {
+    fn weigh(
+        self: &Arc<Shared>,
+        rt: &Arc<Runtime>,
+        theirs: Claim,
+        list: Option<&Roster>,
+        carried: Option<Vec<SocketAddr>>,
+    ) -> Result<(), RosterError> {
         let Some(home) = &rt.home else { return Ok(()) };
         let _one = self.kit.claiming.lock().unwrap_or_else(|e| e.into_inner());
         if self.kit.stood_down().is_some() {
@@ -1595,6 +1650,19 @@ impl Shared {
         let mut c = c.unwrap_or_default();
         let mine = self.claim_now(rt);
         if theirs > mine {
+            if let Some(addrs) = carried {
+                let mut claimed = self.kit.claimed.lock().unwrap_or_else(|e| e.into_inner());
+                let known = claimed.as_ref().map(|(c, _)| *c);
+                if known == Some(theirs) && !addrs.is_empty() {
+                    *claimed = Some((theirs, addrs)); // (it may have moved to another network since)
+                } else if known.is_none_or(|c| theirs > c) {
+                    *claimed = Some((theirs, addrs));
+                    log(format!("keys: {CLAIMED}"));
+                    let (me, r) = (self.clone(), rt.clone());
+                    tokio::spawn(async move { me.ask_other_homes(&r).await });
+                }
+                return Err(RosterError::NotUsed);
+            }
             self.stand_down(&rt.id, theirs);
             return Ok(());
         }
@@ -1611,8 +1679,11 @@ impl Shared {
             done = Err(RosterError::NotUsed);
         }
         let newer = list.zip(line).filter(|(l, i)| l.stamp() > c.lines[*i].seen);
-        // (a device that follows another restore is told in the first days that this one is home: `home_shown`)
-        let tell = done.is_err() && recent && list.map(|l| l.stamp()) != c.above;
+        // (a device that follows another restore is told in the first days that this one is home, and one that follows
+        // a home this one was put above after that too: `home_shown`, which answers lists of the last seven days)
+        // (its epoch only rises. Versions before claims have no other number, so a lower one may be a list from here)
+        let over = c.over.iter().any(|o| o.same_home(&theirs) && o.epoch <= theirs.epoch);
+        let tell = (over || (done.is_err() && recent)) && list.is_some_and(|l| Some(l.stamp()) != c.above);
         if newer.is_none() && !tell && theirs.epoch < mine.epoch {
             return done;
         }
@@ -1642,12 +1713,18 @@ impl Shared {
     /// A list shown by a device this home computer refuses (sb-link endpoint.rs `show`): the only way a list
     /// gets here from the devices of a home computer that replaced this one, since this one knows none of them.
     /// It is looked at as any list shown to this home is, which believes only what this home's own key signed.
-    /// The caller gets an answer in one case: this home took its changes from that very list or went above it, so
-    /// the caller is a device of the other home and can carry the list signed here back to it. Anybody else, a
-    /// device that was removed among them, is told nothing.
+    /// The caller gets an answer in one case: this home took its changes from that very list or went above it, or was
+    /// put above the home that signed it (`home_stay`), so the caller is a device of the other home and can carry the
+    /// list signed here back to it. Anybody else is told nothing.
+    ///
+    /// The list has to be from the last seven days: a home that is on signs every six hours, and what a device that
+    /// was removed long ago holds is older. One that was removed since, and holds a list of the other home from these
+    /// days, does get the answer: nothing here tells it from a device in use.
     ///
     /// Another computer that answers as this home (`ask_other_homes`) is told the claim here, signed: that names no
     /// device. One that would have to step back for it isn't told by a computer that is stepping back itself.
+    ///
+    /// `as_home` is no proof against a paired device that lies: it can send the list it holds with it.
     pub(super) fn home_shown(self: &Arc<Shared>, bytes: &[u8]) -> Option<Vec<u8>> {
         #[derive(Deserialize)]
         struct Shown {
@@ -1657,11 +1734,11 @@ impl Shared {
             as_home: bool,
         }
         let shown: Shown = serde_json::from_slice(bytes).ok()?;
-        let seen = self.home_sees(&shown.list);
+        let seen = self.home_sees_from(&shown.list, shown.as_home);
         let rt = self.runtime()?;
         let home = rt.home.as_ref()?;
-        let theirs = roster::verify(&shown.list, &rt.id, None).ok()?.stamp();
-        let mine = self.claim_now(&rt);
+        let list = roster::verify(&shown.list, &rt.id, None).ok()?;
+        let (theirs, mine) = (list.stamp(), self.claim_now(&rt));
         if shown.as_home {
             let tell = if mine > theirs.claim() { self.kit.stood_down().is_none() } else { mine != theirs.claim() };
             return tell
@@ -1669,7 +1746,8 @@ impl Shared {
                 .flatten()
                 .and_then(|e| serde_json::to_vec(&e).ok());
         }
-        if !matches!(seen, Ok(_) | Err(RosterError::NotUsed)) {
+        // (one with a time still to come was turned down as `Ahead`)
+        if !matches!(seen, Ok(_) | Err(RosterError::NotUsed)) || list.stale(unix_now()) {
             return None;
         }
         let c = Store::new(&self.places.roster_state).private().bak(Bak::Fresh).load_json::<Counters>().0?;
@@ -1844,7 +1922,8 @@ impl Shared {
         let mine = rt.ep.addrs();
         let mut places: Vec<(Option<String>, Vec<SocketAddr>)> = vec![];
         let listed = held.body.devices.iter().filter(|d| d.kind == Kind::Computer).map(|d| d.addrs.clone());
-        for mut addrs in std::iter::once(self.kit.other().addrs).chain(listed) {
+        let claimed = self.kit.claimed.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(_, a)| a);
+        for mut addrs in claimed.into_iter().chain([self.kit.other().addrs]).chain(listed) {
             addrs.retain(|a| !mine.contains(a) && !places.iter().any(|(_, p)| p.contains(a)));
             if !addrs.is_empty() && places.len() < 12 {
                 places.push((None, addrs));
@@ -1871,8 +1950,32 @@ impl Shared {
         };
         for e in futures_util::future::join_all(places.into_iter().map(ask)).await.into_iter().flatten() {
             match roster::verify_claim(&e, &rt.id) {
-                Ok(theirs) => drop(self.weigh(rt, theirs, None)),
-                Err(_) => drop(self.home_sees(&e)), // (an older version that took this one's changes sends its list)
+                Ok(theirs) => drop(self.weigh(rt, theirs, None, None)),
+                Err(_) => drop(self.home_sees_from(&e, true)), // (an older version that took this one's changes sends its list)
+            }
+        }
+    }
+
+    /// On a device that follows a home computer that took another one's place: shows the list it holds where the one
+    /// before was. That one may have been started again since, with some of the devices, on a network where only this
+    /// device can reach both. It looks at the list as at any other, and says that it was told (`weigh`).
+    /// This goes on after every move too, since the lists before are never dropped: a look every ten minutes.
+    pub(super) async fn tell_homes_before(&self, rt: &Runtime) {
+        let Some(m) = &rt.member else { return };
+        for addrs in homes_before(&m.cache) {
+            let Some(held) = m.cache.get() else { return };
+            let Ok(body) = serde_json::to_vec(&held.envelope) else { return };
+            // (each on an endpoint of its own: all of them have this id, so the first to answer would be the only one
+            // told, and the tunnel to the home computer in use never learns of these places)
+            let peer = Peer { id: m.home.id, relay: None, addrs };
+            let Ok(line) = Line::open(self, &DeviceKey::generate(), peer.clone()).await else { continue };
+            let said = tokio::time::timeout(Duration::from_secs(8), line.ep.show(&peer, &body)).await;
+            line.close().await;
+            // (it was put above the home in use, and says so with its own list. The home in use is shown that one next)
+            if let Ok(Ok(said)) = said
+                && let Ok(theirs) = serde_json::from_slice::<Envelope>(&said)
+            {
+                let _ = take_roster(&m.cache, &m.blocks, Some(&rt.ep), &theirs);
             }
         }
     }
@@ -1901,6 +2004,62 @@ impl Shared {
         other.old = None;
         let _ = save(&self.kit.file(OTHER), &other);
         false
+    }
+
+    /// Whether another home with a higher claim is known only from what somebody carried here.
+    pub(super) fn other_claim(&self, rt: &Runtime) -> Option<Claim> {
+        rt.home.as_ref()?;
+        let (theirs, _) = self.kit.claimed.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        Some(theirs).filter(|c| *c > self.claim_now(rt))
+    }
+
+    /// A person says that this computer stays home: its claim goes above the one it was told of, as a restore here
+    /// would, and everything here stays as it is. The devices take its list again, and the other computer steps back
+    /// when it comes back.
+    pub async fn home_stay(self: &Arc<Shared>) -> Result<Value, Refusal> {
+        if self.kit.frozen() {
+            return Err(Refusal::new("moving", MOVING));
+        }
+        let rt = self.runtime().ok_or_else(|| self.idle())?;
+        let home = Shared::home_of(&rt).map_err(|e| Refusal::new("not_home", e))?;
+        // (a move that begins now would pack the old claim)
+        let _one = self
+            .kit
+            .one
+            .try_lock()
+            .map_err(|_| Refusal::new("busy", "A move, a backup or a restore is under way here."))?;
+        let _files = self.kit.changing(TURN).await?;
+        {
+            let _one = self.kit.claiming.lock().unwrap_or_else(|e| e.into_inner());
+            if self.kit.stood_down().is_some() {
+                return Err(self.idle());
+            }
+            let Some(theirs) = self.other_claim(&rt) else {
+                return Err(Refusal::new("nothing", "No other computer says that it's the home computer."));
+            };
+            let store = Store::new(&self.places.roster_state).private().bak(Bak::Fresh);
+            let (c, how) = store.load_json::<Counters>();
+            if how == sb_core::durable::Status::Broken && store.kept().is_none() {
+                return Err(Refusal::new("save", "The list's numbers can't be read right now. Try again in a moment."));
+            }
+            let (mut c, mine, now) = (c.unwrap_or_default(), self.claim_now(&rt), unix_now());
+            c.upgrade(&home.paired);
+            // (no restore is later than either)
+            let known = theirs.restore.max(mine.restore).map_or(0, |r| r.at.saturating_add(1));
+            c.restore = Some(Restore { at: now.max(known), id: roster::random_id() });
+            (c.v, c.turn, c.above) = (1, roster::random_id(), None);
+            c.epoch = theirs.epoch.max(mine.epoch).saturating_add(1);
+            c.over.retain(|o| !o.same_home(&theirs));
+            c.over.push(theirs);
+            c.over.drain(..c.over.len().saturating_sub(OVER_MAX));
+            store
+                .put_json(&c, true)
+                .map_err(|e| Refusal::new("save", format!("The list's numbers couldn't be saved ({e}).")))?;
+            *self.kit.claimed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        log("keys: this computer stays the home computer, as asked here");
+        self.publish(&rt).await;
+        Ok(json!({"ok": true, "epoch": self.epoch_now(&rt)}))
     }
 
     // ---- the computer that is home: moving ---------------------------------------------------------------------
@@ -3013,6 +3172,8 @@ impl Shared {
             "role": role, "can_host": self.kit.can_host(),
             "epoch": rt.as_ref().filter(|r| r.home.is_some()).map(|r| self.epoch_now(r)),
             "stood_down": note.as_ref().map(|n| json!({"why": n.why, "at": n.at, "line": stood_down_line(n)})),
+            "claimed": rt.as_ref().and_then(|r| self.other_claim(r))
+                .map(|c| json!({"restored": c.restore.map(|r| r.at), "line": CLAIMED})),
             "move": journal.map(|j| json!({"state": j.state, "to": j.target.name, "started": j.started, "retire": j.retire})),
             "arriving": self.kit.file(ARRIVE_JOURNAL).exists(),
             "backup": {

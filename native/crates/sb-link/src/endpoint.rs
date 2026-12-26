@@ -27,13 +27,13 @@ use crate::identity::{DeviceId, DeviceKey};
 use crate::paired::Paired;
 use crate::tunnel::{self, PipeOptions, Target, Targets};
 use iroh::endpoint::{
-    AfterHandshakeOutcome, Connection, EndpointHooks, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream,
-    Side, presets,
+    AfterHandshakeOutcome, BindOpts, Connection, EndpointHooks, PortmapperConfig, QuicTransportConfig, RecvStream,
+    SendStream, Side, presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -146,6 +146,8 @@ pub struct Options {
     pub relay: Option<String>,
     /// One UDP socket on this address instead of every interface (tests use loopback).
     pub bind: Option<SocketAddr>,
+    /// Without `bind`: the UDP ports to take on every interface, IPv4 and IPv6. 0: any.
+    pub ports: (u16, u16),
     /// No UDP at all: every path goes through the relay.
     pub relay_only: bool,
     /// Take tunnel connections (home).
@@ -242,6 +244,9 @@ impl Drop for Waits {
 fn dead(oldest_wait: Option<Duration>, since_heard: Duration, clocks: &Clocks) -> bool {
     oldest_wait.is_some_and(|w| w > clocks.first_byte) && since_heard > clocks.silent
 }
+
+/// How long home has to turn down a device that it refused before.
+const TURNED_DOWN_IN: Duration = Duration::from_secs(2);
 
 /// One stream between two endpoints, as one thing that reads and writes. Shutting it down says "no more from
 /// this side" and leaves the other direction open, as `tunnel::pipe` needs.
@@ -446,6 +451,7 @@ pub struct LinkEndpoint {
     clocks: Clocks,
     live: Mutex<HashMap<DeviceId, Vec<Live>>>,
     seen: Mutex<HashMap<DeviceId, u64>>,
+    called: Mutex<HashMap<DeviceId, SocketAddr>>,
     pair_rate: Rate,
     pair_room: Arc<Semaphore>,
     list_rate: Rate,
@@ -483,6 +489,14 @@ impl LinkEndpoint {
             b = b.clear_ip_transports();
         } else if let Some(addr) = opts.bind {
             b = b.clear_ip_transports().bind_addr(addr).map_err(other)?;
+        } else if opts.ports.0 != 0 {
+            let v6 = BindOpts::default().set_is_required(opts.ports.1 != 0);
+            b = b
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::UNSPECIFIED, opts.ports.0))
+                .map_err(other)?
+                .bind_addr_with_opts((Ipv6Addr::UNSPECIFIED, opts.ports.1), v6)
+                .map_err(other)?;
         }
         let ep = b.bind().await.map_err(other)?;
         Ok(Arc::new(LinkEndpoint {
@@ -493,6 +507,7 @@ impl LinkEndpoint {
             clocks: opts.clocks,
             live: Mutex::default(),
             seen: Mutex::default(),
+            called: Mutex::default(),
             pair_rate: Rate::new(PAIR_PER_MINUTE, Duration::from_secs(60)),
             pair_room: Arc::new(Semaphore::new(PAIR_AT_ONCE)),
             list_rate: Rate::new(LIST_PER_MINUTE, Duration::from_secs(60)),
@@ -502,6 +517,13 @@ impl LinkEndpoint {
 
     pub fn id(&self) -> DeviceId {
         self.id
+    }
+
+    /// The UDP ports it listens on, IPv4 and IPv6. 0: none.
+    pub fn ports(&self) -> (u16, u16) {
+        let all = self.ep.bound_sockets();
+        let of = |v4: bool| all.iter().find(|a| a.is_ipv4() == v4).map_or(0, |a| a.port());
+        (of(true), of(false))
     }
 
     /// The addresses this endpoint can be reached at without the relay, as far as it knows.
@@ -611,6 +633,9 @@ impl LinkEndpoint {
                 break;
             }
             self.touch(id);
+            if let (Some(PathKind::Direct), _, Some(at)) = path_of(&conn) {
+                self.called.lock().unwrap_or_else(|e| e.into_inner()).insert(id, at);
+            }
             let (targets, owns) = (targets.clone(), owns.cloned());
             tokio::spawn(async move {
                 let mut stream = LinkStream::new(send, recv);
@@ -728,6 +753,11 @@ impl LinkEndpoint {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied()
     }
 
+    /// Where `id`, which this endpoint lets in, was when it last called here directly. Kept in memory only.
+    pub fn called_from(&self, id: &DeviceId) -> Option<SocketAddr> {
+        self.called.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied()
+    }
+
     // ---- the joining side -----------------------------------------------------------------------------------
 
     /// Connects to `peer` to pair with it and opens the one stream the exchange runs on.
@@ -821,6 +851,17 @@ impl Tunnel {
                     Err(_) => Err("the other computer did not answer".to_string()),
                 },
                 Err(e) => Err(e.to_string()),
+            };
+            // The handshake is over here before home has looked at who it is. A device that home turned down last time
+            // waits for that, or it would count as connected for a moment each time it dials.
+            let dialled = match dialled {
+                Ok(conn) if self.state.lock().unwrap_or_else(|e| e.into_inner()).refused => {
+                    match tokio::time::timeout(TURNED_DOWN_IN, conn.closed()).await {
+                        Ok(e) => Err(e.to_string()),
+                        Err(_) => Ok(conn),
+                    }
+                }
+                d => d,
             };
             match dialled {
                 Ok(conn) => {

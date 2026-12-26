@@ -20,7 +20,7 @@ function Measure-HomePaths([string]$Path, [string]$HomeDir) {
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     $ok = 'you|yourname|shared|public|example|foo|runner|linuxbrew|administrator|admini~1'
     $rx = New-Object System.Text.RegularExpressions.Regex ('(?:/home/|/Users/|(?i::/users/|\\users\\))\\?' +  # leakscan: allow
-        '(?!(?i:' + $ok + ')[/\\\x00"''`])(?!status|move|backup|restore|receive|commit|discard|holds|left)' +
+        '(?!(?i:' + $ok + ')[/\\\x00"''`])(?!status|move|stay|backup|restore|receive|commit|discard|holds|left)' +
         '[^/\\:*?"''`<>|\x00-\x1f$%{ .\ufffd][^/\\:*?"''`<>|\x00-\x1f\ufffd]{0,63}[/\\\x00"''`]')
     # Latin-1 keeps every byte. UTF-16 text can start at an even or an odd place.
     $latin = [System.Text.Encoding]::GetEncoding(28591)

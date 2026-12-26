@@ -17,10 +17,14 @@ SAMPLE_EVERY = 15 * 60    # the weekly percent is written down at most this ofte
 RESET_SLACK = 3600        # a weekly reset that moves more than this is a new week
 FIVE_HOURS = 5 * 3600
 LIMITS_STEP = 300         # how far an old agent's "numbers seen at" moves before the apps are told again
-SAID_ROUND = 1            # the account's report and a status line may round the same use a point apart
+SAID_ROUND = 1            # the account's report and a status line may round the same use a point apart,
+SAID_NEAR = 2 * 3600      # when they are this close in time
+LIMITS_FRESH = 600        # plan numbers up to this old count as now (the apps' LIMITS_FRESH)
+PACE_OLD = 2 * 3600       # plan numbers older than this say nothing of a pace: a computer online brings a report within the hour
 SAID_WRONG = 2 * 3600     # a drop this soon after the climb (or undone this soon) was one wrong reading, not a reset
 PCT_MOST = 200            # a percent past this is not a reading at all; one a little over 100 reads as 100
 ACCOUNT_EVERY = 15 * 60   # Claude Code's own usage report is asked for this often while chats reply,
+REPLY_SLACK = 30          # (clocks are only known to about a second, so a reply counts once it is this much later)
 ACCOUNT_IDLE = 3600       # this often while nothing here moves,
 ACCOUNT_FRESH = 60        # and Refresh takes one no older than this
 ACCOUNT_FEATURE = 'account_usage'
@@ -1092,15 +1096,32 @@ class Fleet:
         good = [n for n in able if not (self.state[n].get('account') or {}).get('error')]
         return (good or able or [None])[0]
 
+    def _replied(self, name, lim, account=ACCOUNT_DEFAULT):
+        """The newest sign that one of a machine's chats used the account, on the server's clock: when its plan numbers
+        were seen, or when a chat last wrote something. The numbers alone miss replies: a chat with no status line
+        (in the background, or in print mode) brings none, and one that says a lower number than the last report doesn't
+        move the merged one (#847). Called with the lock held. 0 when there is none."""
+        out = _num((lim or {}).get('updated')) or 0
+        if lim:  # an account with no plan numbers has nothing to keep up with
+            for s in self.state[name].get('sessions') or []:
+                if (s.get('account') or ACCOUNT_DEFAULT) == account and (account != ACCOUNT_DEFAULT or s.get('agent') in (None, 'claude')):
+                    out = max(out, _num(s.get('last_ts')) or 0)
+        return out and out + (self.state[name].get('skew') or 0)
+
+    def _asked_at(self, name, rep):
+        """When a machine's usage report was made, on the server's clock. 0 when there is none."""
+        at = _num((rep or {}).get('at')) or 0
+        return at and at + (self.state[name].get('skew') or 0)
+
     def _account_ask(self, name):
         """How old a report this machine's next poll may answer with (seconds), or None when it is not the asker:
-        a quarter of an hour while chats reply (a status line saw numbers after the last report), an hour otherwise."""
+        a quarter of an hour while chats reply (_replied, after the last report), an hour otherwise."""
         with self.lock:
             if name != self._account_asker():
                 return None
-            at = max((_num((self.state[n].get('account') or {}).get('at')) or 0 for n in self.order), default=0)
-            seen = max((_num((self.state[n].get('limits') or {}).get('updated')) or 0 for n in self.order), default=0)
-        return ACCOUNT_EVERY if seen > at else ACCOUNT_IDLE
+            at = max((self._asked_at(n, self.state[n].get('account')) for n in self.order), default=0)
+            seen = max((self._replied(n, self.state[n].get('limits')) for n in self.order), default=0)
+        return ACCOUNT_EVERY if seen > at + REPLY_SLACK else ACCOUNT_IDLE
 
     def account(self, snap=None, account=ACCOUNT_DEFAULT):
         """The account's usage report for the apps: the newest any machine has, with the machine it came from, its
@@ -1233,9 +1254,10 @@ class Fleet:
                               and any(x['id'] == aid for x in self.state[n].get('accounts') or [])), None)
                 if first != name:
                     continue
-                at = _num((a.get('usage') or {}).get('at')) or 0
-                seen = _num((a.get('limits') or {}).get('updated')) or 0
-                out[aid] = ACCOUNT_EVERY if seen > at else ACCOUNT_IDLE
+                rows = [(n, x) for n in self.order for x in self.state[n].get('accounts') or [] if x['id'] == aid]
+                at = max(self._asked_at(n, x.get('usage')) for n, x in rows)
+                seen = max(self._replied(n, x.get('limits'), aid) for n, x in rows)
+                out[aid] = ACCOUNT_EVERY if seen > at + REPLY_SLACK else ACCOUNT_IDLE
             return out or None
 
     def summary(self):
@@ -1257,8 +1279,9 @@ class Fleet:
         return {'five_hour': newest.get('five_hour'), 'seven_day': week,
                 'five_hour_reset': newest.get('five_hour_reset'), 'seven_day_reset': reset,
                 'limits_updated': newest.get('updated'),  # when a session last saw these numbers (unix seconds)
+                'limits_why': why_old(*self.account(snap)),  # what keeps new ones away, when that is known
                 'sessions': len(sessions), 'running': _running(sessions), 'cold': _cold(sessions),
-                'week_projected': _projected(week, reset, now, since=since),
+                'week_projected': _projected(week, reset, now, since=since, seen=newest.get('updated')),
                 'week_since': since,  # when the plan was reset inside this week, if it was
                 'online': sum(1 for m in snap if m['online']), 'machines': len(snap),
                 'week_daily': daily, 'week_trace': trace, 'tz': DAY_TZ,
@@ -1275,11 +1298,13 @@ class Fleet:
         week, reset = newest.get('seven_day'), newest.get('seven_day_reset')
         h = self.history_for(account)
         days, weeks = h.usage(week, reset, now) if h is not None else ([], [])
+        if days and before_today(newest.get('updated'), now, h.tz):
+            days[-1]['used'] = None  # the number is from before today
         since = h.since(reset) if hasattr(h, 'since') else None
         report, support = self.account(snap, account=account)
         out = {'ok': True, 'now': now, 'tz': DAY_TZ,
                 'five': {'pct': newest.get('five_hour'), 'reset': newest.get('five_hour_reset')},
-                'week': {'pct': week, 'reset': reset, 'pace': _projected(week, reset, now, since=since)},
+                'week': {'pct': week, 'reset': reset, 'pace': _projected(week, reset, now, since=since, seen=newest.get('updated'))},
                 'updated': newest.get('updated'),  # when these two numbers were last seen (server clock)
                 'account': report, 'account_support': support,
                 'days': days, 'weeks': weeks}
@@ -1529,7 +1554,7 @@ SETUP_UPDATE_RE = re.compile(r'(claude|codex) update|brew upgrade --(cask|formul
 
 
 CODEX_OLD_COPY = 'An older copy of Codex is there, and its installer replaces that only after a yes. Open PowerShell there, run {cmd} and answer y.'  # = agent/sb.py
-OPEN_ONCE = 'macOS may ask before it opens {name}: open Terminal on that Mac, run {cmd} once and choose Open, then press Check again.'  # = agent/sb.py
+OPEN_ONCE = 'macOS may ask before it opens {name}: open Terminal on that Mac, run {cmd} once and choose Open, then press Check again.'  # agent/sb.py's ends in "then try again"
 
 
 def clean_setup(d):
@@ -1693,15 +1718,22 @@ def said_row(rep):
 def settle_row(lim, rep):
     """One machine's numbers for an account, settled by that machine's own report (both on its clock)."""
     said = said_row(rep)
-    return settle_limits([dict(lim), said])[0] if said else lim
+    if not said:
+        return lim
+    row = settle_limits([dict(lim), said])[0]
+    row.pop('seven_day_at', None)  # `updated` says the same, and is what _newest_limits moves to the server's clock
+    return row
 
 
 def settle_limits(rows):
     """The account's own report (a row marked `said`) is a direct answer at a known time, so what was seen before it
     can no longer be higher: the plan was reset inside the window, or that reading was wrong. Each window of an older
-    row that is higher (by more than SAID_ROUND, for rounding), or ends later than the report says, becomes what
-    the report said. A report of 0% with no reset time says no window is open: an older one is over. Only the newest
-    report counts. Changes the rows. The agent's rule (agent/sb.py settle_limits)."""
+    row that is as high or higher, or ends later than the report says, becomes what the report said. A report of 0%
+    with no reset time says no window is open: an older one is over. Only the newest report counts. Changes the rows.
+    The agent's rule (agent/sb.py settle_limits).
+    A higher number within SAID_ROUND, seen up to SAID_NEAR before the report, is the same use rounded up: it stands,
+    and the report confirms it at its own time. An older one is not rounding. It is from before a reset that the plan
+    has since used its way back up to, and it used to stand with its old time (#847)."""
     num = _isnum
     for pct, reset in (('five_hour', 'five_hour_reset'), ('seven_day', 'seven_day_reset')):
         said = max((r for r in rows if r.get('said') and num(r.get('updated')) and num(r.get(pct)) and (num(r.get(reset)) or r[pct] == 0)),
@@ -1715,8 +1747,10 @@ def settle_limits(rows):
                 continue
             if not num(end):
                 r[reset] = min(r[reset], t)
-            elif r[reset] - end > RESET_SLACK or (end - r[reset] <= RESET_SLACK and r[pct] > p + SAID_ROUND):
-                r[pct], r[reset], r[pct + '_at'] = p, end, t
+            elif r[reset] - end > RESET_SLACK or (end - r[reset] <= RESET_SLACK and r[pct] >= p):
+                if r[reset] - end > RESET_SLACK or r[pct] > p + SAID_ROUND or seen < t - SAID_NEAR:
+                    r[pct], r[reset] = p, end
+                r[pct + '_at'] = t
                 if pct == 'seven_day':
                     r['updated'] = t
         if not num(end):
@@ -1759,15 +1793,27 @@ def merge_limits(rows, now):
             'seven_day_reset': week.get('seven_day_reset'), 'updated': (week or five).get('updated')}
 
 
-def _projected(used, reset, now, week=WEEK, since=None):
+def _projected(used, reset, now, week=WEEK, since=None, seen=None):
     """Weekly use at reset if the rest of the week goes like the part so far, which began at `since` when the plan
-    was reset inside the week. None once the reset has passed: the number is last week's."""
-    if used is None or not reset or reset <= now:
+    was reset inside the week. None once the reset has passed: the number is last week's. seen: when the number was
+    last seen. One older than PACE_OLD gives no pace."""
+    if used is None or not reset or reset <= now or (_isnum(seen) and now - seen > PACE_OLD):
         return None
     start = max(reset - week, since or 0)
     if now - start < 0.05 * week:  # too early in the week to say
         return None
     return round(used * (reset - start) / (now - start))
+
+
+def why_old(rep, support):
+    """Why there are no newer plan numbers, from the account's usage report and who could get one (Fleet.account). None
+    when nothing is known to be wrong."""
+    if not support.get('able'):
+        return 'New ones come only with a reply, because no computer here can ask for a usage report.'
+    if not support.get('online'):
+        return 'New ones cannot come now, because no computer that can ask for them is online.'
+    err = (rep or {}).get('error')
+    return f'The last try to get new ones failed: {err.rstrip(".")}.' if isinstance(err, str) and err.strip() else None
 
 
 def _short(e):
@@ -1882,6 +1928,12 @@ def local_midnight(ts, tz=DAY_TZ):
 def end_of_day(ts, tz=DAY_TZ):
     """The midnight that ends the local calendar day `ts` falls on, in `tz`."""
     return _midnight_after(ts, _zone(tz))
+
+
+def before_today(seen, now, tz=DAY_TZ):
+    """True when plan numbers last seen at `seen` are from before today: they say nothing of today's use. Ones a few
+    minutes old still count right after midnight."""
+    return _isnum(seen) and seen < local_midnight(now, tz) and now - seen > LIMITS_FRESH
 
 
 def today_used(samples, pct, reset, now, tz=DAY_TZ, cut=None):

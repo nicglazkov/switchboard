@@ -808,6 +808,8 @@ fn uninstall(args: &[String]) -> i32 {
             .chain([key_places.lock, key_places.next, key_places.key.with_file_name(keys::home::KEPT_KEY)])
             .chain(uninstall::with_copies(&key_places.roster))
             .chain(uninstall::with_copies(&key_places.blocked))
+            .chain(uninstall::with_copies(&key_places.port))
+            .chain(uninstall::half_written(&key_places.port))
             .collect(),
         paired: uninstall::with_copies(&key_places.paired)
             .into_iter()
@@ -1087,6 +1089,7 @@ fn usage() -> i32 {
     complain!("       switchboard-node relay <url> | none");
     complain!("       switchboard-node block <name> | unblock <name>");
     complain!("       switchboard-node home status");
+    complain!("       switchboard-node home stay");
     complain!("       switchboard-node home move <computer> [--retire] | --resume | --undo");
     complain!("       switchboard-node home backup [--to FILE]");
     complain!("       switchboard-node home restore <file>");

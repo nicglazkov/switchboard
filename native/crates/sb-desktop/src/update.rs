@@ -268,6 +268,9 @@ impl AppState {
             },
             Err(e) => Upd::Failed(e),
         };
+        if matches!(self.upd, Upd::Failed(_)) {
+            crate::save::stay();
+        }
         self.said_failed(cx);
     }
 

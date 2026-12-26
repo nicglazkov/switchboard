@@ -327,6 +327,9 @@ class FakeApple:
     def push_activity(self, tok, state, end=False, dismiss_after=240, sandbox=None):
         return self._answer(tok, sandbox)
 
+    def push_clear(self, tok, collapse, before, sandbox=None):
+        return self._answer(tok, sandbox)
+
 
 class PushTokensTest(unittest.TestCase):
     """Audit, server 6: when a phone's token is forgotten, and that two phones registering at once both stay."""
@@ -363,6 +366,53 @@ class PushTokensTest(unittest.TestCase):
         self.push.widgets()
         self.assertEqual(set(self.app.devices()), {self.DEV, self.STORE, self.DEAD, self.BUSY}, 'only the one Apple unregistered went')
         self.assertEqual(len(self.app.widget_tokens()), 5)
+
+    def test_the_log_shows_no_part_of_a_token(self):
+        self.make()
+        toks = {h * 32: tag for h, tag in (('1a', '3f118ed8'), ('2b', '7b620b37'))}  # the start of the token's SHA-256, as gateway.go's `tag`
+        for t in toks:
+            self.app.post('/api/devices', {'token': t, 'name': 'iPhone', 'can': ['clear']})
+            self.app.post('/api/widget-token', {'token': t})
+            self.apple.good[t] = False
+
+        def all_of_them():
+            lines = []
+            with mock.patch.object(server, 'log', lines.append):
+                self.push.alert('t', 'b', '/')
+                self.push.widgets()
+                self.push.clear('g', 5)
+                self.push.live('1a' * 32, {}, False, 0)
+            return lines
+        worked = all_of_them()
+        broken = mock.Mock(side_effect=ValueError('no'))
+        with mock.patch.multiple(self.apple, create=True, push=broken, push_widgets=broken, push_clear=broken, push_activity=lambda *a, **k: (200, '')):
+            failed = all_of_them()
+        for lines, words in ((worked, ' -> 200'), (failed, ' failed: no')):
+            for what in ('apns jobs', 'widget push', 'clear push'):
+                for tag in toks.values():
+                    self.assertTrue(any(x.startswith(f'{what} {tag}{words}') for x in lines), (what, tag, lines))
+        self.assertTrue(any(x.startswith('live activity push 3f118ed8 -> 200') for x in worked), worked)
+        for t in (*toks, *self.app.devices()):
+            self.assertNotIn(t[:6], ''.join(worked + failed))
+
+    def test_the_log_says_the_kind_of_an_alert_and_not_what_it_says(self):
+        self.make()
+        lines, said = [], ('Rename the old invoices?', 'Studio: which ones', '/s/studio/5f0c1d2e')
+        send = lambda: self.app._push(*said, 'ask', 'chat-5f0c1d2e')  # noqa: E731
+        with mock.patch.object(server, 'log', lines.append), mock.patch.object(self.app, 'pusher', self.push.alert):
+            send()
+            with mock.patch.object(self.apple, 'push', side_effect=ValueError('no')):
+                send()
+            with mock.patch.object(self.app, 'pusher', side_effect=ValueError('no')):
+                send()
+            with mock.patch.object(server.options_mod, 'quiet_now', lambda *a: True):
+                send()
+            self.app.set_prefs({'notify': {'ask': False}})
+            send()
+        for start in ('push ask', 'apns ask ', 'push ask failed: ', 'push ask not sent: quiet hours', 'push ask not sent: these notifications are off'):
+            self.assertTrue(any(x.startswith(start) for x in lines), (start, lines))
+        for word in ('invoices', 'which ones', '/s/', '5f0c1d2e'):
+            self.assertNotIn(word, '\n'.join(lines))
 
     def test_the_apps_are_told_how_notifications_are_doing(self):
         self.make()

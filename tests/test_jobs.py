@@ -178,7 +178,59 @@ class HomeFolderTest(JobBase):
         self.assertEqual((link / 'MEMORY.md').read_text(), '- [Canvas](canvas.md)')
         self.assertFalse(json.loads(self.cjson.read_text())['projects'].get(self.sb.trust_key(self.home.resolve())))
         self.sb.launch_dir(str(self.home))  # a second time leaves the link alone
-        self.assertTrue(link.is_symlink())
+        self.assertTrue(os.path.samefile(link, self.mem))  # a symlink, on Windows a junction
+        (link / 'new.md').write_text('learned in the new chat')
+        self.assertEqual((self.mem / 'new.md').read_text(), 'learned in the new chat')
+
+    def work_memory(self):
+        d = self.home / 'Claude'
+        return d, self.cdir / 'projects' / self.sb.re.sub(r'[^A-Za-z0-9]', '-', str(self.home.resolve() / 'Claude')) / 'memory'
+
+    def test_an_empty_memory_folder_makes_room_for_the_link(self):
+        _, link = self.work_memory()  # Claude Code made it, in a chat that had started without the memory
+        link.mkdir(parents=True)
+        self.job({'verb': 'fresh', 'sid': SID_A})
+        self.drain()
+        self.assertEqual((len(self.launched), (link / 'MEMORY.md').read_text()), (1, '- [Canvas](canvas.md)'))
+
+    def test_a_memory_that_cannot_come_along_is_said_before_anything_starts(self):
+        _, link = self.work_memory()
+        link.mkdir(parents=True)
+        (link / 'MEMORY.md').write_text('its own')
+        r = self.sb.rpc({'verb': 'fresh', 'sid': SID_A}, NOW, agents=[])
+        self.assertEqual((r['ok'], 'a memory of its own' in r['error'], 'start fresh again' in r['error']), (False, True, True), r)
+        self.drain()
+        self.assertEqual(self.launched, [])
+        self.job({'verb': 'fresh', 'sid': SID_A})  # again: the person knows
+        self.drain()
+        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(((link / 'MEMORY.md').read_text(), (self.mem / 'MEMORY.md').read_text()), ('its own', '- [Canvas](canvas.md)'))
+        r = self.sb.rpc({'verb': 'fresh', 'sid': SID_A}, NOW + 7200, agents=[])  # much later it's said again
+        self.assertFalse(r['ok'], r)
+
+    def test_a_link_that_cannot_be_made_or_leads_nowhere_is_said_and_logged(self):
+        def refused(target, link):
+            raise PermissionError(13, 'no')
+
+        def nowhere(target, link):
+            link.mkdir() if os.name == 'nt' else link.symlink_to(self.tmp / 'gone', target_is_directory=True)
+        for how in (refused, nowhere):
+            with self.subTest(how.__name__), mock.patch.object(self.sb, '_dir_link', how), mock.patch.object(self.sb, 'log') as log:
+                (self.sb.paths()['state'] / 'memory-told.json').unlink(missing_ok=True)
+                r = self.sb.rpc({'verb': 'fresh', 'sid': SID_A}, NOW, agents=[])
+                self.assertIn("couldn't be linked", r.get('error') or '', r)
+                self.assertIn("memory isn't shared", str(log.call_args_list))
+                self.assertFalse(os.path.lexists(self.work_memory()[1]))
+                self.assertEqual((self.mem / 'MEMORY.md').read_text(), '- [Canvas](canvas.md)')
+
+    def test_a_home_folder_without_a_memory_asks_nothing(self):
+        (self.mem / 'MEMORY.md').unlink()
+        _, link = self.work_memory()
+        link.mkdir(parents=True)
+        (link / 'MEMORY.md').write_text('its own')
+        self.job({'verb': 'fresh', 'sid': SID_A})
+        self.drain()
+        self.assertEqual((len(self.launched), (link / 'MEMORY.md').read_text()), (1, 'its own'))
 
     def test_new_session_in_the_home_folder_does_too(self):
         with mock.patch.object(self.sb, 'machine_name', lambda: 'laptop'):

@@ -112,10 +112,10 @@ class WholeTest(Home):
         self.assertEqual(code, 0, out)
         self.assertIn('sb.py', (self.claude / 'settings.json').read_text())
         self.node()
-        for n in ('server', 'setup', 'fleet', 'apns', 'downloads', 'reaper', 'caps', 'stars', 'groups', 'budget', 'budget.work', 'node'):
+        for n in ('server', 'setup', 'fleet', 'apns', 'downloads', 'reaper', 'caps', 'stars', 'groups', 'budget', 'budget.work', 'node', 'node-port'):
             self.put(f'.config/switchboard/{n}.json')
         self.put('.config/switchboard/term.key', '.config/switchboard/device.key', '.config/switchboard/server.json.bak',
-                 '.config/switchboard/server.json.bad-20261201-101010', '.config/switchboard/build-hosts.env',
+                 '.config/switchboard/server.json.bad-20261201-101010', '.config/switchboard/node-port.json.812.3.tmp', '.config/switchboard/build-hosts.env',
                  '.local/share/switchboard/paired.json', '.local/share/switchboard/history.jsonl', '.cache/switchboard/a',
                  *APP_FILES, APP,
                  '.claude/settings.json.bak-sb-notadate', '.claude.json.bak-sb-computer-use', '.claude/switchboard/secrets.json')
@@ -565,7 +565,7 @@ class ListTest(unittest.TestCase):
         self.assertEqual([n for n in sorted(names) if not leftovers.SETTINGS.fullmatch(n)], [])
 
     def test_copies_and_files_of_ones_own(self):
-        for n in ('server.json.bak', 'fleet.json.bad-20261201-101010', '.fleet.json.812.tmp', 'caps.json.12.3456.tmp', 'device.key.home', 'budget.work.json'):
+        for n in ('server.json.bak', 'fleet.json.bad-20261201-101010', '.fleet.json.812.tmp', 'caps.json.12.3456.tmp', 'node-port.json', 'node-port.json.812.3.tmp', 'device.key.home', 'budget.work.json'):
             self.assertTrue(leftovers.SETTINGS.fullmatch(n), n)
         for n in ('build-hosts.env', 'update-key.pem', 'public-denylist.txt', 'AuthKey_ABC.p8', 'my.json', 'server.json.mine', 'config.json'):
             self.assertFalse(leftovers.SETTINGS.fullmatch(n), n)
@@ -625,7 +625,8 @@ class WindowsTest(unittest.TestCase):
             (self.fake / name).chmod(0o755)
         (self.other / 'by-hand.txt').write_text('x')
         (self.other / 'holiday.jpg').write_text('x')
-        for f in ('.config/switchboard/server.json', '.local/share/switchboard/history.jsonl', '.claude/switchboard/sb.py'):
+        for f in ('.config/switchboard/server.json', '.config/switchboard/node-port.json', '.config/switchboard/node-port.json.812.3.tmp',
+                  '.local/share/switchboard/history.jsonl', '.claude/switchboard/sb.py'):
             (self.me / f).parent.mkdir(parents=True, exist_ok=True)
             (self.me / f).write_text('import sys\n' if f.endswith('.py') else 'x')
 

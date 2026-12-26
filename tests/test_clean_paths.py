@@ -121,7 +121,7 @@ class WindowsHalfTest(unittest.TestCase):
         self.assertGreaterEqual(self.count(b'MZ\0C:\\Users\\Casey and more'), 1)  # leakscan: allow
 
     def test_names_that_are_nobodys_pass(self):
-        for ok in (b'C:\\Users\\you\\Claude', b'C:\\Users\\Public\\x', b'/home/linuxbrew/.linuxbrew/bin', b'/home/statusThis\0',  # leakscan: allow
+        for ok in (b'C:\\Users\\you\\Claude', b'C:\\Users\\Public\\x', b'/home/linuxbrew/.linuxbrew/bin', b'/home/statusThis\0', b'/home/stay\0',  # leakscan: allow
                    b'/home/backup--undo/home/x\0', b'/home/$USER/x', b'/cargo/registry/src/x.rs'):  # leakscan: allow
             want = 1 if ok.endswith(b'/home/x\0') else 0  # leakscan: allow
             self.assertEqual(self.count(b'MZ\0' + ok + b'\0'), want, ok)

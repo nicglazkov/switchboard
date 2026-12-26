@@ -73,7 +73,7 @@ class FleetTest(unittest.TestCase):
 
     def test_week_pace_projects_use_at_reset(self):
         now = 1_000_000.0
-        self.t.replies['tower']['limits'].update(seven_day=40, seven_day_reset=now + 3.5 * 86400)
+        self.t.replies['tower']['limits'].update(seven_day=40, seven_day_reset=now + 3.5 * 86400, updated=now - 60)
         f = fleet.Fleet(MACH, self.t, clock=lambda: now)
         f.poll()
         self.assertEqual(f.summary()['week_projected'], 80)   # 40% used halfway through the week

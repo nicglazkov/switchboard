@@ -42,7 +42,7 @@ FILES_LOCK = 'home-files.lock'  # held by the one command that changes or packs 
 STEPPED_DOWN = "This computer was the home computer until it moved. It isn't answering as home."
 # This computer's own, in either folder: never packed, and never taken from an archive.
 OWN_NAMES = {
-    'node.json', 'blocked.json', 'home-move.json', 'home-arrive.json', 'home-taking.json', 'home-witness.json',
+    'node.json', 'node-port.json', 'blocked.json', 'home-move.json', 'home-arrive.json', 'home-taking.json', 'home-witness.json',
     'home-stopping.json', 'home-other.json', MARKER,
     # built again when needed
     'browse_index.json', 'machines.json',

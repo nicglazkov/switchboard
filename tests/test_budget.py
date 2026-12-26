@@ -17,6 +17,7 @@ SID1 = 'aaaaaaaa-1111-2222-3333-444444444444'
 class Machines:
     def __init__(self):
         self.week, self.five, self.calls, self.down = 40.0, 4.0, [], set()
+        self.clock = [NOW]
         self.five_reset = NOW + 2 * HOUR
         self.features = ['budget_stop']
 
@@ -29,7 +30,7 @@ class Machines:
             return {'ok': True, 'sessions': [{'sid': SID1, 'title': 'Build it', 'mtime': NOW, 'status': 'busy'}] if name == 'desk' else [],
                     'features': self.features,
                     'limits': {'five_hour': self.five, 'five_hour_reset': self.five_reset if self.five is not None else None,
-                               'seven_day': self.week, 'seven_day_reset': RESET, 'updated': NOW - 10, 'merged': True}}
+                               'seven_day': self.week, 'seven_day_reset': RESET, 'updated': self.clock[0] - 10, 'merged': True}}
         if req['verb'] == 'budget_stop':
             return {'ok': True, 'stopped': [{'sid': SID1, 'bg_id': 'abcd1234'}] if name == 'desk' else [], 'failed': []}
         return {'ok': True}
@@ -37,7 +38,8 @@ class Machines:
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.m, self.clock, self.pushes = Machines(), [NOW], []
+        self.m, self.pushes = Machines(), []
+        self.clock = self.m.clock
         self.cfg, self.state = Path(mkdtemp()), Path(mkdtemp())
         self.f = fleet.Fleet(MACH, self.m, clock=lambda: self.clock[0])
         self.app = server.App(self.f, state_dir=self.state, web_dir=self.state, clock=lambda: self.clock[0], cfg_dir=self.cfg,
@@ -241,7 +243,22 @@ class StatusMathTest(Base):
         self.assertIn('5 hours: 4% used, resets 4:10pm PDT.', st['summary'])
         self.assertNotIn('These numbers are from', st['summary'])
         st = budget.compute(self.b.settings(), 40.0, RESET, 4.0, NOW + 70 * MIN, 5.0, NOW, LA, updated=NOW - 40 * MIN)
-        self.assertTrue(st['summary'].endswith('These numbers are from 40 min ago; they update when a chat replies.'))
+        self.assertTrue(st['summary'].endswith('These numbers are from 40 min ago. ' + budget.WHY_OLD))
+        # Older still: no pace, and "at least". From before today: nothing about today either.
+        st = budget.compute(self.b.settings(), 40.0, RESET, None, None, 5.0, NOW, LA, updated=NOW - 3 * HOUR)
+        self.assertEqual((st['today'], st['projected']), (5.0, None))
+        self.assertIn('Today used at least 5% of the weekly limit', st['summary'])
+        self.assertIn('Week: at least 40% used, resets', st['summary'])
+        self.assertIn('These numbers are from 3 h ago, too old to work out a pace. ', st['summary'])
+        gone = fleet.why_old({'error': None}, {'able': 2, 'online': 0})
+        st = budget.compute(self.b.settings(), 40.0, RESET, None, None, 5.0, NOW, LA, updated=NOW - 3 * DAY, why=gone)
+        self.assertEqual((st['today'], st['projected'], st['over_budget']), (None, None, False))
+        self.assertIn('Today: not known, the numbers are from before today', st['summary'])
+        self.assertTrue(st['summary'].endswith('from 3 days ago, too old to work out a pace. ' + gone))
+        self.assertEqual(fleet.why_old({'error': 'Not signed in.'}, {'able': 1, 'online': 1}),
+                         'The last try to get new ones failed: Not signed in.')
+        self.assertIsNone(fleet.why_old(None, {'able': 1, 'online': 1}))
+        self.assertIn('only with a reply', fleet.why_old(None, {'able': 0, 'online': 0}))
         over = budget.compute(self.b.settings(), 91.0, NOW - HOUR, None, None, None, NOW, LA, updated=NOW - DAY)
         self.assertFalse(over['known'])
         self.assertTrue(over['summary'].startswith('The week has reset and no chat has replied since'))
@@ -299,6 +316,39 @@ class HardLimitTest(Base):
         r = self.b.after_poll()
         self.assertEqual(r, {'stopped': [], 'failed': [{'machine': 'desk', 'sid': SID1, 'title': 'Build it', 'error': 'no'}]})
         self.assertEqual(self.pushes[0][1], "Couldn't stop 1 chat, which may still be running. You've used 22% of your weekly limit today.")
+
+    def test_a_point_of_rounding_never_lets_the_limit_go(self):
+        self.post(op='set', hard={'on': True, 'daily': 22, 'five_hour': 50})
+        self.sample(at(2026, 10, 13, 0, 5), 18)
+        blocking = lambda: self.b.status()['blocking']
+        self.sample(NOW, 39)
+        self.assertFalse(blocking())
+        self.sample(NOW, 40)                         # 22 today: reached by exactly the point that was rounded up
+        self.assertTrue(blocking())
+        self.sample(NOW + 3 * HOUR, 39)              # the point goes
+        self.assertTrue(blocking())
+        self.b = budget.Budget(self.app, self.cfg, server.HttpError)
+        self.assertTrue(blocking(), 'also after a restart')
+        self.sample(NOW + 3 * HOUR + MIN, 38)        # a number that is really lower
+        self.assertFalse(blocking())
+        self.sample(NOW + 3 * HOUR + 2 * MIN, 39)
+        self.assertFalse(blocking(), 'and what was reached before is forgotten')
+        self.sample(NOW + 4 * HOUR, 40)
+        self.assertTrue(blocking())
+        self.sample(at(2026, 10, 14, 0, 30), 39)     # the next day starts over
+        self.assertFalse(blocking())
+
+    def test_the_same_for_the_five_hours_until_they_reset(self):
+        self.post(op='set', hard={'on': True, 'daily': None, 'five_hour': 50})
+        self.m.five = 50
+        self.sample(NOW, 40)
+        self.assertTrue(self.b.status()['blocking'])
+        self.m.five = 49
+        self.sample(NOW + HOUR, 40)
+        self.assertTrue(self.b.status()['blocking'])
+        self.m.five_reset = NOW + 7 * HOUR           # a new window
+        self.sample(NOW + 2 * HOUR + MIN, 40)
+        self.assertFalse(self.b.status()['blocking'])
 
     def test_a_lift_stops_nothing_that_day_even_after_unlift(self):
         self.over()

@@ -3,6 +3,28 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.33 (2026-12-26)
+
+### Changed
+
+- Server: update the home computer first and then your other computers. With this version, they tell an old home computer that you have a new one.
+- If your home computer says another one was made home, run switchboard-node home stay on the one to keep. The other one hears of it when they reach each other or a device reaches both.
+- If Claude's memory can't come along when you start a home folder chat fresh, Switchboard now stops first and tells you, on every system. To go on without it, start fresh again within an hour.
+- Usage numbers more than two hours old no longer show a pace, and yesterday's no longer count as today's. When there are no newer ones, Switchboard says why if it knows.
+
+### Fixed
+
+- A backup tried out on another computer no longer stops your home computer once that one is off or out of reach. While the two reach each other, it still does. Tried in containers only.
+- From the second start after this update, your computers keep the same port, so your devices find them again without a relay. If another program has it, the status says so. Tried in containers only.
+- Sub-chat limits now also hold right after a start or a wake. Tried with real Claude chats in a container.
+- When a sub-chat stops because it couldn't do something, the chat that started it is no longer told that it asked a question. Seen with real chats, but the fix was tested with stand-ins only.
+- Windows: a chat from your home folder keeps Claude's memory when you start it fresh. Tested with a made-up home folder, not yet with a real chat.
+- After your plan is reset early, an old usage reading no longer replaces the newer, lower one. Not yet tried on a real server.
+- A hard limit you've reached no longer lets go because the next usage reading is one point lower. Not yet tried on a real server.
+- macOS: when macOS may still ask about Claude Code or Codex, Switchboard tells you to open it once in Terminal, before a chat or a sign-in starts. Tried with made-up programs only.
+- After an update that couldn't restart the app, saving settings no longer makes the window wait for the disk. Not yet tried in the app itself.
+- New log lines no longer have a notification's title or any part of a phone's notification token. Lines already in a log stay as they are.
+
 ## 0.9.32 (2026-12-26)
 
 ### Added
