@@ -1,7 +1,8 @@
 """A chat as its messages (agent: rpc_transcript): what the phones' chat page draws, a slice of the transcript at a
 time, read by position."""
-import json, os, unittest
+import json, os, time, unittest
 from pathlib import Path
+from unittest import mock
 from tests.helpers import entry, user, assistant
 from tests.test_rpc import RpcBase, NOW
 
@@ -305,6 +306,42 @@ class TranscriptTest(RpcBase):
     def test_working_is_said_while_a_turn_is_open(self):
         self.write([user('2026-10-01T00:00:01Z', 'go'), tool('2026-10-01T00:00:02Z', 'Bash', {'command': 'sleep 9'}, 'a')])
         self.assertTrue(self.read()['working'])
+
+    def look(self, at, *on, known=True):
+        """The session list is read: these chats have a process. known: every account answered."""
+        rows = [{'sessionId': s, 'kind': 'background', 'status': 'busy', 'pid': 5} for s in on]
+        self.sb._running_sids(rows if known else self.sb._NoAgents(rows), self.sb.paths()['state'], at)
+
+    def test_a_chat_stopped_before_its_answer_is_not_working(self):
+        """Only when one look had it running, and a later one, that began after its last line, did not."""
+        p, now = self.write([user('2026-10-01T00:00:01Z', 'go')]), time.time()
+        for name, looks, wrote, want in (
+                ('stopped', [(900, [SID]), (60, [])], 300, False), ('stopped a while ago', [(900, [SID]), (600, []), (60, [])], 700, False),
+                ('nothing changed since but the time', [(900, [SID]), (600, []), (60, [])], 300, False),
+                ('it runs, and is quiet', [(900, [SID]), (60, [SID])], 800, True), ('it was started again', [(900, [SID]), (600, []), (60, [SID])], 800, True),
+                ('written to after the last look', [(900, [SID]), (400, [])], 300, True), ('written to just now', [(900, [SID]), (0, [])], 5, True),
+                ('nobody has looked yet', [], 800, True), ('no look ever had it', [(900, ['x']), (60, [])], 300, True),
+                ('no look since worked', [(900, [SID]), (60, None)], 300, True), ('it began after the last look that worked', [(900, []), (60, None)], 300, True),
+                ('its account did not answer', [(900, [SID]), (60, None, 'x')], 300, True)):
+            with self.subTest(name=name):
+                (self.sb.paths()['state'] / 'running.json').unlink(missing_ok=True)
+                for ago, on, *others in looks:
+                    self.look(now - ago, *(on or others), known=on is not None)
+                os.utime(p, (now - wrote,) * 2)
+                r = self.read()
+                self.assertIs(r['working'], want)
+                r = self.read(after=r['end'])  # a page that is open already, with nothing new
+                self.assertIs(r.get('working'), None if want else False)
+                self.assertNotIn('working', self.read(before=1))
+
+    def test_what_runs_is_not_written_down_at_every_look(self):
+        p, now, wrote = self.sb.paths()['state'] / 'running.json', time.time(), []
+        put = self.sb._jput
+        with mock.patch.object(self.sb, '_jput', lambda f, d: (wrote.append(d['at'] - now), put(f, d))):
+            for at, on in ((0, [SID]), (20, [SID]), (40, [SID]), (60, [SID]), (80, []), (100, []), (140, []), (160, []), (900, []), (90000, []), (90020, [SID])):
+                self.look(now + at, *on)
+        self.assertEqual([round(x) for x in wrote], [0, 60, 80, 140, 90020])
+        self.assertEqual(self.sb._jget(p)['sids'], [SID])
 
     def test_bad_requests_are_refused(self):
         self.write([user('2026-10-01T00:00:01Z', 'hi')])

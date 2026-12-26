@@ -75,6 +75,7 @@ MIGRATIONS = (MIGRATION,) + tuple(name for name, _ in LATER)
 # from before #276 was fixed don't have it, and are asked once whether to keep what that bug turned on (asked).
 UNSENT = 'options_unsent'  # in prefs.json: the names in SENT nobody chose on this server yet, so no computer is told of them
 ANSWERED = 'opt_in_answered'
+SLEEP_UNSET = 'auto_stop_unset'  # in prefs.json: a new server, and nobody has chosen when chats go to sleep or finished setup (#598)
 ASK_KEYS = tuple(k for k in KEYS if k not in OFF_KEYS)  # what the bug turned on
 ANSWERS = ('keep', 'off')
 
@@ -135,10 +136,10 @@ NOTIFY = (
     ('finished', 'Finished chats', 'When a chat finishes working after five minutes or more. Not for chats that other chats sent.'),
     ('held', 'Held messages', 'When a message you typed into a big, cold chat gets held. One per message.'),
     ('jobs', 'Finished tasks', "When something you started from the app finishes or fails while you're not looking at it."),
-    ('cleanup', 'Chats not in use', 'At most once a day, when idle chats are using memory.'),
     ('budget', 'Hard limit', 'When the daily usage budget stops new chats.'),
 )
 NOTIFY_KEYS = tuple(n[0] for n in NOTIFY)
+NOTIFY_OLD = ('cleanup',)  # not sent any more (#645). An older app may still turn it on or off, and nothing comes of it
 
 
 def notify_clean(d):
@@ -153,7 +154,7 @@ def notify_clean(d):
 # What a phone shows instead of the names and words while "Hide text in alerts" is on. The server can't know whether a
 # phone is locked, so the words are left out of everything it sends.
 HIDDEN = {'ask': 'A chat needs your answer.', 'finished': 'A chat finished working.', 'held': 'A message is held.',
-          'jobs': 'A task finished or failed.', 'cleanup': "Some chats aren't in use.", 'budget': 'New chats are stopped by your budget.'}
+          'jobs': 'A task finished or failed.', 'budget': 'New chats are stopped by your budget.'}
 QUIET_DEFAULT = {'on': False, 'from': '22:00', 'to': '07:00'}
 
 
@@ -249,7 +250,7 @@ def still_unsent(raw, body, answered=False):
 def fresh():
     """prefs.json for a new server: everything optional off, notifications too, and nothing left to migrate or mention."""
     return dict(clean({}), notify={k: False for k in NOTIFY_KEYS}, migrations=list(MIGRATIONS), options_seen=list(SETUP_KEYS),
-                **{ANSWERED: True, UNSENT: list(SENT)})
+                **{ANSWERED: True, UNSENT: list(SENT), SLEEP_UNSET: True})
 
 
 def migrate(stored, existing):

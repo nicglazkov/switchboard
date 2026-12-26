@@ -63,6 +63,8 @@ pub struct HarborView {
     mark: Option<Mark>,
     img: Option<Arc<RenderImage>>,
     map: Map,
+    /// The names in the last picture drawn. A click on one is a click on what it names.
+    tags: Vec<scene::Tag>,
     at: Bounds<Pixels>,
     view: Option<View>,
     model: Harbor,
@@ -74,6 +76,7 @@ pub struct HarborView {
     keyed: Option<What>,
     /// What the pointer is on, and what was picked: its card shows.
     under: Option<What>,
+    on_name: bool,
     pick: Option<What>,
     /// Why there's no picture and won't be. The board looks at this, so it can't miss it.
     lost: Option<Lost>,
@@ -159,6 +162,7 @@ impl HarborView {
             lost,
             img: None,
             map: Map::default(),
+            tags: vec![],
             at: Bounds::default(),
             view: None,
             model: Harbor::default(),
@@ -167,6 +171,7 @@ impl HarborView {
             calm: None,
             keyed: None,
             under: None,
+            on_name: false,
             pick: None,
             carded: None,
             card: cx.focus_handle(),
@@ -234,6 +239,9 @@ impl HarborView {
 
     /// The chat or computer whose card shows. None closes it.
     pub fn show(&mut self, what: Option<What>, cx: &mut Context<Self>) {
+        // The boat for many has no card: its ship's lists them.
+        let many = |w: &What| matches!(w, What::Chat(k) if self.model.rest(k).is_some());
+        let what = if what.as_ref().is_some_and(many) { what.and_then(|w| self.parent(&w)) } else { what };
         if self.pick != what {
             self.pick = what;
             cx.notify();
@@ -243,7 +251,7 @@ impl HarborView {
     /// The mouse went up where it went down. Twice on a ship opens it, twice on the water resets the view.
     fn click(&mut self, on: Option<What>, count: usize, cx: &mut Context<Self>) {
         match on {
-            Some(What::Chat(k)) if count == 2 => cx.emit(HarborEvent::Open(k)),
+            Some(What::Chat(k)) if count == 2 && self.model.rest(&k).is_none() => cx.emit(HarborEvent::Open(k)),
             None if count == 2 => self.hand(Hand::Reset),
             on if count < 2 => self.show(on, cx),
             _ => {}
@@ -273,11 +281,28 @@ impl HarborView {
         if let Some(s) = self.stage.as_ref().filter(|_| over) {
             s.awake();
         }
-        let under = over.then(|| self.map.under(at, self.size()).cloned()).flatten();
+        let name = self.tag_at(at).cloned().filter(|_| over);
+        let below = over.then(|| self.map.under(at, self.size()).cloned()).flatten();
+        // A name lights up nothing new: that would move it to another place, away from the pointer. What was lit stays
+        // so while the pointer is on it or on its name.
+        let under = match &name {
+            Some(_) => self.under.clone().filter(|u| name.as_ref() == Some(u) || below.as_ref() == Some(u)),
+            None => below,
+        };
+        if self.on_name != name.is_some() {
+            self.on_name = name.is_some();
+            cx.notify();
+        }
         if under != self.under {
             self.under = under;
             cx.notify();
         }
+    }
+
+    /// Whose name is there.
+    fn tag_at(&self, [x, y]: [f32; 2]) -> Option<&What> {
+        let on = |t: &&scene::Tag| (t.x..t.x + t.w).contains(&x) && (t.y..t.y + t.h).contains(&y);
+        self.tags.iter().find(on).map(|t| &t.what)
     }
 
     /// Ends a press. True if it was a click.
@@ -290,7 +315,8 @@ impl HarborView {
 
     fn up(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
         if self.let_go() && e.button == MouseButton::Left {
-            let on = self.map.under(self.local(e.position), self.size()).cloned();
+            let at = self.local(e.position);
+            let on = self.tag_at(at).or_else(|| self.map.under(at, self.size())).cloned();
             self.click(on, e.click_count, cx);
         }
     }
@@ -312,7 +338,12 @@ impl HarborView {
                 What::Chat(k) => model.ship(k).is_some(),
                 What::Computer(m) => model.towers.iter().any(|t| t.machine == *m),
             };
-            self.keys.retain(|w, _| there(w));
+            // One without a boat isn't drawn, and can't keep the keyboard.
+            let drawn = |k: &str| model.ship(k).is_some_and(|s| s.drawn) || model.rest(k).is_some();
+            self.keys.retain(|w, _| match w {
+                What::Chat(k) => drawn(k),
+                _ => there(w),
+            });
             if self.pick.as_ref().is_some_and(|w| !there(w)) {
                 self.pick = None;
             }
@@ -347,7 +378,10 @@ impl HarborView {
 
     fn name_of(&self, w: &What) -> Option<(SharedString, Option<Berth>, bool)> {
         match w {
-            What::Chat(k) => self.model.ship(k).map(|s| (s.name.clone().into(), Some(s.berth), true)),
+            What::Chat(k) => match self.model.rest(k) {
+                Some((_, r)) => Some((r.name.clone().into(), Some(r.berth), true)),
+                None => self.model.ship(k).map(|s| (s.name.clone().into(), Some(s.berth), true)),
+            },
             What::Computer(m) => self
                 .model
                 .towers
@@ -361,9 +395,14 @@ impl HarborView {
     fn names(&mut self, hot: Option<&What>, t: &Theme, window: &Window) -> Vec<AnyElement> {
         let size = self.size();
         if self.img.is_none() || size[0] < 40. {
+            self.tags.clear();
             return vec![];
         }
-        let show = |m: &scene::Mark| m.named || Some(&m.what) == hot || Some(&m.what) == self.pick.as_ref();
+        // A ship whose card is open shows the names of its boats too.
+        let show = |m: &scene::Mark| {
+            let picked = |w: Option<&What>| w.is_some() && w == self.pick.as_ref();
+            m.named || Some(&m.what) == hot || picked(Some(&m.what)) || picked(self.parent(&m.what).as_ref())
+        };
         let texts: HashMap<What, _> = self
             .map
             .marks
@@ -389,7 +428,9 @@ impl HarborView {
         {
             tags.push(scene::Tag { what: h.clone(), x: (size[0] - w) / 2., y: 12., w, h: h_ });
         }
-        tags.into_iter()
+        self.tags = tags;
+        self.tags
+            .iter()
             .filter_map(|g| {
                 let (text, berth, on) = self.name_of(&g.what)?;
                 let dot = match berth {
@@ -423,20 +464,21 @@ impl HarborView {
             .collect()
     }
 
-    /// Everything the keyboard and a screen reader can reach: the ships, those that need you first, then the
+    /// Everything the keyboard and a screen reader can reach: the ships and boats, those that need you first, then the
     /// computers. Each lies over its place in the picture. The mouse is handled by the picture as a whole.
     fn list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let size = self.size();
-        let n = self.model.ships.len();
+        let ships = in_picture(&self.model);
+        let n = ships.len();
         let mut list = div()
             .id("harbor-list")
             .role(Role::List)
             .aria_label(format!("Chats in the harbor. {}", self.model.sum()))
+            .aria_size_of_set(n)
             .absolute()
             .inset_0();
-        let ships = self.model.ships.iter().map(|s| (What::Chat(s.key.clone()), s.say()));
         let towers = self.model.towers.iter().map(|t| (What::Computer(t.machine.clone()), say_tower(t, &self.model)));
-        let all: Vec<_> = ships.chain(towers).enumerate().collect();
+        let all: Vec<_> = ships.into_iter().chain(towers).enumerate().collect();
         for (i, (what, say)) in all {
             let focus =
                 self.keys.entry(what.clone()).or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true)).clone();
@@ -455,7 +497,7 @@ impl HarborView {
                     .id(SharedString::from(id))
                     .role(Role::Button)
                     .aria_label(say)
-                    .when(i < n, |d| d.aria_position_in_set(i + 1).aria_size_of_set(n))
+                    .when(i < n, |d| d.aria_position_in_set(i))
                     .absolute()
                     .left(px(x))
                     .top(px(y))
@@ -484,11 +526,11 @@ impl HarborView {
         list.into_any_element()
     }
 
-    /// Enter on something: a ship opens, a lighthouse shows its chats.
+    /// Enter on something: a ship opens, a lighthouse shows its chats, and the boat for many shows its ship's list.
     fn press_on(&mut self, what: &What, cx: &mut Context<Self>) {
         match what {
-            What::Chat(k) => cx.emit(HarborEvent::Open(k.clone())),
-            What::Computer(_) => self.show(Some(what.clone()), cx),
+            What::Chat(k) if self.model.rest(k).is_none() => cx.emit(HarborEvent::Open(k.clone())),
+            _ => self.show(Some(what.clone()), cx),
         }
     }
 
@@ -559,6 +601,9 @@ impl HarborView {
     /// The ship of the chat that this one is a sub-chat of.
     fn parent(&self, what: &What) -> Option<What> {
         let What::Chat(k) = what else { return None };
+        if let Some((ship, _)) = self.model.rest(k) {
+            return Some(What::Chat(ship.key.clone()));
+        }
         self.model.ship(k)?.under.as_ref().map(|(k, _)| What::Chat(k.clone()))
     }
 
@@ -712,7 +757,7 @@ impl HarborView {
         let (me, me2, img) = (cx.entity(), cx.entity(), self.img.clone());
         let cursor = match (&self.press, &self.under) {
             (Some(p), _) if p.dragged() => CursorStyle::ClosedHand,
-            (_, Some(_)) => CursorStyle::PointingHand,
+            (_, on) if on.is_some() || self.on_name => CursorStyle::PointingHand,
             _ => CursorStyle::OpenHand,
         };
         canvas(
@@ -846,6 +891,16 @@ fn say_tower(tower: &Tower, h: &Harbor) -> String {
     format!("{}, a computer. {}", tower.label, count(tower, h))
 }
 
+/// What the picture has of the chats, with the words for a screen reader. A boat for many comes after the ship's others.
+fn in_picture(h: &Harbor) -> Vec<(What, String)> {
+    let mut out = vec![];
+    for group in h.ships.chunk_by(|_, next| next.under.is_some()) {
+        out.extend(group.iter().filter(|s| s.drawn).map(|s| (What::Chat(s.key.clone()), s.say())));
+        out.extend(group.iter().filter_map(|s| s.rest.as_ref()).map(|r| (What::Chat(r.key.clone()), r.say.clone())));
+    }
+    out
+}
+
 /// The scene's words for what the board says.
 fn for_scene(h: &Harbor, hot: Option<What>, dark: bool, month: u32) -> scene::Harbor {
     let kind = |t: &Tower| {
@@ -866,21 +921,44 @@ fn for_scene(h: &Harbor, hot: Option<What>, dark: bool, month: u32) -> scene::Ha
         online: t.on,
     });
     // The boats stay in the board's order: the first ones are the ones that show.
-    let (mut ships, boats): (Vec<&Ship>, Vec<&Ship>) = h.ships.iter().partition(|s| s.under.is_none());
+    let (mut ships, boats): (Vec<&Ship>, Vec<&Ship>) =
+        h.ships.iter().filter(|s| s.drawn).partition(|s| s.under.is_none());
+    let doing = |berth, lit| match berth {
+        Berth::Needs => Doing::NeedsYou,
+        Berth::Working => Doing::Working,
+        Berth::Still => Doing::Stopped,
+        Berth::Home if lit => Doing::Idle,
+        Berth::Home => Doing::Finished,
+    };
+    let rests = h.ships.iter().filter_map(|s| {
+        let r = s.rest.as_ref()?;
+        Some(scene::Chat {
+            id: r.key.clone(),
+            title: r.name.clone(),
+            agent: if s.codex { Agent::Codex } else { Agent::Claude },
+            computer: r.machine.clone(),
+            doing: doing(r.berth, r.lit),
+            under: Some(s.key.clone()),
+            named: true,
+        })
+    });
     ships.sort_by(|a, b| a.active.total_cmp(&b.active));
     let chats = ships.into_iter().chain(boats).map(|s| scene::Chat {
         id: s.key.clone(),
         title: s.name.clone(),
         agent: if s.codex { Agent::Codex } else { Agent::Claude },
         computer: s.machine.clone(),
-        doing: match s.berth {
-            Berth::Needs => Doing::NeedsYou,
-            Berth::Working => Doing::Working,
-            Berth::Still => Doing::Stopped,
-            Berth::Home if s.lit => Doing::Idle,
-            Berth::Home => Doing::Finished,
-        },
+        doing: doing(s.berth, s.lit),
         under: s.under.as_ref().map(|(k, _)| k.clone()),
+        named: false,
+    });
+    // One that has no boat itself: its ship stands out.
+    let hot = hot.map(|w| match &w {
+        What::Chat(k) => match h.ship(k).filter(|s| !s.drawn).and_then(|s| s.under.as_ref()) {
+            Some((ship, _)) => What::Chat(ship.clone()),
+            None => w,
+        },
+        What::Computer(_) => w,
     });
     let season = match month {
         11 | 0 | 1 => Season::Winter,
@@ -890,7 +968,7 @@ fn for_scene(h: &Harbor, hot: Option<What>, dark: bool, month: u32) -> scene::Ha
     };
     scene::Harbor {
         computers: computers.collect(),
-        chats: chats.collect(),
+        chats: chats.chain(rests).collect(),
         // The dark look is an evening.
         hour: if dark { 1. } else { 0. },
         season,
@@ -1466,5 +1544,46 @@ mod tests {
         assert_eq!(needs, h.count(Berth::Needs));
         assert!(s.chats.iter().all(|c| c.under.is_none()));
         assert!(s.chats.iter().all(|c| s.computers.iter().any(|m| m.id == c.computer)));
+    }
+
+    #[gpui::test]
+    fn a_hundred_sub_chats_are_three_boats_and_the_last_one_shows_the_list(cx: &mut TestAppContext) {
+        let w = board(cx);
+        let now = AppState::now();
+        let chat = |i: usize| {
+            let up = (i > 0).then(|| serde_json::json!({"machine": "studio", "sid": "c0"}));
+            serde_json::json!({"sid": format!("c{i}"), "title": format!("c{i}"), "status": "busy", "activity": "working", "mtime": now,
+                "active": now, "parent": up})
+        };
+        let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
+            "sessions": (0..=100).map(chat).collect::<Vec<_>>()}]});
+        let snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), now);
+        w.update(cx, |v, window, cx| {
+            v.app.update(cx, |s, _| (s.snap, s.live) = (snap, true));
+            v.show_harbor(true, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let harbor = w.update(cx, |v, _, _| v.pier.view.as_ref().unwrap().0.clone()).unwrap();
+        harbor.update(cx, |h, cx| {
+            let seen = in_picture(&h.model);
+            assert_eq!(seen.len(), 4, "the ship and three boats, for the keyboard too");
+            assert_eq!(seen[3].1, "98 more sub-chats of c0, 98 working.");
+            let s = for_scene(&h.model, None, false, 6);
+            assert_eq!(s.chats.iter().filter(|c| c.under.is_some()).count(), sb_scene::harbor::BOATS);
+            assert_eq!(s.chats.iter().filter(|c| c.named).map(|c| c.title.as_str()).collect::<Vec<_>>(), ["98 more"]);
+            let boss = Some(What::Chat("studio:c0".into()));
+            h.press_on(&seen[3].0, cx);
+            assert_eq!(h.pick, boss);
+            // Its name is there to click, above whatever is behind it.
+            h.show(None, cx);
+            h.tags = vec![scene::Tag { what: seen[3].0.clone(), x: 10., y: 10., w: 80., h: 24. }];
+            let on = h.tag_at([20., 20.]).cloned();
+            assert!(h.tag_at([20., 40.]).is_none());
+            h.click(on, 1, cx);
+            assert_eq!(h.pick, boss);
+            let hidden = h.model.ships.iter().find(|s| !s.drawn).unwrap().key.clone();
+            assert_eq!(for_scene(&h.model, Some(What::Chat(hidden)), false, 6).hot, boss);
+        });
     }
 }

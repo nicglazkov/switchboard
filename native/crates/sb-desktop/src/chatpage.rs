@@ -15,7 +15,7 @@ use sb_core::CoreError;
 use sb_core::model::Lamp;
 use sb_core::talk::{self, ApiRequest, Choice, Outcome, Page, Row, SendState, ToolState};
 
-use crate::state::AppState;
+use crate::state::{AppEvent, AppState};
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
@@ -27,6 +27,10 @@ const CALM_LOOKS: u32 = 8;
 /// How many times a message's job is asked about before nobody can say what became of it.
 const JOB_LOOKS: u32 = 150;
 const COLUMN: f32 = 760.;
+/// Said over a box with more than is written down (typed.rs), as soon as it has.
+const TOO_LONG: &str = "This text is too long to be kept. It's lost if you quit Switchboard before you send it.";
+/// While a sleeping chat starts.
+const STARTING: &str = "It's starting. What you type goes into its box when it's awake.";
 
 /// How one answer stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +42,37 @@ enum Answer {
     Refused(String),
 }
 
+/// The page as a sleeping chat's (term/asleep.rs), told by its tab on each frame.
+#[derive(Clone)]
+pub struct Rest {
+    /// The chat is starting.
+    pub going: bool,
+    /// The quiet Start beside the box.
+    pub start: bool,
+    /// A message waits for the answer to the question.
+    pub ask: bool,
+    /// Why a message can't start it, when it can't.
+    pub no_message: Option<&'static str>,
+    /// The question, over the conversation.
+    pub over: gpui::AnyView,
+    /// The last screen, when there is one: shown while the conversation can't be read.
+    pub screen: Option<gpui::AnyView>,
+}
+
+pub enum PageEvent {
+    /// The quiet Start.
+    Start,
+    /// A message was sent to a sleeping chat. It stays in the box until the person has said how to start the chat.
+    Ask,
+}
+
+impl gpui::EventEmitter<PageEvent> for ChatPage {}
+
 pub struct ChatPage {
+    /// It shows a sleeping chat.
+    pub rest: Option<Rest>,
+    /// What the empty box says.
+    hint: Option<&'static str>,
     app: Entity<AppState>,
     pub machine: String,
     pub sid: String,
@@ -50,6 +84,8 @@ pub struct ChatPage {
     /// The text box belongs to a window; what is typed moves along (`typed`).
     input: Option<(WindowId, Entity<TextareaState>, Subscription)>,
     typed: String,
+    /// Something was written here since the page opened (not only kept from before).
+    wrote: bool,
     /// Text for the box, put there on the next frame.
     put: Option<String>,
     /// Why the last message, or Stop, didn't go.
@@ -69,8 +105,12 @@ pub struct ChatPage {
     looks: u32,
     calm: u32,
     pub switch: Entity<crate::modelswitch::ModelSwitch>,
+    /// What its agent needs from the person (#652), and the line for it under the bar.
+    pub foryou: Entity<crate::foryou::ForYou>,
+    foryou_line: Entity<crate::foryou::Line>,
     _tick: gpui::Task<()>,
     _sub: Subscription,
+    _same: Subscription,
 }
 
 impl ChatPage {
@@ -78,6 +118,11 @@ impl ChatPage {
         let sub = cx.observe(&app, |p, _, cx| {
             p.settle(cx);
             cx.notify();
+        });
+        let same = cx.subscribe(&app, |p, _, ev: &AppEvent, cx| {
+            if matches!(ev, AppEvent::Typed(chat) if *chat == p.chat()) {
+                p.same(cx);
+            }
         });
         let tick = cx.spawn(async move |this, cx| {
             loop {
@@ -89,7 +134,13 @@ impl ChatPage {
         });
         let switch = cx.new(|cx| crate::modelswitch::ModelSwitch::new(app.clone(), cx));
         switch.update(cx, |s, cx| s.set(Some(&format!("{machine}:{sid}")), None, false, cx));
+        let foryou = cx.new(|cx| crate::foryou::ForYou::new(app.clone(), cx));
+        let list = crate::foryou::Scope::Chat(format!("{machine}:{sid}"));
+        foryou.update(cx, |f, _| f.set(Some(list), None));
+        let foryou_line = cx.new(|cx| crate::foryou::Line::new(&foryou, cx));
         let mut p = ChatPage {
+            rest: None,
+            hint: None,
             app,
             machine,
             sid,
@@ -99,6 +150,7 @@ impl ChatPage {
             answers: HashMap::new(),
             input: None,
             typed: String::new(),
+            wrote: false,
             put: None,
             error: None,
             read_error: None,
@@ -113,9 +165,15 @@ impl ChatPage {
             looks: 0,
             calm: 0,
             switch,
+            foryou,
+            foryou_line,
             _tick: tick,
             _sub: sub,
+            _same: same,
         };
+        if let Some(text) = p.app.read(cx).typed(&p.chat()).map(str::to_string) {
+            (p.typed, p.put) = (text.clone(), Some(text));
+        }
         for u in p.app.read(cx).unsent(&p.chat()) {
             p.page.hold(&u.id, &u.text);
             p.mine.insert(u.id);
@@ -125,8 +183,23 @@ impl ChatPage {
         p
     }
 
-    fn chat(&self) -> String {
+    pub fn chat(&self) -> String {
         format!("{}:{}", self.machine, self.sid)
+    }
+
+    /// What is in the box stays the chat's, whatever becomes of this page (typed.rs).
+    fn keep(&self, cx: &mut Context<Self>) {
+        self.app.update(cx, |a, cx| a.typed_put(&self.chat(), &self.typed, cx));
+    }
+
+    /// The chat has one text, in whichever tab it's written.
+    fn same(&mut self, cx: &mut Context<Self>) {
+        let now = self.app.read(cx).typed(&self.chat()).unwrap_or_default();
+        if self.typed != now && !(now.is_empty() && self.typed.trim().is_empty()) {
+            self.typed = now.to_string();
+            self.put = Some(self.typed.clone());
+            cx.notify();
+        }
     }
 
     /// Messages whose end became known without this page: it was closed and opened again while they were on their way,
@@ -176,9 +249,11 @@ impl ChatPage {
         self.page.working || self.lamp(cx) == Some(Lamp::Run)
     }
 
+    /// It asks something that has to be answered here first. (What's on its list doesn't stop a message.)
     fn asking(&self, cx: &App) -> bool {
+        let listed = |s: &sb_core::Session| s.ask.as_ref().is_some_and(|a| a.todo.is_some());
         // (the server's question about a sub-chat is no question of its own: it has its own card above the page)
-        self.lamp(cx) == Some(Lamp::Wait) && !self.session(cx).is_some_and(|s| s.starts_only)
+        self.lamp(cx) == Some(Lamp::Wait) && !self.session(cx).is_some_and(|s| s.starts_only || listed(s))
     }
 
     /// Why nothing can be written now, when nothing can.
@@ -190,10 +265,18 @@ impl ChatPage {
         if app.snap.machine(&self.machine).is_some_and(|m| m.is_offline()) {
             return Some(talk::computer_away(&self.label(cx)));
         }
+        if let Some(r) = &self.rest {
+            return if r.going { Some(STARTING.into()) } else { r.no_message.map(str::to_string) };
+        }
         if !self.asks.is_empty() || self.asking(cx) {
             return Some("Answer its question first.".into());
         }
         None
+    }
+
+    fn away(&self, cx: &App) -> bool {
+        let app = self.app.read(cx);
+        app.away().is_some() || app.snap.machine(&self.machine).is_some_and(|m| m.is_offline())
     }
 
     /// Off screen: it reads nothing until it is drawn again.
@@ -201,17 +284,44 @@ impl ChatPage {
         self.hidden = true;
     }
 
+    /// What is in the box.
+    pub fn typed(&self) -> &str {
+        &self.typed
+    }
+
+    /// It holds something the person wrote on this page.
+    pub fn writing(&self) -> bool {
+        self.wrote && !self.typed.trim().is_empty()
+    }
+
+    /// No message is on its way or in doubt, so another can go.
+    pub fn can_send(&self) -> bool {
+        self.page.can_send()
+    }
+
+    /// A message is on its way (`only`: its computer hasn't taken it yet).
+    pub fn sending(&self, only: bool) -> bool {
+        self.page.out().iter().any(|s| s.state == SendState::Going || (!only && s.state == SendState::Taken))
+    }
+
     /// Text from elsewhere (a file's path) goes into the box, after what is there.
     pub fn add_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let sep = if self.typed.is_empty() || self.typed.ends_with(char::is_whitespace) { "" } else { " " };
         self.typed = format!("{}{sep}{text}", self.typed);
         self.put = Some(self.typed.clone());
+        self.wrote = true;
+        self.keep(cx);
         cx.notify();
     }
 
     /// The keyboard goes to the box.
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.text_box(window, cx).update(cx, |i, cx| i.focus(window, cx));
+    }
+
+    /// The keyboard is in the box.
+    pub fn at_box(&self, window: &Window, cx: &App) -> bool {
+        self.input.as_ref().is_some_and(|(_, i, _)| i.focus_handle(cx).is_focused(window))
     }
 
     // ---------- reading ----------
@@ -307,7 +417,7 @@ impl ChatPage {
 
     // ---------- writing ----------
 
-    fn send(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn send(&mut self, cx: &mut Context<Self>) {
         // (`blocked` is on screen already)
         if self.blocked(cx).is_some() {
             return;
@@ -316,12 +426,36 @@ impl ChatPage {
             self.error = Some(format!("This message is too long. {} characters is the most.", talk::SAY_MAX));
             return cx.notify();
         }
+        if self.rest.as_ref().is_some_and(|r| r.ask) && !self.typed.trim().is_empty() {
+            // (the Enter that sent it also put a line break in the box)
+            self.typed = self.typed.trim_end().to_string();
+            self.put = Some(self.typed.clone());
+            self.keep(cx);
+            cx.notify();
+            return cx.emit(PageEvent::Ask);
+        }
+        self.send_now(cx);
+    }
+
+    /// Sends what is in the box; a sleeping chat wakes up with it.
+    pub fn send_now(&mut self, cx: &mut Context<Self>) {
         let text = self.typed.clone();
         let Some(s) = self.page.send(&text) else { return };
         self.typed.clear();
         self.put = Some(String::new());
         self.to_end = true;
         self.post(s, cx);
+        // (kept as a message on its way from here on)
+        self.keep(cx);
+    }
+
+    /// Wakes the chat so that it hears what was ticked and answered: the server puts that with any message (todo.py,
+    /// `attach`). What is in the box stays there.
+    pub fn send_answers(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.page.send("I went through your checklist.") else { return };
+        self.to_end = true;
+        self.post(s, cx);
+        self.keep(cx);
     }
 
     /// The one that may not have arrived, again: the same message with the same id.
@@ -341,7 +475,7 @@ impl ChatPage {
     /// The person gives up on the one in doubt: its text is theirs again.
     fn back_to_box(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.page.forget() {
-            self.give_back(&text);
+            self.give_back(&text, cx);
             self.drop_settled(cx);
             cx.notify();
         }
@@ -392,7 +526,7 @@ impl ChatPage {
 
     fn was_sent(&mut self, id: &str, how: Outcome, cx: &mut Context<Self>) {
         if let Some((text, why)) = self.page.sent(id, how) {
-            self.give_back(&text);
+            self.give_back(&text, cx);
             self.error = Some(format!("Not sent. {why}"));
         }
         self.drop_settled(cx);
@@ -401,9 +535,12 @@ impl ChatPage {
     }
 
     /// Text goes back into the box, before what was typed since.
-    fn give_back(&mut self, text: &str) {
+    fn give_back(&mut self, text: &str, cx: &mut Context<Self>) {
         self.typed = if self.typed.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.typed) };
         self.put = Some(self.typed.clone());
+        self.keep(cx);
+        // (its other copy goes now, so this one doesn't wait for a pause in typing)
+        self.app.update(cx, |a, _| a.typed_flush());
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -465,12 +602,15 @@ impl ChatPage {
     fn text_box(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
         let win = window.window_handle().window_id();
         if self.input.as_ref().is_none_or(|(w, _, _)| *w != win) {
-            let input = cx.new(|cx| {
-                TextareaState::new(window, cx).placeholder("Write to Antigravity").auto_grow(1, 8).submit_on_enter(true)
-            });
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true));
+            self.hint = None;
             let sub = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| match ev {
                 InputEvent::Change => {
-                    this.typed = input.read(cx).value().to_string();
+                    let now = input.read(cx).value().to_string();
+                    if this.typed != now && this.put.is_none() {
+                        (this.typed, this.wrote) = (now, true);
+                        this.keep(cx);
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { shift: false, .. } => this.send(cx),
@@ -484,15 +624,26 @@ impl ChatPage {
         let input = self.input.as_ref().map(|(_, i, _)| i.clone()).expect("just made");
         if let Some(text) = self.put.take() {
             self.typed = text.clone();
-            input.update(cx, |i, cx| i.set_value(text, window, cx));
+            // (put in rather than set, so the caret stands after it)
+            input.update(cx, |i, cx| {
+                i.set_value("", window, cx);
+                i.insert(text, window, cx);
+            });
+        }
+        let hint = match &self.rest {
+            Some(r) => r.no_message.unwrap_or("Write a message"),
+            None => "Write to Antigravity",
+        };
+        if self.hint.replace(hint) != Some(hint) {
+            input.update(cx, |i, cx| i.set_placeholder(hint, window, cx));
         }
         input
     }
 
     /// The bar on top: what it is doing, and Stop while there is something to stop.
-    fn head(&self, t: &Theme, cx: &Context<Self>) -> Div {
+    fn head(&self, t: &Theme, tight: bool, cx: &Context<Self>) -> Div {
         let (work, ask) = (self.working(cx), self.asking(cx) || !self.asks.is_empty());
-        let (word, ink) = if ask {
+        let (word, ink) = if ask || self.lamp(cx) == Some(Lamp::Wait) {
             ("Needs you", t.need)
         } else if work {
             ("Working", t.run)
@@ -510,19 +661,23 @@ impl ChatPage {
             .border_color(t.line)
             .child(crate::acct_ui::outline_mark(t, sb_core::accounts::Agent::Antigravity, 18., t.dim))
             .child(ui::line(format!("Antigravity on {}", self.label(cx))).flex_1().text_size(px(13.)).text_color(t.dim))
-            .child(div().flex_none().text_size(px(12.5)).text_color(ink).child(word))
+            .when(!tight || ink == t.need, |d| {
+                d.child(div().flex_none().text_size(px(12.5)).text_color(ink).child(word))
+            })
             .when(work || ask, |d| {
-                let b = ui::line_btn(t, "chat-stop", 28.).child(ui::icon("stop", 12., t.dim)).child(if self.stopping {
-                    "Stopping"
-                } else {
-                    "Stop"
-                });
+                let word = if self.stopping { "Stopping" } else { "Stop" };
+                let b = ui::line_btn(t, "chat-stop", 28.)
+                    .role(gpui::Role::Button)
+                    .aria_label(word)
+                    .child(ui::icon("stop", 12., t.dim))
+                    .when(!tight, |d| d.child(word));
                 d.child(if self.stopping {
                     b.opacity(ui::OFF)
                 } else {
                     b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
                 })
             })
+            .child(self.foryou.clone())
             .child(self.switch.clone())
     }
 
@@ -801,7 +956,11 @@ impl ChatPage {
             }
             _ => None,
         };
-        let send = ui::primary_btn(t, "chat-send", 32.).child("Send");
+        // A sleeping chat: what stands in a message's way is said once there is one, and with none the button starts it.
+        let empty = self.typed.trim().is_empty();
+        let line = line.filter(|_| self.rest.is_none() || !empty || self.error.is_some() || self.away(cx));
+        let start = self.rest.as_ref().is_some_and(|r| r.start && (empty || r.no_message.is_some()));
+        let send = ui::primary_btn(t, "chat-send", 32.).role(gpui::Role::Button).aria_label("Send").child("Send");
         div().flex_none().w_full().flex().justify_center().border_t_1().border_color(t.line).child(
             div()
                 .w_full()
@@ -812,7 +971,9 @@ impl ChatPage {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
+                .children((self.typed.len() > crate::typed::MAX).then(|| small(t, TOO_LONG).text_color(t.bad)))
                 .children(line.map(|(l, c)| small(t, l).text_color(c)))
+                .children(crate::foryou::along(&self.foryou, cx).map(|l| small(t, l)))
                 .child(
                     div()
                         .flex()
@@ -833,7 +994,13 @@ impl ChatPage {
                                 .text_color(t.ink)
                                 .child(gpui_base::Textarea::new(input)),
                         )
-                        .child(if can {
+                        .child(if start {
+                            ui::line_btn(t, "chat-start", 34.)
+                                .role(gpui::Role::Button)
+                                .aria_label("Start this chat")
+                                .child("Start")
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PageEvent::Start)))
+                        } else if can {
                             send.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send(cx)))
                         } else {
                             send.opacity(ui::OFF).cursor_default()
@@ -872,29 +1039,50 @@ impl Render for ChatPage {
         let t = Theme::get(cx);
         let input = self.text_box(window, cx);
         let focused = input.focus_handle(cx).is_focused(window);
+        self.foryou.update(cx, |f, cx| f.home = Some(input.focus_handle(cx)));
         // New messages are followed only while the person is at the end (as the last frame had it).
         let left = f32::from(self.scroll.max_offset().y) + f32::from(self.scroll.offset().y);
         if std::mem::take(&mut self.to_end) || left <= 24. {
             self.scroll.scroll_to_bottom();
         }
+        let rest = self.rest.clone();
+        // (no conversation to show: the last screen the tab had)
+        let unread = self.page.is_empty() && self.read_error.is_some();
+        let screen = rest.as_ref().and_then(|r| r.screen.clone()).filter(|_| unread);
         let body: AnyElement = self.messages(&t, cx).into_any_element();
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(t.bg)
-            .child(self.head(&t, cx))
+            // (a sleeping chat's tab draws its own list and line)
+            .when(rest.is_none(), |d| {
+                let tight = window.viewport_size().width <= px(crate::foryou::TIGHT);
+                d.child(self.head(&t, tight, cx)).child(self.foryou_line.clone())
+            })
             .child(
                 div()
-                    .id("chat-body")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .child(body),
+                    .map(|d| match screen {
+                        Some(s) => d.child(div().relative().size_full().child(s)),
+                        None => d.child(
+                            div()
+                                .id("chat-body")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .child(body),
+                        ),
+                    })
+                    .children(rest.map(|r| r.over)),
             )
             .child(self.composer(&t, &input, focused, cx))
     }
@@ -977,6 +1165,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_refused_message_is_on_disk_at_once(cx: &mut TestAppContext) {
+        let p = page(true, "idle", cx);
+        let file = crate::testdir::path("sb-refused").join("typed.json");
+        p.update(cx, |p, cx| {
+            p.app.update(cx, |a, _| a.typed_at(file.clone()));
+            p.typed = "hello".into();
+            p.send(cx);
+            let id = p.page.out()[0].id.clone();
+            p.was_sent(&id, Outcome::Refused("No.".into()), cx);
+        });
+        // (the test's clock stands still, so no pause has passed)
+        crate::save::wait(std::time::Duration::from_secs(20));
+        let kept = crate::typed::Typed::load(Some(file), AppState::now());
+        assert!(kept.get("studio:a") == Some("hello"));
+    }
+
+    #[gpui::test]
     fn a_message_in_doubt_outlives_its_page(cx: &mut TestAppContext) {
         let p = page(true, "idle", cx);
         let app = p.update(cx, |p, _| p.app.clone());
@@ -1009,7 +1214,8 @@ mod tests {
         });
         assert!(app.update(cx, |a, _| a.settings.unsent.is_empty()));
         // so long ago that the computer may take the id again: it goes back to the box
-        app.update(cx, |a, _| {
+        app.update(cx, |a, cx| {
+            a.typed_put("studio:a", "", cx);
             let (chat, id, text) = ("studio:a".into(), "b".into(), "hello".into());
             a.settings.unsent.push(talk::Unsent { chat, id, text, at: 1000., why: None });
         });
@@ -1049,7 +1255,10 @@ mod tests {
         c.update(cx, |p, cx| p.back_to_box(cx));
         cx.run_until_parked();
         assert_eq!((kept(cx), state(&a, cx)), (0, None));
-        a.update(cx, |p, _| assert_eq!((p.typed.as_str(), p.error.as_deref()), ("", None)));
-        c.update(cx, |p, _| assert_eq!(p.typed, "hello"));
+        // (the chat has one text that isn't sent, and every window shows it)
+        for p in [&a, &b, &c] {
+            p.update(cx, |p, _| assert_eq!(p.typed, "hello"));
+        }
+        a.update(cx, |p, _| assert_eq!(p.error, None));
     }
 }

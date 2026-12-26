@@ -87,8 +87,9 @@ the numbers behind the costs.
 
 ### Resume the chat
 
-Select **Resume**, or press ++r++ with the chat selected. In a chat's menu the same action is **Resume as is**.
-A chat that is asleep also offers **Open terminal**, which wakes it up and opens its terminal.
+Select **Resume**, or press ++r++ with the chat selected. In a chat's menu the same action is **Start**.
+When you open a sleeping chat, Switchboard asks whether to start it. See
+[Start a sleeping chat](tidy-up.md#start-a-sleeping-chat).
 
 ### Start the chat fresh
 
@@ -119,7 +120,7 @@ agent, extra instructions and Chrome setting. A star on the chat follows it into
 - Tool output isn't summarized. What a command printed or a file contained reaches the summary only through
   what you and Claude said about it.
 - The costs are estimates. They use API price ratios, and your plan may count tokens differently.
-- **Resume as is** is greyed out on a chat that is still running, because that chat is already open. Open its
+- **Start** is greyed out on a chat that is still running, because that chat is already open. Open its
   terminal instead, or answer it on its own computer if it runs in a terminal there.
 - Start fresh saves on single messages and doesn't change much across a whole week. Measured over a month, it
   saved about 1.2% of all usage, or about 4% counting later replies.

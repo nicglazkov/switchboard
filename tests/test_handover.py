@@ -145,6 +145,9 @@ class PreviewTest(Old, RpcBase):
         self.assertIn('turned off', self.ask('handover', ok=False, sid=SID, preview=True, agent='antigravity')['error'])
         self.sb.option = lambda key: True
         self.sb.IS_WIN = True
+        ssh = mock.patch.dict(os.environ, SSH_CONNECTION='192.0.2.1 50000 192.0.2.2 22')
+        ssh.start()
+        self.addCleanup(ssh.stop)
         self.sb.agy_wire = lambda now: {'state': 'signed_out', 'can_sign_in': False}  # reached only over SSH
         with mock.patch.dict(os.environ, SSH_CONNECTION='192.0.2.1 1 192.0.2.2 22'):
             self.assertEqual(self.ask('handover', ok=False, sid=SID, preview=True, agent='antigravity')['error'], self.sb.AGY_SHUT)
@@ -740,6 +743,59 @@ class SignInTest(WholeTest):
                         self.assertEqual(self.sb.agy_client.called, look[0] is None and not locked, 'agy is not started where a window could come up')
                     else:
                         self.assertTrue(self.began('antigravity', jid), res)
+
+    def to_agy(self, **more):
+        """A switch to an Antigravity that can't say whether it is signed in, but opens a chat: the answer, and agy's chats before and after."""
+        sid, agents = self.old_claude(True, False)
+        self.did.clear()
+        self.sb._agy_quiet, before, jid = lambda: True, set(self.fake.glob('*.chat')), os.urandom(6).hex()
+        self.at = time.time()
+        with mock.patch.object(self.sb, 'agy_now', lambda: (None, False)):
+            r = self.ask('start', ok=None, agents=agents, at=self.at, job=jid, agent='antigravity', prompt='hello', handover={'sid': sid, 'cut': True}, **more)
+            self.res = r if not r['ok'] else self.result(jid)
+            up = self.began('antigravity', jid)
+        return up, [p.stem for p in set(self.fake.glob('*.chat')) - before]
+
+    def test_the_tried_chat_is_the_new_one(self):
+        up, new = self.to_agy()
+        self.assertTrue(up, self.res)
+        self.assertEqual(new, [self.sb.acp_get(self.res['sid'])['session']], 'agy has one new chat')
+        self.assertTrue((self.fake / f'{new[0]}.chat').read_text(encoding='utf-8'), 'and it was spoken to')
+
+    def in_tried(self, prompt, shut=False):
+        """A new chat that goes on in the one that was tried, as a switch starts it: its id here, and the tried one's in agy. shut: that one won't open again."""
+        self.sb._agy_quiet = lambda: True
+        with mock.patch.object(self.sb, 'agy_now', lambda: (None, False)):
+            jid = self.sb._Held(os.urandom(6).hex())
+            jid.tried = tried = self.sb.agy_tried(self.sb.machine_root() / 'proj')
+        if shut:
+            (self.fake / 'shut').write_text(tried)
+        self.sb.acp_start({'folder': 'proj', 'prompt': prompt, 'job': jid}, time.time())
+        sid = self.ok('job', id=str(jid))['sid']
+        self.sids.append(sid)
+        self.quiet(sid)
+        return sid, tried
+
+    def test_a_tried_chat_that_does_not_open_again_is_left_alone(self):
+        sid, tried = self.in_tried('hello', shut=True)
+        rec = self.sb.acp_get(sid)
+        self.assertNotEqual(rec['session'], tried)
+        self.assertFalse(rec['tried'], 'the new one is a chat like any other')
+        self.assertIn('hello', (self.fake / f"{rec['session']}.chat").read_text(encoding='utf-8'))
+        self.assertTrue((self.fake / f'{tried}.chat').exists())
+
+    def test_a_tried_chat_with_a_message_in_it_is_never_replaced(self):
+        sid, tried = self.in_tried('die')  # its answer is cut off, so no turn of it ever ended
+        self.assertFalse(self.sb.acp_get(sid).get('used'))
+        said = (self.fake / f'{tried}.chat').read_text(encoding='utf-8')
+        self.assertIn('Half an ans', said)
+        (self.fake / 'shut').write_text(tried)
+        self.ok('say', sid=sid, text='more')
+        until(lambda: any('Not sent: more' in x for x in self.lines(sid)), 'it says so', 30)
+        self.quiet(sid)
+        self.assertEqual(self.sb.acp_get(sid)['session'], tried)
+        self.assertEqual((self.fake / f'{tried}.chat').read_text(encoding='utf-8'), said)
+        self.assertEqual(len(list(self.fake.glob('*.chat'))), 1)
 
 
 # (the whole switches are WholeTest's)

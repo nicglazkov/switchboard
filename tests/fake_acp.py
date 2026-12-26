@@ -4,7 +4,7 @@ what it does (see `turn`). FAKE_ACP_DIR holds its chats, so that another start c
 line it was sent. FAKE_ACP_VERSION is what --version says: below 1.5.0 it knows no `acp`. FAKE_ACP_BE changes the start.
 `login`, `login --status` and `logout` go by the file signed_in there; cli.txt is every such call, and `models`. With
 AGY_CLI_FORCE_FILE_TOKEN_STORAGE it is the file in_file instead, and a file named locked makes every chat need the right one.
-Each chat keeps its model as agy does (<chat>.model). A model named in the file gone is offered no more."""
+Each chat keeps its model as agy does (<chat>.model). A model named in the file gone is offered no more. The chat named in the file shut opens no more."""
 import json
 import os
 import subprocess
@@ -269,6 +269,8 @@ def handle(d):
         send(id=rid, result={'sessionId': sid, **opened(sid)})
     elif m in ('session/load', 'session/resume', 'session/prompt', 'session/close') and not (DIR / f'{sid}.chat').exists():
         send(id=rid, error={'code': -32002, 'message': f'Session not found: {sid}'})
+    elif m in ('session/load', 'session/resume') and (DIR / 'shut').exists() and (DIR / 'shut').read_text() == sid:
+        send(id=rid, error={'code': -32603, 'message': 'Internal error'})
     elif m in ('session/load', 'session/resume'):
         active.add(sid)
         if BE == 'huge elsewhere':

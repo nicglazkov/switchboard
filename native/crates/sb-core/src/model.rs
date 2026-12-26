@@ -368,6 +368,9 @@ pub struct Session {
     /// Its daily scheduled-task check says the person is needed (a running chat only).
     #[serde(default)]
     pub check: Option<Note>,
+    /// What its agent still needs from the person (#652). None: nothing.
+    #[serde(default)]
+    pub todo: Option<crate::todo::Count>,
 }
 
 /// A note the server keeps about a chat (`stop_note`, `check`). `at` is on this computer's clock, 0 when not known.
@@ -1747,6 +1750,7 @@ pub fn session_at(
         }),
         stop_note: Note::from_api(s.stop_note.as_ref(), local, 300),
         check: Note::from_api(s.check.as_ref(), local, 300),
+        todo: s.todo.clone().filter(|t| t.any()),
     }
 }
 

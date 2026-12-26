@@ -3,8 +3,8 @@
 //! app's colors. Closing the tab only detaches: the chat keeps running on its machine.
 //!
 //! The flow: ask the server for a ticket (POST /api/term), dial the hub's WebSocket with it, then bytes both ways.
-//! A chat that is not running is resumed first (the resume job, then a ticket for its new background id): by
-//! itself when its tab is the one in front (revive.rs), and what is typed meanwhile waits for it (typeahead.rs).
+//! A chat that is asleep opens as a page to read, with the question whether to start it (asleep.rs). Started, its
+//! job comes first, then a ticket for its new background id.
 //!
 //! Every window showing a chat shares one terminal on the hub (spec 2026-10-14, terminal pipeline). The hub sends
 //! the screen as a snapshot on connecting, and the terminal's size as a frame in the output: the grid here changes
@@ -12,6 +12,7 @@
 //! room for; the window that last had focus or typed gets it. A dropped link comes back by itself (reconnect.rs)
 //! with the screen kept.
 
+pub mod asleep;
 pub mod colors;
 pub mod exitline;
 pub mod grid;
@@ -45,6 +46,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, UTF16Selection, Window, actions, canvas, div, point, prelude::*,
     px, size,
 };
+use sb_core::asleep::Way;
 use sb_core::names;
 use sb_core::term::keys::{self, Mods};
 use sb_core::term::reconnect::{self, Backoff};
@@ -104,6 +106,7 @@ pub fn bind_keys(cx: &mut App) {
         }
     }
     cx.bind_keys(b);
+    asleep::bind_keys(cx);
     // From the keys in a terminal and from the Terminal menu, whichever window is in front.
     cx.on_action(|_: &TermBigger, cx: &mut App| step_size(Some(true), cx));
     cx.on_action(|_: &TermSmaller, cx: &mut App| step_size(Some(false), cx));
@@ -231,19 +234,6 @@ const REVIVE_LIMIT: Duration = Duration::from_secs(15);
 /// the attach after it.
 pub(crate) const OPEN_WAIT_TICKS: u32 = 300;
 
-/// A tab reopened at launch for a chat that is not running: why its tab came back. Starred says so first (that is
-/// why its tab always comes back, restart or not); else a restart of its machine; else Switchboard stopped it by
-/// itself.
-fn stopped_message(star: bool, cut: bool) -> &'static str {
-    if star {
-        STOPPED_STAR
-    } else if cut {
-        STOPPED_CUT
-    } else {
-        STOPPED_AUTO
-    }
-}
-
 /// The bar while a tab that let go of its connection gets it back: never "Reconnecting", nothing dropped.
 fn waking_text(held: typeahead::Held) -> &'static str {
     match held {
@@ -350,16 +340,14 @@ impl Phase {
 pub enum Start {
     /// A running background chat, by board key.
     Chat(String),
-    /// A stopped chat: resume it, then open.
-    Resume(String),
-    /// A chat that has stopped and whose tab is brought back on launch all the same (starred, or cut off when its
-    /// machine restarted). The tab does not resume it until it is the one in front (revive.rs): a plain resume costs
-    /// no tokens, but a chat nobody looks at should stay stopped, which is what frees its memory.
+    /// A sleeping chat: its conversation, and the question whether to start it (asleep.rs).
     Stopped(String),
     /// A job already started (New session with "Open its terminal").
     Job { id: String, machine: String, label: String, title: String },
     /// An Antigravity chat the board doesn't have (from History): its page.
     Talk { machine: String, sid: String, label: String, title: String },
+    /// The same for a chat the board doesn't have.
+    Asleep(crate::state::Asleep),
     /// A shell on this computer (local.rs): no chat, no server, never on the board.
     Local(Profile),
     /// An account's own sign-in or sign-out (Accounts window): the agent's login runs on its machine in this tab,
@@ -400,42 +388,8 @@ fn local_title(reported: &str, name: &str, program: &str) -> String {
     }
 }
 
-/// The body of the card when the server answers this tab that its chat is not running.
-const NOT_RUNNING_BODY: &str =
-    "Wake it and it opens here. It starts on its computer, and costs nothing until you send a message.";
-
-/// The title of a tab whose chat is not running and comes back when it is used. It names no stop.
-const RESTING: &str = "This chat is asleep";
-/// The bar's word under such a tab: the board's word for the same chat.
-const QUIET: &str = "Quiet";
-/// The one button on such a card. Typing does the same.
-const BRING_BACK: &str = "Wake it now";
-
-/// The card of a tab that says on the list's word that its chat is not running: (title, body). None of them says
-/// that anything was stopped, or by whom: the tab shows the chat's last screen and brings it back when used.
-fn resting_card(message: &str, label: &str) -> (String, String) {
-    const HOW: &str = "Type, or wake it now. Nothing is lost, and it costs nothing until you send a message.";
-    if message == STOPPED_STAR {
-        (RESTING.into(), format!("Starred, so its tab reopened. {HOW}"))
-    } else if message == STOPPED_CUT {
-        (RESTING.into(), format!("It was open before {label} restarted, so its tab reopened. {HOW}"))
-    } else {
-        (RESTING.into(), HOW.into())
-    }
-}
-
-/// The message of a starred tab that came back on launch while its chat had stopped.
-pub const STOPPED_STAR: &str = "stopped-starred";
-/// The same placeholder for a chat its machine's restart ended (a power cut, an update): nobody stopped it.
-pub const STOPPED_CUT: &str = "stopped-restart";
-/// The same placeholder for a chat Switchboard stopped by itself to free memory: its tab stays, and brings the chat
-/// back when it is the one in front.
+/// The message of a tab whose chat is asleep on the list's word, not by the server's answer to this tab.
 pub const STOPPED_AUTO: &str = "stopped-auto";
-
-/// A "not running" the tab says on the list's word (one of the placeholders), not the server's answer to this tab.
-fn placeholder(message: &str) -> bool {
-    message == STOPPED_STAR || message == STOPPED_CUT || message == STOPPED_AUTO
-}
 
 /// A terminal with key `tab_key` and background id `tab_bg` holds the chat at `key` (background id `bg`).
 pub fn same_chat(tab_key: Option<&str>, tab_bg: Option<&str>, key: &str, bg: Option<&str>) -> bool {
@@ -503,6 +457,9 @@ pub struct TermTab {
     page: Option<Entity<ChatPage>>,
     /// The model it runs on, at the strip's right end, and what can be done from there.
     pub switch: Entity<crate::modelswitch::ModelSwitch>,
+    /// What its agent needs from the person (#652), and the line for it under the bar.
+    foryou: Entity<crate::foryou::ForYou>,
+    foryou_line: Entity<crate::foryou::Line>,
     /// Try again was clicked in a sign-in tab: the new try's tab takes its place when it opens.
     login_retry: bool,
     /// The program a test says runs here.
@@ -595,8 +552,14 @@ pub struct TermTab {
     pace: pace::Pace,
     /// Keys typed while the link is coming back, sent when it is (typeahead.rs).
     ahead: typeahead::Typeahead,
-    /// Bringing a stopped chat back by itself: only in front, once each time (revive.rs).
-    revive: revive::Revive,
+    /// The page and the question of a sleeping chat (asleep.rs).
+    pub(crate) asleep: asleep::Asleep,
+    /// The chat this one was started from a summary of.
+    pub(crate) earlier: Option<crate::state::Asleep>,
+    /// What was left in the box of a sleeping chat's page, on its way into the terminal (asleep.rs).
+    hand: Option<asleep::Hand>,
+    /// The chat the server was told has something typed here and not sent.
+    drafted: Option<String>,
     /// A resume is on its way (its job, then the attach): what is typed waits for it, as for a dropped link.
     reviving: bool,
     /// The connection (its `epoch`) a resumed chat just opened on, until the chat is ready to take input.
@@ -652,9 +615,19 @@ impl TermTab {
         let events = Listener::default();
         let term = new_term(120, 36, &events);
         let sub = cx.subscribe(&app, |this, _, ev: &AppEvent, cx| this.on_app(ev, cx));
-        // A tab whose chat is not running looks again when the list changes: it brings the chat back by itself only
-        // on the server's own list (revive.rs), which may arrive after the tab's first frame.
+        // A tab whose chat is not running looks again when the list changes: the chat may be up by now.
         let list = cx.observe(&app, |this, _, cx| this.on_list(cx));
+        let foryou = cx.new(|cx| crate::foryou::ForYou::new(app.clone(), cx));
+        let sends = cx.subscribe(&foryou, |this, _, ev: &crate::foryou::SendAsleep, cx| {
+            // (a chat's list has its sub-chats' things too)
+            let mine = this.key.as_ref() == Some(&ev.0) || this.chat(cx).is_some_and(|s| s.key == ev.0);
+            if mine {
+                return this.send_answers(cx);
+            }
+            let key = ev.0.clone();
+            this.app.update(cx, |_, cx| cx.emit(AppEvent::SendAsleep(key)));
+        });
+        let foryou_line = cx.new(|cx| crate::foryou::Line::new(&foryou, cx));
         let mut tab = TermTab {
             app: app.clone(),
             key: None,
@@ -669,6 +642,8 @@ impl TermTab {
             talk: false,
             page: None,
             switch: cx.new(|cx| crate::modelswitch::ModelSwitch::new(app.clone(), cx)),
+            foryou,
+            foryou_line,
             login_retry: false,
             #[cfg(test)]
             test_busy: None,
@@ -727,7 +702,10 @@ impl TermTab {
             settle_wake: None,
             pace: Default::default(),
             ahead: Default::default(),
-            revive: Default::default(),
+            asleep: Default::default(),
+            earlier: None,
+            hand: None,
+            drafted: None,
             reviving: false,
             settling: None,
             never_ready: false,
@@ -749,12 +727,10 @@ impl TermTab {
             park_task: None,
             waking: false,
             ended_at: None,
-            _subs: vec![sub, list],
+            _subs: vec![sub, list, sends],
         };
         match start {
-            Start::Chat(key) | Start::Resume(key) | Start::Stopped(key)
-                if app.read(cx).snap.session(&key).is_none() =>
-            {
+            Start::Chat(key) | Start::Stopped(key) if app.read(cx).snap.session(&key).is_none() => {
                 tab.key = Some(key);
                 tab.phase = Phase::Failed("This chat isn't in the list anymore.".into());
             }
@@ -762,20 +738,15 @@ impl TermTab {
                 tab.fill(&key, cx);
                 tab.connect(cx);
             }
-            Start::Resume(key) => {
-                tab.fill(&key, cx);
-                tab.resume(cx);
-            }
-            Start::Stopped(key) if app.read(cx).snap.session(&key).is_some_and(|s| s.is_antigravity()) => {
-                tab.fill(&key, cx);
-                tab.connect(cx);
-            }
             Start::Stopped(key) => {
                 tab.fill(&key, cx);
-                // starred says so first: that is why its tab always comes back, restart or not
-                let (star, cut) = app.read(cx).snap.session(&key).map(|s| (s.star, s.cut)).unwrap_or_default();
-                let message = stopped_message(star, cut);
-                tab.phase = Phase::Need { need: Need::Resume, message: message.into() };
+                // (Antigravity's own page: nothing starts there until a message does)
+                if tab.talk { tab.connect(cx) } else { tab.rest(true, cx) }
+            }
+            Start::Asleep(c) => {
+                tab.key = Some(format!("{}:{}", c.machine, c.sid));
+                (tab.machine, tab.sid, tab.label, tab.title) = (c.machine, Some(c.sid), c.label, c.title);
+                tab.rest(true, cx);
             }
             Start::Job { id, machine, label, title } => {
                 tab.machine = machine;
@@ -830,7 +801,11 @@ impl TermTab {
             (Some(_), _) => self.phase = Phase::Open,
             (None, Some(sid)) => {
                 let (app, machine) = (self.app.clone(), self.machine.clone());
-                self.page = Some(cx.new(|cx| ChatPage::new(app, machine, sid, cx)));
+                let page = cx.new(|cx| ChatPage::new(app, machine, sid, cx));
+                if self.foryou.read(cx).opens_soon() {
+                    page.read(cx).foryou.clone().update(cx, |l, cx| l.open_soon(cx));
+                }
+                self.page = Some(page);
                 self.phase = Phase::Open;
             }
             (None, None) => self.phase = Phase::Failed("Switchboard doesn't know which chat this is.".into()),
@@ -914,7 +889,7 @@ impl TermTab {
             self.focused = false;
             return p.update(cx, |p, _| p.hide());
         }
-        self.revive.hidden();
+        self.asleep_hidden(cx);
         // The blink stops where the tab is drawn, and it's not drawn now.
         self.blink_task = None;
         self.blink_on = true;
@@ -939,6 +914,11 @@ impl TermTab {
     /// The model button this tab shows: its page's own, when it has a page.
     pub fn switcher(&self, cx: &App) -> Entity<crate::modelswitch::ModelSwitch> {
         self.page.as_ref().map_or_else(|| self.switch.clone(), |p| p.read(cx).switch.clone())
+    }
+
+    /// The list of what this tab's agent needs: its page's own, when it has a page.
+    pub fn for_you(&self, cx: &App) -> Entity<crate::foryou::ForYou> {
+        self.page.as_ref().map_or_else(|| self.foryou.clone(), |p| p.read(cx).foryou.clone())
     }
 
     /// Screenshots: show the strip in a state (run, warm, warmend, cold, wait, parked) with no connection.
@@ -1056,7 +1036,7 @@ impl TermTab {
 
     /// A parked tab is on screen again (or asked for): it connects at once, the screen kept, and what is typed
     /// meanwhile is sent when it is open, as after a dropped link. A chat the list has as stopped meanwhile goes
-    /// straight to the stopped tab, which brings it back by its own rules (revive.rs).
+    /// straight to the page of a sleeping one (asleep.rs).
     pub fn unpark(&mut self, cx: &mut Context<Self>) {
         if self.phase != Phase::Parked {
             return;
@@ -1125,15 +1105,13 @@ impl TermTab {
             && self.ending(cx) == park::Ending::Wait
     }
 
-    /// Switchboard stopped the chat under this tab by itself: the tab says so in no card. It is a stopped tab now,
-    /// which brings the chat back when it comes to the front, or when the person types or clicks in it.
+    /// The chat under this tab was put to sleep: the tab shows it asleep. Nobody clicked, so nothing is asked while
+    /// it is the tab in front.
     fn stopped_under(&mut self, cx: &mut Context<Self>) {
-        log::info!("terminal {}: its chat was stopped by Switchboard; the tab stays", self.log_name());
+        log::info!("terminal {}: its chat is asleep; the tab stays", self.log_name());
         self.ended_at = None;
         self.exit_note = None;
-        // in front right now: it waits for the person, so a chat just stopped is not started again at once
-        self.revive.resumed();
-        self.phase = Phase::Need { need: Need::Resume, message: STOPPED_AUTO.into() };
+        self.rest(self.hidden_since.is_some(), cx);
         self.changed(cx);
     }
 
@@ -1165,23 +1143,10 @@ impl TermTab {
                     return self.changed(cx);
                 }
             }
-            // stopped on the list's word, and the list has it running again (resumed from another device)
-            Phase::Need { need: Need::Resume, message }
-                if message == STOPPED_AUTO && !self.unchecked && self.listed(cx).is_some_and(|(alive, _)| alive) =>
-            {
-                if self.hidden_since.is_some() {
-                    self.phase = Phase::Parked;
-                    return self.changed(cx);
-                }
-                return self.connect(cx);
-            }
             _ => {}
         }
-        // A tab whose chat is not running looks again when the list changes: it brings the chat back by itself
-        // only on the server's own list (revive.rs), which may arrive after the tab's first frame.
-        if self.stopped() {
-            cx.notify();
-        }
+        self.tell_unsettled(cx);
+        self.asleep_list(cx);
     }
 
     /// "<title> - <machine>", as the tab shows it.
@@ -1286,35 +1251,18 @@ impl TermTab {
         self.unchecked = self.local.is_none();
     }
 
-    /// The server has answered and this tab, reopened at launch, stays: from now on it brings a stopped chat back
-    /// as any tab does, once it is in front, whenever its ticket's answer comes (it may still be in flight).
+    /// The server has answered and this tab, reopened at launch, stays: from now on it asks about a sleeping chat.
     /// `alive`: the server's list has the chat as running; a tab that was reopened as stopped attaches instead.
     pub fn checked(&mut self, alive: bool, cx: &mut Context<Self>) {
         self.unchecked = false;
         if !self.phase.connecting() && self.reconnect.is_none() {
             self.patient = false;
         }
-        let on_list = matches!(&self.phase, Phase::Need { need: Need::Resume, message } if placeholder(message));
+        let on_list = matches!(&self.phase, Phase::Need { need: Need::Resume, message } if message == STOPPED_AUTO);
         if alive && on_list {
             return self.connect(cx);
         }
         cx.notify();
-    }
-
-    /// The list lets this tab resume its chat by itself (revive.rs `confirmed`): live data from the server has the
-    /// chat listed, on a computer that is not offline, and stopped (or the server just said so for this tab).
-    fn may_revive(&self, cx: &App) -> bool {
-        if self.unchecked {
-            return false;
-        }
-        let app = self.app.read(cx);
-        let listed = self
-            .key
-            .as_deref()
-            .and_then(|k| app.snap.session(k))
-            .map(|s| (s.alive, app.snap.machine(&s.machine).is_some_and(|m| m.is_offline())));
-        let server_said = matches!(&self.phase, Phase::Need { need: Need::Resume, message } if !placeholder(message));
-        revive::confirmed(app.live, listed, server_said)
     }
 
     /// A resume did not bring the chat back (its job failed, or the server still says "not running"): keys that
@@ -1421,19 +1369,15 @@ impl TermTab {
                 // a plain answer (not running, open on its machine): nothing to wait out, and what waited for a
                 // resume was not sent
                 self.patient = false;
-                // A parked tab shown again finds its chat was stopped meanwhile: it is brought back (revive.rs),
-                // and what was typed in that first moment still waits for it.
-                let kept = (self.waking && matches!(e, TermError::Need { need: Need::Resume, .. }))
-                    .then(|| std::mem::take(&mut self.ahead));
                 self.revive_failed();
                 self.stop_reconnect();
-                if let Some(kept) = kept {
-                    self.ahead = kept;
-                }
                 self.phase = match e {
                     TermError::Need { need, message } => Phase::Need { need, message },
                     TermError::Core(e) => Phase::Failed(e.to_string()),
                 };
+                if self.stopped() {
+                    self.asleep_again();
+                }
             }
         }
         self.changed(cx);
@@ -1573,7 +1517,10 @@ impl TermTab {
                     self.resize_grid(cols, rows);
                 }
                 FromHub::Owner(o) => self.owner = o,
-                FromHub::Pasted => self.pasting = self.pasting.saturating_sub(1),
+                FromHub::Pasted => {
+                    self.pasting = self.pasting.saturating_sub(1);
+                    self.box_taken(cx);
+                }
                 FromHub::SnapshotBegin => {
                     // the screen follows, for a clean grid: this view's scrollback stays above it
                     self.rebuild();
@@ -1820,6 +1767,14 @@ impl TermTab {
         }
         self.unsent = false;
         self.never_ready = false;
+        self.asleep_opened(cx);
+        // Typed before this app was closed, and still in the terminal's box.
+        if !self.line.draft() && self.key.as_ref().is_some_and(|k| self.app.read(cx).settings.drafts.contains(k)) {
+            self.line.pasted();
+            if self.key.as_ref().is_some_and(|k| self.app.read(cx).settings.drafts_maybe.contains_key(k)) {
+                self.line.doubt();
+            }
+        }
         if std::mem::take(&mut self.paste_cut) {
             self.paste_cut_note(cx);
         }
@@ -1947,46 +1902,46 @@ impl TermTab {
         self.drop_conn();
     }
 
-    /// Resume and open: the resume job first; `on_app` asks for the ticket when it ends. What is typed until the
-    /// chat is attached waits for it.
-    pub fn resume(&mut self, cx: &mut Context<Self>) {
-        if self.talk {
-            return self.open_page(cx);
-        }
-        let Some(key) = self.key.clone() else { return };
+    /// Starts the sleeping chat, whole or from a summary: its job first; `on_app` asks for the ticket when it ends.
+    /// Only a chat that is asleep, or didn't start: a second click finds the first one's start on its way.
+    pub(crate) fn start_way(&mut self, way: Way, cx: &mut Context<Self>) {
+        let (Some(sid), true) = (self.sid.clone(), self.can_start()) else { return };
+        let chat = crate::state::Asleep {
+            machine: self.machine.clone(),
+            sid,
+            title: self.chat(cx).map_or_else(|| self.title.clone(), |s| s.title.clone()),
+            label: self.label.clone(),
+        };
         self.epoch += 1;
-        // keys typed a moment ago at a parked tab whose chat turned out to be stopped still wait (`took_ticket`)
-        let kept = (self.ahead.state(Instant::now()) == typeahead::Held::Waiting && self.replies == 0)
-            .then(|| std::mem::take(&mut self.ahead));
         self.stop_reconnect();
-        if let Some(kept) = kept {
-            self.ahead = kept;
-        }
         self.ended_at = None;
         self.drop_conn();
-        self.revive.resumed();
         self.reviving = true;
         self.unsent = false;
         self.settling = None;
         self.ahead.wait_up_to(typeahead::REVIVE_KEEP);
         self.phase = Phase::Job(String::new());
+        let told = self.starting(way);
         let epoch = self.epoch;
         let weak = cx.entity().downgrade();
         self.app.update(cx, |s, cx| {
-            s.resume_for_term(
-                &key,
+            s.start_asleep(
+                chat,
+                way,
+                told,
                 move |res, cx| {
                     let _ = weak.update(cx, |t, cx| {
                         if t.epoch != epoch {
                             return;
                         }
-                        t.phase = match res {
-                            Ok(jid) => Phase::Job(jid),
+                        match res {
+                            Ok(Some(jid)) => t.phase = Phase::Job(jid),
+                            Ok(None) => return t.connect(cx), // it is up already
                             Err(e) => {
                                 t.revive_failed();
-                                Phase::Failed(e)
+                                t.phase = Phase::Failed(e);
                             }
-                        };
+                        }
                         t.changed(cx);
                     });
                 },
@@ -1996,25 +1951,9 @@ impl TermTab {
         self.changed(cx);
     }
 
-    /// The tab says its chat is not running, and nobody has to click: it is in front, so it brings the chat back
-    /// (revive.rs decided; this looks again, a frame later).
-    fn revive_now(&mut self, cx: &mut Context<Self>) {
-        if self.stopped() {
-            log::info!("terminal {}: its chat was stopped; bringing it back", self.log_name());
-            self.resume(cx);
-        }
-    }
-
     /// The server said this chat is not running, and the tab knows which chat it is.
     fn stopped(&self) -> bool {
         self.key.is_some() && matches!(self.phase, Phase::Need { need: Need::Resume, .. })
-    }
-
-    /// The person asked for this tab from elsewhere (the board, the inspector, a notice): as a key or a click in
-    /// it, that lets it bring its chat back again.
-    pub fn asked_for(&mut self, cx: &mut Context<Self>) {
-        self.revive.acted();
-        cx.notify();
     }
 
     /// A stopped chat is on its way back (its resume job, or the attach after it).
@@ -2087,7 +2026,7 @@ impl TermTab {
     /// Pastes `text`, a path (a bracketed paste, no Enter), once the chat is ready for it. A tab that doesn't open in
     /// a couple of minutes gets nothing, and a notice says so with the path.
     pub fn paste_when_open(&mut self, text: String, cx: &mut Context<Self>) {
-        if let Some(p) = &self.page {
+        if let Some(p) = self.page.clone().or_else(|| self.sleeping().then(|| self.asleep_page(cx))) {
             return p.update(cx, |p, cx| p.add_text(&text, cx));
         }
         cx.spawn(async move |this, cx| {
@@ -2119,6 +2058,9 @@ impl TermTab {
     /// Types them once the tab is attached (it may still be connecting, or bringing a stopped chat back), giving up
     /// after a couple of minutes.
     pub fn type_when_open(&mut self, cmds: Vec<String>, cx: &mut Context<Self>) {
+        if self.stopped() {
+            self.start_way(Way::Whole, cx);
+        }
         cx.spawn(async move |this, cx| {
             for _ in 0..OPEN_WAIT_TICKS {
                 match this.update(cx, |t, _| t.ready()) {
@@ -2144,6 +2086,7 @@ impl TermTab {
         let Phase::Job(id) = &self.phase else { return };
         match ev {
             AppEvent::JobDone { id: done, machine, sid, bg } if done == id => {
+                self.asleep_started(sid.as_deref());
                 if let Some(m) = machine {
                     self.machine = m.clone();
                 }
@@ -2200,7 +2143,7 @@ impl TermTab {
             Phase::Ended { retry: true, .. } | Phase::Failed(_) | Phase::Need { need: Need::Offline, .. } => {
                 self.connect(cx)
             }
-            Phase::Need { need: Need::Resume, .. } => self.resume(cx),
+            Phase::Need { need: Need::Resume, .. } => self.start_way(Way::Whole, cx),
             Phase::Need { need: Need::Terminal, .. } => {
                 if let Some(u) = self.url.clone() {
                     crate::state::open_link(cx, &u);
@@ -2390,6 +2333,7 @@ impl TermTab {
     }
 
     fn pasted(&mut self, text: &str, bracketed: bool, cx: &mut Context<Self>) {
+        self.line.pasted();
         self.typing(cx);
         self.send_paste(keys::paste(text, bracketed));
     }
@@ -2402,7 +2346,23 @@ impl TermTab {
             self.term.scroll_display(Scroll::Bottom);
         }
         self.term.selection = None;
+        self.tell_draft(cx);
         cx.notify();
+    }
+
+    /// The server hears when this chat has something typed and not sent, and when it no longer has: a chat with a
+    /// draft isn't put to sleep.
+    fn tell_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.key.clone().filter(|_| self.local.is_none() && self.login.is_none()) else { return };
+        let (on, maybe) = (self.line.draft(), self.line.maybe());
+        let was = std::mem::replace(&mut self.drafted, on.then(|| key.clone())).filter(|k| *k != key);
+        self.app.update(cx, |s, cx| {
+            // (after /clear the tab holds the chat under a new key)
+            if let Some(k) = was {
+                s.draft(&k, false, false, cx);
+            }
+            s.draft(&key, on, maybe, cx);
+        });
     }
 
     /// A chat's link dropped and is coming back by itself, or a stopped chat is being brought back: what is typed
@@ -2479,7 +2439,17 @@ impl TermTab {
     fn send_held(&mut self, cx: &mut Context<Self>) {
         let paste = self.ahead.has_paste();
         if let Some(bytes) = self.ahead.open(Instant::now()) {
-            if paste { self.send_paste(bytes) } else { self.send(bytes) }
+            if bytes.ends_with(b"\r") {
+                self.line.enter();
+            } else {
+                self.line.pasted();
+            }
+            if paste {
+                self.send_paste(bytes)
+            } else {
+                self.send(bytes)
+            }
+            self.tell_draft(cx);
         } else if paste {
             self.not_pasted_note("The terminal took too long to come back. Paste it again.", cx);
         }
@@ -2506,8 +2476,6 @@ impl TermTab {
             cx.stop_propagation();
             return;
         }
-        // a key is the person acting: a chat that is stopped again may be brought back again (revive.rs)
-        self.revive.acted();
         if self.phase != Phase::Open {
             let holding = enter_waits(self.link_away(), self.ahead.state(Instant::now()));
             if k.key == "enter" && !m.modified() && !holding {
@@ -2516,27 +2484,15 @@ impl TermTab {
             } else if !MAC && m.control && !m.shift && !m.alt && k.key == "w" {
                 cx.emit(TermEvent::Close);
                 cx.stop_propagation();
-            } else if (self.link_away() || self.stopped())
-                && self.marked.is_none()
-                && !m.platform
-                && !ev.prefer_character_input
-            {
+            } else if self.link_away() && self.marked.is_none() && !m.platform && !ev.prefer_character_input {
                 // The link is coming back: the key waits for it (typeahead.rs). Enter too, once something is typed;
-                // with nothing typed it is still "Reconnect now". Typing text at a chat that is not running brings
-                // it back, and the text waits for that. A control key, Escape or an arrow neither brings a chat
-                // back nor is replayed into it (revive.rs).
+                // with nothing typed it is still "Reconnect now". A control key, Escape or an arrow is not replayed
+                // into a chat that starts (revive.rs).
                 let mods = Mods { ctrl: m.control, alt: m.alt, shift: m.shift, platform: false };
                 let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
                 if let Some(bytes) = keys::encode(&k.key, mods, app_cursor) {
-                    let (ctrl, alt) = (m.control, m.alt);
-                    if self.stopped() {
-                        if revive::is_text(&bytes, ctrl, alt) {
-                            self.resume(cx);
-                            self.hold(&bytes, cx);
-                            cx.stop_propagation();
-                        }
-                    } else if park::holds_key(self.reconnect.is_some(), self.waking, revive::is_held(&bytes, ctrl, alt))
-                    {
+                    let held = revive::is_held(&bytes, m.control, m.alt);
+                    if park::holds_key(self.reconnect.is_some(), self.waking, held) {
                         // a dropped link holds every key as before; a chat being brought back, and a tab that let
                         // go and is connecting again (its chat may turn out stopped), only a message
                         self.hold(&bytes, cx);
@@ -2567,6 +2523,9 @@ impl TermTab {
         let alt_screen = self.term.mode().contains(TermMode::ALT_SCREEN);
         let windows_shell = self.local.as_ref().is_some_and(Profile::is_windows_shell);
         if let Some(e) = keys::edit_key(&k.key, all, MAC, alt_screen, windows_shell) {
+            if let keys::Edit::Send(bytes) = &e {
+                self.line.key(bytes); // (Cmd+Backspace is Ctrl+U)
+            }
             self.line.unknown();
             match e {
                 keys::Edit::Send(bytes) if self.settling() && self.waits_behind() => self.hold(&bytes, cx),
@@ -2643,11 +2602,6 @@ impl TermTab {
         if text.is_none() && !files {
             return;
         }
-        if self.stopped() {
-            // Anything pasted at a chat that is not running brings it back and waits for it, as typed text does.
-            self.revive.acted();
-            self.resume(cx);
-        }
         let wait = self.link_away() || self.settling();
         if self.phase != Phase::Open && !wait {
             if self.local.is_none() {
@@ -2677,7 +2631,6 @@ impl TermTab {
                 return self.hold_paste(&text, cx);
             }
             let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);
-            self.line.unknown();
             self.pasted(&text, bracketed, cx);
         }
     }
@@ -2752,11 +2705,6 @@ impl TermTab {
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        // a click is the person acting: a chat that is stopped again may be brought back again (revive.rs)
-        self.revive.acted();
-        if self.stopped() {
-            cx.notify();
-        }
         self.take_size();
         self.line.unknown();
         let Some((line, col, side)) = self.cell_at(ev.position) else { return };
@@ -3056,18 +3004,6 @@ impl TermTab {
         )
     }
 
-    /// The tab shows a chat that rests: not running, nothing wrong, and back when it is used (its card says
-    /// RESTING). Not the server's own "not running" answer to this tab, which keeps its words.
-    fn resting(&self, cx: &Context<Self>) -> bool {
-        match &self.phase {
-            Phase::Need { need: Need::Resume, message } => {
-                placeholder(message)
-                    || (self.key.is_some() && !self.unsent && self.revive.pending(!self.may_revive(cx)))
-            }
-            _ => false,
-        }
-    }
-
     /// For a sign-in tab, whether somebody is signed in there now, if that's known. None: not a sign-in.
     fn sign_in_took(&self, cx: &App) -> Option<Option<bool>> {
         let (account, attempt) = self.login.as_ref()?;
@@ -3159,29 +3095,8 @@ impl TermTab {
                 ("Process exited".into(), note.clone(), retry.then_some("Restart"))
             }
             Phase::Ended { note, retry, .. } => ("Detached".into(), note.clone(), retry.then_some("Reconnect")),
-            // Not running, and about to come back by itself (revive.rs): in front, this shows for a frame before
-            // the resume starts; in a window behind another app, until the window is used again.
-            Phase::Need { need: Need::Resume, .. }
-                if self.key.is_some() && !self.unsent && self.revive.pending(!self.may_revive(cx)) =>
-            {
-                if self.revive.front() {
-                    (REVIVING.into(), "Nothing is lost.".into(), None)
-                } else {
-                    (
-                        RESTING.into(),
-                        "Nothing is lost. It reopens on its own when you're back in this window.".into(),
-                        Some(BRING_BACK),
-                    )
-                }
-            }
-            // These say it in our own words: the server's message repeats the title.
-            Phase::Need { need: Need::Resume, message } if placeholder(message) => {
-                let (title, body) = resting_card(message, &label);
-                (title, body, Some(BRING_BACK))
-            }
-            Phase::Need { need: Need::Resume, .. } => {
-                ("This chat is asleep".into(), NOT_RUNNING_BODY.into(), Some(BRING_BACK))
-            }
+            // (a sleeping chat has its own view, asleep.rs; this is one the tab doesn't know)
+            Phase::Need { need: Need::Resume, message } => (sb_core::asleep::TITLE.into(), ensure_stop(message), None),
             Phase::Need { need: Need::Terminal, .. } => (
                 format!("It's open in a terminal on {label}"),
                 if self.url.is_some() {
@@ -3696,9 +3611,8 @@ impl TermTab {
             "Running"
         } else if self.ending_waits(cx) {
             "Ended"
-        } else if self.resting(cx) {
-            // the board's word for a chat that is not running and comes back when used
-            QUIET
+        } else if self.can_start() {
+            "Asleep"
         } else {
             self.phase.word()
         };
@@ -3742,6 +3656,7 @@ impl TermTab {
             })
             .child(ui::spacer())
             .children(self.size_chip(t, cx))
+            .children(self.earlier_btn(t, cx))
             .children(self.flags_btn(t, wide, cx))
             .when(!local, |d| d.child(self.attach_btn(t, wide, cx)))
             .child(colors_btn)
@@ -3829,8 +3744,13 @@ impl Render for TermTab {
                 .flex()
                 .flex_col()
                 .children(question)
-                .child(div().flex_1().min_h_0().child(page));
+                .child(div().flex_1().min_h_0().child(page))
+                .into_any_element();
         }
+        if self.sleeping() {
+            return self.asleep_view(window, cx);
+        }
+        self.asleep_left(window, cx);
         let t = Theme::get(cx);
         let pal = colors::current(cx);
         // Focus reporting (Claude Code dims its prompt when the terminal loses focus) and the bell clearing.
@@ -3848,17 +3768,6 @@ impl Render for TermTab {
             if self.phase == Phase::Open && self.owner && self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
                 self.send(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
             }
-        }
-        // A tab that draws is the one showing: in the active window it is the tab in front, and a chat that is not
-        // running comes back by itself, once (revive.rs). Test builds have no active window, so nothing resumes.
-        // Only on the server's own list, never the one saved at the last quit (`may_revive`).
-        self.revive.shown(window.is_window_active(), self.coming_back());
-        let hold_off = !self.stopped() || !self.may_revive(cx);
-        if self.local.is_none() && self.revive.due(self.stopped(), hold_off) {
-            let me = cx.entity().downgrade();
-            cx.defer(move |cx| {
-                let _ = me.update(cx, |t, cx| t.revive_now(cx));
-            });
         }
         let wide = f32::from(window.viewport_size().width) >= 1100.;
         let mouse_mode = self.phase == Phase::Open && self.term.mode().intersects(TermMode::MOUSE_MODE);
@@ -3908,6 +3817,11 @@ impl Render for TermTab {
         }
         let key = self.chat(cx).map(|s| s.key.clone());
         self.switch.update(cx, |s, cx| s.set(key.as_deref(), Some(ct), strip_w < 1000., cx));
+        self.foryou.update(cx, |f, _| {
+            f.set(key.map(crate::foryou::Scope::Chat), Some(ct));
+            (f.asleep, f.hushed) = (false, false);
+            f.home = Some(self.focus.clone());
+        });
         let strip = live.map(|l| {
             use sb_core::live::LiveKind as K;
             // The same chat the tab's dot reads (after /clear too), so the strip and the dot never disagree.
@@ -4044,8 +3958,10 @@ impl Render for TermTab {
                                 .child(sb_core::live::ctx_label(ctx_k, ctx_max, ctx_short)),
                         )
                 })
+                .child(self.foryou.clone())
                 .child(self.switch.clone())
         });
+        let barred = strip.is_some();
         let question = self.question(&ct, cx);
         let back = self.term.grid().display_offset();
         if self.phase == Phase::Open && !self.flags_asked {
@@ -4105,7 +4021,7 @@ impl Render for TermTab {
             .flex()
             .flex_col()
             .bg(pal.bg)
-            .when_some(strip, |d, s| d.child(s))
+            .when_some(strip, |d, s| d.child(s).child(self.foryou_line.clone()))
             .children(question)
             .child(
                 div()
@@ -4156,8 +4072,11 @@ impl Render for TermTab {
                     .children(self.uploads_el(&t, cx))
                     .child(self.drop_hint(&t)),
             )
+            // (a chat that isn't running has no bar at the top, and can still need something)
+            .when(!barred, |d| d.child(div().absolute().top(px(8.)).right(px(14.)).child(self.foryou.clone())))
             .child(self.strip(&ct, wide, cont, colors_btn, cx))
             .children(pop)
+            .into_any_element()
     }
 }
 
@@ -4342,11 +4261,6 @@ impl EntityInputHandler for TermTab {
         } else if self.phase == Phase::Open && !text.is_empty() {
             self.line.text(text);
             self.typed(text.as_bytes().to_vec(), cx);
-        } else if self.stopped() && !text.is_empty() {
-            // text from an input method at a chat that is not running: as a typed letter
-            self.revive.acted();
-            self.resume(cx);
-            self.hold(text.as_bytes(), cx);
         } else if self.link_away() && !text.is_empty() {
             self.hold(text.as_bytes(), cx);
         }
@@ -4449,7 +4363,7 @@ mod link_tests {
 
     #[test]
     fn the_card_says_keys_that_waited_for_a_failed_resume_were_not_sent() {
-        let body = NOT_RUNNING_BODY.to_string();
+        let body = "It didn't start.".to_string();
         assert_eq!(with_unsent(body.clone(), false), body);
         assert_eq!(with_unsent(body.clone(), true), format!("{body} What you typed wasn't sent."));
     }
@@ -4563,27 +4477,6 @@ mod park_tests {
             assert!(waking_text(held).starts_with("Connecting"), "not Reconnecting: nothing dropped");
         }
         assert!(waking_text(typeahead::Held::Waiting).contains("is sent when it's open"));
-    }
-
-    #[test]
-    fn a_tab_reopened_for_a_stopped_chat_says_why_it_is_there() {
-        assert_eq!(stopped_message(true, false), STOPPED_STAR);
-        assert_eq!(stopped_message(true, true), STOPPED_STAR, "starred says so first");
-        assert_eq!(stopped_message(false, true), STOPPED_CUT);
-        assert_eq!(stopped_message(false, false), STOPPED_AUTO, "stopped by Switchboard itself");
-        // each is the list's word, not the server's answer to this tab: none resumes on the saved list alone
-        for m in [STOPPED_STAR, STOPPED_CUT, STOPPED_AUTO] {
-            assert!(placeholder(m));
-        }
-        assert!(!placeholder("This chat is asleep."));
-        // and none of their cards names a stop, or asks for a Resume as a step of its own
-        for m in [STOPPED_STAR, STOPPED_CUT, STOPPED_AUTO] {
-            let (title, body) = resting_card(m, "Studio");
-            let said = format!("{title} {body} {BRING_BACK}").to_lowercase();
-            assert!(!said.contains("stop") && !said.contains("resume") && !said.contains("memory"), "{said}");
-            assert!(body.contains("costs nothing until you send a message"));
-        }
-        assert!(resting_card(STOPPED_CUT, "Studio").1.contains("Studio restarted"));
     }
 }
 
@@ -5024,7 +4917,7 @@ mod held_paste_tests {
                     what: "Stop",
                     message: "It works.".into(),
                     busy: vec![],
-                    retry: crate::state::BusyRetry::Clean(vec![]),
+                    retry: crate::state::BusyRetry::Relaunch { key: "none".into(), body: Default::default() },
                 });
                 cx.notify();
             });
@@ -5108,6 +5001,107 @@ mod held_paste_tests {
         }
     }
 
+    /// The list of what the agent needs is open with the keyboard on Yes, and a question comes up in front of it.
+    #[gpui::test]
+    fn a_second_enter_after_a_question_never_answers_the_agent(cx: &mut TestAppContext) {
+        use crate::view::BoardView;
+        const KEY: &str = "studio:a1";
+        let (tab, _rx) = attached_chat(cx);
+        let app = tab.read_with(cx, |t, _| t.app.clone());
+        let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
+            {"sid": "a1", "title": "Shop", "status": "idle", "todo": {"open": 1, "rev": 1}}]}]});
+        app.update(cx, |a, _| a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.));
+        let (v, cx) = cx.add_window_view(|window, cx| BoardView::new(None, window, cx));
+        let lists = [v.read_with(cx, |v, _| v.foryou.clone()), tab.read_with(cx, |t, cx| t.for_you(cx))];
+        for place in ["board", "tab", "sheet"] {
+            let list = &lists[usize::from(place != "board")];
+            v.update(cx, |v, cx| {
+                (v.tabs, v.tab, v.float) = (vec![], 0, None);
+                match place {
+                    "tab" => (v.tabs, v.tab, v.focus_tab) = (vec![tab.clone()], 1, true),
+                    "sheet" => v.place(tab.clone(), crate::place::Place::Float, cx),
+                    _ => {}
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let press = |cx: &mut gpui::VisualTestContext| {
+                let keystroke = gpui::Keystroke::parse("enter").unwrap();
+                let down = KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false };
+                cx.simulate_event(down);
+                cx.simulate_event(gpui::KeyUpEvent { keystroke });
+                cx.run_until_parked();
+            };
+            let went = |cx: &gpui::VisualTestContext| list.read_with(cx, |l, cx| l.went(KEY, cx));
+            list.update_in(cx, |l, window, cx| {
+                let ask = serde_json::json!([{"id": "yes", "text": "May it go up?", "answer": "yesno", "at": 1}]);
+                if place == "board" {
+                    l.fill(KEY, ask, cx); // (all three show the same)
+                }
+                l.show(window, cx);
+            });
+            cx.run_until_parked();
+            list.update(cx, |l, _| l.wake()); // (it has been open for a while)
+            let had = cx.update(|window, cx| window.focused(cx));
+
+            app.update(cx, |a, cx| {
+                a.busy_ask = Some(crate::state::BusyAsk {
+                    what: "Stop",
+                    message: "It works.".into(),
+                    busy: vec![],
+                    retry: crate::state::BusyRetry::Relaunch { key: "none".into(), body: Default::default() },
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            v.update(cx, |v, _| v.asked_over = v.asked_over.map(|at| at - Duration::from_secs(1)));
+            let n = went(cx);
+            press(cx);
+            assert!(app.read_with(cx, |a, _| a.busy_ask.is_none()), "this Enter was for the question ({place})");
+            assert_eq!(went(cx), n, "and only for it ({place})");
+            assert_eq!(cx.update(|window, cx| window.focused(cx)), had, "Yes has the keyboard again");
+            press(cx);
+            assert_eq!(went(cx), n, "nobody said yes to the agent ({place})");
+            list.update(cx, |l, _| l.wake());
+            press(cx);
+            assert_eq!(went(cx), n + 1, "a moment later it is meant ({place})");
+            list.update_in(cx, |l, window, cx| l.toggle(window, cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn a_sub_chat_that_goes_away_leaves_the_keyboard_in_the_sheet(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        let (v, cx) = cx.add_window_view(|window, cx| crate::view::BoardView::new(None, window, cx));
+        let say = |subs: &[&str], v: &mut crate::view::BoardView, cx: &mut Context<crate::view::BoardView>| {
+            let sub =
+                |s: &&str| serde_json::json!({"sid": s, "title": s, "parent": {"machine": "studio", "sid": "a1"}});
+            let mut all = vec![serde_json::json!({"sid": "a1", "title": "Fix the search"})];
+            all.extend(subs.iter().map(sub));
+            let raw = serde_json::json!({"machines": [{"name": "studio", "online": true, "sessions": all}]});
+            v.app.update(cx, |s, cx| {
+                s.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+                s.live = true;
+                cx.notify();
+            });
+        };
+        v.update(cx, |v, cx| {
+            say(&["s1", "s2"], v, cx);
+            v.open_subs("studio:a1", false, sb_core::board::SubFilter::All, cx);
+            v.select(Some("studio:s1".into()), cx);
+            v.place(tab.clone(), crate::place::Place::Float, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("x");
+        assert!(sent(&rx).ends_with('x'), "the keyboard is in the terminal");
+        v.update(cx, |v, cx| say(&["s2"], v, cx));
+        cx.run_until_parked();
+        assert!(v.read_with(cx, |v, _| v.sub_list_shows() && v.sel.as_deref() == Some("studio:a1")));
+        cx.simulate_keystrokes("y");
+        assert_eq!(sent(&rx), "y", "still there");
+    }
+
     #[gpui::test]
     fn a_name_typed_after_rename_never_reaches_the_program(cx: &mut TestAppContext) {
         let (tab, rx) = attached_chat(cx);
@@ -5138,6 +5132,58 @@ mod held_paste_tests {
             got.push(sent(&rx));
         }
         assert_eq!(got, ["", ""], "in a tab, in the sheet");
+    }
+
+    #[gpui::test]
+    fn a_key_on_a_button_of_the_bar_never_reaches_the_program(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        let cx = cx.add_empty_window();
+        let press = |on: FocusHandle, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                on.focus(window, cx);
+                let keystroke = gpui::Keystroke::parse("enter").unwrap();
+                let ev = KeyDownEvent { keystroke, is_held: false, prefer_character_input: false };
+                tab.update(cx, |t, cx| t.on_key(&ev, window, cx));
+            });
+            sent(&rx)
+        };
+        let (own, button) = tab.update(cx, |t, cx| (t.focus.clone(), cx.focus_handle()));
+        assert_eq!(press(button, cx), "");
+        assert_eq!(press(own, cx), "\r");
+    }
+
+    struct Host(Entity<TermTab>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn the_list_opens_and_closes_in_a_chat_that_is_not_running(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached(cx);
+        cx.update(crate::view::bind_keys);
+        tab.update(cx, |t, cx| {
+            t.key = Some("studio:a1".into());
+            t.phase = Phase::Failed("No answer.".into());
+            let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
+                {"sid": "a1", "title": "Shop", "status": "idle", "todo": {"open": 1, "rev": 1}}]}]});
+            t.app.update(cx, |a, _| {
+                a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.)
+            });
+        });
+        let shown = tab.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Host(shown));
+        let (own, list) = tab.read_with(cx, |t, _| (t.focus.clone(), t.foryou.clone()));
+        cx.update(|window, cx| own.focus(window, cx));
+        cx.run_until_parked();
+        list.update_in(cx, |l, window, cx| l.toggle(window, cx));
+        cx.run_until_parked();
+        assert!(list.read_with(cx, |l, _| l.is_open()));
+        cx.simulate_keystrokes("escape");
+        assert!(!list.read_with(cx, |l, _| l.is_open()), "Escape gets to it");
+        assert!(cx.update(|window, _| own.is_focused(window)), "and typing is the terminal's again");
     }
 
     #[gpui::test]

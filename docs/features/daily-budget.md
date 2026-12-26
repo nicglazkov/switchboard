@@ -34,7 +34,7 @@ clears when the window resets.
 The hard limit is a second, higher line, and this one blocks. When it's on and a limit is reached:
 
 - Switchboard blocks new messages in every chat, with a line in the chat that says why and how to lift it.
-- It stops background chats that are working, once that day. A stopped chat wakes up when you open it.
+- It stops background chats that are working, once that day. Open a stopped chat to start it again.
   If a chat can't be stopped, the notification says so.
 - It leaves chats that are open in a terminal on their own computer running, and blocks their next message.
 - Your iPhone gets **Hard limit hit**, if notifications are set up.

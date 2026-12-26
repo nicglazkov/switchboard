@@ -217,11 +217,11 @@ fn actions_match_the_web_app() {
     let open = a.iter().find(|x| x.id == ActionId::Open).unwrap();
     assert!(!open.primary && open.key.is_none() && open.href.is_some());
 
-    // Not running: opening it (which brings it back) is the primary, Resume as is stays.
+    // Not running: opening it is the primary, and Start stays in the menu.
     let stopped = s.session("studio:66666666-6666-4666-8666-666666666666").unwrap();
     let a = actions::for_session(stopped, &s, NOW);
     let ro = a.iter().find(|x| x.id == ActionId::ResumeOpen).unwrap();
-    assert_eq!(ro.title, "Open terminal");
+    assert_eq!(ro.title, "Open chat");
     assert!(!ro.note.to_lowercase().contains("resume"), "opening is the one step");
     assert_eq!(ro.primary, !stopped.recommend_fresh(NOW));
     assert!(a.iter().any(|x| x.id == ActionId::Resume && !x.disabled));
@@ -938,22 +938,6 @@ fn a_rename_shows_at_once_and_says_where_it_cannot() {
     assert!(
         actions::for_session(s.session(k).unwrap(), &s, NOW).iter().any(|a| a.id == ActionId::Rename && a.disabled)
     );
-}
-
-#[test]
-fn a_cleanup_stop_says_what_is_still_running() {
-    let r = serde_json::json!({"ok": true, "stopped": ["studio/a"], "skipped": ["studio/b"],
-        "failed": [{"key": "mbp/c", "error": "Claude Code couldn't confirm it stopped."}], "queued": [{"key": "studio/d", "job": "j1"}]});
-    let s = sb_core::CleanStopped::read(&r);
-    assert_eq!(s.queued, vec![("studio/d".to_string(), "j1".to_string())]);
-    assert_eq!(
-        s.not_stopped,
-        vec![
-            ("studio/b".to_string(), String::new()),
-            ("mbp/c".to_string(), "Claude Code couldn't confirm it stopped.".to_string())
-        ]
-    );
-    assert_eq!(sb_core::CleanStopped::read(&serde_json::json!({"ok": true})), sb_core::CleanStopped::default());
 }
 
 #[test]

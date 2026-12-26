@@ -81,6 +81,45 @@ What you type there stays when you go back or close the panel, and it's there wh
 
 Point at a model, or move to it with the arrow keys, to see what it's good and bad at.
 
+## What your agent needs from you
+
+An agent often goes on working while it still needs something from you: a sign-in, a command only you can run, a
+decision. Those things are kept on a list, so you don't have to find them in the chat again.
+
+The button left of the model at the top right of a chat says how many there are, such as **3 for you**. A red dot
+on it means the agent can't go on without one of them. Without anything on the list there is no button.
+
+Tick a thing once you've done it. A link opens in your browser, and its button shows where it goes. **Copy** copies
+a command exactly as it's shown, and Switchboard never runs it. If a password or key was hidden in the command,
+there's no **Copy**. Questions have **Yes** and **No**, or a box where you type an answer and press ++enter++.
+**Dismiss** takes something off the list that doesn't matter anymore.
+
+If the agent changes a question while you type, your answer stays in the box and you see the new question. Press
+++enter++ again if your answer still fits.
+
+What you ticked and answered goes to the agent with your next message, or at once when you press **Send now**. A
+line over the message box tells you when something goes along. You can undo a tick until it's sent.
+
+When the agent can't go on, a line under the top of the chat also shows what it waits for. Fold the line away if
+it's in your way; the button stays, and the line comes back when something else blocks the agent.
+
+The line isn't shown while the list is open, or while a sleeping chat asks whether to start it. What it says is still
+on the list.
+
+Things a sub-chat needs are on its own list and on the list of the chat it belongs to.
+
+On the board, a chat's card says **3 for you** as well. Click that to open the chat with its list. The button at
+the top right of the board lists what all your chats need, grouped by chat. A chat that isn't running stays
+asleep, but you can answer it from there. **Send now** asks first whether to start it. If you don't, your answers
+stay on the list.
+
+With the keyboard, ++cmd+shift+y++ (++ctrl+shift+y++ on Windows and Linux) opens and closes the list. The arrow
+keys go from one thing to the next, and ++tab++ goes through the buttons.
+
+An agent's permission questions are never on this list. Answer those in the chat. If a tick can't be saved, the
+thing is open again with the reason and **Try again**. If something was answered on another device while you were
+typing, your text stays until you remove it.
+
 ## Continue on another computer
 
 **Continue on another computer** writes a summary of a chat on the computer where it runs and starts a new chat

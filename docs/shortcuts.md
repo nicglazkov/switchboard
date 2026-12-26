@@ -25,6 +25,7 @@ use ++ctrl++ on Windows and Linux in place of ++cmd++.
 | ++cmd+b++ | ++ctrl+b++ | Open History |
 | ++cmd+1++ | ++ctrl+1++ | Show the board |
 | ++cmd+shift+m++ | ++ctrl+shift+m++ | In a chat, open the panel to [switch models or start a sub-chat](chats.md#switch-models-or-start-a-sub-chat) |
+| ++cmd+shift+y++ | ++ctrl+shift+y++ | Open or close the list of [what your agent needs from you](chats.md#what-your-agent-needs-from-you). On the board, that of every chat |
 | ++cmd+shift+h++ | ++ctrl+shift+h++ | Switch between the board and [the harbor](features/harbor.md) |
 | ++cmd+2++ to ++cmd+8++ | ++ctrl+2++ to ++ctrl+8++ | Show a terminal tab, in the order of the tab row. Tabs in a folded group are skipped |
 | ++cmd+9++ | ++ctrl+9++ | Show the last tab in the row |

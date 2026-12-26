@@ -47,10 +47,9 @@ only** in the app, and in the tables on this page. Settings calls the home compu
 | **When a chat needs you** | **On this Mac**, or **On this computer** | On | This computer only |
 | **Held messages** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Finished tasks** | **On your iPhone** | Off on a new home computer | Every iPhone |
-| **Chats not in use** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Hard limit** | **On your iPhone** | Off on a new home computer | Every iPhone |
 
-Setup asks about phone notifications, with one answer for all four kinds. Home computers from before setup asked keep
+Setup asks about phone notifications, with one answer for all of them. Home computers from before setup asked keep
 what they had, which was on unless you turned it off. The desktop switch starts off if you set up the home computer
 from the app and leave it off there.
 
@@ -63,13 +62,13 @@ notifications aren't set up**. See [Notifications](features/notifications.md).
 |---|---|---|---|
 | **Who writes them**, under **Summaries** | **Opus**, **Sonnet** | **Opus** | The model that writes the summary when a chat starts fresh or a thread is compacted. Opus is the most careful. Sonnet is quicker and uses less of your plan |
 | **Saved setups** | **Remove** for each | None saved | The setups you saved when starting a chat: a model, effort, mode and flags. **Remove** asks you to click again |
-| **Put idle chats to sleep** | **Never**, **30 minutes**, **2 hours**, **6 hours**, **1 day** | **30 minutes** | Puts a chat that finished its reply to sleep, this long after its cache went cold. The chat wakes up when you open it or reply to it |
+| **Put idle chats to sleep** | **Never**, **30 minutes**, **2 hours**, **6 hours**, **1 day** | **30 minutes** | Puts a chat that finished its reply to sleep, at most this long after its cache went cold. It goes sooner when its computer is short of memory, once the desktop app reports unsent text. Open it to start it again, or reply to it |
 | **Put chats with a leftover command to sleep** | **Never**, **6 hours**, **1 day**, **3 days**, **1 week** | **1 day** | Puts a chat to sleep after this long when only a leftover command keeps it up, such as a dev server nobody uses. A small model checks first that the command isn't in use. Needs **Check before putting a chat to sleep** |
-| **Show sessions started by Claude** | On or off | Off | Lists leftover helper processes that Claude started on the strip of chats not in use. Switchboard cleans them up either way. A Claude process that a person, a script or a scheduler started is always listed, and only a click ends it |
 
 **Put idle chats to sleep** applies to every computer. It leaves alone a chat that is working, running a
-command that is in use, running a scheduled task, starred, set to **Keep running**, or attached to a terminal.
-A chat that is waiting on you sleeps with its question kept. A tab that is open in the tab row but isn't the
+command that is in use, running a scheduled task, starred, set to **Keep running**, attached to a terminal,
+or at a permission prompt or a question with buttons. A chat whose finished reply ends with a question sleeps with the
+question kept. A tab that is open in the tab row but isn't the
 one in front doesn't keep its chat up. See [Tidy up](features/tidy-up.md).
 
 ## Context window
@@ -126,7 +125,7 @@ See [Terminals](terminals.md#look).
 |---|---|---|---|
 | **Daily budget** | A percent of your weekly limit | 14.3%, which spreads the week evenly over 7 days | Switchboard tells you when a day goes over it, and a chat tells you once a day |
 | **5-hour cap** | A percent of the 5-hour window | Off | The same, for the 5-hour window |
-| **Hard limit** | On or off | Off | Blocks new messages and stops background chats that are working when a limit is reached. A stopped chat wakes up when you open it |
+| **Hard limit** | On or off | Off | Blocks new messages and stops background chats that are working when a limit is reached. Open a stopped chat to start it again |
 | **Daily limit**, under **Hard limit** | A percent of the week for each day | 20% | The share of the week that triggers the hard limit |
 | **5-hour limit**, under **Hard limit** | A percent of the 5-hour window | Off | The share of the 5-hour window that triggers the hard limit |
 

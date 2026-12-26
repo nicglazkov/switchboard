@@ -20,9 +20,11 @@ pub const SKY: Light = Light { dir: v3(0.1, 0.9, 0.42), far: 14., wide: 9.5, map
 pub const LIT_AT: V3 = v3(0., 0.6, 0.);
 
 /// For the harbor in setup, which is close.
-pub const NEAR: Optics = Optics { haze: [12., 64.], lens: 0.0011, reach: 10., soft: 0.5, cone: [0.98801, 0.99973] };
+pub const NEAR: Optics =
+    Optics { haze: [12., 64.], lens: 0.0011, reach: 10., soft: 0.5, cone: [0.98801, 0.99973], edge: 1., dazzle: 1e6 };
 /// For the live one, which is seen from further away.
-pub const FAR: Optics = Optics { haze: [16., 60.], lens: 0.0008, reach: 19., soft: 0.4, cone: [0.99156, 0.99981] };
+pub const FAR: Optics =
+    Optics { haze: [16., 60.], lens: 0.0008, reach: 19., soft: 0.4, cone: [0.98163, 0.99981], edge: 8., dazzle: 0.6 };
 /// How far the camera sees behind what it looks at: past all haze.
 pub const DEEP: f32 = 69.;
 pub const EXPOSURE: f32 = 1.;

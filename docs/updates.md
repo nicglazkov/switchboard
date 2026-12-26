@@ -162,7 +162,8 @@ The helper doesn't update automatically, and the installer keeps a helper that i
 
 Update the home computer first. Until a computer's helper is version 0.9.25 or newer, its page in **Settings** doesn't
 show **Install** and **Update** for Claude Code and Codex. Switching a chat to another agent, sub-chats and
-picking a Gemini model need version 0.9.26 or newer on both.
+picking a Gemini model need version 0.9.26 or newer on both. The list of what an agent needs from you and the new
+rules for sleeping chats need 0.9.27 or newer on both.
 
 === "macOS and Linux"
 

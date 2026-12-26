@@ -68,6 +68,9 @@ actions!(
         FocusPrev,
         ToggleHarbor,
         SwitchModel,
+        WhatForMe,
+        ToFirst,
+        ToLast,
         TurnLeft,
         TurnRight,
         TurnUp,
@@ -88,6 +91,7 @@ pub fn bind_keys(cx: &mut App) {
     let s = Some("Board && harbor");
     let hb = Some("HarborBox > Input");
     let sw = Some("ModelSwitch");
+    let (fy, fl) = (Some("ForYou"), Some("ForYouLine"));
     cx.bind_keys([
         // Before the plain "n": the Mac's File menu shows an action's first binding beside it.
         KeyBinding::new("secondary-n", NewSession, b),
@@ -169,6 +173,25 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", FocusNext, Some("ModelSwitch > Input")),
         KeyBinding::new("shift-tab", FocusPrev, Some("ModelSwitch > Input")),
         KeyBinding::new("secondary-enter", StartNew, Some("ModelSwitch > Input")),
+        // What the agents need from you: a chat's list, or every chat's on the board.
+        KeyBinding::new("secondary-shift-y", WhatForMe, b),
+        KeyBinding::new("secondary-shift-y", WhatForMe, Some("TermWindow")),
+        KeyBinding::new("down", Next, fy),
+        KeyBinding::new("up", Prev, fy),
+        KeyBinding::new("home", ToFirst, fy),
+        KeyBinding::new("end", ToLast, fy),
+        KeyBinding::new("tab", FocusNext, fy),
+        KeyBinding::new("shift-tab", FocusPrev, fy),
+        KeyBinding::new("enter", gpui::NoAction, fy),
+        KeyBinding::new("down", Next, Some("ForYou > Input")),
+        KeyBinding::new("up", Prev, Some("ForYou > Input")),
+        KeyBinding::new("tab", FocusNext, Some("ForYou > Input")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("ForYou > Input")),
+        KeyBinding::new("tab", FocusNext, fl),
+        KeyBinding::new("shift-tab", FocusPrev, fl),
+        KeyBinding::new("enter", gpui::NoAction, fl),
+        KeyBinding::new("tab", FocusNext, Some("ForYouLine > Input")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("ForYouLine > Input")),
         KeyBinding::new("secondary-1", Tab1, b),
         KeyBinding::new("secondary-2", Tab2, b),
         KeyBinding::new("secondary-3", Tab3, b),
@@ -372,8 +395,6 @@ pub enum Go {
 pub struct BoardView {
     pub app: Entity<AppState>,
     pub main: Main,
-    /// "Not in use" strip: its list is open.
-    pub spare_open: bool,
     /// Machines whose "Sent by Claude" line is open. Shut on every start: the line is there to stay out of the way.
     pub sent_open: HashSet<String>,
     /// The list of one chat's sub-chats, beside the board (sublist.rs), its search and its scroll. `sub_fresh`: it
@@ -521,6 +542,8 @@ pub struct BoardView {
     pub(crate) flags_hint: Option<f64>,
     /// The details sheet's "Needs you" card: its picks and text fields (askcard.rs), and whether one is typing.
     pub ask: Option<crate::askcard::AskForm>,
+    /// What every chat needs from the person (#652).
+    pub foryou: Entity<crate::foryou::ForYou>,
     pub ask_focus: bool,
     /// Chats whose reply from the card is on its way into their terminal: Send waits for it.
     pub ask_sending: std::collections::HashSet<String>,
@@ -619,6 +642,7 @@ impl BoardView {
                     this.remember_tabs(cx);
                 }
                 this.sub_list_parent(cx);
+                this.sub_list_keep(cx);
                 // The selected chat left the board (dismissed or gone on its machine): nothing stays selected out
                 // of sight, where the next Esc would close it and New would start on its machine.
                 let gone = {
@@ -632,7 +656,7 @@ impl BoardView {
                         )
                     })
                 };
-                if gone {
+                if gone && !this.sub_list_lost(cx) {
                     this.sel = None;
                     this.sub_list = None;
                     this.cont_open = None;
@@ -665,7 +689,7 @@ impl BoardView {
                     }
                 }
                 // Terminal tabs follow their own jobs.
-                AppEvent::JobDone { .. } | AppEvent::JobFailed { .. } => {}
+                AppEvent::JobDone { .. } | AppEvent::JobFailed { .. } | AppEvent::Typed(_) => {}
                 // From the session browser: the board window opens the terminal tab.
                 AppEvent::OpenTerm { key, resume } if this.solo.is_none() => {
                     this.open_terminal(key.clone(), *resume, cx);
@@ -707,7 +731,23 @@ impl BoardView {
                     }
                     window.activate_window();
                 }
+                AppEvent::OpenAsleep(c) if this.solo.is_none() => {
+                    let key = format!("{}:{}", c.machine, c.sid);
+                    if this.tab_for(&key, cx).is_some() || this.app.read(cx).snap.session(&key).is_some() {
+                        this.open_terminal(key, true, cx);
+                    } else {
+                        let tab = cx.new(|cx| TermTab::new(Start::Asleep(c.clone()), cx));
+                        this.add_tab(tab, cx);
+                    }
+                    window.activate_window();
+                }
+                AppEvent::SendAsleep(key) if this.solo.is_none() => {
+                    this.send_asleep(key.clone(), cx);
+                    window.activate_window();
+                }
                 AppEvent::OpenTerm { .. }
+                | AppEvent::OpenAsleep(_)
+                | AppEvent::SendAsleep(_)
                 | AppEvent::OpenTalk { .. }
                 | AppEvent::OpenJobTerm { .. }
                 | AppEvent::NewIn { .. }
@@ -907,12 +947,18 @@ impl BoardView {
         window.focus(&focus, cx);
         let shot = std::env::var("SB_SHOT").ok().filter(|s| !s.is_empty() && solo.is_none());
         let hist = crate::history::Hist::new(window, cx);
+        let foryou = cx.new(|cx| crate::foryou::ForYou::new(app.clone(), cx));
+        foryou.update(cx, |f, _| f.set(Some(crate::foryou::Scope::All), None));
+        // (while its list is open, the board's letters are off)
+        subs.push(cx.observe(&foryou, |_, _, cx| cx.notify()));
+        subs.push(cx.subscribe(&foryou, |v: &mut BoardView, _, ev: &crate::foryou::SendAsleep, cx| {
+            v.send_asleep(ev.0.clone(), cx)
+        }));
         let kept_harbor = app.read(cx).settings.harbor;
         let mut v = BoardView {
             app,
             main: Main::Board,
             pier: crate::harbor::Pier { on: kept_harbor, ..Default::default() },
-            spare_open: false,
             sent_open: HashSet::new(),
             sub_list: None,
             sub_find,
@@ -997,6 +1043,7 @@ impl BoardView {
             flags_hint: None,
             ask: None,
             ask_focus: false,
+            foryou,
             ask_sending: Default::default(),
             chrome_pending: None,
             hint: None,
@@ -1602,9 +1649,8 @@ impl BoardView {
     // ---------- terminal tabs ----------
 
     /// Opens a chat's terminal in a tab, or goes to the tab it already has (reconnecting one that ended).
-    /// `resume`: the caller knows the chat is stopped; resume it first. Whatever the caller says, a chat the list
-    /// has as stopped is resumed first when it can be (`resume_first`), so nobody is left at a card that asks: the
-    /// inspector, Lanes, a notice and a reply all get the chat back by itself.
+    /// `resume`: the caller knows the chat is asleep. Whatever the caller says, a chat the list has as stopped opens
+    /// as one when it can start (`resume_first`): its conversation, with the question whether to start it.
     pub fn open_terminal(&mut self, key: String, resume: bool, cx: &mut Context<Self>) {
         self.menu = None;
         self.overlay = Overlay::None;
@@ -1620,20 +1666,44 @@ impl BoardView {
         if let Some(i) = self.tab_for(&key, cx) {
             let tab = self.tabs[i].clone();
             tab.update(cx, |t, cx| {
-                // asked for by the person: a tab whose chat was stopped again may bring it back again
-                t.asked_for(cx);
-                if t.parked() && !resume {
+                if resume && t.ended() {
+                    t.ask_asleep(cx);
+                } else if t.parked() {
                     // it let go of its connection while off screen: back at once, the screen kept
                     t.unpark(cx);
                 } else if t.ended() {
-                    if resume { t.resume(cx) } else { t.connect(cx) }
+                    t.connect(cx);
                 }
             });
             self.set_tab(i + 1, cx);
             return;
         }
-        let tab = cx.new(|cx| TermTab::new(if resume { Start::Resume(key) } else { Start::Chat(key) }, cx));
+        let tab = cx.new(|cx| TermTab::new(if resume { Start::Stopped(key) } else { Start::Chat(key) }, cx));
         self.add_tab(tab, cx);
+    }
+
+    /// A click on a chat's count: the chat opens with its list. One that isn't running isn't started for that; its
+    /// items are in the list of all chats.
+    pub fn open_list(&mut self, key: String, cx: &mut Context<Self>) {
+        let runs =
+            self.app.read(cx).snap.session(&key).is_some_and(|s| s.is_antigravity() || s.alive && s.background());
+        if !runs {
+            return self.foryou.update(cx, |l, cx| l.open_soon(cx));
+        }
+        self.open_terminal(key, false, cx);
+        if let Some(tb) = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)) {
+            tb.read(cx).for_you(cx).update(cx, |l, cx| l.open_soon(cx));
+        }
+    }
+
+    /// What was ticked and answered for a sleeping chat is to go to it: it opens, and asks whether to start it.
+    fn send_asleep(&mut self, key: String, cx: &mut Context<Self>) {
+        // (a floating sheet would lie over the question, which has the keyboard)
+        self.float_to_tab(cx);
+        self.open_terminal(key, true, cx);
+        if let Some(tb) = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)) {
+            tb.clone().update(cx, |t, cx| t.send_answers(cx));
+        }
     }
 
     /// A shell on this computer in a new tab: the profile with this id, or the default one (Settings > Terminal).
@@ -1967,8 +2037,8 @@ impl BoardView {
                     let tab = cx.new(|cx| TermTab::new(Start::Stopped(key.clone()), cx));
                     if !live {
                         // On the saved list's word: the chat may have been started fresh, archived, unstarred or
-                        // resumed elsewhere since. The tab resumes nothing until the server's list has it as
-                        // still there and stopped (restore_late, and the tab's own look at the list).
+                        // resumed elsewhere since. The tab asks nothing until the server's list has it as still
+                        // there and stopped (restore_late).
                         tab.update(cx, |t, _| t.await_check());
                         self.restore_check.push(key.clone());
                     }
@@ -2006,8 +2076,7 @@ impl BoardView {
                 let alive = matches!(known, Some((true, _)));
                 if !attached && matches!(known, Some((false, _))) {
                     // It stays (starred, or cut off when its machine restarted), but it is not running: the tab
-                    // that was trying to attach becomes the stopped one, in the same place. That one brings the
-                    // chat back by itself once it is the tab in front.
+                    // that was trying to attach becomes the sleeping one, in the same place.
                     let old = std::mem::replace(
                         &mut self.tabs[i],
                         cx.new(|cx| TermTab::new(Start::Stopped(key.clone()), cx)),
@@ -2077,7 +2146,8 @@ impl BoardView {
         let app = self.app.read(cx);
         if self.confirm.is_some() || app.busy_ask.is_some() || app.trust_ask.is_some() {
             let has = |t: &Entity<TermTab>| t.read(cx).focus.contains_focused(window, cx);
-            if self.tabs.iter().chain(&self.float).any(has) {
+            let list = self.foryou.read(cx).focus().contains_focused(window, cx);
+            if list || self.tabs.iter().chain(&self.float).any(has) {
                 self.asked_over = Some(std::time::Instant::now());
                 self.asked_from = window.focused(cx);
                 window.focus(&self.focus, cx);
@@ -2090,8 +2160,13 @@ impl BoardView {
                 return;
             }
             let shown = self.float.as_ref().or_else(|| self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)));
-            let own = shown.map(|t| t.read(cx).focus.clone());
-            if let Some(f) = from.filter(|f| own.is_some_and(|o| o.contains(f, window))) {
+            // (or the board's own list)
+            let own = shown.map_or_else(|| self.foryou.read(cx).focus().clone(), |t| t.read(cx).focus.clone());
+            if let Some(f) = from.filter(|f| own.contains(f, window)) {
+                match shown.cloned() {
+                    Some(t) => t.update(cx, |t, cx| t.pause_keys(cx)),
+                    None => self.foryou.update(cx, |l, _| l.pause()),
+                }
                 return window.focus(&f, cx);
             }
             match &self.float {
@@ -2301,7 +2376,7 @@ impl BoardView {
             naming: self.ask_focus || self.group_edit.is_some() || self.chat_edit.is_some(),
             field_focus: self.field_focus,
             // The flags drawer and the empty board's address field (firstrun.rs).
-            drawer: self.flags.is_some() || self.type_open,
+            drawer: self.flags.is_some() || self.type_open || self.foryou.read(cx).is_open(),
             asking: self.setup.is_some() || app.trust_ask.is_some() || app.busy_ask.is_some(),
             float: self.float.is_some(),
             machines: !app.snap.machines.is_empty(),
@@ -2448,6 +2523,12 @@ impl BoardView {
                         .detach();
                     }
                 }
+                // foryou: what the shown chat (on the board, every chat) needs from the person.
+                "foryou" => {
+                    let tb = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i));
+                    let list = tb.map_or_else(|| self.foryou.clone(), |tb| tb.read(cx).for_you(cx));
+                    list.update(cx, |l, cx| l.open_soon(cx));
+                }
                 "fold" => self.toggle_fold(arg, cx),
                 "groupmenu" => self.group_menu = Some((arg.to_string(), gpui::point(px(360.), px(ui::header() - 6.)))),
                 // rename=<i>: tab i with its name field open; rename=<machine/sid>: that chat's, where it would open.
@@ -2472,7 +2553,7 @@ impl BoardView {
                 }
                 "chats" => self.open_chat_palette(window, cx),
                 // Lanes and the parity pass: flags (the drawer for the selected chat), flagpick (a pending change),
-                // history, spare (the not-in-use list open), add (the + menu), stoparm (an armed stop).
+                // history, add (the + menu), stoparm (an armed stop).
                 "flags" => {
                     let k = self.sel.clone().or_else(|| self.order(cx).into_iter().nth(1));
                     if let Some(k) = k {
@@ -2516,7 +2597,6 @@ impl BoardView {
                     self.select(k, cx);
                     self.pop_out(cx);
                 }
-                "spare" => self.spare_open = true,
                 // sent: every machine's "Sent by Claude" line open; sent=<machine>: that one's.
                 "sent" => {
                     if arg.is_empty() {
@@ -3148,8 +3228,8 @@ impl Render for BoardView {
             self.open_link(k, window, cx);
         }
         // The search left the screen with the keyboard still in it: without this, Escape and the arrows go nowhere.
-        let drawn = self.sub_list_shows() && self.tab == 0 && self.main == Main::Board && self.pier.view.is_none();
-        if !drawn && gpui::Focusable::focus_handle(self.sub_find.read(cx), cx).is_focused(window) {
+        let listed = self.sub_list_shows() && self.tab == 0 && self.main == Main::Board && self.pier.view.is_none();
+        if !listed && gpui::Focusable::focus_handle(self.sub_find.read(cx), cx).is_focused(window) {
             window.focus(&self.focus, cx);
         }
         if std::mem::take(&mut self.sub_fresh) {
@@ -3168,6 +3248,11 @@ impl Render for BoardView {
         // Before the first frame there is none to read, and GPUI panics when asked (its key tree is empty).
         let drawn = std::mem::replace(&mut self.drawn_once, true);
         self.field_focus = drawn && window.context_stack().iter().any(|c| c.contains("Input"));
+        // The sub-chat that was open is gone, and with it what had the keyboard: the list has it, so the arrows work.
+        // It waits while anything else could be typed into: a terminal over the board, a name, a question.
+        if listed && letter_keys_ok(&self.key_state(cx)) && self.sub_list_back_up() {
+            self.sub_find.update(cx, |f, cx| f.focus(window, cx));
+        }
         let focused = window.focused(cx).map(|f| f.downgrade());
         if focused != self.focus_seen {
             self.focus_seen = focused;
@@ -3335,6 +3420,13 @@ impl Render for BoardView {
                 let Some(tb) = this.tab.checked_sub(1).and_then(|i| this.tabs.get(i)) else { return };
                 let sw = tb.read(cx).switcher(cx);
                 sw.update(cx, |s, cx| s.toggle(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &WhatForMe, window, cx| {
+                let list = match this.tab.checked_sub(1).and_then(|i| this.tabs.get(i)) {
+                    Some(tb) => tb.read(cx).for_you(cx),
+                    None => this.foryou.clone(),
+                };
+                list.update(cx, |l, cx| l.toggle(window, cx));
             }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
                 if !this.harbor_tab(window, cx) {
@@ -3981,10 +4073,13 @@ impl BoardView {
         let now = c.now;
         // Let Claude pick for Auto is off: an Auto card says its pick came from the rules, and where to turn it on.
         let rules_only = c.app.prefs.as_ref().and_then(|p| p.option("ai_auto_machine")).is_some_and(|o| !o.on);
+        // (a sleeping chat's own page says how its start goes)
+        let front = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)).map(|t| t.read(cx));
         let jobs: Vec<AnyElement> = c
             .app
             .jobs
             .iter()
+            .filter(|j| !front.is_some_and(|t| t.tells_job(&j.id)))
             .map(|j| {
                 let done = j.state == sb_core::JobState::Done;
                 let off = j.cancelled;
@@ -4806,8 +4901,6 @@ mod tests {
         assert!(!super::stopped_tab_stays(false, false, false));
         assert_eq!(reopen(Some((false, super::stopped_tab_stays(false, false, false))), true), Reopen::Skip);
         assert!(super::stopped_tab_stays(true, false, false) && super::stopped_tab_stays(false, true, false));
-        // the saved list alone resumes nothing (term/revive.rs `confirmed`)
-        assert!(!crate::term::revive::confirmed(false, Some((false, false)), false));
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! it was: the rows keep their order while it's open, and only the ones in sight are drawn.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*, px, relative,
+    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, Toggled, Window, div, prelude::*, px, relative,
 };
 use sb_core::Session;
 use sb_core::board::{self, SubFilter};
@@ -29,6 +29,10 @@ pub struct SubList {
     from_details: bool,
     /// The rows as they stood when it opened.
     order: Vec<String>,
+    /// All rows as they stand now, to know a row's neighbors once it's gone.
+    last: Vec<String>,
+    /// The list is back by itself, and wants the keyboard.
+    back_up: bool,
 }
 
 impl BoardView {
@@ -45,11 +49,13 @@ impl BoardView {
     pub fn open_subs(&mut self, parent: &str, from_details: bool, filter: SubFilter, cx: &mut Context<Self>) {
         self.select(Some(parent.to_string()), cx);
         let app = self.app.read(cx);
-        let order = board::subs_of(&app.snap, AppState::now(), &app.hidden_set(), parent)
+        let order: Vec<String> = board::subs_of(&app.snap, AppState::now(), &app.hidden_set(), parent)
             .iter()
             .map(|s| s.key.clone())
             .collect();
-        self.sub_list = Some(SubList { parent: parent.to_string(), from_details, filter, order, ..Default::default() });
+        let last = order.clone();
+        self.sub_list =
+            Some(SubList { parent: parent.to_string(), from_details, filter, order, last, ..Default::default() });
         self.sub_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.sub_fresh = true;
         cx.notify();
@@ -88,6 +94,70 @@ impl BoardView {
             Some(k) => l.parent = k,
             None => self.sub_list = None,
         }
+    }
+
+    /// The chats changed. If the row the arrows are on left the list, they are on the one after it, else the one before.
+    /// A sub-chat that's open stays until it's surely gone (`sub_list_lost`).
+    pub fn sub_list_keep(&mut self, cx: &Context<Self>) {
+        let Some(l) = self.sub_list.as_ref().filter(|l| !l.inside) else { return };
+        // (with the details in a window of their own, that's the one they show)
+        if l.at.is_some() && l.at == self.sel {
+            return;
+        }
+        // (missing from one snapshot only: it may be back in the next)
+        let app = self.app.read(cx);
+        let gone = |k: &str| app.snap.session(k).is_none() && app.snap.session(&app.snap.latest_key(k)).is_none();
+        if l.at.as_ref().is_some_and(|k| gone(k) && app.before.contains(k)) {
+            return;
+        }
+        let at = l.at.as_deref().and_then(|k| self.sub_list_near(k, cx));
+        self.sub_list_stands(at, cx);
+    }
+
+    /// The open sub-chat is gone. True: its list goes on, with the arrows on its neighbor.
+    pub fn sub_list_lost(&mut self, cx: &Context<Self>) -> bool {
+        let Some(l) = &self.sub_list else { return false };
+        let parent = l.parent.clone();
+        let Some(gone) = l.at.clone().filter(|k| self.sel.as_ref() == Some(k)) else { return false };
+        if self.app.read(cx).snap.session(&parent).is_none() {
+            return false;
+        }
+        let at = self.sub_list_near(&gone, cx);
+        self.sub_list_stands(at, cx);
+        if let Some(l) = &mut self.sub_list {
+            (l.inside, l.back_up) = (false, true);
+        }
+        (self.sel, self.cont_open) = (Some(parent), None);
+        true
+    }
+
+    /// The row to be on for `key`: itself, the chat that replaced it, or its neighbor among the ones that show.
+    fn sub_list_near(&self, key: &str, cx: &Context<Self>) -> Option<String> {
+        let app = self.app.read(cx);
+        let find = self.sub_find.read(cx).value().to_string();
+        let (_, rows) = self.sub_list_rows(app, &find, AppState::now());
+        let shows = |k: &str| rows.iter().any(|s| s.key == k);
+        if let Some(k) = [key.to_string(), app.snap.latest_key(key)].into_iter().find(|k| shows(k)) {
+            return Some(k);
+        }
+        let last = &self.sub_list.as_ref()?.last;
+        let i = last.iter().position(|k| k == key)?;
+        last[i..].iter().chain(last[..i].iter().rev()).find(|k| shows(k)).cloned()
+    }
+
+    fn sub_list_stands(&mut self, at: Option<String>, cx: &Context<Self>) {
+        let Some(l) = &self.sub_list else { return };
+        let app = self.app.read(cx);
+        let mut rows = board::subs_of(&app.snap, AppState::now(), &app.hidden_set(), &l.parent);
+        board::hold_order(&mut rows, &l.order, AppState::now());
+        let last = rows.iter().map(|s| s.key.clone()).collect();
+        if let Some(l) = &mut self.sub_list {
+            (l.last, l.at) = (last, at);
+        }
+    }
+
+    pub fn sub_list_back_up(&mut self) -> bool {
+        self.sub_list.as_mut().is_some_and(|l| std::mem::take(&mut l.back_up))
     }
 
     /// From a sub-chat back to the list, at the place it was left.
@@ -253,6 +323,7 @@ impl BoardView {
             .child(parent.topic.clone())
             .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(key.clone()), cx)));
         let search = div()
+            .mx(px(20.))
             .h(px(34.))
             .px(px(11.))
             .flex()
@@ -266,17 +337,23 @@ impl BoardView {
             .text_color(t.ink)
             .child(ui::icon("search", 14., t.faint).flex_none())
             .child(div().flex_1().min_w_0().child(gpui_base::input::Input::new(&self.sub_find)));
-        let filters = ui::seg_box(&t).children(SubFilter::ALL.into_iter().map(|f| {
-            ui::seg_btn(&t, SharedString::from(format!("sl-{}", f.name())), l.filter == f, false)
-                .child(f.name())
-                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(l) = &mut this.sub_list {
-                        (l.filter, l.at) = (f, None);
-                    }
-                    this.sub_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                    cx.notify();
-                }))
-        }));
+        let filters = ui::seg_box(&t).id("sl-filters").role(Role::RadioGroup).aria_label("Show").children(
+            SubFilter::ALL.into_iter().map(|f| {
+                ui::seg_btn(&t, SharedString::from(format!("sl-{}", f.name())), l.filter == f, false)
+                    .role(Role::RadioButton)
+                    .aria_label(f.name())
+                    .aria_toggled(if l.filter == f { Toggled::True } else { Toggled::False })
+                    .child(f.name())
+                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(l) = &mut this.sub_list {
+                            (l.filter, l.at) = (f, None);
+                        }
+                        this.sub_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        cx.notify();
+                    }))
+            }),
+        );
+        let shown = rows.len();
         let body = if rows.is_empty() {
             let why = match (find.trim().is_empty(), l.filter) {
                 (false, _) => "No sub-chat matches.",
@@ -302,7 +379,7 @@ impl BoardView {
                         .map(|i| {
                             let s = keys.get(i).and_then(|k| app.snap.session(k));
                             let on = s.is_some() && s.map(|s| &s.key) == l.at.as_ref();
-                            let cell = s.map(|s| this.sub_cell(&c, s, parent, "sl-row", on, false));
+                            let cell = s.map(|s| this.sub_cell(&c, s, parent, "sl-row", on, false, Some(i)));
                             div().h(px(ROW)).w_full().py(px(1.)).flex().children(cell)
                         })
                         .collect::<Vec<_>>()
@@ -312,8 +389,37 @@ impl BoardView {
             .size_full()
             .px(px(15.))
             .pb(px(10.));
-            div().relative().flex_1().min_h_0().child(list).child(ui::scrollbar(&self.sub_scroll)).into_any_element()
+            div()
+                .id("sl-rows")
+                .role(Role::ListBox)
+                .aria_label("Sub-chats")
+                .aria_size_of_set(shown)
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .child(ui::scrollbar(&self.sub_scroll))
+                .into_any_element()
         };
+        // A screen reader finds the search here: the field has no role of its own, and only what's inside the thing with
+        // the keyboard can be the row it reads. (The same handle twice, but one stop for Tab.)
+        let keys = gpui::Focusable::focus_handle(self.sub_find.read(c.cx), c.cx).tab_stop(false);
+        let shown = format!("{}, {}", l.filter.name(), sb_core::board::subs_line(shown, 0, 0));
+        let finder = div()
+            .id("sl-find")
+            .role(Role::EditableComboBox)
+            .aria_label("Find a sub-chat")
+            .aria_description(shown)
+            .aria_value(find)
+            .aria_expanded(true)
+            .track_focus(&keys)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(search.flex_none())
+            .child(div().flex_none().mt(px(8.)).mb(px(8.)).px(px(20.)).flex().child(filters))
+            .child(body);
         Some(
             div()
                 .key_context("SubList")
@@ -326,15 +432,13 @@ impl BoardView {
                     div()
                         .flex_none()
                         .px(px(20.))
-                        .pb(px(8.))
+                        .pb(px(12.))
                         .flex()
                         .flex_col()
                         .child(title)
-                        .child(ui::line(line).mt(px(4.)).text_size(px(12.5)).text_color(t.dim))
-                        .child(search.mt(px(12.)))
-                        .child(div().mt(px(8.)).flex().child(filters)),
+                        .child(ui::line(line).mt(px(4.)).text_size(px(12.5)).text_color(t.dim)),
                 )
-                .child(body)
+                .child(finder)
                 .into_any_element(),
         )
     }
@@ -420,6 +524,89 @@ mod tests {
             .unwrap();
             cx.simulate_keystrokes(w.into(), "down");
             w.update(cx, |v, _, _| assert!(v.sel.is_some(), "the arrows work right away")).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn when_the_open_sub_chat_goes_the_list_stays_on_its_neighbor(cx: &mut TestAppContext) {
+        let boss = Some("boss");
+        let (a, b, d) = (("a", boss), ("b", boss), ("d", boss));
+        // which one is open, what's left, and where the arrows are then
+        for (open_, left, on) in [
+            ("a", &[b, d][..], Some("studio:b")),
+            ("b", &[a, d][..], Some("studio:d")),
+            ("d", &[a, b][..], Some("studio:b")),
+            ("d", &[][..], None),
+        ] {
+            let w = open(cx);
+            say(w, &[("boss", None), a, b, d], &[], cx);
+            w.update(cx, |v, _, cx| {
+                v.app.update(cx, |s, _| s.live = true);
+                v.open_subs("studio:boss", false, SubFilter::All, cx);
+                // (made in the same moment: by name)
+                assert_eq!(v.sub_list.as_ref().unwrap().last, ["studio:a", "studio:b", "studio:d"]);
+                v.select(Some(format!("studio:{open_}")), cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let now = [&[("boss", None)], left].concat();
+            // the server has to say it twice
+            say(w, &now, &[], cx);
+            say(w, &now, &[], cx);
+            w.update(cx, |v, window, cx| {
+                assert!(v.sub_list_shows(), "{open_}");
+                assert_eq!(v.sel.as_deref(), Some("studio:boss"));
+                assert_eq!(v.sub_list.as_ref().unwrap().at.as_deref(), on, "{open_}");
+                assert!(v.sub_find.read(cx).focus_handle(cx).is_focused(window), "the arrows work right away");
+            })
+            .unwrap();
+        }
+        // the row the arrows are on, in the open list
+        let w = open(cx);
+        w.update(cx, |v, _, cx| v.sub_list_step(1, cx)).unwrap();
+        let at = |cx: &mut TestAppContext| w.update(cx, |v, _, _| v.sub_list.as_ref().unwrap().at.clone()).unwrap();
+        // (missing once, it may be back in the next snapshot)
+        w.update(cx, |v, _, cx| v.app.update(cx, |s, _| s.before = ["studio:a".into()].into())).unwrap();
+        say(w, &[("boss", None), b], &[], cx);
+        assert_eq!(at(cx).as_deref(), Some("studio:a"));
+        w.update(cx, |v, _, cx| v.app.update(cx, |s, _| s.before.clear())).unwrap();
+        say(w, &[("boss", None), b], &[], cx);
+        assert_eq!(at(cx).as_deref(), Some("studio:b"));
+    }
+
+    #[gpui::test]
+    fn the_list_waits_for_the_keyboard_while_a_name_is_typed_or_a_question_is_up(cx: &mut TestAppContext) {
+        for question in [false, true] {
+            let w = open(cx);
+            w.update(cx, |v, window, cx| {
+                v.app.update(cx, |s, _| s.live = true);
+                v.select(Some("studio:a".into()), cx);
+                if question {
+                    let (what, retry) =
+                        ("Stop it", crate::state::BusyRetry::Relaunch { key: "none".into(), body: Default::default() });
+                    let ask = crate::state::BusyAsk { what, message: "Still busy.".into(), busy: vec![], retry };
+                    v.app.update(cx, |s, _| s.busy_ask = Some(ask));
+                } else {
+                    v.rename_chat("studio:a".into(), window, cx);
+                }
+                cx.notify();
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let has = |cx: &mut TestAppContext| {
+                w.update(cx, |v, window, cx| v.sub_find.read(cx).focus_handle(cx).is_focused(window)).unwrap()
+            };
+            say(w, &[("boss", None), ("b", Some("boss"))], &[], cx);
+            w.update(cx, |v, _, _| assert!(v.sub_list_shows())).unwrap();
+            assert!(!has(cx), "question: {question}");
+            w.update(cx, |v, _, cx| {
+                v.app.update(cx, |s, _| s.busy_ask = None);
+                v.chat_edit = None;
+                cx.notify();
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(has(cx), "then it's the list's (question: {question})");
         }
     }
 

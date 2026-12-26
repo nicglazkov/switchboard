@@ -121,13 +121,12 @@ const NAV_FOOT: [Section; 1] = [Section::Updates];
 /// Stop idle chats: the waits offered, in hours (0 is never). The wait counts from when the chat's cache went cold.
 pub(crate) const IDLE_STOP_CHOICES: [(f64, &str); 5] =
     [(0., "Never"), (0.5, "30 minutes"), (2., "2 hours"), (6., "6 hours"), (24., "1 day")];
-const IDLE_STOP_NOTE: &str = "Every computer. A finished chat that has gone cold sleeps after this long, and wakes up when you open it. Chats that are working, starred, set to Keep running or in the tab in front don't sleep.";
+const IDLE_STOP_NOTE: &str = "Every computer. A finished chat that has gone cold sleeps after this long. Open it to start it again. Chats that are working, starred, set to Keep running or in the tab in front don't sleep.";
 
 /// Stop chats held by a leftover command: the waits offered, in hours (0 is never). The server's default is a day.
 pub(crate) const CMD_STOP_CHOICES: [(f64, &str); 5] =
     [(0., "Never"), (6., "6 hours"), (24., "1 day"), (72., "3 days"), (168., "1 week")];
 const CMD_STOP_NOTE: &str = "Every computer. A chat kept up only by a command it left running, such as a dev server, sleeps after this long. Switchboard checks first and skips a chat whose command is still busy.";
-const CLAUDE_PROCS_NOTE: &str = "Every computer. Switchboard cleans up helpers Claude left behind. Turn on to see them on the cleanup card first. Sessions you started outside Switchboard always show.";
 
 const CHAT_STARTS: &str = "Let chats start other chats";
 const CHAT_STARTS_NOTE: &str =
@@ -1022,10 +1021,10 @@ impl SettingsView {
     /// Stop idle chats: how long a finished chat is left alone before the server stops it to free its memory.
     /// Kept on the server, so every computer agrees. Not shown for a server that does not do this.
     fn idle_stop_row(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
-        let (hours, cmd_hours, show_procs) = {
+        let (hours, cmd_hours) = {
             let app = self.app.read(cx);
             let p = app.prefs.as_ref()?;
-            (p.auto_stop_h?, p.cmd_stop_h, p.show_claude_procs)
+            (p.auto_stop_h?, p.cmd_stop_h)
         };
         let mut seg = ui::seg_box(t);
         let lit = wait_choice(&IDLE_STOP_CHOICES, hours);
@@ -1042,7 +1041,7 @@ impl SettingsView {
             ));
         }
         let mut rows = vec![Self::crow_under(t, "Put idle chats to sleep", IDLE_STOP_NOTE, seg.into_any_element())];
-        // The two below are newer: a server that does not send them does not do them, so they are not shown.
+        // Newer: a server that does not send it does not do it, so it is not shown.
         if let Some(cmd_hours) = cmd_hours {
             let mut seg = ui::seg_box(t);
             let lit = wait_choice(&CMD_STOP_CHOICES, cmd_hours);
@@ -1063,25 +1062,6 @@ impl SettingsView {
                 "Put chats with a leftover command to sleep",
                 CMD_STOP_NOTE,
                 seg.into_any_element(),
-            ));
-        }
-        if let Some(on) = show_procs {
-            rows.push(Self::crow(
-                t,
-                "Show sessions started by Claude",
-                Some(CLAUDE_PROCS_NOTE.into()),
-                Some(
-                    ui::switch(t, "st-claude-procs", on, false)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.app.update(cx, |s, cx| {
-                                if let Some(p) = s.prefs.as_mut() {
-                                    p.show_claude_procs = Some(!on);
-                                }
-                                s.save_prefs(serde_json::json!({"show_claude_procs": !on}), Some("Saved".into()), cx)
-                            })
-                        }))
-                        .into_any_element(),
-                ),
             ));
         }
         Some(Self::group(t, "Idle chats", None, rows))
@@ -3336,7 +3316,7 @@ mod tests {
         assert_eq!(c.map(|(_, l)| l), ["Never", "30 minutes", "2 hours", "6 hours", "1 day"]);
         // the note says the new rule in plain words
         let n = super::IDLE_STOP_NOTE;
-        assert!(n.contains("gone cold") && n.contains("wakes up when you open it"));
+        assert!(n.contains("gone cold") && n.contains("start it again"));
         assert!(n.len() <= 200, "two lines at most, not a wall of text");
         assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
         // 0.9.6: a tab behind others no longer keeps a chat up, and a chat that asked is stopped with its question
@@ -3355,12 +3335,10 @@ mod tests {
         // a wait set elsewhere to something else lights none, and a click then sets one
         assert_eq!(super::wait_choice(&c, 48.0), None);
         assert_eq!(super::wait_choice(&super::IDLE_STOP_CHOICES, 0.5), Some(1));
-        for n in [super::CMD_STOP_NOTE, super::CLAUDE_PROCS_NOTE] {
-            assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
-        }
+        let n = super::CMD_STOP_NOTE;
+        assert!(!n.contains('\u{2014}') && !n.contains('\u{2013}'), "no dashes");
         assert!(super::CMD_STOP_NOTE.contains("Switchboard checks first"));
-        assert!(super::CMD_STOP_NOTE.len() <= 210 && super::CLAUDE_PROCS_NOTE.len() <= 170, "two lines at most");
-        assert!(super::CLAUDE_PROCS_NOTE.contains("cleans up helpers"));
+        assert!(super::CMD_STOP_NOTE.len() <= 210, "two lines at most");
     }
 
     use super::*;

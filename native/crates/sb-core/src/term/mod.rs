@@ -7,6 +7,7 @@
 //! - `reconnect`: when a dropped terminal comes back by itself, and how long it waits between tries.
 //! - `rec`: the recorder (SB_TERM_REC=1) and its capture format.
 //! - `shells`: the local shells this computer has (profiles for a terminal tab that is not a chat).
+//! - `textbox`: whether a screen shows an agent's text box, or a permission or a menu.
 //! - `screen` (feature `grid`): a screen as bytes, the snapshot the hub sends and the desktop app replays.
 
 pub mod keys;
@@ -16,6 +17,7 @@ pub mod scheme;
 #[cfg(feature = "grid")]
 pub mod screen;
 pub mod shells;
+pub mod textbox;
 pub mod ws;
 
 use serde::{Deserialize, Serialize};

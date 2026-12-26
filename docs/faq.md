@@ -91,14 +91,14 @@ If the chat is large and has gone cold, Switchboard holds the message and asks y
 
 ### Will Switchboard stop my chats?
 
-It puts idle chats to sleep, and only ones that lose nothing by it. A chat that finished its reply sleeps 30
-minutes after its cache goes cold, and wakes up when you open it or reply to it. See
+It puts idle chats to sleep, and only ones that lose nothing by it. A chat that finished its reply sleeps at most 30
+minutes after its cache goes cold. It can go sooner when its computer is short of memory. It starts again when you ask it to or reply to it. See
 [Tidy up](features/tidy-up.md).
 
 ### What happens to a question a sleeping chat had asked?
 
-The chat keeps it. A chat that asked you something and then went to sleep stays in **Needs you**,
-with its question, for up to a day. When you answer, the chat wakes up and Claude is told what it had asked.
+The chat keeps it. A chat that asked you something at the end of its reply and then went to sleep stays in **Needs you**,
+with its question, for up to a day. One at a permission prompt or a question with buttons isn't put to sleep. When you answer, the chat wakes up and Claude is told what it had asked.
 
 ### Does an open tab keep a chat running?
 

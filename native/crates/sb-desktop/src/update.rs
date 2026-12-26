@@ -108,6 +108,7 @@ impl AppState {
             }
         }
         cx.on_app_quit(|s, _| {
+            s.typed_flush();
             crate::save::finish();
             // A clean quit counts as a healthy run too.
             healthy();
@@ -252,6 +253,7 @@ impl AppState {
             }
         };
         // The new version reads the settings as it opens, before this one has quit.
+        self.typed_flush();
         crate::save::finish();
         self.upd = match swap(&st) {
             Ok(app) => match open_app(&app) {

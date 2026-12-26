@@ -255,6 +255,7 @@ impl BoardView {
             Quick::Send(text) => self.ask_send(key, text, cx),
             Quick::Fix => self.ask_fix(key, cx),
             Quick::Answer => self.select(Some(key), cx),
+            Quick::List => self.open_list(key, cx),
         }
     }
 
@@ -380,7 +381,7 @@ impl BoardView {
                 .items_center()
                 .gap_x(px(8.))
                 .gap_y(px(4.))
-                .child(kind_tag(&t, a.kind))
+                .when(a.todo.is_none(), |d| d.child(kind_tag(&t, a.kind)))
                 .children(a.caption().map(|cap| div().min_w_0().text_size(px(12.)).text_color(t.dim).child(cap)))
                 .child(
                     div().min_w_0().text_size(px(12.)).text_color(if parked { t.dim } else { t.need }).child(waited),
@@ -393,6 +394,15 @@ impl BoardView {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.ink),
         );
+        // It's on the chat's list, and answered there: nothing here types into the terminal.
+        if a.todo.is_some() {
+            let key = s.key.clone();
+            let b = btn(&t, SharedString::from(format!("ask-list-{}", s.key)), true, false)
+                .child(ui::icon("list", 14., t.on_accent))
+                .child(label("Open the list".to_string()))
+                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_list(key.clone(), cx)));
+            return Some(card.child(div().flex().child(b)).into_any_element());
+        }
         let Some(f) = form else {
             // The fields are made on the next frame (they need the window).
             return Some(card.into_any_element());
@@ -722,6 +732,7 @@ impl BoardView {
             Quick::Send(_) => "send",
             Quick::Fix => "relaunch",
             Quick::Answer => "reply",
+            Quick::List => "list",
         };
         div()
             .w_full()
@@ -730,7 +741,7 @@ impl BoardView {
             .flex_col()
             .gap(px(6.))
             // The kind's tag on a line of its own: beside the state line a long one ("Do this, then confirm") squeezed it.
-            .child(div().flex().child(kind_tag(&t, a.kind)))
+            .when(a.todo.is_none(), |d| d.child(div().flex().child(kind_tag(&t, a.kind))))
             .child(
                 div()
                     .w_full()

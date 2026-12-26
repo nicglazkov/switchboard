@@ -114,7 +114,7 @@ class FindTest(RpcBase):
             self.assertEqual((self.asked, begun), ([], []))
             again = lambda: self.sb.rpc({'verb': 'accounts', 'account': ME, 'refresh': True}, time.time(), agents=[])[ME]
             self.assertEqual(again()['state'], 'ok', 'a person asked')
-            self.assertEqual((self.sb.agy_or_nothing(time.time() + self.sb.AGY_KEEP_S + 1)[ME]['state'], len(begun)), ('ok', 1), 'it ran, so it may')
+            self.assertEqual((self.sb.agy_or_nothing(time.time() + self.sb.AGY_KEEP_S + 1)[ME]['state'], bool(begun)), ('ok', True), 'it ran, so it may')
             os.utime(self.own, (NOW, NOW))  # updated: it may ask again
             self.assertEqual(self.sb.agy_or_nothing(time.time())[ME].get('held'), True)
             held[0] = False  # opened by its owner

@@ -2,7 +2,7 @@
 import json, os, shutil, subprocess, sys, time, unittest
 from pathlib import Path
 from unittest import mock
-from tests.helpers import until
+from tests.helpers import stand_in_claude, until
 from tests.test_jobs import JobBase
 from tests.test_rpc import RpcBase, NOW, SID_A, SID_B
 
@@ -13,8 +13,8 @@ import ctypes, subprocess, sys, time
 libc = ctypes.CDLL(None)
 libc.prctl(36, 1, 0, 0, 0)
 libc.prctl(15, b'systemd', 0, 0, 0)
-subprocess.run(['sh', '-c', '%(exe)s 300 </dev/null >/dev/null 2>&1 & echo $!'], start_new_session=True)
-own = subprocess.Popen(['sh', '-c', 'export INVOCATION_ID=x SYSTEMD_EXEC_PID=$$; exec %(exe)s 300'], stdin=subprocess.DEVNULL,
+subprocess.run(['sh', '-c', '%(run)s </dev/null >/dev/null 2>&1 & echo $!'], start_new_session=True)
+own = subprocess.Popen(['sh', '-c', 'export INVOCATION_ID=x SYSTEMD_EXEC_PID=$$; exec %(run)s'], stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, start_new_session=True)
 print(own.pid, flush=True)
 time.sleep(300)
@@ -24,10 +24,8 @@ time.sleep(300)
 class LinuxTest(RpcBase):
     @unittest.skipUnless(LINUX, 'what takes over a program whose parent ended differs by system')
     def test_a_leftover_under_a_users_systemd_is_found_and_its_own_service_is_not(self):
-        exe = self.tmp / 'claude'
-        os.symlink(shutil.which('sleep'), exe)
         env = {k: v for k, v in os.environ.items() if k not in ('INVOCATION_ID', 'SYSTEMD_EXEC_PID')}
-        top = subprocess.Popen([sys.executable, '-c', SYSTEMD % {'exe': exe}], stdout=subprocess.PIPE, env=env)
+        top = subprocess.Popen([sys.executable, '-c', SYSTEMD % {'run': ' '.join(stand_in_claude(self.tmp))}], stdout=subprocess.PIPE, env=env)
         pids = []
         try:
             pids = [int(top.stdout.readline()), int(top.stdout.readline())]

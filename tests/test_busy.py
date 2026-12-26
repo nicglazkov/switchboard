@@ -543,6 +543,43 @@ class StopIfIdleTest(unittest.TestCase):
         self.assertFalse(self.stop()['ok'], 'gone from the list')
         self.assertEqual(self.stopped, [])
 
+    def test_what_happens_during_the_checks_is_seen_right_before_the_stop(self):
+        def opened():
+            self.sb.attached = lambda *a: True
+
+        def unknown():
+            self.sb.attached = lambda *a: None
+
+        def held():
+            self.sb.held_get = lambda sid: {'ts': self.now}
+
+        def written():
+            os.utime(self.t, (self.now - 1, self.now - 1))
+
+        def asked():
+            self.state = 'blocked'
+        was = self.sb.attached, self.sb.held_get, self.sb.idle_stop_refusal
+        for name, change, ok in (('nothing', lambda: None, True), ('opened', opened, False), ('nobody can tell', unknown, False), ('held', held, False),
+                                 ('asked', asked, False), ('written', written, False)):
+            with self.subTest(name):
+                self.stopped.clear()
+                self.state = None
+                self.sb.norm_agents = lambda raw: [dict(a, state=self.state) for a in raw]
+
+                def checks(*a, **kw):
+                    r = was[2](*a, **kw)
+                    change()
+                    return r
+                self.sb.idle_stop_refusal = checks
+                try:
+                    self.assertEqual((self.stop()['ok'], bool(self.stopped)), (ok, ok))
+                finally:
+                    self.sb.attached, self.sb.held_get, self.sb.idle_stop_refusal = was
+
+    def test_one_that_asked_is_left_unless_the_server_says_otherwise(self):
+        self.assertFalse(self.stop(state='blocked')['ok'])
+        self.assertEqual(self.stopped, [])
+
     def test_a_plain_stop_is_as_before(self):
         self.sub('a1', 10)
         agents = [{'sessionId': SID, 'kind': 'background', 'status': 'busy', 'pid': 500, 'id': 'aaaaaaaa'}]
@@ -593,9 +630,9 @@ class StopRulesTest(unittest.TestCase):
 
     def test_a_chat_that_asked_stops_only_when_the_server_says_it_may_and_keeps_its_question(self):
         self.needs('Which of the two databases should I migrate?')
-        r = self.stop('waiting')
-        self.assertEqual((r['ok'], r['error'], self.stopped), (False, 'It is not idle.', []), 'an older server: as before')
-        r = self.stop('waiting', {'asked_ok': True})
+        r = self.stop(state='blocked')
+        self.assertEqual((r['ok'], r['error'], self.stopped), (False, 'It asked something.', []))
+        r = self.stop('idle', {'asked_ok': True}, state='blocked')
         self.assertTrue(r['ok'])
         self.assertEqual(self.stopped, ['aaaaaaaa'])
         n = r['note']
@@ -612,6 +649,18 @@ class StopRulesTest(unittest.TestCase):
         self.assertEqual(self.hook('UserPromptSubmit', prompt='the first one'), '{}', 'it was told at the resume')
         self.assertIsNone(self.sb.stop_note_get(SID))
 
+    def test_an_open_call_is_never_cut_off(self):
+        ts, asks = '2026-10-10T01:00:05Z', {'questions': [{'question': 'Red or blue?', 'options': [{'label': 'Red'}, {'label': 'Blue'}]}]}
+        call = lambda name, inp: dict(assistant(ts), message={'role': 'assistant', 'stop_reason': 'tool_use',
+                                                              'content': [{'type': 'tool_use', 'id': 'tu1', 'name': name, 'input': inp}]})
+        for name, status, last in (('it stands at a prompt', 'waiting', self.rows[1]), ('a permission', 'idle', call('Bash', {'command': 'rm x'})),
+                                   ('a question asked with a tool', 'idle', call('AskUserQuestion', asks)),
+                                   ('nobody can tell', 'idle', {'type': 'system', 'timestamp': ts})):
+            with self.subTest(name):
+                self.write([self.rows[0], last] if last['type'] != 'system' else [last])
+                self.assertFalse(self.stop(status, {'asked_ok': True}, state='blocked')['ok'])
+                self.assertEqual(self.stopped, [])
+
     def test_the_note_takes_a_saved_card_only_for_the_last_message(self):
         """An older question's card has other buttons: a resume would show them under this one."""
         self.needs('Red or blue?')
@@ -621,7 +670,7 @@ class StopRulesTest(unittest.TestCase):
         for made_for, want in (('an-older-message', ('claude_code', 'Red or blue?')), (key, ('haiku', 'Pick a card'))):
             with self.subTest(made_for=made_for):
                 self.sb._jput(self.sb._ask_cache(SID), {'for': made_for, 'ask': card})
-                a = self.stop('waiting', {'asked_ok': True})['note']['ask']
+                a = self.stop('idle', {'asked_ok': True}, state='blocked')['note']['ask']
                 self.assertEqual((a['source'], a['summary']), want)
 
     def test_a_chat_blocked_on_a_question_keeps_it_too(self):
@@ -635,12 +684,12 @@ class StopRulesTest(unittest.TestCase):
 
     def test_a_note_is_never_told_to_a_chat_that_did_not_stop_or_went_on(self):
         self.needs('Shall I push it?')
-        self.stop('waiting', {'asked_ok': True})
+        self.stop('idle', {'asked_ok': True}, state='blocked')
         inp = {'hook_event_name': 'UserPromptSubmit', 'session_id': SID, 'transcript_path': self.t, 'prompt': 'hello'}
         self.assertIsNone(self.sb.stop_note_hook(None, inp, self.now + 600, 500, procs={500: {'age': 9 * 3600}}),
                           'the same process as before the stop')
         self.assertIsNone(self.sb.stop_note_get(SID))
-        self.stop('waiting', {'asked_ok': True})
+        self.stop('idle', {'asked_ok': True}, state='blocked')
         later = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now + 300))
         self.write(self.rows + [user(later, 'the first one'), assistant(later, 'Migrating it now.')])
         self.assertEqual(self.hook('SessionStart', source='resume'), '{}', 'a newer message: the note is behind it')

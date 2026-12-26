@@ -525,10 +525,6 @@ pub struct ApiPrefs {
     /// alone; 0 is never. None from a server that does not do this.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub cmd_stop_h: Option<f64>,
-    /// Show sessions started by Claude: list the helpers Claude left behind on the cleanup card (they are
-    /// cleaned up by themselves either way). None from a server that does not know the setting.
-    #[serde(default, deserialize_with = "lenient_opt")]
-    pub show_claude_procs: Option<bool>,
     /// Show all chats: the lists also hold the chats Claude started (off: only yours). None from a server
     /// that does not hide them.
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -606,7 +602,7 @@ fn yes() -> bool {
 }
 
 /// The kinds in the server's order, with its words, for a reply that only has `{kind: bool}`.
-const NOTIFY_KINDS: [(&str, &str, &str); 6] = [
+const NOTIFY_KINDS: [(&str, &str, &str); 5] = [
     ("ask", "Questions", "When a chat asks you something or needs a permission. One per question."),
     (
         "finished",
@@ -623,11 +619,19 @@ const NOTIFY_KINDS: [(&str, &str, &str); 6] = [
         "Finished tasks",
         "When something you started from an app finishes or fails while the app isn't showing it.",
     ),
-    ("cleanup", "Chats not in use", "At most once a day, when idle chats are using up memory."),
     ("budget", "Hard limit", "When the daily usage budget stops new chats."),
 ];
 
+/// Nobody manages sleeping chats (#645), so an older server's "Chats not in use" kind is not shown.
+const NOTIFY_GONE: &str = "cleanup";
+
 fn notify_kinds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ApiNotify>, D::Error> {
+    let mut kinds = every_kind(d)?;
+    kinds.retain(|n| n.key != NOTIFY_GONE);
+    Ok(kinds)
+}
+
+fn every_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ApiNotify>, D::Error> {
     Ok(match serde_json::Value::deserialize(d)? {
         serde_json::Value::Array(items) => items
             .into_iter()
@@ -1355,6 +1359,9 @@ pub struct ApiSession {
     /// A running chat with a scheduled task: its daily check says the person is needed, in a sentence or two.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub check: Option<ApiChatNote>,
+    /// What the agent still needs from the person (#652): how many. Missing: nothing, or an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub todo: Option<crate::todo::Count>,
 }
 
 /// One chat, as another chat's row names it.
@@ -1410,6 +1417,9 @@ pub struct ApiAsk {
     /// The transcript mtime it was built from (a number or a string).
     #[serde(default, rename = "for")]
     pub at: Option<serde_json::Value>,
+    /// This is an item of the chat's list (#652), and answered there: its id.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub todo: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2931,12 +2941,11 @@ mod options_tests {
         assert_eq!(p.auto_stop_h, Some(6.0));
         let old: ApiPrefs = serde_json::from_str(r#"{"ok": true}"#).unwrap();
         assert_eq!(old.auto_stop_h, None, "an older server: the setting is not shown");
-        assert_eq!((old.cmd_stop_h, old.show_claude_procs), (None, None), "nor the 0.9.6 ones");
-        let new: ApiPrefs =
-            serde_json::from_str(r#"{"auto_stop_h": 6, "cmd_stop_h": 24, "show_claude_procs": false}"#).unwrap();
-        assert_eq!((new.cmd_stop_h, new.show_claude_procs), (Some(24.0), Some(false)));
-        let odd: ApiPrefs = serde_json::from_str(r#"{"cmd_stop_h": "soon", "show_claude_procs": 3}"#).unwrap();
-        assert_eq!((odd.cmd_stop_h, odd.show_claude_procs), (None, None), "an odd value hides the row, nothing more");
+        assert_eq!(old.cmd_stop_h, None, "nor the 0.9.6 one");
+        let new: ApiPrefs = serde_json::from_str(r#"{"auto_stop_h": 6, "cmd_stop_h": 24}"#).unwrap();
+        assert_eq!(new.cmd_stop_h, Some(24.0));
+        let odd: ApiPrefs = serde_json::from_str(r#"{"cmd_stop_h": "soon"}"#).unwrap();
+        assert_eq!(odd.cmd_stop_h, None, "an odd value hides the row, nothing more");
         assert_eq!((old.show_all_chats, odd.show_all_chats), (None, None), "nor Show all chats");
         assert_eq!((old.antigravity, odd.antigravity), (None, None), "nor Antigravity: no switch");
         for (sent, want) in [("true", Some(true)), ("false", Some(false)), ("\"yes\"", None)] {
@@ -3143,9 +3152,11 @@ mod places_tests {
         let raw = r#"{"ok": true, "notify": {"held": false, "jobs": true, "cleanup": true, "budget": true}}"#;
         let p: ApiPrefs = serde_json::from_str(raw).unwrap();
         let keys: Vec<&str> = p.notify.iter().map(|n| n.key.as_str()).collect();
-        assert_eq!(keys, ["held", "jobs", "cleanup", "budget"], "in the server's order, with its words");
+        assert_eq!(keys, ["held", "jobs", "budget"], "in the server's order, with its words, and no chats to clean up");
         assert!(!p.notify[0].on && p.notify[1].on);
-        assert_eq!(p.notify[3].label, "Hard limit");
+        assert_eq!(p.notify[2].label, "Hard limit");
+        let list: ApiPrefs = serde_json::from_str(r#"{"notify": [{"key": "cleanup"}, {"key": "jobs"}]}"#).unwrap();
+        assert_eq!(list.notify.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(), ["jobs"]);
         let new: ApiPrefs =
             serde_json::from_str(r#"{"notify": {"finished": false, "held": true, "ask": true}}"#).unwrap();
         let words: Vec<(&str, bool)> = new.notify.iter().map(|n| (n.label.as_str(), n.on)).collect();

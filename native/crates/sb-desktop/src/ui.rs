@@ -1,9 +1,48 @@
 //! Small shared pieces: icons, lamps, tags, chips, key caps, meters, buttons, labels.
 
-use gpui::{Div, FontWeight, Hsla, ParentElement, SharedString, Styled, Svg, div, prelude::*, px, relative, svg};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    ClickEvent, Div, FontWeight, Hsla, ParentElement, SharedString, Styled, Svg, div, prelude::*, px, relative, svg,
+};
 use sb_core::Lamp;
 
 use crate::theme::{NUM, Theme};
+
+/// How long buttons stay dead after what they stand for changed.
+const QUIET: Duration = Duration::from_millis(500);
+
+/// What a set of buttons stands for. When that changes, something else may have come up under the pointer or the
+/// keyboard, so for a moment a press doesn't count, and the second press of a double click never does.
+#[derive(Default)]
+pub struct Quiet<K> {
+    shown: K,
+    moved: Option<Instant>,
+}
+
+impl<K: PartialEq> Quiet<K> {
+    pub fn see(&mut self, now: K) {
+        if self.shown != now {
+            self.shown = now;
+            self.moved = Some(Instant::now());
+        }
+    }
+
+    /// The keyboard has just come back to these buttons, so a press may still be meant for what had it.
+    pub fn pause(&mut self) {
+        self.moved = Some(Instant::now());
+    }
+
+    pub fn dead(&self, ev: Option<&ClickEvent>) -> bool {
+        self.moved.is_some_and(|t| t.elapsed() < QUIET) || ev.is_some_and(|e| e.click_count() > 1)
+    }
+
+    /// Tests: the moment is over.
+    #[cfg(test)]
+    pub fn wake(&mut self) {
+        self.moved = None;
+    }
+}
 
 pub const MAC: bool = cfg!(target_os = "macos");
 /// Windows draws no title bar of its own: the board's header holds the caption buttons, like Zed and the Office apps.
@@ -1283,6 +1322,20 @@ impl gpui::Render for Tip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_double_click_counts_once() {
+        let mut q = Quiet::<u8>::default();
+        let click = |n| {
+            let up = gpui::MouseUpEvent { click_count: n, ..Default::default() };
+            ClickEvent::Mouse(gpui::MouseClickEvent { down: Default::default(), up })
+        };
+        assert!(!q.dead(Some(&click(1))) && q.dead(Some(&click(2))));
+        q.see(1);
+        assert!(q.dead(Some(&click(1))) && q.dead(None), "something else has come up");
+        q.wake();
+        assert!(!q.dead(None));
+    }
 
     #[test]
     fn the_header_steps_past_the_traffic_lights_only_while_a_mac_window_has_them() {

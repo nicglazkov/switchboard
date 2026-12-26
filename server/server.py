@@ -1338,15 +1338,16 @@ class App:
         return dict(r, note=note) if note else r
 
     # ---- answering a chat without its terminal (docs/specs/2026-12-24-feature-push/answering.md)
-    def _answerable(self, body):
-        """(computer, chat) of a request to answer, message or stop a Claude chat there."""
+    def _answerable(self, body, asleep_ok=False):
+        """(computer, chat) of a request to answer, message or stop a Claude chat there. asleep_ok: a sleeping Codex chat too."""
         name, sid = self._machine(body), body.get('sid')
         if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
             raise HttpError(400, 'bad session id')
         if 'answer' not in ((self.fleet.state.get(name) or {}).get('features') or []):
             raise HttpError(409, f'Update Switchboard on {self._label(name)} to answer its chats from here.')
         m = next((m for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
-        if any(s.get('sid') == sid and s.get('agent') == 'codex' for s in (m or {}).get('sessions') or []):
+        if any(s.get('sid') == sid and s.get('agent') == 'codex' and not (asleep_ok and s.get('status') in (None, 'stopped'))
+               for s in (m or {}).get('sessions') or []):
             raise HttpError(409, "Codex chats can't be answered this way yet. Use the chat's terminal.")
         return name, sid
 
@@ -1376,7 +1377,7 @@ class App:
     def message(self, body, origin, peer):
         """POST /api/message {machine, sid, text, when?, id?, device?}: the chat is resumed with the text as its next
         prompt. The same id sent twice is one message."""
-        name, sid = self._answerable(body)
+        name, sid = self._answerable(body, asleep_ok=True)
         text, mid, when = body.get('text'), body.get('id'), body.get('when')
         if not isinstance(text, str) or not text.strip() or len(text) > 20_000:
             raise HttpError(400, 'Write a message of up to 20,000 characters.')
@@ -1398,6 +1399,9 @@ class App:
             return self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {})},
                                                   # the same message always goes under the same id there, and is taken once
                                                   'in_turn': True, 'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
+                                                  'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid))
+        if s.get('agent') == 'codex':  # asleep: it starts with the message as its next prompt
+            return self._submit('message', name, {'req': {'verb': 'resume', 'sid': sid, 'relaunch': True, 'prompt': text}, 'wait_idle': True,
                                                   'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid))
         need = self.busy_need(name, sid, when, BUSY_THEN['message'])
         if need:
@@ -1763,7 +1767,7 @@ class App:
                 # Its computer has not answered since this server started: that says nothing about the chat.
                 b = {'live': True, 'unknown': True, 'summary': f"{self._label(name)} hasn't answered yet."}
             else:
-                b = self.busy(name, sid)
+                b = self.feat.wakes.starting(name, sid, jid) or self.busy(name, sid)
             if not b['live'] or (lasting_ok and self._stays_up(b)):
                 return self._go(jid)
             if b.get('unknown'):
@@ -1897,6 +1901,8 @@ class App:
                         del self.overlay[k]
                 self.overlay[(name, sid)] = dict(self.overlay.get((name, sid)) or {}, **o, at=self.clock())
             self.bump()
+        if why in ('prompt', 'stop'):
+            self.feat.todo.heard(name, body)
         if why != 'status':  # the status line changes all the time; its numbers need no confirming
             self._poll_soon(name, 0.3)
         return {'ok': True}
@@ -1937,6 +1943,10 @@ class App:
                 self.feat.subs.surface(snap['machines'])
             except Exception:
                 log('questions for a chat failed: ' + traceback.format_exc(limit=2))
+            try:
+                self.feat.todo.surface(snap['machines'])
+            except Exception:
+                log('checklists failed: ' + traceback.format_exc(limit=2))
             self.feat.reaper.asked(snap['machines'])
 
     def _poll_soon(self, name, delay):
@@ -2373,6 +2383,11 @@ class App:
         """The opt-in settings (options.py): {key: bool}."""
         return options_mod.clean(self._prefs_raw())
 
+    def sleep_unset(self):
+        """A server that began without settings puts no chat to sleep until someone sets that or finishes setup: the
+        computers may be from before its data was lost, with the stars and Keep running that went with it (#598)."""
+        return self._prefs_raw().get(options_mod.SLEEP_UNSET) is True
+
     def _migrate_options(self):
         """Once: the opt-in settings are turned on for a server whose prefs.json is from before they existed, so it
         keeps working as before. Recorded in prefs.json so it never runs again. With no prefs.json they start off,
@@ -2391,7 +2406,7 @@ class App:
             return
         d.update(opts, migrations=done)
         if not existing:
-            d.update({options_mod.ANSWERED: True, options_mod.UNSENT: list(options_mod.SENT)})
+            d.update({options_mod.ANSWERED: True, options_mod.UNSENT: list(options_mod.SENT), options_mod.SLEEP_UNSET: True})
         self._save_json('prefs.json', dict(raw, **d))
         log('options: ' + ('this server ran before this change, so every opt-in setting stays on' if existing
                            else 'a new server, or one that lost prefs.json: every opt-in setting starts off'))
@@ -2499,9 +2514,9 @@ class App:
             d['chat_starts'] = body['chat_starts']
         if 'notify' in body:  # {kind: bool} for the kinds given; the others stay as they were
             n = body['notify']
-            if not isinstance(n, dict) or any(k not in options_mod.NOTIFY_KEYS or not isinstance(v, bool) for k, v in n.items()):
+            if not isinstance(n, dict) or any(k not in options_mod.NOTIFY_KEYS + options_mod.NOTIFY_OLD or not isinstance(v, bool) for k, v in n.items()):
                 raise HttpError(400, 'notify is {kind: true or false} for ' + ', '.join(options_mod.NOTIFY_KEYS))
-            d['notify'] = dict(d['notify'], **n)
+            d['notify'] = dict(d['notify'], **{k: v for k, v in n.items() if k in options_mod.NOTIFY_KEYS})
         if 'quiet_hours' in body:  # {on, from, to}: no phone notifications between two times of day
             try:
                 d['quiet_hours'] = options_mod.quiet_check(body['quiet_hours'], d['quiet_hours'])
@@ -2527,6 +2542,8 @@ class App:
             d[options_mod.ANSWERED] = True  # none of them was on, or none is now: what is on from here was chosen
         if options_mod.UNSENT in raw:
             d[options_mod.UNSENT] = options_mod.still_unsent(raw, body, answered)
+        if raw.get(options_mod.SLEEP_UNSET) and ('auto_stop_h' in body or answered or body.get('options_seen') is True):
+            d[options_mod.SLEEP_UNSET] = False
         self._save_json('prefs.json', dict(raw, **d), force=True)  # keys this server does not know stay in the file
         self._tell_helpers(dict(raw, **d))
         if not d[features_mod.OWN_CODEX]:
@@ -3062,7 +3079,7 @@ class App:
                 if plan.get('mkdir') is not None:
                     req['folder'] = self._reach(jid, name, {'verb': 'mkdir', 'folder': plan['mkdir']}).get('folder') or plan['mkdir']
                 req = self.feat.library.ready(name, plan, req, jid)  # tools the machine lacks go there first
-                inner = self._reach(jid, name, req).get('job')
+                inner = self._reach(jid, name, self.feat.todo.attach(jid, name, plan, req)).get('job')
             if inner is None:  # a verb that is done when it answers (stop)
                 res = {'state': 'done'}
             else:
@@ -3884,7 +3901,7 @@ class App:
             if not self.push_test:
                 return {'ok': False, 'why': options_mod.push_view(False, self.push_state())['explain'], 'devices': []}
             return self.push_test()
-        r = self.feat.post(path, body, origin)
+        r = self.feat.post(path, body, origin, peer)
         if r is not None:
             return r
         raise HttpError(404, 'not found')

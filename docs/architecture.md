@@ -108,14 +108,13 @@ A setting added later is off on every server until someone turns it on. Don't ad
 
 ### Notifications
 
-The server sends four kinds of iPhone push, and each one can be turned off in Settings (`notify` in
+The server sends three kinds of iPhone push, and each one can be turned off in Settings (`notify` in
 `/api/prefs`):
 
 | Kind | When | Grouping |
 |---|---|---|
 | `held` | The guard held a message typed into a big chat that went cold | One per held message; a newer one replaces it |
 | `jobs` | Something started from an app finished or failed while no app showed it | Grouped as tasks |
-| `cleanup` | Chats that do nothing are taking memory and won't stop on their own | At most once a day |
 | `budget` | The daily budget stopped new chats | Once a day |
 
 Only a prompt typed by a person is held. Task notifications, agent messages (with or without the plain line
@@ -474,7 +473,8 @@ the hand does is added to where a step puts the camera, so the app only has to s
 A ship books its whole way, place and time, before it leaves, and waits where it is until that way is clear. When a
 harbor is full the ship waits out at sea. The numbers are constants at the top of the file.
 
-A chat with `under` set is a boat behind that chat's ship. A boat has a fixed place in the tow and keeps it until it's gone.
+A chat with `under` set is a boat behind that chat's ship. `sb-core`'s `harbor.rs` picks which sub-chats get one, and makes
+the last boat stand for the rest when there are more than three. A boat has a fixed place in the tow and keeps it until it's gone.
 In a bend the tow follows the ship's track. `traffic.rs` plans with the ship and its tow as two shapes, also for a ship
 without boats, so boats can come at any time and touch nothing either.
 

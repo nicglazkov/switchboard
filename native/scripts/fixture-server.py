@@ -42,6 +42,10 @@ CATALOG = {'fetched': 1, 'targets': {'fable': 'claude-fable-5-2', 'opus': 'claud
 # The effort levels each model takes, as a newer server adds them to GET /api/models (efforts, default_effort).
 EFFORTS = {'haiku': [], 'sonnet': ['low', 'medium', 'high', 'max']}
 
+# A whole address, at a port where nothing listens: the app completes a short one with the hub's port, and on a computer
+# with a Switchboard that is the real one.
+NO_TERM = 'ws://127.0.0.1:1/term?t=fixture'
+
 
 def with_efforts(v):
     every = []
@@ -850,7 +854,7 @@ def accounts_post(body):
         ACCT_ADDED.append(row)
         return {'ok': True, 'account': row}
     if op in ('login', 'logout'):
-        return {'ok': True, 'ws': '/term?t=fixture', 'bg': '0' * 32, 'machine': machine, 'account': body.get('account'),
+        return {'ok': True, 'ws': NO_TERM, 'bg': '0' * 32, 'machine': machine, 'account': body.get('account'),
                 'action': op, 'label': machine.title()}
     if op == 'remove':
         return {'ok': True, 'removed': body.get('account'), 'deleted': bool(body.get('delete')), 'home': ''}
@@ -1406,9 +1410,66 @@ def setup_post(body):
     if body['op'] == 'update' and body.get('agent') == 'claude' and body.get('anyway') is not True:
         return {'ok': False, 'need': 'running', 'running': 2,
                 'error': '2 Claude Code chats are running on Studio. An update can disturb a chat while it runs.'}
-    return {'ok': True, 'ws': '/term?t=fixture', 'bg': '0' * 32, 'machine': body['machine'], 'label': body['machine'].title()}
+    return {'ok': True, 'ws': NO_TERM, 'bg': '0' * 32, 'machine': body['machine'], 'label': body['machine'].title()}
 
 
+
+
+# SB_FIXTURE_ASLEEP=<summary|yes|one|none|old|codex>[,fail|,slow]: a sleeping chat first on the first machine, with a
+# conversation to read, and what the server offers for it (#645): both ways with that one recommended, only Yes,
+# nothing, or a server that doesn't know the question. "fail": its start goes wrong. "slow": it never ends.
+ASLEEP = [x for x in (os.environ.get('SB_FIXTURE_ASLEEP') or '').split(',') if x]
+ASLEEP_SID = '0b000001-0000-4000-8000-000000000001'
+ASLEEP_SAID = [
+    ('user', 'The photo import stops halfway on big folders. Can you find out why?'),
+    ('text', 'It reads every photo into memory before it writes the first one, so a folder with a few thousand of them '
+             'runs out. I can change it to work through them one at a time.'),
+    ('user', 'Yes, do that. Keep the progress bar.'),
+    ('text', 'Done. The import now takes one photo at a time and the progress bar counts them as they are written. I ran '
+             'it on a folder of 4,200 photos: it finished in six minutes and memory stayed flat.'),
+    ('text', 'One thing left: photos without a date still go into a folder called "Unknown". Do you want them sorted by '
+             'the day they were copied instead?'),
+]
+
+
+def asleep_decorate(d):
+    m, now = d['machines'][0], d['now']
+    s = {'sid': ASLEEP_SID, 'title': 'Fix the photo import', 'cwd': m.get('root') or '/Users/you/code', 'folder': 'photos',
+         'mtime': now - 5 * 3600, 'active': now - 5 * 3600, 'ctx': 165000, 'model': 'claude-opus-5-5', 'cold': True,
+         'cache_left': 0, 'cache': 'cold', 'cold_at': now - 4 * 3600, 'kind': 'background', 'status': 'stopped',
+         'state': 'done', 'activity': 'quiet', 'bg_id': ASLEEP_SID[:8], 'handoff': False, 'handoff_fresh': False,
+         'held': False, 'reaped': {'at': now - 3 * 3600, 'reason': 'idle', 'idle_h': 2, 'by': 'auto'}}
+    if ASLEEP[0] == 'codex':
+        s['agent'] = s['account'] = 'codex'
+    m['sessions'].insert(0, s)
+
+
+def asleep_wake(body):
+    kind = ASLEEP[0]
+    if kind == 'old':
+        return {'ok': False, 'error': 'not found'}, 404
+    if body.get('how'):
+        return {'ok': True, 'job': 's-asleep', 'machine': 'server'}, 200
+    offers = [{'how': 'whole', 'label': 'Yes', 'why': 'Goes on with the whole conversation.', 'recommended': kind != 'summary',
+               'tokens': 275000},
+              {'how': 'summary', 'label': 'Yes, from a summary', 'why': 'Starts a new chat from a summary of this one.',
+               'recommended': kind == 'summary', 'tokens': 93000}]
+    offers = offers[:{'none': 0, 'one': 1, 'codex': 1}.get(kind, 2)]
+    why = {'summary': 'This chat is long (165k tokens). Starting it whole uses more of your plan.',
+           'none': 'Studio is busy with an update. Try again in a few minutes.',
+           'yes': 'This chat is short, so it can go on as it is.'}.get(kind)
+    return {'ok': True, 'asleep': True, 'recommend': next((o['how'] for o in offers if o['recommended']), None),
+            'question': 'This chat is asleep. Do you want to start it?', 'why': why, 'offers': offers}, 200
+
+
+def asleep_get(p):
+    if p.startswith('/api/job/'):
+        if 'fail' in ASLEEP:
+            return {'ok': True, 'state': 'error', 'error': 'Claude Code on Studio is signed out. Sign in there, then try again.'}
+        return {'ok': True, 'state': 'running', 'step': 'Starting it on its computer'}
+    items = [{'k': k, 'text': t} for k, t in ASLEEP_SAID]
+    return {'ok': True, 'items': items, 'start': 0, 'end': len(items), 'more': False, 'reset': True, 'agent': 'claude',
+            'working': False}
 
 
 def agy_decorate(d):
@@ -1485,7 +1546,11 @@ class H(BaseHTTPRequestHandler):
                 d['summary']['note'] = notes.pick(d['machines'], d['summary'], d['now'])  # its chats count in the top line too
             if SETUP:
                 setup_decorate(d)
+            if ASLEEP:
+                asleep_decorate(d)
             return self._json(d)
+        if ASLEEP and (p == '/api/job/server/s-asleep' or p.startswith('/api/transcript/') and p.endswith(ASLEEP_SID)):
+            return self._json(asleep_get(p))
         if AGY and p.startswith(('/api/transcript/', '/api/asks/')):
             return self._json(agy_get(p))
         if AGY and p.startswith('/api/job/'):
@@ -1620,6 +1685,10 @@ class H(BaseHTTPRequestHandler):
             return self._json({'ok': True})
         if AGY and (p in ('/api/message', '/api/answer', '/api/interrupt') or p == '/api/new' and body.get('agent') == 'antigravity'):
             return self._json(agy_post(p, body))
+        if ASLEEP and p == '/api/wake':
+            return self._json(*asleep_wake(body))
+        if ASLEEP and p == '/api/action' and body.get('sid') == ASLEEP_SID:
+            return self._json({'ok': True, 'job': 's-asleep', 'machine': 'server'})
         if SETUP and p == '/api/accounts' and body.get('op') in ('install', 'update'):
             return self._json(setup_post(body))
         if p == '/api/accounts':

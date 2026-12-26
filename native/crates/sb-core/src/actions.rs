@@ -215,11 +215,11 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
     };
     if !alive {
         let mut x =
-            a(ActionId::ResumeOpen, "Open terminal", "Wakes it up on its computer, then opens its terminal", "term");
+            a(ActionId::ResumeOpen, "Open chat", "Read it here. It starts when you say so, or write to it.", "term");
         x.primary = !recommend_fresh;
         items.push(x);
     }
-    let mut resume = a(ActionId::Resume, "Resume as is", &resume_note, "resume");
+    let mut resume = a(ActionId::Resume, "Start", &resume_note, "resume");
     resume.disabled = alive;
     resume.key = Some("R".into());
     items.push(resume);
@@ -372,7 +372,7 @@ pub fn for_replaced(r: &Replaced, snap: &Snapshot) -> Vec<Action> {
     }
     let mut resume = a(
         ActionId::Resume,
-        "Resume as is",
+        "Start",
         if r.alive { "It's still open on that computer" } else { "Re-opens this older chat, as it was" },
         "resume",
     );

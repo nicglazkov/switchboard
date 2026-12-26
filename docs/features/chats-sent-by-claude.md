@@ -171,8 +171,7 @@ once in Terminal and choose Open.
 Ask the same chat for the same thing twice within an hour and it finds the chat that's already there. Antigravity has to be
 turned on in the settings, and on Windows it needs the Switchboard node. Antigravity chats can't start other chats.
 
-You can turn this off with the `chat_starts` setting. Chats then can't start or write to other chats, and Codex chats don't
-get Switchboard's tools. You can still start one under a chat yourself.
+You can turn this off with the `chat_starts` setting. Chats then can't start or write to other chats. You can still start one under a chat yourself.
 It stays on that chat's account when the agent is the same, unless you pick another account.
 
 ## Troubleshooting

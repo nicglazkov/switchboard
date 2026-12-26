@@ -2,7 +2,7 @@
 import json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
-from tests.helpers import fresh_sb, until
+from tests.helpers import fresh_sb, stand_in_claude, until
 
 
 def P(ppid, name, age_h=10, mb=100, tty='??'):
@@ -366,12 +366,10 @@ class RealProcessTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith('linux') or sys.platform == 'darwin', 'ps')
     def test_a_real_orphan_is_found_and_killed(self):
         tmp = Path(tempfile.mkdtemp())
-        exe = tmp / 'claude'
-        os.symlink(shutil.which('sleep'), exe)
         # through a Python that ends at once (a Mac has no setsid command)
         start = ('import subprocess, sys; n = subprocess.DEVNULL\n'
-                 'print(subprocess.Popen([sys.argv[1], "300"], stdin=n, stdout=n, stderr=n, start_new_session=True).pid)')
-        pid = int(subprocess.run([sys.executable, '-c', start, str(exe)], check=True, capture_output=True, text=True).stdout)
+                 'print(subprocess.Popen(sys.argv[1:], stdin=n, stdout=n, stderr=n, start_new_session=True).pid)')
+        pid = int(subprocess.run([sys.executable, '-c', start, *stand_in_claude(tmp)], check=True, capture_output=True, text=True).stdout)
         try:
             until(lambda: pid in self.sb.claude_procs(), 'it runs under its own name')
             procs = self.sb.claude_procs()

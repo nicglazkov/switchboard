@@ -98,6 +98,20 @@ def job_over(app, jid, secs=30):
         time.sleep(0.005)
     return app.jobs[jid]
 
+
+def stand_in_claude(folder):
+    """The command of a program in folder that is called claude and does nothing for five minutes. On Linux it's this Python:
+    the sleep of newer systems (Ubuntu 26.04, BusyBox) is one program for many commands, which goes by the name it is called
+    with and ends at once as claude. A Mac's Python starts itself again under another name, but its sleep doesn't mind."""
+    exe, wait = Path(folder) / 'claude', Path(folder) / 'wait.py'
+    if sys.platform.startswith('linux'):
+        exe.symlink_to(sys.executable)
+        wait.write_text('import time\ntime.sleep(300)\n')
+        return [str(exe), str(wait)]
+    exe.symlink_to('/bin/sleep')
+    return [str(exe), '300']
+
+
 def hub_says(reaper, opened=()):
     """What the hub says is open, as if it had said so for a long while."""
     reaper.opened = lambda: set(opened)

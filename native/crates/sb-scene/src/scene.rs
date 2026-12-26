@@ -61,6 +61,10 @@ pub struct Optics {
     pub soft: f32,
     /// The edge of the beam and its middle, as cosines.
     pub cone: [f32; 2],
+    /// How softly that edge starts: 1 is plain, more is softer.
+    pub edge: f32,
+    /// The most light the beam can send off anything. Water mirrors the lamp far brighter than a screen can show.
+    pub dazzle: f32,
 }
 
 pub trait Scene {

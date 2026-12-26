@@ -429,6 +429,11 @@ class Fleet:
             else:
                 self._stopped.pop((name, sid), None)
 
+    def stopped_at(self, name, sid):
+        """When a stop of this chat went through here, while that is still remembered."""
+        with self.lock:
+            return self._stopped.get((name, sid))
+
     def _overlay(self, n, s, now):
         t = self._stopped.get((n, s.get('sid')))
         if t is None:

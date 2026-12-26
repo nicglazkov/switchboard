@@ -394,8 +394,8 @@ class ServerConfigTest(unittest.TestCase):
 
 
 class KeepAndTabsTest(unittest.TestCase):
-    """Stop idle chats, with the list of kept chats unreadable: nothing stops by itself. The apps' tabs no longer
-    keep a chat up (0.9.6), so a tabs file that cannot be read holds nothing back."""
+    """Stop idle chats, with the list of kept chats unreadable: nothing stops by itself. The same goes for the
+    apps' tabs, which also say where something is typed and not sent (#645), until an app says it again."""
     make, calls, auto, look = (getattr(test_reaper.AutoStopTest, n) for n in ('make', 'calls', 'auto', 'look'))
 
     def test_nothing_stops_while_the_kept_chats_cannot_be_read(self):
@@ -406,10 +406,12 @@ class KeepAndTabsTest(unittest.TestCase):
             self.assertEqual(self.look(app), [])
         self.assertEqual(len(kept(self.state / 'keep.json')), 1)
 
-    def test_tabs_that_cannot_be_read_hold_nothing_back(self):
+    def test_nothing_stops_while_the_unsent_text_cannot_be_read(self):
         app = self.auto()
         self.m.sessions['desk'] = [cold(1, 30)]
         (self.state / 'tabs.json').write_bytes(ZEROS)
+        self.assertEqual(self.look(app), [])
+        app.post('/api/tabs', {'device': 'studio', 'tabs': [], 'drafts': []})
         self.assertEqual(self.look(app), [sid(1)])
 
     def test_nothing_stops_while_the_setting_itself_is_lost(self):
@@ -429,6 +431,7 @@ class KeepAndTabsTest(unittest.TestCase):
         (self.state / 'tabs.json').write_bytes(ZEROS)
         self.assertEqual(self.look(app), [])
         app.post('/api/action', {'machine': 'desk', 'verb': 'keep', 'sid': sid(1)})
+        app.post('/api/tabs', {'device': 'studio', 'tabs': [], 'drafts': []})
         self.assertEqual(self.look(app), [sid(2)])
 
     def test_the_last_good_copies_are_used(self):

@@ -601,9 +601,15 @@ impl BoardView {
         } else {
             "Writes a summary when you pick it (about a minute), then opens a new chat that starts from it. This one stays in your history."
         };
-        // A waiting chat is answered in its card above, so this only opens the terminal. Opening a chat that is not
-        // running brings it back: there is no separate step to name.
-        let resume_label = if s.held { "Send anyway" } else { "Open terminal" };
+        // A waiting chat is answered in its card above, so this only opens the terminal. A sleeping one opens to read,
+        // and asks there whether to start.
+        let resume_label = if s.held {
+            "Send anyway"
+        } else if s.alive {
+            "Open terminal"
+        } else {
+            "Open chat"
+        };
         let resume_id = if s.held {
             ActionId::Pass
         } else if s.alive && s.background() {

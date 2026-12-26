@@ -15,9 +15,9 @@ use gpui::{
 };
 use gpui_base::input::{InputEvent, InputState};
 use sb_core::api::{ApiBrowseRow, ApiChatSummary, ApiCompact};
-use sb_core::{JobKind, fmt, names};
+use sb_core::{fmt, names};
 
-use crate::state::{AppEvent, AppState, BringBack, bring_back, copy_text, open_link};
+use crate::state::{AppEvent, AppState, Asleep, copy_text, open_link};
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
@@ -603,7 +603,7 @@ impl BrowserView {
         self.load(false, cx);
     }
 
-    /// A terminal for the chat in the board window: attached when it runs, resumed first when it does not.
+    /// The chat in a tab of the board window: attached when it runs, else to read, with the question whether to start it.
     fn terminal(&mut self, r: &ApiBrowseRow, cx: &mut Context<Self>) {
         let k = key(&r.machine, &r.sid);
         let app = self.app.clone();
@@ -621,60 +621,13 @@ impl BrowserView {
         match on_board {
             Some(alive) => app.update(cx, |_, cx| cx.emit(AppEvent::OpenTerm { key: k, resume: !alive })),
             None => {
-                let (m, sid) = (r.machine.clone(), r.sid.clone());
-                let label = r.label.clone().unwrap_or_else(|| m.clone());
-                let from = r.title.clone();
-                let title = r.title.clone().unwrap_or_else(|| "Untitled".into());
-                let name = names::resumed(&names::split(&title).0);
-                // One resume and one tab per chat while it is being brought back: a second click sends nothing.
-                let st = app.read(cx);
-                match bring_back(&st.busy, &st.jobs, &k) {
-                    BringBack::Sent => return,
-                    BringBack::Job(job) => {
-                        // on its way already: its tab comes forward (or opens again, if it was closed)
-                        return app.update(cx, |_, cx| {
-                            cx.emit(AppEvent::OpenJobTerm { job, machine: m, label, title: name })
-                        });
-                    }
-                    BringBack::Send => {}
-                }
-                let busy = format!("{k}:resume");
-                app.update(cx, |s, cx| {
-                    s.busy.insert(busy.clone());
-                    cx.notify();
-                });
-                let core = app.read(cx).core.clone();
-                cx.spawn(async move |_, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { core.act(&m, "resume", &sid, None).map(|j| (j, m)) })
-                        .await;
-                    app.update(cx, |s, cx| {
-                        s.busy.remove(&busy);
-                        match res {
-                            Ok((Some(job), machine)) => {
-                                // Followed like the board's Resume, so the tab hears when it is done.
-                                s.start_job(
-                                    &job,
-                                    JobKind::Resume,
-                                    Some(k),
-                                    &label,
-                                    &label,
-                                    from,
-                                    Some(name.clone()),
-                                    cx,
-                                );
-                                cx.emit(AppEvent::OpenJobTerm { job, machine, label, title: name })
-                            }
-                            Ok((None, _)) => {
-                                s.toast("The server took the resume but didn't say which job it is.", None, true, cx)
-                            }
-                            Err(e) => s.toast(e.to_string(), None, true, cx),
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
+                let chat = Asleep {
+                    machine: r.machine.clone(),
+                    sid: r.sid.clone(),
+                    title: r.title.clone().unwrap_or_else(|| "Untitled".into()),
+                    label: r.label.clone().unwrap_or_else(|| r.machine.clone()),
+                };
+                app.update(cx, |_, cx| cx.emit(AppEvent::OpenAsleep(chat)))
             }
         }
     }

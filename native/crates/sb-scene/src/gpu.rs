@@ -505,7 +505,7 @@ impl Gpu {
             None => [0., 0.],
         };
         let Some(air) = &self.air else { return };
-        let Optics { haze, lens, reach, cone, .. } = air.optics;
+        let Optics { haze, lens, reach, cone, edge, dazzle, .. } = air.optics;
         let shot = cam.shot([c * r * lens, s * r * lens], shift);
         let l = &air.look;
         let [(sun, sun_color), (sky, sky_color)] = lights(air);
@@ -527,7 +527,7 @@ impl Gpu {
             sun_dir: four(sun_dir, look::EDGE[0] / sun.map as f32),
             sun_color: four(sun_color, 0.),
             sky_dir: four(sky_dir, look::EDGE[1] / sky.map as f32),
-            sky_color: four(sky_color, 0.),
+            sky_color: four(sky_color, dazzle),
             rays: shot.rays,
             around: self.around,
             top: four(l.top, l.stars),
@@ -537,7 +537,7 @@ impl Gpu {
             deep: four(l.deep, air.isles.len().min(ISLES) as f32),
             mid: four(l.mid, air.posts.len().min(POSTS) as f32),
             pale: four(l.pale, air.lamps.len().min(LAMPS) as f32),
-            foam: four(l.foam, 0.),
+            foam: four(l.foam, edge),
             ray_at: four(air.ray.from, air.ray.power),
             ray_to: four(air.ray.to, cone[0]),
             sea: [air.turn * std::f32::consts::TAU, air.pan, air.ice, cone[1]],

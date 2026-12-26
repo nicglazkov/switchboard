@@ -1,8 +1,8 @@
 //! Small files the window saves while it is used (the settings, the New session draft), written by a thread of their
 //! own. Each write is forced to disk, and on a busy or slow disk that takes long enough to stop the window.
 //!
-//! Writes go out in the order they were asked for. A newer one for the same file takes the place of one still
-//! waiting. `finish` is called as the app quits: it waits for what is left, and every write after it is waited for
+//! Writes go out in the order they were asked for. A newer one takes the place of one for the same file only
+//! if that is the last one waiting: text that moves between two files is in the new one before it leaves the old one. `finish` is called as the app quits: it waits for what is left, and every write after it is waited for
 //! too, since the windows close (and save) after that. A crash waits for them in the same way (panics.rs).
 
 use std::collections::VecDeque;
@@ -30,7 +30,8 @@ pub struct Write {
 /// Does one write, now. A failure is only logged: nobody waits for the answer.
 fn to_disk(w: &Write) {
     let done = match &w.bytes {
-        Some(b) => durable::Store::new(&w.path).bak(w.bak).put(b, w.force),
+        // (what was typed is in some of them)
+        Some(b) => durable::Store::new(&w.path).private().bak(w.bak).put(b, w.force),
         None => match std::fs::remove_file(&w.path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -88,12 +89,12 @@ impl Saver {
 
     fn save(&self, mut w: Write) {
         let mut g = self.lock();
-        match g.waiting.iter_mut().find(|q| q.path == w.path) {
-            Some(q) => {
+        match g.waiting.back_mut() {
+            Some(q) if q.path == w.path => {
                 w.force |= q.force;
                 *q = w;
             }
-            None => g.waiting.push_back(w),
+            _ => g.waiting.push_back(w),
         }
         let quitting = g.quitting;
         drop(g);
@@ -125,7 +126,7 @@ impl Saver {
     /// What `path` will hold once its last write is done. The outer None: no write is under way, so the disk has it.
     fn unwritten(&self, path: &Path) -> Option<Option<Vec<u8>>> {
         let g = self.lock();
-        g.waiting.iter().chain(&g.writing).find(|w| w.path == path).map(|w| w.bytes.clone())
+        g.waiting.iter().rev().chain(&g.writing).find(|w| w.path == path).map(|w| w.bytes.clone())
     }
 }
 
@@ -199,8 +200,8 @@ mod tests {
         assert_eq!(started.recv_timeout(LONG).unwrap(), put("a", "1", true));
         // the disk is stuck in the first write; each of these returns at once
         s.save(put("a", "2", true));
-        s.save(put("b", "1", false));
         s.save(put("a", "3", false));
+        s.save(put("b", "1", false));
         assert_eq!(s.unwritten(Path::new("a")), Some(Some(b"3".to_vec())), "read back as last saved");
         assert_eq!(s.unwritten(Path::new("c")), None);
         assert!(!s.wait(Duration::from_millis(20)), "not on disk yet");
@@ -211,6 +212,35 @@ mod tests {
         // the middle one is skipped, and what the person asked for stays asked for
         assert_eq!(started.try_iter().collect::<Vec<_>>(), [put("a", "3", true), put("b", "1", false)]);
         assert_eq!(s.unwritten(Path::new("a")), None);
+    }
+
+    /// Asks for these writes while the disk is stuck: all of them go out, in this order.
+    fn all_go_out(writes: [Write; 3]) {
+        let (s, started, go) = slow();
+        s.save(put("other", "", false));
+        started.recv_timeout(LONG).unwrap();
+        for w in &writes {
+            s.save(w.clone());
+        }
+        let last = &writes[2];
+        assert_eq!(s.unwritten(&last.path), Some(last.bytes.clone()), "read back as last saved");
+        for _ in 0..4 {
+            go.send(()).unwrap();
+        }
+        assert!(s.wait(LONG));
+        assert_eq!(started.try_iter().collect::<Vec<_>>(), writes);
+    }
+
+    #[test]
+    fn a_sent_message_is_in_the_settings_before_the_box_is_empty() {
+        let set = |t| put("settings", t, false);
+        all_go_out([set("the message"), put("typed", "", false), set("the message, and a new width")]);
+    }
+
+    #[test]
+    fn a_refused_message_is_in_the_box_before_the_settings_drop_it() {
+        let typed = |t| put("typed", t, false);
+        all_go_out([typed("the message"), put("settings", "", false), typed("the message and more")]);
     }
 
     #[test]

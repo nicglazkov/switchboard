@@ -1,5 +1,5 @@
 """Dispatch: a chat on one machine sends work to another and gets its report; the MCP server Claude uses for it."""
-import io, json, os, socket, subprocess, sys, tempfile, threading, time, unittest
+import io, json, os, shutil, socket, subprocess, sys, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import mkdtemp
@@ -507,7 +507,7 @@ class Mcp(unittest.TestCase):
         self.assertIn('tools', r['result']['capabilities'])
         self.assertIsNone(self.sb.mcp_handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
         names = [t['name'] for t in self.rpc('tools/list')['result']['tools']]
-        self.assertEqual(names, ['machines', 'run_on', 'start_chat', 'tell_chat', 'check', 'continue_on', 'computer_use', 'publish_tool', 'library', 'usage'])
+        self.assertEqual(names, ['machines', 'run_on', 'start_chat', 'tell_chat', 'check', 'user_todo', 'continue_on', 'computer_use', 'publish_tool', 'library', 'usage'])
         self.assertEqual(self.rpc('ping')['result'], {})
         self.assertEqual(self.rpc('nope')['error']['code'], -32601)
         self.assertEqual(self.rpc('tools/call', {'name': 'rm_rf'})['error']['code'], -32602)
@@ -712,7 +712,7 @@ class Mcp(unittest.TestCase):
         got = {r['id']: r for r in map(json.loads, p.stdout.splitlines())}
         self.assertEqual(sorted(got), [1, 2, 3])
         self.assertEqual(got[1]['result']['protocolVersion'], '2025-06-18')
-        self.assertEqual(len(got[2]['result']['tools']), 10)
+        self.assertEqual(len(got[2]['result']['tools']), 11)
         self.assertTrue(got[3]['result']['isError'])
         self.assertEqual(p.stderr, '')
 
@@ -951,7 +951,7 @@ class InstallMcp(unittest.TestCase):
         self.assertTrue(sb.install_mcp(home, 'C:\\Users\\you\\.claude\\switchboard\\sb.py', 'python'))
         d = json.loads(cj.read_text())
         self.assertEqual(d['mcpServers']['switchboard'], {'type': 'stdio', 'command': 'python',
-                                                          'args': ['C:/Users/you/.claude/switchboard/sb.py', 'mcp'], 'env': {}})
+                                                          'args': ['-c', sb.LEAN_BOOT, 'C:/Users/you/.claude/switchboard/sb.py', 'mcp'], 'env': {}})
         self.assertEqual((d['numStartups'], d['projects'], d['mcpServers']['other']), (9, {'/p': {}}, {'type': 'stdio', 'command': 'x'}))
         backups = list(home.glob('.claude.json.bak-sb-*'))
         self.assertEqual(len(backups), 1)
@@ -963,12 +963,41 @@ class InstallMcp(unittest.TestCase):
         self.assertEqual(d['mcpServers'], {'other': {'type': 'stdio', 'command': 'x'}})
         self.assertFalse(sb.uninstall_mcp(home))
 
+    def test_an_entry_from_before_is_updated_alone(self):
+        sb = fresh_sb(tempfile.mkdtemp())
+        home = Path(tempfile.mkdtemp())
+        other = {'type': 'stdio', 'command': 'x', 'args': ['y'], 'env': {'K': 'v'}}
+        old = {'type': 'stdio', 'command': 'python3', 'args': ['/Users/you/.claude/switchboard/sb.py', 'mcp'], 'env': {}}
+        was = {'numStartups': 9, 'mcpServers': {'a': other, 'switchboard': old, 'z': other}, 'projects': {'/p': {'mcpServers': {'q': other}}}}
+        (home / '.claude.json').write_text(json.dumps(was))
+        self.assertTrue(sb.install_mcp(home, '/Users/you/.claude/switchboard/sb.py', 'python3'))
+        d = json.loads((home / '.claude.json').read_text())
+        self.assertEqual(d['mcpServers'].pop('switchboard')['args'], ['-c', sb.LEAN_BOOT, '/Users/you/.claude/switchboard/sb.py', 'mcp'])
+        del was['mcpServers']['switchboard']
+        self.assertEqual(d, was)
+        shown = sb.mcp_server_info('switchboard', sb.mcp_entry('python3', '/Users/you/.claude/switchboard/sb.py'), 'user')
+        self.assertEqual(shown['args'], ['/Users/you/.claude/switchboard/sb.py', 'mcp'], 'Settings shows it short')
+
+    def test_the_entry_starts_the_server(self):
+        tmp = Path(tempfile.mkdtemp())
+        sb = fresh_sb(str(tmp))
+        (tmp / 'a b').mkdir()
+        shutil.copy(ROOT / 'agent' / 'sb.py', tmp / 'a b' / 'sb.py')
+        e = sb.mcp_entry(sys.executable, str(tmp / 'a b' / 'sb.py'))
+        for told in (False, True):  # its hook says the sentence, or the server does
+            env = dict({k: v for k, v in os.environ.items() if k != sb.TODO_ENV}, SB_HOME=str(tmp / 'home'), **({sb.TODO_ENV: '1'} if told else {}))
+            p = subprocess.run([e['command'], *e['args']], input=''.join(json.dumps({'jsonrpc': '2.0', 'id': n, 'method': m}) + '\n' for n, m in enumerate(('initialize', 'tools/list'))),
+                               capture_output=True, text=True, env=env, timeout=60)
+            first, tools = (json.loads(x)['result'] for x in p.stdout.splitlines())
+            self.assertEqual(sb.TODO_SAY in first['instructions'], not told, p.stderr)
+            self.assertIn('user_todo', [t['name'] for t in tools['tools']])
+
     def test_no_file_yet(self):
         sb = fresh_sb(tempfile.mkdtemp())
         home = Path(tempfile.mkdtemp())
         self.assertTrue(sb.install_mcp(home, '/Users/you/.claude/switchboard/sb.py', 'python3'))
         self.assertEqual(json.loads((home / '.claude.json').read_text())['mcpServers']['switchboard']['args'],
-                         ['/Users/you/.claude/switchboard/sb.py', 'mcp'])
+                         ['-c', sb.LEAN_BOOT, '/Users/you/.claude/switchboard/sb.py', 'mcp'])
         self.assertFalse(sb.uninstall_mcp(Path(tempfile.mkdtemp())))
 
 

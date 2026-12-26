@@ -19,6 +19,7 @@ pub mod accounts;
 pub mod actions;
 pub mod api;
 pub mod ask;
+pub mod asleep;
 pub mod board;
 pub mod brand;
 pub mod cache;
@@ -48,6 +49,7 @@ pub mod setup;
 pub mod startask;
 pub mod talk;
 pub mod term;
+pub mod todo;
 pub mod update;
 pub mod usage;
 
@@ -82,34 +84,6 @@ pub struct FolderStart {
     pub root: Option<String>,
     pub recent: Vec<api::ApiFolder>,
     pub top: Option<Vec<api::ApiFolder>>,
-}
-
-/// What a Stop from the cleanup card did.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct CleanStopped {
-    /// Waiting for their work to finish before they stop: ("machine/sid", job id).
-    pub queued: Vec<(String, String)>,
-    /// Skipped (in use again, kept) or failed: still running. ("machine/sid", why; empty when skipped).
-    pub not_stopped: Vec<(String, String)>,
-}
-
-impl CleanStopped {
-    pub fn read(r: &serde_json::Value) -> Self {
-        let list = |k: &str| r.get(k).and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let queued = list("queued")
-            .iter()
-            .filter_map(|e| Some((e.get("key")?.as_str()?.to_string(), e.get("job")?.as_str()?.to_string())))
-            .collect();
-        let mut not_stopped: Vec<(String, String)> =
-            list("skipped").iter().filter_map(|k| Some((k.as_str()?.to_string(), String::new()))).collect();
-        not_stopped.extend(list("failed").iter().filter_map(|e| {
-            Some((
-                e.get("key")?.as_str()?.to_string(),
-                e.get("error").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            ))
-        }));
-        CleanStopped { queued, not_stopped }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -368,35 +342,26 @@ impl Core {
         self.client.set_chrome(machine, sid, chrome_machine)
     }
 
-    /// v2, the cleanup card: stop these (machine, sid) chats and (machine, pid) leftovers. Only ever on a click.
-    /// Stops them; says which wait for their work to end and which the server did not stop (still running).
-    pub fn cleanup_stop(&self, items: &[api::ApiCleanItem], when: Option<&str>) -> Result<CleanStopped, CoreError> {
-        let items: Vec<serde_json::Value> = items
-            .iter()
-            .map(|d| match (&d.sid, d.pid) {
-                (Some(sid), _) => serde_json::json!({"machine": d.machine, "sid": sid}),
-                (None, pid) => serde_json::json!({"machine": d.machine, "pid": pid}),
-            })
-            .collect();
-        let mut body = serde_json::json!({"action": "stop", "items": items});
-        if let Some(w) = when {
-            body["when"] = serde_json::json!(w);
+    /// The chats this app has open in tabs ("machine:sid"), for `device`, and the chats where something is typed and not
+    /// sent, which aren't put to sleep. Only which chats, never the text; an empty list says this app names them.
+    pub fn report_tabs(&self, device: &str, tabs: &[String], drafts: &[String]) -> Result<(), CoreError> {
+        self.client.tabs(&serde_json::json!({"device": device, "tabs": tabs, "drafts": drafts})).map(|_| ())
+    }
+
+    /// What a sleeping chat offers. Nothing starts.
+    pub fn ask_wake(&self, machine: &str, sid: &str) -> Result<asleep::ApiWake, CoreError> {
+        self.client.wake(machine, sid, None)
+    }
+
+    /// Starts a sleeping chat: the job, or None when it is up already.
+    pub fn start_asleep(&self, machine: &str, sid: &str, way: asleep::Way) -> Result<Option<String>, CoreError> {
+        let r = self.client.wake(machine, sid, Some(way.how()))?;
+        match r.job {
+            None if r.asleep != Some(false) => {
+                Err(CoreError::Bad("The server started it but didn't say which job it is.".into()))
+            }
+            job => Ok(job),
         }
-        self.client.cleanup(&body).map(|r| CleanStopped::read(&r))
-    }
-
-    /// The chats this app has open in tabs ("machine:sid"), for `device`: the cleanup card never offers them.
-    pub fn report_tabs(&self, device: &str, tabs: &[String]) -> Result<(), CoreError> {
-        self.client.tabs(&serde_json::json!({"device": device, "tabs": tabs})).map(|_| ())
-    }
-
-    /// v2, the cleanup card: leave it running and never suggest it again.
-    pub fn cleanup_keep(&self, d: &api::ApiCleanItem) -> Result<(), CoreError> {
-        let body = match (&d.sid, d.pid) {
-            (Some(sid), _) => serde_json::json!({"action": "keep", "machine": d.machine, "sid": sid}),
-            (None, pid) => serde_json::json!({"action": "keep", "machine": d.machine, "pid": pid}),
-        };
-        self.client.cleanup(&body).map(|_| ())
     }
 
     /// v2: sends a file to `machine` (where the chat runs); answers with the path there.
@@ -677,6 +642,27 @@ impl Core {
 
     pub fn handover(&self, req: &handover::HandoverRequest, id: &str) -> Result<Option<String>, CoreError> {
         Ok(self.client.handover(req, id)?.job)
+    }
+
+    /// What a chat's agent still needs from the person.
+    pub fn todo(&self, machine: &str, sid: &str) -> Result<todo::ApiList, CoreError> {
+        self.client.todo(machine, sid)
+    }
+
+    pub fn todo_act(
+        &self,
+        machine: &str,
+        sid: &str,
+        id: &str,
+        act: &todo::Act,
+        rev: &serde_json::Value,
+    ) -> Result<todo::ApiDone, CoreError> {
+        self.client.todo_act(&act.body(machine, sid, id, rev))
+    }
+
+    /// Tells the agent what was ticked and answered, without waiting for the next message.
+    pub fn todo_send(&self, machine: &str, sid: &str) -> Result<todo::ApiSent, CoreError> {
+        self.client.todo_send(machine, sid)
     }
 
     pub fn set_prefs(&self, body: &serde_json::Value) -> Result<(), CoreError> {

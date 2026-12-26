@@ -1,17 +1,15 @@
 //! The Lanes board: machines down the left, states across (Needs you, Working, Warm
-//! now, Gone cold, Quiet). Above it, the status line (the server's note, from notes.py) and, only while it matters, a
-//! slim strip for chats that are open but not in use. Details float in a sheet over the board. A chat that is not
-//! running sits where a quiet chat of its age does; nothing on the board says who stopped what.
+//! now, Gone cold, Quiet). Above it, the status line (the server's note, from notes.py). Details float in a sheet over
+//! the board. A chat that is not running sits where a quiet chat of its age does; nothing on the board says who
+//! stopped what, or asks anyone to manage it (#645).
 
 use gpui::{
     AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
 };
-use sb_core::api::ApiCleanItem;
 use sb_core::board::{self, Column};
-use sb_core::{Lamp, Session, fmt, names};
+use sb_core::{Lamp, Session, fmt};
 
-use crate::state::clean_key;
 use crate::theme::Theme;
 use crate::ui;
 use crate::view::{BoardView, Ctx};
@@ -21,7 +19,6 @@ use crate::view::{BoardView, Ctx};
 pub struct Geo {
     pub pad: f32,
     pub label: f32,
-    pub wide: bool,
     /// Room kept free on the right for the detail sheet, so no column sits hidden under it.
     pub sheet: f32,
     /// The grid's narrowest width (machine column and five state columns); the board scrolls sideways below it.
@@ -56,7 +53,7 @@ impl Geo {
         } else {
             LABEL
         };
-        Geo { pad, label, wide, sheet, grid_min: label + 5. * COL_MIN + GAPS }
+        Geo { pad, label, sheet, grid_min: label + 5. * COL_MIN + GAPS }
     }
 
     /// The width the board has to itself: the window less the sheet.
@@ -181,8 +178,8 @@ pub fn quiet_rows<'a>(
 impl BoardView {
     /// `tail`: the room the floating details panel covers at the right (Geo::tail; 0 when it is shut). The grid
     /// keeps its width either way; with a tail it can be scrolled sideways to bring the covered columns out.
-    /// `panel`: that panel, placed against the area the columns have. It starts under the status line and the
-    /// "open but not in use" strip, however tall they are, so it never covers their buttons.
+    /// `panel`: that panel, placed against the area the columns have. It starts under the status line,
+    /// however tall that is, so it never covers its buttons.
     pub fn board_area(&self, c: &Ctx, g: Geo, w: f32, tail: f32, panel: Option<AnyElement>) -> AnyElement {
         let t = c.t;
         let app = c.app;
@@ -339,7 +336,6 @@ impl BoardView {
             .flex_col()
             // The status line sits above the sheet's top edge, so only what is beside the sheet makes room for it.
             .child(self.sub_bar(c, g))
-            .children(self.spare_strip(c, g).map(|s| div().pr(px(g.sheet)).child(s)))
             .child(
                 div()
                     .relative()
@@ -439,6 +435,7 @@ impl BoardView {
                     }))
                     .into_any_element()
             }))
+            .child(self.foryou.clone())
             .children(self.view_switch(c))
             .into_any_element()
     }
@@ -479,199 +476,6 @@ impl BoardView {
                     })),
             )
             .children(self.view_switch(c))
-    }
-
-    /// "N chats are open but not in use": only when there are some (and they were not put off with "Not now"). Review
-    /// lists them with a Stop each.
-    fn spare_strip(&self, c: &Ctx, g: Geo) -> Option<AnyElement> {
-        let t = c.t;
-        let cx = c.cx;
-        let cl = c.app.snap.cleanup.as_ref()?;
-        let mine = |m: &str| self.solo.as_deref().is_none_or(|s| s == m);
-        // A chat the server puts to rest by itself asks for no click: it is not listed, and a card with nothing
-        // else on it is not shown. The count, the memory, the rows and Stop all are all of this one list.
-        let items: Vec<ApiCleanItem> = cl.items.iter().filter(|d| mine(&d.machine) && d.listed()).cloned().collect();
-        if items.is_empty() {
-            return None;
-        }
-        let keys: Vec<String> = items.iter().map(clean_key).collect();
-        if crate::state::put_off(&c.app.clean_later, &keys, c.now) {
-            return None;
-        }
-        let n = items.len();
-        let mb: f64 = items.iter().filter_map(|d| d.mb).sum();
-        let open = self.spare_open;
-        let chats = items.iter().filter(|d| d.is_chat()).count();
-        let (head, tail) = spare_words(n, chats);
-        let rest = format!(
-            "{}{tail}",
-            if mb > 0. {
-                format!("{} {}. ", if n == 1 { "It holds" } else { "Together they hold" }, fmt::mem(mb))
-            } else {
-                String::new()
-            }
-        );
-        let mut strip = div()
-            .flex_none()
-            .mx(px(g.pad))
-            .mb(px(10.))
-            .rounded(px(ui::R_POP))
-            .bg(t.panel)
-            .border_1()
-            .border_color(t.line)
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .min_h(px(44.))
-                    .pl(px(14.))
-                    .pr(px(8.))
-                    .py(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(ui::icon("mem", 16., t.faint))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(13.))
-                            .line_height(relative(1.4))
-                            .text_color(t.ink2)
-                            .child(ui::runs_text(
-                                &[
-                                    sb_core::TextRun { text: head, bold: true },
-                                    sb_core::TextRun { text: format!(" {rest}"), bold: false },
-                                ],
-                                t.ink,
-                            )),
-                    )
-                    .when(open && n > 1, |d| {
-                        let all = items.clone();
-                        d.child(self.stop_btn(c, "spare-all".into(), &format!("Stop all {n}"), move |this, cx| {
-                            let all = all.clone();
-                            this.app.update(cx, |s, cx| s.clean_stop(all, cx));
-                        }))
-                    })
-                    .when(open, |d| {
-                        let later = keys.clone();
-                        d.child(
-                            ui::ghost(&t, "spare-later", Some("Not now"), None)
-                                .h(px(28.))
-                                .px(px(10.))
-                                .text_size(px(13.))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    let k = later.clone();
-                                    this.spare_open = false;
-                                    this.app.update(cx, |s, cx| s.clean_later(k, cx));
-                                })),
-                        )
-                    })
-                    .child(
-                        ui::line_btn(&t, "spare-toggle", 30.)
-                            .px(px(12.))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(ui::icon(if open { "down" } else { "chev" }, 13., t.dim))
-                            .child(if open { "Hide" } else { "Review" })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.spare_open = !this.spare_open;
-                                cx.notify();
-                            })),
-                    ),
-            );
-        if open {
-            // Two columns when there is room, each row with what it holds and its own Stop.
-            let cols = if g.wide { 2 } else { 1 };
-            let mut grid =
-                div().px(px(14.)).pb(px(6.)).border_t_1().border_color(t.line).flex().flex_wrap().gap_x(px(18.));
-            for d in items {
-                grid = grid.child(
-                    div()
-                        .w(relative(1. / cols as f32))
-                        .max_w(if cols == 2 { relative(0.485) } else { relative(1.) })
-                        .child(self.spare_row(c, d)),
-                );
-            }
-            strip = strip.child(grid);
-        }
-        Some(strip.into_any_element())
-    }
-
-    fn spare_row(&self, c: &Ctx, d: ApiCleanItem) -> AnyElement {
-        let t = c.t;
-        let k = clean_key(&d);
-        let busy = c.app.clean_busy.contains(&k);
-        let title = match (&d.sid, &d.title) {
-            // a leftover process the server labelled: started outside Switchboard, or a helper Claude left behind
-            (None, _) if d.by.is_some() => d.row_title(),
-            (None, t) => t.clone().unwrap_or_else(|| "Leftover Claude process".into()),
-            (Some(_), Some(t)) => names::split(t).0.to_string(),
-            (Some(_), None) => "Untitled".into(),
-        };
-        let board_key =
-            d.sid.as_ref().map(|s| format!("{}:{s}", d.machine)).filter(|k| c.app.snap.session(k).is_some());
-        let mut meta = d.label.clone().unwrap_or_else(|| d.machine.clone());
-        if let Some(w) = Some(d.row_why()).filter(|w| !w.is_empty()) {
-            meta.push_str(&why_joined(&w));
-        }
-        let cmd = d.row_cmd();
-        if let Some(mb) = d.mb.filter(|m| *m > 0.) {
-            meta.push_str(&format!(", {}", fmt::mem(mb)));
-        }
-        let hover = t.hover;
-        let keep = d.clone();
-        let stop = d.clone();
-        div()
-            .id(SharedString::from(format!("sp-{k}")))
-            .min_h(px(48.))
-            .py(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .border_b_1()
-            .border_color(t.line)
-            .when(busy, |e| e.opacity(0.6))
-            .child(ui::lamp(&t, Lamp::Idle, 7.))
-            .child(
-                div()
-                    .id(SharedString::from(format!("sp-n-{k}")))
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .rounded(px(ui::R_ITEM))
-                    .when_some(board_key, |e, bk| {
-                        e.cursor_pointer().hover(move |s| s.bg(hover)).on_click(
-                            c.cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(bk.clone()), cx)),
-                        )
-                    })
-                    .child(ui::wrap(title).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink))
-                    .children(
-                        cmd.map(|c| ui::wrap(c).font_family(crate::theme::NUM).text_size(px(11.5)).text_color(t.dim)),
-                    )
-                    .child(ui::wrap(meta).text_size(px(12.)).text_color(t.faint)),
-            )
-            .child(
-                ui::ghost(&t, SharedString::from(format!("sp-k-{k}")), Some("Keep"), None)
-                    .h(px(28.))
-                    .px(px(10.))
-                    .text_size(px(12.5))
-                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let d = keep.clone();
-                        this.app.update(cx, |s, cx| s.clean_keep(d, cx));
-                    })),
-            )
-            .child(if busy {
-                div().text_size(px(12.5)).text_color(t.faint).child("Stopping").into_any_element()
-            } else {
-                self.stop_btn(c, format!("sp-{k}"), "Stop", move |this, cx| {
-                    let d = stop.clone();
-                    this.app.update(cx, |s, cx| s.clean_stop(vec![d], cx));
-                })
-            })
-            .into_any_element()
     }
 
     fn lane_head(&self, c: &Ctx, col: Column, n: usize) -> AnyElement {
@@ -1243,9 +1047,15 @@ impl BoardView {
         }
         let quick = ask.as_ref().map(|a| self.card_quick(c, s, a, t.ink2));
         let state_len = state.to_string();
+        let list = self.list_chip(c, s, false);
         // The size shows where the whole line fits: it never breaks the state in two ("Cache good for" over "22:59").
         let size = Some(s.ctx_label()).filter(|l| {
-            cost.is_none() && !costed && !by_claude && s.ctx > 0 && size_fits(c.card_w, &state_len, l, stale)
+            cost.is_none()
+                && !costed
+                && !by_claude
+                && list.is_none()
+                && s.ctx > 0
+                && size_fits(c.card_w, &state_len, l, stale)
         });
         div()
             .id(SharedString::from(format!("card-{}", s.key)))
@@ -1365,7 +1175,7 @@ impl BoardView {
                     // The state wraps rather than push the flags button out of a narrow card.
                     .when(stale && job.is_none(), |d| d.child(ui::icon("clock", 11., t.faint).flex_none()))
                     .child(
-                        if state_cut { ui::line(state) } else { ui::wrap(state) }
+                        if state_cut || list.is_some() { ui::line(state) } else { ui::wrap(state) }
                             .flex_shrink(1.)
                             .min_w_0()
                             .text_color(state_c)
@@ -1373,13 +1183,15 @@ impl BoardView {
                     )
                     // The context size goes on narrow windows (the state line says what matters), as in the design.
                     // A big chat's badge takes its place: it names the cost the size stands for.
-                    .when_some(cost.clone().filter(|e| cost_fits(c.card_w - tag_room, &state_len, e, stale)), |d, e| {
-                        d.child(crate::chrome::cost_badge(&t, &e, stale))
-                    })
+                    .when_some(
+                        cost.clone().filter(|e| list.is_none() && cost_fits(c.card_w - tag_room, &state_len, e, stale)),
+                        |d, e| d.child(crate::chrome::cost_badge(&t, &e, stale)),
+                    )
                     .when_some(size, |d, l| d.child(div().whitespace_nowrap().child(l)))
                     // (the tag pushes itself to the right: a spacer before it would cost the state one more gap)
                     .when(!by_claude, |d| d.child(ui::spacer()))
                     .when(by_claude, |d| d.child(ui::tag(&t, CLAUDE_TAG).ml_auto()))
+                    .children(list)
                     .child(div().flex_none().child(self.flags_btn(c, s))),
             )
             .when_some(quick, |d, q| d.child(div().mt(px(2.)).child(q)))
@@ -1484,8 +1296,24 @@ impl BoardView {
             .when(check.is_some(), |d| d.child(ui::state_pill(&t, "check", t.accent).flex_none()))
             // Started by Claude, while all chats show: the same quiet tag as on a card. The row is one 26 px line.
             .when(self.marks_claude(c, s), |d| d.child(ui::tag(&t, CLAUDE_TAG)))
+            .children(self.list_chip(c, s, false))
             .child(div().flex_none().text_size(px(12.)).text_color(t.faint).child(age))
             .into_any_element()
+    }
+
+    /// How many things a chat's agent needs, on its row. A click opens them.
+    pub fn list_chip(&self, c: &Ctx, s: &Session, small: bool) -> Option<AnyElement> {
+        let n = crate::foryou::on_row(s, c.cx)?;
+        let key = s.key.clone();
+        Some(
+            crate::foryou::chip(&c.t, format!("list-{}", s.key), &n, small)
+                .tooltip(ui::tip("Open what it needs from you"))
+                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_list(key.clone(), cx);
+                }))
+                .into_any_element(),
+        )
     }
 
     /// The footer under the board: key hints, then Files, History and Replaced, on the same grid as the header.
@@ -1570,40 +1398,6 @@ fn quiet_pill(pill: Option<&'static str>) -> Option<&'static str> {
     pill.filter(|p| *p != "cold")
 }
 
-/// The cleanup card's line for `n` things, `chats` of them chats on the board: (the bold start, the last sentence).
-/// Leftover Claude sessions are not chats and do not come back, so they are not called chats or said to; a mix
-/// names both and says which of them comes back.
-fn spare_words(n: usize, chats: usize) -> (String, &'static str) {
-    let left = n.saturating_sub(chats);
-    if chats > 0 && left > 0 {
-        let head = format!(
-            "{chats} {} and {left} leftover Claude {} aren't in use.",
-            if chats == 1 { "chat" } else { "chats" },
-            if left == 1 { "session" } else { "sessions" }
-        );
-        return (head, "Stopping one frees its memory. A chat wakes up when you open it.");
-    }
-    if chats == 0 {
-        return if n == 1 {
-            ("1 leftover Claude session is still running.".into(), "Stop it if you no longer need it.")
-        } else {
-            (format!("{n} leftover Claude sessions are still running."), "Stop the ones you no longer need.")
-        };
-    }
-    let head = if n == 1 {
-        "1 chat is open but not in use.".to_string()
-    } else {
-        format!("{n} chats are open but not in use.")
-    };
-    (head, "Stopping one frees its memory, and it wakes up when you open it.")
-}
-
-/// A cleanup row's reason after its computer's name: ", not used for over an hour", and a reason that is a
-/// sentence of its own after a full stop ("Studio. Its terminal is gone.").
-fn why_joined(why: &str) -> String {
-    if why.chars().next().is_some_and(char::is_uppercase) { format!(". {why}") } else { format!(", {why}") }
-}
-
 /// "Cache good for 4:12": a shared detail as the start of a line.
 fn cap(s: &str) -> String {
     let mut c = s.chars();
@@ -1685,7 +1479,7 @@ fn size_fits(card_w: f32, state: &str, size: &str, stale: bool) -> bool {
 mod tests {
     use super::{
         Geo, INS_GAP, INS_MAX, INS_MIN, check_text, claude_fits, cost_fits, panel_w, panel_w_dragged, quiet_pill,
-        quiet_tip, reveal, spare_words, why_joined, x_fades,
+        quiet_tip, reveal, x_fades,
     };
 
     #[test]
@@ -1738,26 +1532,6 @@ mod tests {
         assert_eq!(quiet_pill(Some("cold")), None);
         assert_eq!(quiet_pill(Some("warm")), Some("warm"));
         assert_eq!(quiet_pill(None), None);
-    }
-
-    #[test]
-    fn the_cleanup_card_does_not_call_a_leftover_session_a_chat() {
-        assert_eq!(spare_words(1, 0).0, "1 leftover Claude session is still running.");
-        assert!(spare_words(3, 0).0.starts_with("3 leftover Claude sessions"));
-        assert!(!spare_words(2, 0).1.contains("wakes up"));
-        assert_eq!(spare_words(1, 1).0, "1 chat is open but not in use.");
-        assert_eq!(spare_words(3, 3).0, "3 chats are open but not in use.");
-        assert!(spare_words(3, 3).1.contains("it wakes up when you open it"));
-        // a mix names both, and only the chat is said to come back
-        assert_eq!(spare_words(2, 1).0, "1 chat and 1 leftover Claude session aren't in use.");
-        assert_eq!(spare_words(5, 3).0, "3 chats and 2 leftover Claude sessions aren't in use.");
-        assert_eq!(spare_words(4, 2).1, "Stopping one frees its memory. A chat wakes up when you open it.");
-    }
-
-    #[test]
-    fn a_cleanup_reason_that_is_a_sentence_follows_a_full_stop() {
-        assert_eq!(why_joined("not used for over an hour"), ", not used for over an hour");
-        assert_eq!(why_joined("Its terminal is gone. Started 9h ago"), ". Its terminal is gone. Started 9h ago");
     }
 
     #[test]

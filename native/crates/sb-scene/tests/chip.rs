@@ -159,6 +159,7 @@ fn harbor(needs: bool) -> Harbor {
         computer: on.into(),
         doing,
         under: None,
+        named: false,
     };
     Harbor {
         computers: vec![computer("a", Kind::Home), computer("b", Kind::Laptop)],

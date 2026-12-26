@@ -255,6 +255,10 @@ class ListTest(ChatBase):
         f = self.fake / 'cli.txt'
         return f.read_text().splitlines() if f.exists() else []
 
+    def an_hour_later(self):
+        f = self.sb._agy_models_file()
+        self.sb._jput(f, dict(self.sb._jdict(f), tried=time.time() - self.sb.AGY_MODELS_AGAIN_S - 1))
+
     def test_it_comes_by_itself_once(self):
         self.sb.agy_signed_put(True)
         self.assertNotIn('models', self.poll())
@@ -280,8 +284,39 @@ class ListTest(ChatBase):
         self.poll()
         self.assertEqual(len(self.poll()['models']), 5)
 
-    def test_never_while_nobody_is_known_to_be_signed_in_or_it_is_off(self):
+    def test_it_comes_before_anybody_looked(self):
+        """A new helper beside an agy that was signed in long ago: no Check again is needed first."""
+        self.assertIsNone(self.sb.agy_signed()[0])
         self.poll()
+        w = self.poll()
+        self.assertEqual((len(w['models']), w['signed_in'], self.ran()), (5, True, ['login --status', 'models']))
+
+    def test_a_no_before_anybody_looked_does_not_hold_up_the_first_sign_in(self):
+        (self.fake / 'signed_in').unlink()
+        (self.fake / 'in_file').unlink()
+        for _ in range(3):
+            self.poll()
+        for _ in range(3):
+            self.an_hour_later()
+            self.poll()
+        self.assertEqual((self.sb.agy_signed()[0], self.ran()), (None, ['login --status', 'login --status (file) (no bus)']),
+                         'asked once, not every hour, and not for models')
+        (self.fake / 'signed_in').write_text('')
+        self.sb.agy_signed_put(True)  # a chat found out
+        self.poll()
+        self.assertEqual(len(self.poll()['models']), 5)
+
+    def test_before_anybody_looked_nothing_opens_a_window(self):
+        with mock.patch.object(self.sb, '_agy_quiet', lambda: False), mock.patch.object(self.sb, '_agy_linux', lambda: False):
+            self.poll()
+            self.assertEqual((self.poll()['models_why'], self.ran(), self.sb.agy_signed()[0]), ('prompt', [], None))
+        self.poll()
+        self.assertEqual(self.ran(), [], 'not at every list')
+        self.an_hour_later()
+        self.poll()
+        self.assertEqual(len(self.poll()['models']), 5, 'agy was never asked, so it is once the keychain is open')
+
+    def test_never_while_it_is_signed_out_or_off(self):
         self.sb.agy_signed_put(False)
         self.poll()
         self.sb.agy_signed_put(True)
@@ -325,8 +360,7 @@ class ListTest(ChatBase):
         self.poll()
         both = ['login --status', 'login --status (file) (no bus)']
         self.assertEqual(self.ran(), both, 'and not at every poll')
-        f = self.sb._agy_models_file()
-        self.sb._jput(f, dict(self.sb._jdict(f), tried=time.time() - self.sb.AGY_MODELS_AGAIN_S - 1))
+        self.an_hour_later()
         self.poll()
         self.assertEqual(self.ran(), both * 2)
 

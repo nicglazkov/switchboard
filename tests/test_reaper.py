@@ -1,5 +1,5 @@
-"""Cleanup (was the reaper): which background chats it suggests stopping, what it never suggests, the once-a-day
-notice, and that only a person's click stops anything."""
+"""Cleanup (was the reaper): which background chats it suggests stopping, what it never suggests, that
+nobody is told about them (#645), and that only a person's click stops anything."""
 import json, os, subprocess, sys, threading, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -138,31 +138,6 @@ class CleanupTest(unittest.TestCase):
             app.feat.after_poll()
         self.assertEqual(self.calls('stop'), [])
         self.assertEqual(self.calls('reap_orphans'), [])
-
-    def test_one_notice_a_day_for_new_ones(self):
-        app = self.make()
-        self.m.sessions['desk'] = [bg(1, 'idle', 99, mb=365), bg(2, 'busy', 30, mb=432)]
-        app.fleet.poll()
-        app.feat.after_poll()
-        self.assertEqual(self.pushes, [("2 chats aren't in use", "They're using 797 MB. Tap to take a look. These stop only if you say so.",
-                                        '/?cleanup=1')])
-        app.feat.after_poll()
-        self.assertEqual(len(self.pushes), 1, 'the same ones again: no notice')
-        self.now[0] += 3 * H
-        self.m.sessions['desk'].append(bg(3, 'idle', 99))
-        app.fleet.poll()
-        app.feat.after_poll()
-        self.assertEqual(len(self.pushes), 1, 'a new one within the day waits')
-        self.now[0] += 22 * H
-        app.fleet.poll()
-        app.feat.after_poll()
-        self.assertEqual(len(self.pushes), 1, 'nothing new since the last look')
-        self.m.sessions['desk'].append(bg(4, 'idle', 99))
-        app.fleet.poll()
-        app.feat.after_poll()
-        self.assertEqual(len(self.pushes), 2)
-        self.assertTrue(self.pushes[1][0].startswith('4 chats'))
-        self.assertEqual(self.calls('stop'), [])
 
     def test_stop_on_click(self):
         app = self.make()
@@ -385,7 +360,6 @@ class CleanupTest(unittest.TestCase):
         r.opened = lambda: said[0]
         r.run()
         self.assertNotIn('note', app.get('/api/cleanup'))
-        seen, pushes = (self.state / 'cleanup_seen.json').read_text(), len(self.pushes)
         said[0] = None
         r._open, r._open_at = (0, r._open[1]), r._open_at - 360  # it has not answered for six minutes
         card = app.get('/api/cleanup')
@@ -398,15 +372,14 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual((got['stopped'], len(got['skipped'])), ([], 2), 'a click on a card from before stops none either')
         self.assertEqual(self.calls('stop'), [])
         r.run()
-        self.assertEqual((self.state / 'cleanup_seen.json').read_text(), seen, 'nothing is forgotten and told again')
         said[0] = hub()
         settled(r)
         r._open = (features.NEVER, r._open[1])  # (not 0: with Python 3.9 on a Mac the clock starts with the process)
         self.assertEqual(len(app.get('/api/cleanup')['items']), 3, 'the hub is back')
         self.assertNotIn('note', app.get('/api/cleanup'))
-        self.assertEqual(len(self.pushes), pushes)
+        self.assertEqual(self.pushes, [])
 
-    def test_a_server_without_a_hub_still_suggests_and_tells(self):
+    def test_a_server_without_a_hub_still_suggests_and_tells_nobody(self):
         for has_hub, offered in ((False, [sid(1)]), (True, [])):  # none by choice (--no-hub), and one that is down
             with self.subTest(has_hub=has_hub):
                 app = self.make()
@@ -418,7 +391,7 @@ class CleanupTest(unittest.TestCase):
                 card = app.get('/api/cleanup')
                 self.assertEqual([d['sid'] for d in card['items']], offered)
                 self.assertEqual('note' in card, has_hub)
-                self.assertEqual(len(self.pushes), len(offered))
+                self.assertEqual(self.pushes, [])
 
     def test_an_app_gone_for_a_month_is_dropped_from_the_tabs_file(self):
         app = self.make()
@@ -427,15 +400,6 @@ class CleanupTest(unittest.TestCase):
         self.now[0] += 31 * 86400
         app.post('/api/tabs', {'device': 'studio', 'tabs': []})
         self.assertEqual(list(json.loads((self.state / 'tabs.json').read_text())), ['studio'])
-
-    def test_the_notice_is_written_down_before_it_is_sent(self):
-        app = self.make()
-        self.m.sessions['desk'] = [bg(1, 'idle', 99)]
-        app.fleet.poll()
-        at_push = []
-        app._push = lambda *a: at_push.append(json.loads(app.feat.reaper.seen_path.read_text()).get('pushed'))
-        app.feat.after_poll()
-        self.assertEqual(at_push, [self.now[0]])
 
     def test_star_toggles_and_shows_on_the_row(self):
         app = self.make()
@@ -489,6 +453,8 @@ class AutoStopTest(unittest.TestCase):
     def auto(self, prefs=None, features=('busy', 'stop_if_idle', 'wake_check'), **kw):
         app = self.make(**kw)
         self.m.features = features
+        # a server that has been set up: a new one puts nothing to sleep (test_sleep.NewServerTest)
+        app._save_json('prefs.json', {k: v for k, v in app._prefs_raw().items() if k != 'auto_stop_unset'}, force=True)
         if prefs is not None:
             app.post('/api/prefs', prefs)
         return app
@@ -729,12 +695,9 @@ class AutoStopTest(unittest.TestCase):
         self.assertEqual((rows[sid(1)]['status'], rows[sid(1)]['stale']), ('stopped', False), 'not moved to Older by the stop')
         self.assertTrue(rows[sid(2)]['stale'], 'one the user stopped goes after two days, as before')
 
-    def test_the_notice_no_longer_promises_that_nothing_stops(self):
-        self.assertIn('These stop only if you say so.', features.Reaper.notice([{'mb': 5}], True)[1])
-        self.assertIn('Nothing stops unless you say so.', features.Reaper.notice([{'mb': 5}])[1])
 
 
-NEW = ('busy', 'stop_if_idle', 'wake_check', 'stop_notes', 'proc_by', 'sched_check')  # a 0.9.6 helper
+NEW = ('busy', 'stop_if_idle', 'wake_check', 'stop_notes', 'proc_by', 'sched_check', 'sleep_check')
 OLD = ('busy', 'stop_if_idle', 'wake_check')
 
 
@@ -751,11 +714,20 @@ class StopRulesTest(unittest.TestCase):
     def row(self, app, n):
         return next(x for x in app.sessions()['machines'][0]['sessions'] if x['sid'] == sid(n))
 
+    def asked(self, app, n=1, ago=30, **more):
+        """A chat that an earlier version put to sleep with its question still open: its note is kept, and shown."""
+        app.fleet.poll()
+        self.m.sessions['desk'].append(cold(n, ago, status='stopped', ctx=300_000))
+        app.feat.reaper._log({'at': self.now[0], 'machine': 'desk', 'sid': sid(n), 'title': 't', 'reason': 'idle', 'mb': 1, 'idle_h': ago, 'by': 'auto'})
+        app.feat.reaper.note_put(f'desk/{sid(n)}', features.clean_note(dict({'kind': 'asked', 'text': 'Which of the two?', 'needs': 'Which of the two?',
+                                                                         'last': 'I found two.\n\nWhich of the two?'}, **more), self.now[0]))
+        app.fleet.poll()
+
     def test_a_chat_that_asked_stops_and_its_row_still_carries_the_question(self):
         app = self.new()
         ask = {'kind': 'open', 'summary': 'Which one?', 'source': 'claude_code'}
-        self.m.sessions['desk'] = [cold(1, 30, status='waiting', needs='Which of the two?'), cold(2, 30, state='blocked'),
-                                   cold(3, 0.2, status='waiting'), cold(4, 30, status='waiting')]
+        self.m.sessions['desk'] = [cold(1, 30, state='blocked', needs='Which of the two?'), cold(2, 30, state='blocked'),
+                                   cold(3, 0.2, state='blocked'), cold(4, 30, state='blocked')]
         self.m.notes[sid(1)] = {'kind': 'asked', 'at': 5.0, 'text': 'Which  of the two?', 'last': 'I found two.\n\nWhich of the two?',
                                 'ask': ask, 'needs': 'Which of the two?', 'tail': ['x'], 'odd': 1}
         app.fleet.poll()
@@ -1042,7 +1014,7 @@ class StopRulesTest(unittest.TestCase):
 
     def test_a_stop_that_went_through_without_an_answer_still_keeps_the_question(self):
         app = self.new()
-        self.m.sessions['desk'] = [cold(1, 30, status='waiting', needs='Which of the two?'), cold(2, 30)]
+        self.m.sessions['desk'] = [cold(1, 30, state='blocked', needs='Which of the two?'), cold(2, 30)]
         self.m.notes[sid(1)] = {'kind': 'asked', 'at': 5.0, 'text': 'never arrives', 'last': ''}
         self.m.stop_lies = True
         self.assertEqual(sorted(self.look(app)), [sid(1), sid(2)])
@@ -1053,8 +1025,9 @@ class StopRulesTest(unittest.TestCase):
 
     def test_a_question_asked_today_still_needs_you_after_its_chat_stopped(self):
         app = self.new()
-        self.m.sessions['desk'] = [cold(1, 3, status='waiting', needs='Which of the two?', ctx=300_000)]
-        self.assertEqual(self.look(app), [sid(1)])
+        self.m.sessions['desk'] = []
+        self.asked(app, 1, 3, prompt=True)
+        app.feat.reaper.note_put(f'desk/{sid(1)}', dict(app.feat.reaper.notes()[f'desk/{sid(1)}'], prompt=True))
         row, line = self.row(app, 1), lambda: ((app.get('/api/summary')['note'] or {}).get('kind'), app.fleet.summary()['cold'])
         self.assertEqual((row['status'], row['activity'], row['needs']), ('stopped', 'needs', 'Which of the two?'))
         self.assertEqual(line(), ('need', 0))
@@ -1077,8 +1050,8 @@ class StopRulesTest(unittest.TestCase):
                                          ('handoff', {'plan': {'req': {'verb': 'handoff', 'sid': sid(1)}}}),
                                          ('continue', {'machine': 'laptop', 'plan': {'src': 'desk', 'sid': sid(1), 'dst': 'laptop'}})]):
             app = self.new()
-            self.m.sessions['desk'] = [cold(1, 30, status='waiting', needs='Which of the two?')]
-            self.assertEqual(self.look(app), [sid(1)], kind)
+            self.m.sessions['desk'] = []
+            self.asked(app)
             at = self.now[0]
             job = dict({'kind': kind, 'machine': 'desk', 'state': 'done'}, **job)
             app.jobs['s-0'] = dict(job, finished=at - 60)   # one from before the stop says nothing of this note

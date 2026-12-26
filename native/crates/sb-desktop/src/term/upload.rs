@@ -28,6 +28,17 @@ pub enum UpState {
     Failed(String),
     /// Not a file: something about attaching itself (a title and a line under it), kept until it is closed.
     Note(String, String),
+    /// Something the person wrote that may not be in the chat: a title, a line under it, and the text.
+    Wrote(Wrote, &'static str, String, String),
+}
+
+/// Whose text a card over the terminal shows, for when it is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wrote {
+    /// A message that isn't settled, by its id (state.rs `unsent`).
+    Message(String),
+    /// What was left in the box of this chat (typed.rs).
+    Box(String),
 }
 
 pub struct Upload {
@@ -172,6 +183,38 @@ impl TermTab {
         self.note("Paste cut off", "The connection dropped, so the end may be missing. Check it before you send.", cx);
     }
 
+    /// A card with text the person wrote, over the terminal until they close it.
+    pub(super) fn wrote_note(
+        &mut self,
+        of: Wrote,
+        title: &'static str,
+        why: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.wrote_gone(&of);
+        self.up_fail(String::new(), String::new(), cx);
+        if let Some(u) = self.uploads.last_mut() {
+            u.state = UpState::Wrote(of, title, why, text);
+        }
+    }
+
+    pub(super) fn wrote_gone(&mut self, which: &Wrote) {
+        self.uploads.retain(|u| !matches!(&u.state, UpState::Wrote(of, ..) if of == which));
+    }
+
+    /// The person closed a card. A message it showed is settled with that.
+    pub(super) fn close_card(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(at) = self.uploads.iter().position(|u| u.id == id) else { return };
+        if let UpState::Wrote(of, ..) = self.uploads.remove(at).state {
+            match of {
+                Wrote::Message(id) => self.app.update(cx, |a, cx| a.unsent_drop(&[id], cx)),
+                Wrote::Box(_) => self.box_card_closed(cx),
+            }
+        }
+        cx.notify();
+    }
+
     /// A card over the terminal, in place of an earlier one with this title.
     fn note(&mut self, title: &str, why: &str, cx: &mut Context<Self>) {
         self.uploads.retain(|u| !matches!(&u.state, UpState::Note(t, _) if t == title));
@@ -243,7 +286,8 @@ impl TermTab {
                     Ok(u) => Some(u.path.clone()),
                     Err(_) => None,
                 };
-                let pasted = paste.is_some() && t.path_step() == ReplyStep::Type;
+                let asleep = paste.is_some() && t.sleeping();
+                let pasted = asleep || (paste.is_some() && t.path_step() == ReplyStep::Type);
                 if let Some(u) = t.uploads.iter_mut().find(|u| u.id == id) {
                     u.state = match res {
                         Ok(r) => UpState::Done(r.path, pasted),
@@ -251,8 +295,13 @@ impl TermTab {
                     };
                 }
                 if let Some(path) = paste.filter(|_| pasted) {
+                    if asleep {
+                        // a sleeping chat has no prompt yet: it goes into the box that wakes it
+                        return t.asleep_page(cx).update(cx, |p, cx| p.add_text(&path, cx));
+                    }
                     let bracketed = t.term.mode().contains(TermMode::BRACKETED_PASTE);
                     let shown = if path.contains(' ') { format!("\"{path}\" ") } else { format!("{path} ") };
+                    t.line.pasted();
                     t.typed(keys::paste(&shown, bracketed), cx);
                 }
                 // A pasted file's chip leaves after a few seconds; one not pasted keeps its path in view, and a
@@ -305,7 +354,7 @@ impl TermTab {
                         let step = this.update(cx, |t, cx| {
                             let step = reply_step(&t.phase, t.reconnect.is_some(), resumed, ticks);
                             if step == ReplyStep::Resume {
-                                t.resume(cx);
+                                t.start_way(sb_core::asleep::Way::Whole, cx);
                             }
                             step
                         });
@@ -395,7 +444,13 @@ impl TermTab {
                 UpState::Done(p, pasted) => (format!("{} is on {label}", u.name), done_line(p, *pasted), t.warm, None),
                 UpState::Failed(e) => (format!("{} wasn't sent", u.name), e.clone(), t.bad, None),
                 UpState::Note(title, sub) => (title.clone(), sub.clone(), t.bad, None),
+                UpState::Wrote(_, title, sub, _) => (title.to_string(), sub.clone(), t.bad, None),
             };
+            let wrote = match &u.state {
+                UpState::Wrote(.., text) => Some(text.clone()),
+                _ => None,
+            };
+            let bad = matches!(u.state, UpState::Failed(_) | UpState::Note(..) | UpState::Wrote(..));
             col = col.child(
                 div()
                     .id(SharedString::from(format!("up-{id}")))
@@ -409,16 +464,12 @@ impl TermTab {
                     .gap(px(10.))
                     .rounded(px(ui::R_CARD))
                     .border_1()
-                    .border_color(if matches!(u.state, UpState::Failed(_) | UpState::Note(..)) {
-                        t.bad.alpha(0.5)
-                    } else {
-                        t.line2
-                    })
+                    .border_color(if bad { t.bad.alpha(0.5) } else { t.line2 })
                     .bg(t.panel2)
                     .shadow(t.drop())
                     .child(ui::icon(
                         match u.state {
-                            UpState::Failed(_) | UpState::Note(..) => "warn",
+                            UpState::Failed(_) | UpState::Note(..) | UpState::Wrote(..) => "warn",
                             UpState::Done(..) => "check",
                             UpState::Sending => "upload",
                         },
@@ -435,14 +486,26 @@ impl TermTab {
                             .child(
                                 ui::wrap(title).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink),
                             )
-                            .child(ui::wrap(sub).text_size(px(12.)).line_height(relative(1.35)).text_color(t.dim)),
+                            .child(ui::wrap(sub).text_size(px(12.)).line_height(relative(1.35)).text_color(t.dim))
+                            .children(wrote.clone().map(|text| {
+                                ui::wrap(text)
+                                    .id(SharedString::from(format!("up-text-{id}")))
+                                    .max_h(px(120.))
+                                    .overflow_y_scroll()
+                                    .text_size(px(12.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(t.ink)
+                            })),
                     )
-                    .child(ui::icon_btn(t, SharedString::from(format!("up-x-{id}")), "x", 24.).on_click(cx.listener(
-                        move |this, _: &gpui::ClickEvent, _, cx| {
-                            this.uploads.retain(|u| u.id != id);
-                            cx.notify();
-                        },
-                    )))
+                    .children(wrote.map(|text| {
+                        ui::line_btn(t, SharedString::from(format!("up-copy-{id}")), 24.)
+                            .child("Copy")
+                            .on_click(move |_: &gpui::ClickEvent, _, cx| crate::state::copy_text(cx, text.clone()))
+                    }))
+                    .child(
+                        ui::icon_btn(t, SharedString::from(format!("up-x-{id}")), "x", 24.)
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.close_card(id, cx))),
+                    )
                     .children(frac.map(|f| div().absolute().left_0().bottom_0().h(px(2.)).w(relative(f)).bg(t.run))),
             );
         }

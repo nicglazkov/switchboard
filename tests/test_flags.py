@@ -482,7 +482,8 @@ class CarriedFlagsTest(JobBase):
 class LaunchWordsTest(RpcBase):
     def test_a_bare_worktree_cannot_take_the_message(self):
         argv = self.sb.launch_argv({'flags': ['--worktree', '--permission-mode=plan'], 'prompt': 'do it'}, exe='claude')
-        self.assertEqual(argv, ['claude', '--bg', '--worktree', '--remote-control', '--permission-mode=plan', 'do it'])
+        self.assertEqual(argv, ['claude', '--bg', '--worktree', '--remote-control', '--settings', '{"permissions":{"allow":["mcp__switchboard__user_todo"]},"env":{"SB_TODO_SAID":"1"}}',
+                                '--permission-mode=plan', 'do it'])
         self.assertEqual(self.sb.check_flags([['--worktree']]), ['--worktree'])
         self.assertEqual(self.sb.flag_list(['-w', '--chrome'])[0], [['--worktree'], ['--chrome']])
 

@@ -327,6 +327,21 @@ usage that will expire unused protects nothing.
   can't extend full access, and look patterns up once at the start on Linux and Windows. They don't say if an approved command can still
   read a denied path. So nothing we could write is certain to mean the same. `agy acp` takes no settings file, and its deny
   rules live in the person's own one, which we don't change. Look again when Codex calls profiles stable.
+- 2026-12-25: What a chat needs from its user is a list on the server, under the chat that made it (#652). A chat that carries
+  on another one shows that one's items, so nothing is moved when an id changes. The agent has one tool, `user_todo`, and its
+  own route that can't tick. One tool with four actions costs about 250 tokens in each chat, and four tools would cost more.
+- 2026-12-25: A finished reply is searched for requests with fixed words only, no model (#652). It takes a list under a heading
+  like "What I need from you" and sentences that start with "Please run" and the like. It skips anything with an "if", quotes,
+  code, tables, how-tos and questions. A message of just "done" ticks the only open item. A "yes" ticks nothing, because it may
+  answer something else. It stops at a letter ("Hi Sam,"), skips a sub-chat's reply, and adds nothing to a list of five or more,
+  so the agent has room for its own items.
+- 2026-12-25: A chat Switchboard starts may use `user_todo` without a question first (#652). It only changes Switchboard's own
+  list, and nothing that starts or writes to a chat is allowed this way. Claude Code gets the one tool as an allow rule in
+  `--settings`, where the person's deny and ask rules go first. Codex gets `tools.user_todo.approval_mode` as an option of
+  that run. There an option would beat the person's config.toml, so it's left out when that says anything about our server.
+  Nothing is written to a settings file. A Claude Code that is a `.cmd` file can't take the rule, and Antigravity has no
+  setting per tool that we can pass, so those ask as before.
+- 2026-12-25: Codex chats now get Switchboard's tools also while `chat_starts` is off, without the two that start and tell chats.
 - 2026-12-16: Codex usage comes from two places. app-server's `account/rateLimits/read` (asked in the background,
   one account at a time, as for Claude Code) gives the report: `rateLimits` and `rateLimitsByLimitId`, each with
   `primary` and `secondary` windows of `usedPercent`, `windowDurationMins` and `resetsAt` (unix seconds), plus
@@ -377,7 +392,8 @@ usage that will expire unused protects nothing.
   No answer refuses a switch, because the old chat would be stopped, but not a new chat, where nothing is lost. A "no"
   from Claude Code on a Mac whose keychain is locked for the helper counts as no answer. Antigravity is only asked where
   no password prompt can come up. Where it can't say, a switch opens an empty chat with it first, which it refuses
-  when signed out, and only then stops the old one. With a locked keychain or keyring it doesn't try, because a
+  when signed out, and only then stops the old one. The new chat goes on in that empty one. When no new chat starts
+  after all, it stays in agy's list: deleting it could take words the person wrote there since. With a locked keychain or keyring it doesn't try, because a
   window could come up with nobody there, and refuses the switch. For a new chat what was seen last counts, as before.
 - 2026-12-18: Shared context between Claude Code and Codex (`setup_shared_context`). Each chat's SessionStart hook
   adds the other agent's instructions, memory and skill list as additionalContext, read from disk at that moment.
@@ -650,3 +666,22 @@ usage that will expire unused protects nothing.
   the repository the releases are in, because the owner wants no second one. GitHub's rules keep the key that publishes out
   of every other branch and tag, and a push starts no workflow there. The AI steps get no file tool at all, not even for one
   file: they give a structured answer, and a script without AI writes it. A point counts only if that script saw the checking agent open its sources.
+- 2026-12-25: The setting for idle chats is now the longest wait, and free memory decides how much of it a chat gets
+  (#645, `server/sleep.py`). Below a tenth free, a chat sleeps once its cache is cold. Below a quarter, it gets a quarter
+  of the wait. One that came back within a day of sleeping gets all of it. No model is asked. Whatever can't be
+  checked keeps a chat up, and a computer that doesn't report its free memory gets the wait as set.
+- 2026-12-25: A chat that stands at a permission, at a question asked with a tool or at a sub-chat's question never sleeps
+  (#645), because a stop would cut that call off. A question in the text of a finished reply still sleeps with the chat, as
+  since 0.9.6. A transcript that doesn't say which it is counts as the first.
+- 2026-12-25: These rules only count on a computer whose helper says `sleep_check` (#645). With an older one the waits from before
+  stay, and a chat that asked something stays up, because that helper wouldn't notice a permission.
+- 2026-12-25: A stopped terminal loses what is typed in it, so a draft holds until its device wasn't heard of for a week
+  (#645). A shorter wait than the setting needs an app that reports drafts, and no older app with the chat open.
+- 2026-12-25: Codex chats sleep too, which replaces the 2026-12-16 rule. Their own computer decides. It looks at the
+  transcript, the processes, the tmux clients and the text box on the screen, because Codex doesn't say when something is
+  typed there. Any program under Codex counts as work, except a tool server with exactly the command and arguments in its settings. A screen it can't read keeps the chat up. A sleeping Codex chat takes a message as the first prompt of its
+  resume. A running one still can't be sent any.
+- 2026-12-25: Nobody is told about chats that aren't in use (#645). The card's data stays for older apps, with `show: false`.
+- 2026-12-25: A server that starts without `prefs.json` puts nothing to sleep until setup is finished or the wait is
+  chosen (#598), because the stars and **Keep running** marks may be lost with it. A server without a hub does put chats to
+  sleep, since it has no terminals to ask about (#571).

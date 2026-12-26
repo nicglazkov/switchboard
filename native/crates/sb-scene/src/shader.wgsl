@@ -10,7 +10,7 @@ struct World {
     sun_dir: vec4<f32>,      // w: one step in the sun's shadow picture
     sun_color: vec4<f32>,    // w: how wide the sun's shadow edges are
     sky_dir: vec4<f32>,      // w: one step in the sky's shadow picture
-    sky_color: vec4<f32>,    // w: and the sky's
+    sky_color: vec4<f32>,    // w: the most light the beam sends off anything
     rays: vec4<f32>,         // the picture's top left corner one step ahead of the eye, and its width and height there
     around: array<vec4<f32>, 9>,
     top: vec4<f32>,          // the sky; w: stars
@@ -20,7 +20,7 @@ struct World {
     deep: vec4<f32>,         // the water; w: how many islands
     mid: vec4<f32>,          // w: how many posts
     pale: vec4<f32>,         // w: how many lamps
-    foam: vec4<f32>,
+    foam: vec4<f32>,         // w: how softly the beam's edge starts
     ray_at: vec4<f32>,       // the beam; w: how strong
     ray_to: vec4<f32>,       // which way; w: where its edge is, as a cosine
     sea: vec4<f32>,          // how far into the sway (an angle), pan, how far ice reaches, the beam's inner edge
@@ -367,13 +367,23 @@ fn trail(p: vec2<f32>) -> f32 {
     return (1. - (1. - line) * (1. - strip)) * step(p.x * 256., 253.);
 }
 
-/// The big beam on whatever is in it.
+/// How far inside the big beam a place is, from the way to the lamp: 0 at the edge, 1 in the middle.
+fn inside(l: vec3<f32>) -> f32 {
+    return pow(smoothstep(world.ray_to.w, world.sea.w, dot(-l, world.ray_to.xyz)), world.foam.w);
+}
+
+/// Its light levels off below `sky_color.w`, so what's in it can still be seen.
+fn dimmed(c: vec3<f32>) -> vec3<f32> {
+    return c / (1. + max(c.r, max(c.g, c.b)) / world.sky_color.w);
+}
+
+/// The big beam where it's strongest: which way it comes from, and how strong.
 fn beamed(at: vec3<f32>) -> vec4<f32> {
     let to = world.ray_at.xyz - at;
     let d = length(to);
     let l = to / max(d, 1e-4);
     let fade = clamp(1. - pow(d / 26., 4.), 0., 1.);
-    let power = world.ray_at.w * smoothstep(world.ray_to.w, world.sea.w, dot(-l, world.ray_to.xyz)) * pow(max(d, .01), -.35) * fade * fade;
+    let power = world.ray_at.w * pow(max(d, .01), -.35) * fade * fade;
     return vec4(l, power);
 }
 
@@ -448,13 +458,15 @@ fn paint(s: Seen, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> 
     let sky = world.sky_color.rgb * clamp(dot(n, world.sky_dir.xyz), 0., 1.)
         * lit_by(sky_map, world.sky_view, world.sky_dir.w, s.at, n);
     let ray = beamed(s.at);
+    // Its soft edge comes after the limit, or the bright middle would make it a hard one.
+    let part = inside(ray.xyz);
     let beam = vec3(1., .694, .352) * ray.w * clamp(dot(n, ray.xyz), 0., 1.);
     let own = vec3(.04);
     body += sun * (matt / PI + shine(world.sun_dir.xyz, v, n, rough, base));
     body += sky * (matt / PI + shine(world.sky_dir.xyz, v, n, rough, base));
-    body += beam * (matt / PI + shine(ray.xyz, v, n, rough, base));
+    body += dimmed(beam * (matt / PI + shine(ray.xyz, v, n, rough, base))) * part;
     top += sun * shine(world.sun_dir.xyz, v, n, coat_rough, own) + sky * shine(world.sky_dir.xyz, v, n, coat_rough, own)
-        + beam * shine(ray.xyz, v, n, coat_rough, own);
+        + dimmed(beam * shine(ray.xyz, v, n, coat_rough, own)) * part;
 
     // The room.
     let ab = split(nv, rough);
@@ -473,7 +485,7 @@ fn paint(s: Seen, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> 
     let fc = .04 + .96 * exp2((-5.55473 * nv - 6.98316) * nv);
     var c = body * (1. - coat * fc) + top * coat;
     if (kind == WATER) {
-        c = mirrored(c, s.at, -v, slope, foam, (sun + sky + beam) / PI + around);
+        c = mirrored(c, s.at, -v, slope, foam, (sun + sky + beam * part) / PI + around);
     }
     let far = smoothstep(world.right.w, world.up.w, dot(s.at - world.eye.xyz, cross(world.up.xyz, world.right.xyz)));
     c = mix(c, world.horizon.rgb, far);

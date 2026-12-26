@@ -67,6 +67,9 @@ pub struct Chat {
     /// The chat it belongs to: it's a boat behind that one's ship. There's room for `BOATS`, the first ones in the list.
     /// If that chat isn't there, or is a boat itself, this one isn't drawn.
     pub under: Option<String>,
+    /// Its name always shows: a boat that says how many sub-chats it stands for. The other boats never do that, also
+    /// not when they need you. A ship does when it needs you.
+    pub named: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -199,8 +202,8 @@ pub struct Mark {
     pub name: [f32; 2],
     /// How far from the eye. Smaller is in front.
     pub far: f32,
-    /// Its name always shows: computers, and chats that need you. The others show theirs when they're `hot`, and when
-    /// the app likes.
+    /// Its name always shows: computers, ships that need you, and `Chat::named`. The others show theirs when they're
+    /// `hot`, and when the app likes.
     pub named: bool,
 }
 
@@ -247,7 +250,12 @@ impl Map {
         };
         let exact = |m: &&Mark| (0..2).all(|i| (at[i] - m.at[i] * size[i]).abs() <= m.half[i] * size[i]);
         // First whatever is really there, the nearest one. Then the closest of those that are too small to hit.
-        let hit = self.marks.iter().find(exact);
+        // The upper half of a ship is mostly air around its mast: a smaller thing behind that is what's meant.
+        let hit = self.marks.iter().find(exact).and_then(|m| {
+            let air = matches!(m.what, What::Chat(_)) && at[1] < m.at[1] * size[1];
+            let small = |a: &&Mark, b: &&Mark| (a.half[0] * a.half[1]).total_cmp(&(b.half[0] * b.half[1]));
+            if air { self.marks.iter().filter(exact).min_by(small) } else { Some(m) }
+        });
         let close = || {
             let near = self.marks.iter().map(|m| (m, off(m))).filter(|(_, d)| *d <= 1.);
             near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(m, _)| m)
@@ -256,8 +264,8 @@ impl Map {
     }
 
     /// Places for the names, so that none covers another. `wide` gives the size of a name; None leaves it out.
-    /// `hot` is always there. After it come the chats that need you, the computers and the others, the nearest first; a
-    /// name with no room is left out.
+    /// `hot` is always there. After it come the ones that are `named`, the computers and the others, the nearest first; a
+    /// name with no room is left out. No name lies over a lighthouse while there's room beside or below it.
     pub fn tags(&self, size: [f32; 2], hot: Option<&What>, wide: impl Fn(&Mark) -> Option<[f32; 2]>) -> Vec<Tag> {
         let rank = |m: &Mark| match m.what {
             _ if Some(&m.what) == hot => 0,
@@ -265,6 +273,15 @@ impl Map {
             What::Computer(_) => 2,
             What::Chat(_) => 3,
         };
+        // Each lighthouse: left, top, right, bottom.
+        let tower = |m: &&Mark| matches!(m.what, What::Computer(_));
+        let edge = |m: &Mark, i: usize, by: f32| (m.at[i] + m.half[i] * by) * size[i];
+        let towers: Vec<[f32; 4]> = self
+            .marks
+            .iter()
+            .filter(tower)
+            .map(|m| [edge(m, 0, -1.), edge(m, 1, -1.), edge(m, 0, 1.), edge(m, 1, 1.)])
+            .collect();
         let mut marks: Vec<&Mark> = self.marks.iter().collect();
         marks.sort_by_key(|m| rank(m));
         let mut out: Vec<Tag> = vec![];
@@ -274,7 +291,7 @@ impl Map {
             let Some([w, h]) = wide(m).filter(|_| seen) else { continue };
             let left = (x - w / 2.).min(size[0] - w - GAP).max(GAP);
             // At its own place, or else a little higher or lower.
-            let free = [0., -1., 1., -2.].into_iter().map(|k| Tag {
+            let free = [0., -1., 1., -2., 2., -3.].map(|k| Tag {
                 what: m.what.clone(),
                 x: left,
                 y: (y - h + k * (h + GAP)).min(size[1] - h - GAP).max(GAP),
@@ -285,7 +302,23 @@ impl Map {
                 out.iter()
                     .all(|o| t.x >= o.x + o.w + GAP || o.x >= t.x + t.w + GAP || t.y >= o.y + o.h || o.y >= t.y + t.h)
             };
-            if let Some(t) = free.into_iter().find(clear) {
+            let over =
+                |t: &Tag, [l, up, r, low]: &[f32; 4]| t.x < *r && t.x + t.w > *l && t.y < *low && t.y + t.h > *up;
+            let open = |t: &Tag| !towers.iter().any(|b| over(t, b));
+            // Beside or below a lighthouse it would cover, too, or beside another name. The nearest place wins.
+            let mut all = free.to_vec();
+            let names = out.iter().map(|o| [o.x, o.y, o.x + o.w, o.y + o.h]);
+            for [l, up, r, low] in towers.iter().copied().chain(names) {
+                for t in free.iter().filter(|t| over(t, &[l, up, r, low])) {
+                    all.push(Tag { x: (l - GAP - w).floor(), ..t.clone() });
+                    all.push(Tag { x: r + GAP, ..t.clone() });
+                    all.push(Tag { y: low + GAP, ..t.clone() });
+                }
+            }
+            all.retain(|t| t.x >= GAP && t.x + w + GAP <= size[0] && t.y + h + GAP <= size[1] && open(t) && clear(t));
+            let far = |t: &Tag| (t.x - free[0].x).hypot(t.y - free[0].y);
+            let near = all.into_iter().min_by(|a, b| far(a).total_cmp(&far(b)));
+            if let Some(t) = near.or_else(|| free.iter().find(|t| clear(t)).cloned()) {
                 out.push(t);
             }
         }
@@ -379,6 +412,11 @@ mod tests {
         assert_eq!(id([500., 250.]), Some(What::Chat("front".into())));
         assert_eq!(id([600., 250.]), Some(What::Chat("behind".into())));
         assert_eq!(id([900., 250.]), None);
+        // Seen past a ship's mast it's the small one behind, and on the hull it's the ship.
+        let m = Map::new(vec![mark("ship", [0.5, 0.5], 0.2, 5.), mark("boat", [0.5, 0.5], 0.05, 9.)]);
+        let id = |at| m.under(at, SIZE).cloned();
+        assert_eq!(id([500., 240.]), Some(What::Chat("boat".into())));
+        assert_eq!(id([500., 260.]), Some(What::Chat("ship".into())));
         let tiny = Map::new(vec![mark("tiny", [0.5, 0.5], 0.001, 9.)]);
         assert!(tiny.under([508., 250.], SIZE).is_some() && tiny.under([520., 250.], SIZE).is_none());
     }
@@ -398,6 +436,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_no_room_above_or_below_goes_beside_the_others() {
+        // Nine at one place, and only six rows to put them in.
+        let marks = (0..9).map(|i| mark(&i.to_string(), [0.5, 0.5], 0.02, i as f32)).collect();
+        assert_eq!(Map::new(marks).tags(SIZE, None, |_| Some([120., 20.])).len(), 9);
+    }
+
+    #[test]
+    fn a_name_lies_beside_a_lighthouse_and_not_over_it() {
+        // It's 40 wide and 200 high, and what's named is behind its middle.
+        let tower = |half: [f32; 2]| Mark {
+            what: What::Computer("t".into()),
+            half,
+            name: [0.5, 0.5 - half[1]],
+            ..mark("", [0.5, 0.5], 0., 5.)
+        };
+        let tags =
+            |half| Map::new(vec![tower(half), mark("a", [0.5, 0.5], 0.02, 9.)]).tags(SIZE, None, |_| Some([120., 20.]));
+        let find = |half| tags(half).into_iter().find(|t| t.what == What::Chat("a".into())).unwrap();
+        let t = find([0.02, 0.2]);
+        assert!(t.x + t.w <= 480. || t.x >= 520., "{t:?}");
+        assert!((t.y - 240.).abs() < 40., "still at its own height: {t:?}");
+        // No room anywhere else: better there than nowhere.
+        assert_eq!(find([0.5, 0.5]).x, 440.);
+    }
+
+    #[test]
     fn the_chats_with_no_room_are_counted() {
         let chat = |i: usize, doing| Chat {
             id: i.to_string(),
@@ -406,6 +470,7 @@ mod tests {
             computer: "a".into(),
             doing,
             under: None,
+            named: false,
         };
         let away = |online, [work, need, idle]: [usize; 3]| {
             let all = [(work, Doing::Working), (need, Doing::NeedsYou), (idle, Doing::Idle)];

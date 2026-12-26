@@ -74,9 +74,9 @@ Everything else is <span class="sb-pill">Quiet</span>. That covers three kinds o
 
 ## Asleep
 
-A chat that isn't running hasn't lost anything. Its history is kept, and it wakes up when you open it or reply
-to it. Its row, its details and its tab don't say that it isn't running, so you don't need to keep track. A
-chat's process can end in three ways:
+A chat that isn't running hasn't lost anything. Its history is kept. When you open it, you can read it at
+once, and the desktop app asks before it starts the chat again. A reply starts it too. Its row, its details and
+its tab don't say that it isn't running, so you don't need to keep track. A chat's process can end in three ways:
 
 - Switchboard put it to sleep, because the chat was idle and its cache had gone cold. See
   [Tidy up](../features/tidy-up.md).

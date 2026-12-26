@@ -54,7 +54,7 @@ each ask you to confirm.
 
 ### On your iPhone
 
-The home computer sends six kinds, to every iPhone that is signed in to it, even when the app there is closed.
+The home computer sends five kinds, to every iPhone that is signed in to it, even when the app there is closed.
 
 | Kind | When it fires |
 |---|---|
@@ -62,7 +62,6 @@ The home computer sends six kinds, to every iPhone that is signed in to it, even
 | **Finished chats** | A chat finished working after five minutes or more. Shorter replies, chats you stopped, and chats that other chats sent don't notify |
 | **Held messages** | Switchboard held a message you typed into a large chat that has gone cold. The notification goes out 20 seconds after the hold, unless you answer first. You get one for each held message, and not again for the same chat within 30 minutes of your answer |
 | **Finished tasks** | Something you started from an app finished or failed while no app was showing it. Tasks that a chat sent, and ones you cancelled, don't notify |
-| **Chats not in use** | Chats are open and using memory without doing anything. At most once a day, and only when there is a new one |
 | **Hard limit** | Your budget's hard limit was reached and stopped chats. Once a day, and not on a day you lifted the limit |
 
 A notification that can't be delivered within a day is dropped.
@@ -98,7 +97,6 @@ Open **Settings** and select **Notifications**.
 | **Finished chats** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Held messages** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Finished tasks** | **On your iPhone** | Off on a new home computer | Every iPhone |
-| **Chats not in use** | **On your iPhone** | Off on a new home computer | Every iPhone |
 | **Hard limit** | **On your iPhone** | Off on a new home computer | Every iPhone |
 
 Two more settings apply to every iPhone. The home computer supports them now, and the apps don't show them yet.

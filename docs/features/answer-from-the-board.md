@@ -121,6 +121,31 @@ The permission question is Claude Code's own menu, not a message, so answer it i
 1. Double-click the card to open the chat's terminal.
 2. Choose an option in Claude Code's prompt.
 
+## What a chat still needs from you
+
+The Mac, Windows and Linux app shows this list, the phone apps don't yet. How to use it is in
+[What your agent needs from you](../chats.md#what-your-agent-needs-from-you).
+
+A chat can keep a list of what it needs from you: signing in somewhere, running a command on another computer, a choice
+between two names. The chat's agent adds and closes its own items. It can't tick them for you.
+
+- **From a reply**: when a reply starts or ends by asking you for something in clear words, such as "Please run `make install`" or a list under
+  "What I need from you", Switchboard adds it. It would rather miss a request than add a wrong one. You can dismiss what it adds.
+- **Your part**: tick an item, answer it, or dismiss it. The agent reads that with your next message, or right away with
+  **Send now**. A reply that is running isn't interrupted. A Codex chat that is open hears it with your next message.
+  A message that starts with `/` doesn't take it along, and very long answers may need more than one message.
+- **Items the chat waits for**: they show as the chat's card in **Needs you**, and once only.
+- **Nothing runs by itself**: a command is only there to copy, and you see where a link goes. The list can't answer a
+  permission question.
+- **Secrets**: a key or password in a request is left out. A command that lost one can't be copied, because it wouldn't work.
+  An answer you type goes to the agent as you wrote it, and it's kept on the home computer for a day after the chat got it.
+
+A chat has at most 10 open items. The list stays through a restart, a switch to another model, and sleep. Finished items
+go away after a day, or sooner when there are more than 50. If your whole message is "done" and the list has one open item, that item is ticked. Agents get the
+tool when a chat starts, so chats that are already running get it the next time they start. Claude Code and Codex chats that
+Switchboard starts may change this list without asking you first, unless you have a rule of your own that says otherwise.
+Antigravity decides for itself if it asks, and so does Claude Code in a chat you start in a terminal.
+
 ## Turn the summary on or off
 
 1. Open **Settings**.

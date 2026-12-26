@@ -81,6 +81,9 @@ pub struct Ask {
     pub source: Option<String>,
     /// What the ask was built from (the transcript's mtime), so a new ask resets the controls.
     pub at: String,
+    /// The item of the chat's list it is (#652): answered there, and shown nowhere twice.
+    #[serde(default)]
+    pub todo: Option<String>,
 }
 
 /// What the board card's one button does.
@@ -92,6 +95,8 @@ pub enum Quick {
     Fix,
     /// Selects the chat: the details sheet opens on the card.
     Answer,
+    /// Opens the chat's list, where this item is.
+    List,
 }
 
 fn one_line(s: &str) -> String {
@@ -145,6 +150,7 @@ impl Ask {
             fix: None,
             source: None,
             at: String::new(),
+            todo: None,
         }
     }
 
@@ -152,6 +158,7 @@ impl Ask {
     pub fn from_api(a: &ApiAsk, need: Option<&str>) -> Ask {
         let mut k = Ask::open(a.summary.as_deref().filter(|s| !s.trim().is_empty()).or(need));
         k.source = text(a.source.as_deref(), 40);
+        k.todo = a.todo.clone().filter(|t| !t.is_empty());
         k.at = match &a.at {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(serde_json::Value::Number(n)) => n.to_string(),
@@ -237,6 +244,9 @@ impl Ask {
     /// The board card's one button: its label and what it does. A choice with assumptions to check, questions and
     /// open replies need the full card, so the button only selects the chat.
     pub fn quick(&self) -> (String, Quick) {
+        if self.todo.is_some() {
+            return ("Open the list".into(), Quick::List);
+        }
         match self.kind {
             AskKind::Choose if self.assumptions.is_empty() => match self.options.iter().position(|o| o.recommended) {
                 Some(i) => {

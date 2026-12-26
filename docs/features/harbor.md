@@ -23,9 +23,12 @@ Linux). It's also in the **View** menu and the command palette. The app remember
 | Is done | Lies at its computer's jetty |
 | Was working when its computer went out of reach | Waits at sea |
 
-A sub-chat is a small boat on a line behind the ship of the chat it belongs to, also when it runs on another computer. Its
-lantern is lit while the chat is in use. When a sub-chat needs you, its light goes up, its name shows, and the ship
-brings it in close. A ship has at most three boats. Click it for the full list of its sub-chats.
+A sub-chat is a small boat on a line behind the ship of the chat it belongs to, also when it runs on another computer.
+Its lantern is lit while the chat is in use. When a sub-chat needs you, its lantern goes up and turns red, and the ship
+brings it in close. Point at a boat to see its name, or click the ship for the names of all its boats. A ship has at
+most three boats. With more sub-chats, the third boat stands for all the others and shows how many, such as "98 more".
+Its lantern turns red when one of them needs you. A sub-chat nobody used for days has no boat, unless it needs you.
+Click the ship or the boat with the number for the full list of its sub-chats.
 
 A lighthouse goes dark while its computer is off. Tasks that Claude sent to another computer have no ship. They stay
 on the board, under **Sent by Claude**.

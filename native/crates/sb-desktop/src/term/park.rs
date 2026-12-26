@@ -2,7 +2,7 @@
 //! terminal attached on the hub tells it a chat is in use: a tab left open behind others used to keep its chat
 //! running for good. So a chat's tab that has not been on screen for `PARK_AFTER` closes its connection and keeps
 //! everything it shows (the last screen, the scrollback, its title). Shown again it connects at once; if its chat
-//! was stopped meanwhile, the tab brings it back as any stopped tab does (revive.rs).
+//! was stopped meanwhile, the tab asks whether to start it, as any sleeping chat's does (asleep.rs).
 //!
 //! The tab showing in each window never lets go, so the chat in front is never stopped. A chat that is working
 //! stays attached too, and is looked at again once it is quiet. A shell on this computer is never let go of.

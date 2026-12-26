@@ -52,7 +52,7 @@ The states mean:
 | **Running** | The chat is running now, whether Claude is working, waiting or idle |
 | **Archived** | The chat was archived in the Claude app |
 | **Replaced** | A newer chat continues it, after **Start fresh** or after it moved to another computer |
-| **Quiet** | Every other chat, including one that is asleep. It wakes up when you open it |
+| **Quiet** | Every other chat, including one that is asleep |
 
 A thread is a chat together with the newer chats that continued it. With **One row per thread** on, a thread
 shows as one row for its newest chat that matches your search. **Sent by Claude** narrows the list to tasks that
@@ -77,7 +77,7 @@ Select a row. The details on the right show:
 
 | Button | What it does |
 |---|---|
-| **Open terminal** | Opens the chat's terminal, and wakes the chat up first if it's asleep. Double-clicking a row does the same. Under the button, **It's running** shows for a running chat, and **Re-reads 290k** says how much Claude would read again in one that isn't |
+| **Open terminal** | Opens the chat's terminal. A chat that's asleep opens to read, and asks whether to start it. Double-clicking a row does the same. Under the button, **It's running** shows for a running chat, and **Re-reads 290k** says how much Claude would read again in one that isn't |
 | **Start fresh** | Opens a new chat from a summary of this one. The old chat stays in History |
 | **Open in Claude** | Opens the chat's page on claude.ai, when it has one |
 | **Compact into one chat** | For a thread: writes one summary of all its chats and opens a new chat from it. The old chats stay |

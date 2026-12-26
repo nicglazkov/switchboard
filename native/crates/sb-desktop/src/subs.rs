@@ -145,8 +145,12 @@ impl BoardView {
             return el;
         }
         let (need, run) = board::subs_count(keys.iter().filter_map(|k| c.app.snap.session(k)), c.now);
-        let line = board::subs_line_in(keys.len(), need, run, c.card_w - 34.);
         let shown = self.subs_showing(c.app, b, &parent.key);
+        let open: u32 =
+            keys.iter().filter_map(|k| crate::foryou::on_row(c.app.snap.session(k)?, c.cx)).map(|n| n.open).sum();
+        // (unfolded, each row says its own)
+        let mine = if shown.folded && open > 0 { format!(", {open} for you") } else { String::new() };
+        let line = board::subs_line_in(keys.len(), need, run, c.card_w - 34. - mine.len() as f32 * 6.2) + &mine;
         let rows: Vec<&Session> = shown.rows.iter().filter_map(|k| c.app.snap.session(k)).collect();
         let n = rows.len();
         div()
@@ -282,13 +286,32 @@ impl BoardView {
             .items_center()
             .min_w_0()
             .child(branch(&c.t, last))
-            .child(self.sub_cell(c, s, parent, "sub-b", self.sel.as_deref() == Some(s.key.as_str()), c.card_w < NARROW))
+            .child(self.sub_cell(
+                c,
+                s,
+                parent,
+                "sub-b",
+                self.sel.as_deref() == Some(s.key.as_str()),
+                c.card_w < NARROW,
+                None,
+            ))
             .into_any_element()
     }
 
     /// One sub-chat on one line: its agent, its name, its computer when that's another one, and how it's doing.
     /// `id` sets the board's row and the list's apart.
-    pub fn sub_cell(&self, c: &Ctx, s: &Session, parent: &Session, id: &str, on: bool, narrow: bool) -> AnyElement {
+    /// `of`: the row's place in the list, from 0, for a screen reader. None under a card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sub_cell(
+        &self,
+        c: &Ctx,
+        s: &Session,
+        parent: &Session,
+        id: &str,
+        on: bool,
+        narrow: bool,
+        of: Option<usize>,
+    ) -> AnyElement {
         let t = c.t;
         let live = c.app.live_of(s, c.now, None);
         let say = Say::of(live.kind, Column::of(s.lamp(c.now)));
@@ -335,8 +358,12 @@ impl BoardView {
             .cursor_pointer()
             .when(on, |d| d.bg(t.sel))
             .when(!on, |d| d.hover(move |st| st.bg(hover)))
-            .role(Role::Button)
+            .role(if of.is_some() { Role::ListBoxOption } else { Role::Button })
             .aria_label(tip.clone())
+            .aria_selected(on)
+            .when_some(of, |d, i| d.aria_position_in_set(i))
+            // The search keeps the keyboard, and the arrows' row is what a screen reader reads.
+            .when(on && of.is_some(), |d| d.aria_active_descendant())
             .tooltip(ui::tip_text(tip))
             .on_mouse_down(
                 MouseButton::Right,
@@ -355,6 +382,7 @@ impl BoardView {
             .child(ui::line(s.topic.clone()).flex_1())
             .when(s.star, |d| d.child(ui::icon("star-on", 11., t.cold).flex_none()))
             .when(away, |d| d.child(ui::machine_icon(&s.machine, 12., t.faint).flex_none()))
+            .children(self.list_chip(c, s, true))
             .child(if dot {
                 div().flex_none().size(px(6.)).mr(px(2.)).rounded_full().bg(if old { t.faint } else { ink })
             } else {

@@ -458,11 +458,13 @@ impl Live {
             for x in &mut q.boats {
                 let b = boats.iter().find(|b| b.id == x.chat);
                 x.gone = b.is_none();
-                x.named = b.is_some_and(|b| h.needs(b));
+                let needs = b.is_some_and(|b| h.needs(b));
+                // Its lamp says that it needs you. Three names at one ship would hide what they name.
+                x.named = b.is_some_and(|b| b.named);
                 let there = b.is_some_and(|b| h.computers.iter().all(|m| m.id != b.computer || m.online));
                 let lit = b.is_some_and(|b| there && !matches!(b.doing, Doing::Finished | Doing::Stopped));
                 g.to(&mut x.out, yes(b.is_some() && x.place.is_some()), 0.);
-                g.to(&mut x.sign, yes(x.named), 0.);
+                g.to(&mut x.sign, yes(needs), 0.);
                 g.to(&mut x.glow, yes(lit), 0.);
                 // The ship and its boats stand out together.
                 g.to(&mut x.hot, yes(b.is_some_and(|b| hot(b)) || hot(c)), 0.);
@@ -614,9 +616,9 @@ impl Live {
             put(s.line, line * M4::scale(v3(long, a.out, a.out)), stuff, true);
             let [x, y, z] = parts::LANTERN;
             let (glow, sign) = (b.glow.v.clamp(0., 1.), b.sign.v.max(0.));
-            // Lit like the ship's windows, and bigger and brighter when it needs you.
-            let (dark, warm, call) = (hex(0x31436a), hex(0xffc06a), hex(0xff9a2e));
-            let color = [0, 1, 2].map(|i| mix(dark[i], warm[i], glow));
+            // Lit like the ship's windows, and bigger, higher and red when it needs you: it has no name beside it.
+            let (dark, warm, call) = (hex(0x31436a), hex(0xffc06a), hex(0xff2f4e));
+            let color = [0, 1, 2].map(|i| mix(mix(dark[i], warm[i], glow), call[i], sign.min(1.)));
             let shine = [0, 1, 2].map(|i| mix(warm[i] * 0.7 * glow, call[i] * 1.2, sign.min(1.)));
             let (r, up) = (0.08 + 0.05 * sign, RAISED * sign);
             if sign > 0.01 {
@@ -626,7 +628,7 @@ impl Live {
             put(s.basics.bulb, ball, Paint { color, glow: shine, ..Paint::new(0, 0.3, 0., 0.) }, false);
             if sign > 0.01 {
                 let size = 0.6 * sign.min(1.) * (0.6 + 0.4 * look.lamps);
-                let halo = Paint::new(0xffb75e, 1., 0., 0.).kind(model::Kind::Halo, 0.3 + 0.35 * look.lamps);
+                let halo = Paint::new(0xff4a62, 1., 0., 0.).kind(model::Kind::Halo, 0.3 + 0.35 * look.lamps);
                 put(s.basics.quad, stand(ball.point(V3::ZERO), M4::ONE, size * a.out), halo, false);
             }
         }
@@ -833,6 +835,7 @@ mod tests {
             computer: (*on).into(),
             doing: *doing,
             under: None,
+            named: false,
         };
         Harbor {
             computers: [("studio", Kind::Home), ("laptop", Kind::Laptop)].map(computer).into(),
@@ -989,12 +992,18 @@ mod tests {
         let m = map(&l, &h, &view);
         let mark = |id: &str| m.find(&What::Chat(id.into())).cloned();
         assert!(["s0", "s2", "s3"].iter().all(|id| mark(id).is_some_and(|m| !m.named)) && mark("s1").is_none());
-        // One needs you: the ship brings it to the front, and only the boat has the light and the name.
+        // One that stands for many has its name up, but no light.
+        h.chats.iter_mut().filter(|c| c.id == "s3").for_each(|c| c.named = true);
+        l.apply(&h, true);
+        assert!(map(&l, &h, &view).find(&What::Chat("s3".into())).is_some_and(|m| m.named));
+        assert!(l.ships.iter().flat_map(|q| &q.boats).all(|b| b.sign.v < 0.5));
+        // One needs you: the ship brings it to the front, and only the boat has the light. Its name waits until you point at it.
         h.chats.iter_mut().filter(|c| c.id == "s2").for_each(|c| c.doing = Doing::NeedsYou);
         l.apply(&h, true);
         let m = map(&l, &h, &view);
         let named = |id: &str| m.find(&What::Chat(id.into())).map(|m| m.named);
-        assert_eq!((named("a"), named("s2"), named("s0")), (Some(false), Some(true), Some(false)));
+        assert_eq!((named("a"), named("s2"), named("s0")), (Some(false), Some(false), Some(false)));
+        assert!(l.ships.iter().flat_map(|q| &q.boats).all(|b| (b.sign.v > 0.5) == (b.chat == "s2")));
         assert_eq!(l.first, l.ships.iter().find(|q| q.chat == "a").map(|q| q.id));
         assert!(l.traffic.seen().any(|s| Some(s.id) == l.first && s.at.z > 5.), "in front");
         // Its ship's chat ends: the boats leave with it.

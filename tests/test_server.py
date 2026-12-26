@@ -505,11 +505,11 @@ class HttpTest(unittest.TestCase):
 
     def test_each_kind_of_notification_can_be_turned_off(self):
         st, b = self.req('/api/prefs')
-        self.assertEqual([n['key'] for n in json.loads(b)['notify_kinds']], ['ask', 'finished', 'held', 'jobs', 'cleanup', 'budget'])
+        self.assertEqual([n['key'] for n in json.loads(b)['notify_kinds']], ['ask', 'finished', 'held', 'jobs', 'budget'])
         self.assertTrue(all(n['on'] for n in json.loads(b)['notify_kinds']))
         st, b = self.req('/api/prefs', {'notify': {'held': False}})
         self.assertEqual(st, 200, b)
-        self.assertEqual(json.loads(b)['notify'], {'ask': True, 'finished': True, 'held': False, 'jobs': True, 'cleanup': True, 'budget': True})
+        self.assertEqual(json.loads(b)['notify'], {'ask': True, 'finished': True, 'held': False, 'jobs': True, 'budget': True})
         self.assertEqual(self.req('/api/prefs', {'notify': {'held': 'no'}})[0], 400)
         self.assertEqual(self.req('/api/prefs', {'notify': {'spam': True}})[0], 400)
         try:
@@ -712,7 +712,7 @@ class OddBodiesTest(unittest.TestCase):
              '/api/event': ['machine', 'session_id', 'event', 'why', 'ctx', 'ts', 'cache_expires_at', 'title', 'idle'],
              '/api/term': ['machine', 'sid', 'bg'], '/api/setup_fix': ['machine', 'fix'], '/api/chrome': ['machine', 'sid', 'chrome_machine'],
              '/api/compact': ['machine', 'sid'], '/api/dispatch': ['from', 'machine', 'task', 'folder', 'mode'],
-             '/api/cleanup': ['action', 'items', 'machine', 'sid', 'pid'], '/api/tabs': ['device', 'tabs'],
+             '/api/cleanup': ['action', 'items', 'machine', 'sid', 'pid'], '/api/tabs': ['device', 'tabs', 'drafts'], '/api/wake': ['machine', 'sid', 'how'],
              '/api/groups': ['op', 'id', 'name', 'color', 'members', 'thread', 'index'], '/api/route': ['prompt', 'folder', 'chrome_machine'],
              '/api/library/connect': ['tool', 'machine', 'on'], '/api/library/attach': ['machine', 'sid', 'tools'],
              '/api/library/update': ['tool', 'auto', 'when'], '/api/live': ['job', 'token'], '/api/job/cancel': ['job'],

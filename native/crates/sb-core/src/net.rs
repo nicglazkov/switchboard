@@ -993,10 +993,15 @@ impl Client {
         })
     }
 
-    /// v2: POST /api/cleanup, as the card sends it (stop a list, or keep one).
-    pub fn cleanup(&self, body: &serde_json::Value) -> Result<serde_json::Value, CoreError> {
+    /// POST /api/wake: what a sleeping chat offers, or with `how` its start. The server's 404 is an older one.
+    pub fn wake(&self, machine: &str, sid: &str, how: Option<&str>) -> Result<crate::asleep::ApiWake, CoreError> {
+        let mut body = serde_json::json!({"machine": machine, "sid": sid});
+        if let Some(how) = how {
+            body["how"] = how.into();
+        }
         self.with_base(|base| {
-            Ok(serde_json::from_slice(&self.post_json(base, "/api/cleanup", body)?).unwrap_or_default())
+            serde_json::from_slice(&self.post_json(base, "/api/wake", &body)?)
+                .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
         })
     }
 
@@ -1562,6 +1567,33 @@ impl Client {
             (None, None) => String::new(),
         };
         self.get_json(&format!("/api/transcript/{}/{}{at}", enc(machine), enc(sid)))
+    }
+
+    /// GET /api/todo/<machine>/<sid>
+    pub fn todo(&self, machine: &str, sid: &str) -> Result<crate::todo::ApiList, CoreError> {
+        self.get_json(&format!("/api/todo/{}/{}", enc(machine), enc(sid)))
+    }
+
+    /// POST /api/todo. The same one twice is fine, so it can be sent again.
+    pub fn todo_act(&self, body: &serde_json::Value) -> Result<crate::todo::ApiDone, CoreError> {
+        self.with_base(|base| {
+            let (status, raw) = self.post_raw(base, "/api/todo", body)?;
+            let done: crate::todo::ApiDone = serde_json::from_slice(&raw).unwrap_or_default();
+            if status == 409 && done.item.is_some() {
+                return Ok(crate::todo::ApiDone { changed: true, ..done });
+            }
+            check(status, &raw)?;
+            Ok(done)
+        })
+    }
+
+    /// POST /api/todo/send
+    pub fn todo_send(&self, machine: &str, sid: &str) -> Result<crate::todo::ApiSent, CoreError> {
+        let body = serde_json::json!({"machine": machine, "sid": sid});
+        self.with_base(|base| {
+            let out = self.post_json(base, "/api/todo/send", &body)?;
+            serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
     }
 
     /// GET /api/asks/<machine>/<sid>

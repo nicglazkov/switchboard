@@ -944,7 +944,7 @@ class HelperTest(unittest.TestCase):
         self.assertIn(flags[1], argv)
         tool = self.sb.codex_tool(run)
         listed = self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}, tool, self.sb.CODEX_TOOLS)['result']['tools']
-        self.assertEqual({t['name'] for t in listed}, {'machines', 'start_chat', 'tell_chat', 'check'})
+        self.assertEqual({t['name'] for t in listed}, {'machines', 'start_chat', 'tell_chat', 'check', 'user_todo'})
         no = self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'run_on'}}, tool, self.sb.CODEX_TOOLS)
         self.assertEqual(no['error']['code'], -32602)
         self.sb.hub = lambda method, path, body=None: self.sent.append(body) or {'ok': True, 'id': body['id'], 'machine': 'desk'}
@@ -972,7 +972,7 @@ class HelperTest(unittest.TestCase):
         self.assertTrue(self.sb.codex_tool_flags(run))
         self.assertIn('start_chat', names())
         self.sb.remember_identity({'options': {'chat_starts': False}, 'machine': 'desk'})
-        self.assertEqual(self.sb.codex_tool_flags(run), [])
+        self.assertTrue(self.sb.codex_tool_flags(run))  # (user_todo and check stay)
         self.assertFalse({'start_chat', 'tell_chat'} & names())
         self.assertIn('check', names())
 

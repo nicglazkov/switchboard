@@ -46,6 +46,34 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.27",
+        &[
+            Added(&[
+                "Each chat has a list of what its agent still needs from you. Tick things off, answer or copy a command, and the agent hears it with your next message. Not on phones yet.",
+                "In a Claude Code chat started with this version, the agent can add to that list itself. When a reply clearly asks you to do something, that can go on there by itself too.",
+                "The board has a button for what all your chats need, and Cmd+Shift+Y opens the list.",
+            ]),
+            Changed(&[
+                "Server: update the home computer first and then your other computers. The list and the new rules for sleeping chats need this version on both.",
+                "A sleeping chat opens right away so you can read it, and asks before it starts. Claude Code chats can also start from a summary. The phone apps don't have this yet.",
+                "What you type to a chat and haven't sent is kept on the computer you typed it on, for up to 30 days.",
+                "Chats sleep sooner when their computer is short of memory. They stay up while you have unsent text in the app, or while a permission or a question with buttons is open.",
+                "Idle Codex chats go to sleep now too, on Mac and Linux.",
+                "In the harbor, a ship with more than three sub-chats shows how many more there are on its last boat. Point at a boat to see its name.",
+                "The list of sub-chats keeps your place when the one you have open disappears, and screen readers say which row you're on.",
+            ]),
+            Fixed(&[
+                "If you signed in to Antigravity before you had Switchboard, the Gemini models now show up without pressing Check again in Accounts. That's on Mac and Linux.",
+                "When you switch a chat to Antigravity, its own list no longer gets an extra empty chat.",
+                "A Claude Code chat that was stopped before it answered no longer says it's working.",
+                "In the evening, the harbor's beam no longer turns the water and the ships in it white.",
+            ]),
+            Removed(&[
+                "The strip about chats that aren't in use is gone, and so is its iPhone notification. Idle chats go to sleep without it.",
+            ]),
+        ],
+    ),
+    (
         "0.9.26",
         &[
             Added(&[
@@ -1216,6 +1244,7 @@ const WORDING: &[(&str, &str, &str)] = &[
     ("Redraw (Cmd+Shift+R)", "Redraw (Ctrl+Shift+R)", "Redraw (Ctrl+Shift+R)"),
     ("(Cmd+K, Cmd+T)", "(Ctrl+K, Ctrl+T)", "(Ctrl+K, Ctrl+T)"),
     ("Cmd+1 to 9", "Ctrl+1 to 9", "Ctrl+1 to 9"),
+    ("Cmd+Shift+Y", "Ctrl+Shift+Y", "Ctrl+Shift+Y"),
     (
         "the View menu and Shift Cmd L",
         "the menu at the top right and Ctrl+Shift+L",

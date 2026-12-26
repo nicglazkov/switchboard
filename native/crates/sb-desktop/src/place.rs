@@ -196,6 +196,9 @@ impl Render for TermWindow {
                     window.remove_window();
                 }
             }))
+            .on_action(cx.listener(|this, _: &crate::view::WhatForMe, window, cx| {
+                this.tab.read(cx).for_you(cx).update(cx, |l, cx| l.toggle(window, cx))
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -223,7 +226,7 @@ impl BoardView {
                         tab
                     }
                     None => cx.new(|cx| {
-                        TermTab::new(if alive { Start::Chat(key.clone()) } else { Start::Resume(key.clone()) }, cx)
+                        TermTab::new(if alive { Start::Chat(key.clone()) } else { Start::Stopped(key.clone()) }, cx)
                     }),
                 };
                 self.place(tab, place, cx);

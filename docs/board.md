@@ -61,6 +61,8 @@ A card in the first four columns shows:
   "Resume 290k, fresh 91k" or "Working".
 - The chat's size in tokens, replaced by **expensive** on a chat of 150k tokens or more, or by
   **re-reads 312k** once that chat is cold.
+- **3 for you** when its agent needs something from you, with a red dot when it can't go on without it. Click it to
+  open the list. See [What your agent needs from you](chats.md#what-your-agent-needs-from-you).
 - The flags button at the right edge, with the number of launch flags the chat runs with. Click it to change
   them.
 
@@ -85,7 +87,9 @@ needs you or works, they fold on their own.
 
 **Show all** opens a list of all of them beside the board. Search it, or choose **Needs you**, **Working** or
 **Done**. Click one to see its details, and go back to the same place in the list. The arrow keys, ++enter++ and
-++esc++ work there too. The chat's details and the button at its top right open the same list.
+++esc++ work there too, and a screen reader says which row and which filter you're on. If the sub-chat you have open
+disappears, you're back in the list, on the next one. The chat's details and the button at its top right open the same
+list.
 
 A sub-chat that asks you something also gets a card in **Needs you**, with a line saying which chat it came from.
 Click that line to go to that chat. When the chat above needs you too, the sub-chat has only that card. When more than
@@ -153,16 +157,16 @@ what each next step would cost and every action.
 ### Open a chat's terminal
 
 Double-click a card, or select it and press ++enter++. The chat opens in a terminal tab. A chat that's
-asleep wakes up first. See [Terminals](terminals.md).
+asleep opens to read, and asks whether to start it. See [Terminals](terminals.md).
 
 ### Use a chat's menu
 
 Right-click a card or a **Quiet** row. The menu lists every action for that chat, with what the costly ones
 would use:
 
-- **Open terminal**
+- **Open terminal**, or **Open chat** when it is asleep
 - **Start fresh**
-- **Resume as is**
+- **Start**
 - **Continue on another computer**
 - **Keep running**
 - **Stop**

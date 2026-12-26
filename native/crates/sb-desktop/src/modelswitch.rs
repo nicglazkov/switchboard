@@ -1775,7 +1775,11 @@ impl Render for ModelSwitch {
             .aria_expanded(open)
             .hover(move |s| s.bg(hover))
             .child(au::outline_mark(&t, runs, 15., t.ink2))
-            .child(ui::line(name).max_w(px(170.)))
+            .child(ui::line(name).max_w(px(if window.viewport_size().width <= px(crate::foryou::TIGHT) {
+                96.
+            } else {
+                170.
+            })))
             .child(ui::icon(if open { "up" } else { "down" }, 10., t.dim))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(!open, |d| d.tooltip(ui::tip_text(tip)))

@@ -28,6 +28,7 @@ fn made(computers: usize, chats: usize) -> Harbor {
         computer: id((i * 7 + i / 5) % computers),
         doing: doing[i % 10],
         under: None,
+        named: false,
     };
     // Every other ship has boats, up to three. The last one of a ship with three needs you now and then.
     let boat = |i: usize, j: usize| Chat {
@@ -52,6 +53,7 @@ fn subs() -> Harbor {
         computer: "computer 1".into(),
         doing,
         under,
+        named: false,
     };
     for (n, doing) in [(1usize, Working), (3, Idle), (9, Working)] {
         let ship = format!("ship {n}");

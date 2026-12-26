@@ -65,7 +65,7 @@ class SettingsFlagsAgentTest(RpcBase):
             self.sb.check_flags([['--fast-mode']], self.root, known={'--chrome'})
         argv = self.sb.launch_argv({'flags': got + ['--brief'], 'prompt': 'go'}, exe='claude')
         i = argv.index('--settings')
-        self.assertEqual(json.loads(argv[i + 1]), {'fastMode': True, 'outputStyle': 'Concise'})
+        self.assertEqual(json.loads(argv[i + 1]), {'fastMode': True, 'outputStyle': 'Concise', 'permissions': {'allow': [self.sb.TODO_ALLOW]}, 'env': {self.sb.TODO_ENV: '1'}})
         self.assertNotIn('--fast-mode', argv)
         self.assertEqual(argv[-2:], ['--brief', 'go'])
 

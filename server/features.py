@@ -20,7 +20,9 @@ import library as library_mod
 import nodes as nodes_mod
 import projects as projects_mod
 import serverctl
+import sleep as sleep_mod
 import subchats as subchats_mod
+import todo as todo_mod
 
 SID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 LIVE = ('idle', 'busy', 'waiting')  # a background session that is running (stopped ones report 'stopped' or nothing)
@@ -116,11 +118,13 @@ REAPER_DEFAULTS = {'enabled': True, 'idle_h': 72, 'stalled_h': 12, 'replaced_h':
 IDLE_MIN_H = 72          # an idle background chat younger than three days is never suggested
 ORPHAN_H = 6
 TABS_KEEP = 30 * 86400   # an app that has not sent its tabs for this long is gone; its tabs stop counting
+DRAFTS_KEEP = 7 * 86400  # ... and the unsent text it named keeps no chat up once it wasn't heard of for this long
+SLEEP_CHECK = 'sleep_check'  # a helper that looks for an open call itself, and can stop Codex. Without it: the waits from before, and a chat that asks stays up
+TABS_LOST = '-lost'      # in tabs.json (no device's name): what the devices had said was lost at `at`
 OPEN_TRUST = 300         # while the hub does not answer, the terminals it last listed still count as open for this long
 OPEN_UNKNOWN = "Switchboard can't tell which chats are open right now, so it isn't suggesting any to stop."
 REAPED_KEEP = 200
 STOPPED_SHOW = 86400     # a chat stopped from the card stays there for a day, with Resume
-PUSH_EVERY = 86400       # the "not in use" notification comes at most once a day
 AUTO_H = 0.5             # "Stop idle chats": hours a finished chat stays up after its cache went cold (0 is off)
 AUTO_MIN_H = 0.5         # never sooner: a cold chat costs the same to bring back as to reply to, a warm one does not
 COLD_AFTER = 3600        # with no word on when a chat's cache went cold, it is taken to last this long after its last use
@@ -150,7 +154,6 @@ OPEN_SETTLE = 30         # a chat is not open when every answer of the hub for t
 OPEN_GAP = 60            # nothing asked for this long is a silence too (a poll with a computer that is off takes over half a minute)
 NEVER = float('-inf')
 OPEN_FRESH = 45          # the hub must have said which terminals are open this recently for anything to stop by itself
-CLEANUP_URL = '/?cleanup=1'
 
 
 def _zone():
@@ -235,8 +238,7 @@ class Reaper:
     def __init__(self, app, cfg_path, opened=hub_open_known, has_hub=serverctl.hub_installed):
         self.app, self.cfg_path, self.opened, self.has_hub = app, Path(cfg_path), opened, has_hub
         self.keep_path, self.log_path = app.state_dir / 'keep.json', app.state_dir / 'reaped.json'
-        self.seen_path = app.state_dir / 'cleanup_seen.json'
-        self.tabs_path = app.state_dir / 'tabs.json'
+        self.tabs_path, self._drafts = app.state_dir / 'tabs.json', None
         self.lock, self.busy = threading.Lock(), threading.Lock()
         self._open, self._open_at = (NEVER, set()), NEVER  # (asked when, what counts as open), and the last answer that counts for "not open"
         self._since, self._heard_at = None, NEVER  # since when the hub answers without a gap, and its last answer
@@ -345,25 +347,60 @@ class Reaper:
     # ---- tabs the apps have open. Until 0.9.6 a chat in a tab was never suggested or stopped. Now only a terminal
     # attached on the hub keeps a chat up (the tab in front: the apps let go of a hidden tab's terminal). The list
     # is still taken and kept, so an older app's report is not an error.
-    def set_tabs(self, device, keys):
-        """A desktop app's saved tabs, replacing what it sent before. keys: "machine:sid" or "machine/sid"."""
+    def set_tabs(self, device, keys, drafts=None):
+        """A desktop app's saved tabs, replacing what it sent before. keys: "machine:sid" or "machine/sid". drafts: the
+        chats with text typed and not sent, in the same form. Without it, what the app said of those before stands.
+        They hold while the device is heard of (drafts), so an app sends them again now and then."""
         if not isinstance(device, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}', device):
             raise ValueError('bad device')
         if not isinstance(keys, list) or len(keys) > 200:
             raise ValueError('tabs is a list of up to 200 chats')
-        out = []
-        for k in keys:
-            m = re.fullmatch(r'([a-z0-9]{1,32})[:/]([0-9a-f-]{36})', k) if isinstance(k, str) else None
-            if m:  # anything else (an older key, a tab still starting) is left out, not the whole list
-                out.append(f'{m.group(1)}/{m.group(2)}')
+        if drafts is not None and (not isinstance(drafts, list) or len(drafts) > 200):
+            raise ValueError('drafts is a list of up to 200 chats')
+
+        def chats(ks):  # anything else (an older key, a tab still starting) is left out, not the whole list
+            ms = [re.fullmatch(r'([a-z0-9]{1,32})[:/]([0-9a-f-]{36})', k) for k in ks if isinstance(k, str)]
+            return [f'{m.group(1)}/{m.group(2)}' for m in ms if m]
+        out = chats(keys)
         with self.lock:
             now = self.app.clock()
-            d = jload(self.tabs_path, {})
-            d = {k: v for k, v in (d.items() if isinstance(d, dict) else ())  # an app not seen for weeks is forgotten
-                 if isinstance(v, dict) and isinstance(v.get('at'), (int, float)) and now - v['at'] < TABS_KEEP}
-            d[device] = {'at': now, 'keys': sorted(set(out))}
+            d = self._reports()  # as known here, so a file damaged since is made whole again
+            if not d and durable.broken(self.tabs_path):
+                d = {TABS_LOST: {'at': now}}
+            d = {k: v for k, v in d.items()  # an app not seen for weeks is forgotten
+                 if isinstance(v.get('at'), (int, float)) and now - v['at'] < TABS_KEEP}
+            typed = sorted(set(chats(drafts))) if drafts is not None else (d.get(device) or {}).get('drafts')
+            # says: its last report named the drafts, so it can be trusted to (draft_sure)
+            d[device] = {'at': now, 'keys': sorted(set(out)), 'says': drafts is not None, **({'drafts': typed} if typed is not None else {})}
             jsave(self.tabs_path, d)
+            self._drafts = d
         return len(out)
+
+    def _reports(self):
+        """{device: its last report}. The file is read once: this is asked for every chat."""
+        d = self._drafts
+        if d is None:
+            d = jload(self.tabs_path, {})
+            d = self._drafts = {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+        return dict(d)
+
+    def drafts(self):
+        """{"machine/sid"} with text typed in an app and not sent, as each device last said. It holds for as long as the
+        device is heard of, and DRAFTS_KEEP after."""
+        now, out = self.app.clock(), set()
+        for v in self._reports().values():
+            if isinstance(v.get('drafts'), list) and now - (v.get('at') or 0) < DRAFTS_KEEP:
+                out.update(k for k in v['drafts'] if isinstance(k, str))
+        return out
+
+    def draft_sure(self, key, now):
+        """Would the server know if something was typed in this chat? Only when an app that names drafts is about, and every
+        app that has the chat open is such a one. A stopped terminal loses the text, so the others keep the whole wait."""
+        got = self._reports()
+        if now - (got.pop(TABS_LOST, {}).get('at') or 0) < DRAFTS_KEEP:
+            return False
+        return (any(v.get('says') and now - (v.get('at') or 0) < DRAFTS_KEEP for v in got.values())
+                and all(v.get('says') for v in got.values() if key in (v.get('keys') or []) and now - (v.get('at') or 0) < TABS_KEEP))
 
     def tab_keys(self, now=None):
         """{"machine/sid"} open in a tab of an app that reported in the last TABS_KEEP days. Nothing is decided
@@ -391,9 +428,9 @@ class Reaper:
     def decide(self, machines, now, cfg, keep, opened, asked=False, claude=False):
         """Every background chat (never a terminal one) and leftover process the rules would suggest stopping now:
         [{machine, label, sid, bg_id, title, reason, why, since, idle_h, mb}] (orphans carry pid instead of sid).
-        asked: also the chats that wait on their user, marked `asked` (only the automatic stop takes those, and
-        only on a machine that saves their question first). claude: also the leftover processes Claude started
-        itself (the card lists them only when Settings says so).
+        asked: also the chats whose finished reply ended with a question, marked `asked` (only the automatic stop takes
+        those, and only on a machine that saves the question first), never one with a call open (open_call). claude: also
+        the leftover processes Claude started itself (the card lists them only when Settings says so).
         'command': Claude Code calls a chat busy for as long as a background shell runs under it. One whose turn is
         over with nothing replying is such a chat, held by a command that stays up, and never a 'stalled' one. It
         waits cfg['command_h'] hours from its last message (the card: as long as a stalled one; 0: never)."""
@@ -402,7 +439,7 @@ class Reaper:
             if not m.get('online'):
                 continue
             label = m.get('label') or m['name']
-            notes = 'stop_notes' in (m.get('features') or [])
+            notes = {'stop_notes', SLEEP_CHECK} <= set(m.get('features') or [])  # else nobody would notice a permission it stands at
             rows = [(s, False) for s in m.get('sessions') or []] + [(r, True) for r in m.get('replaced') or []]
             seen = set()
             for s, replaced in rows:
@@ -432,14 +469,13 @@ class Reaper:
                 else:
                     continue
                 why = self.spoken_for(v, bare_ok=reason == 'command')
-                if why and not (asked and notes and why == ASKED):
+                if why and not (asked and notes and why == ASKED and not self.open_call(v)):
                     continue  # old enough, but its user wants it or it is not done: never offered, never stopped
                 d = {'machine': m['name'], 'label': label, 'sid': sid, 'bg_id': s['bg_id'], 'title': s.get('title'),
                      'reason': reason, 'why': why_text(reason, s, now), 'since': since, 'idle_h': int(q // 3600),
-                     'mb': s.get('mb') if isinstance(s.get('mb'), int) else None}
+                     'quiet_s': q, 'mb': s.get('mb') if isinstance(s.get('mb'), int) else None}
                 # was: what it asked, as the apps showed it, should the stop come back without a note of it
-                out.append(dict(d, asked=True, was={'ask': v.get('ask'), 'needs': v.get('needs'),
-                                                       'prompt': v.get('status') == 'waiting'}) if why else d)
+                out.append(dict(d, asked=True, was={'ask': v.get('ask'), 'needs': v.get('needs')}) if why else d)
             out += self.leftovers(m, now, keep, claude)
         out.sort(key=lambda d: -(d['mb'] or 0))
         return out
@@ -472,6 +508,14 @@ class Reaper:
         return out
 
     @staticmethod
+    def open_call(s):
+        """Does this chat stand at a call that a stop would cut off: a permission, a question asked with a tool, or a
+        sub-chat's question? Else what it asked is the end of a finished reply, and an answer wakes it. Its own computer
+        reads the transcript for the same, and there a doubt counts as yes."""
+        ask = s.get('ask') if isinstance(s.get('ask'), dict) else {}
+        return bool(s.get('status') == 'waiting' or s.get('turn_open') is True or s.get('asks') or ask.get('source') == 'question_tool')
+
+    @staticmethod
     def spoken_for(s, bare_ok=False):
         """Why a chat is left alone however long it has sat: its user wants it, or something in it is not done.
         The one list for the card and for "Stop idle chats" (auto_refusal adds what only a stop nobody asked for
@@ -484,6 +528,8 @@ class Reaper:
             return 'it is starred or kept running'
         if s.get('held') or s.get('activity') == 'held':
             return 'a message is held for it'
+        if s.get('draft'):
+            return 'something is typed in it and not sent'
         if (s.get('needs') or s.get('ask') or s.get('status') == 'waiting' or (s.get('state') == 'blocked' and not bare_ok)
                 or s.get('activity') in ('needs', 'parked')):
             return ASKED
@@ -499,7 +545,8 @@ class Reaper:
         held = bool(s.get('held') or self.app.guard.held(m['name'], s.get('sid')))
         if 'activity' not in s:
             s = dict(s, **fleet_mod.derive(s, now, m.get('skew') or 0.0, held, updated=m.get('updated')))
-        return dict(s, held=True) if held else s
+        draft = f'{m["name"]}/{s.get("sid")}' in self.drafts()
+        return dict(s, **({'held': True} if held else {}), **({'draft': True} if draft else {})) if held or draft else s
 
     def decisions(self, cfg=None, snap=None):
         """What the card offers. snap: the session list being put together for the apps (decorate); without one it
@@ -529,6 +576,8 @@ class Reaper:
         """Hours a finished, cold chat is left alone before it stops by itself; 0 when the setting is off."""
         try:
             h = auto_hours(self.app.prefs().get('auto_stop_h'))
+            if self.app.sleep_unset():
+                return 0  # nobody has said anything about it on this server, whose stars may be lost too (#598)
             # prefs.json was lost, and with it whether this was turned off: off until Settings is saved again
             return 0 if durable.broken(self.app.state_dir / 'prefs.json') else h
         except Exception:
@@ -553,11 +602,16 @@ class Reaper:
         """Why this chat must not stop by itself, from what the apps show of it. None: nothing here speaks against
         it (its machine still has the last word, see auto). Anything unknown or missing is a reason. cold_s: how
         long its cache must have been cold (the setting's wait). d: what the rules said of it (decide): a chat
-        they call stalled, one held by a leftover command, or one that asked something, may go only on a machine
-        that saves a note of it first."""
+        they call stalled, one held by a leftover command, or one whose reply ended with a question, may go only on a
+        machine that saves a note of it first."""
         feats = m.get('features') or []
-        if s.get('agent') == 'codex':
+        if s.get('agent') == 'codex' and SLEEP_CHECK not in feats:
             return 'Codex chats are only stopped when you ask'
+        if s.get('agent') == 'codex' and ((d or {}).get('reason') in ('stalled', 'command') or (d or {}).get('asked')):
+            return 'it is not finished'  # its computer keeps no note of what a Codex chat was at
+        subs = s.get('subs') if isinstance(s.get('subs'), dict) else {}
+        if subs.get('working') or subs.get('asking'):
+            return 'a chat under it is still working'
         if not m.get('online') or m.get('agents_ok') is False:
             return 'its computer has not said what is running'
         if 'stop_if_idle' not in feats:
@@ -569,7 +623,7 @@ class Reaper:
         if d.get('reason') == 'command':  # busy only by Claude Code's word: its turn is over, a command stays up
             if s.get('kind') != 'background' or not notes:
                 return 'it is not idle'
-            if why and not (why == ASKED and d.get('asked')):
+            if why and not (why == ASKED and SLEEP_CHECK in feats and d.get('asked') and not Reaper.open_call(s)):
                 return why
             if s.get('status') != 'busy' or s.get('turn_open') is not False or s.get('activity') not in COMMAND_ACTS:
                 return 'it is working'
@@ -580,8 +634,8 @@ class Reaper:
                 return why
             if s.get('status') != 'busy' or s.get('activity') != 'stalled':
                 return 'it is working'
-        elif why == ASKED and notes and d.get('asked'):
-            if s.get('kind') != 'background' or s.get('status') not in ('idle', 'waiting'):
+        elif why == ASKED and notes and SLEEP_CHECK in feats and d.get('asked') and not Reaper.open_call(s):
+            if s.get('kind') != 'background' or s.get('status') != 'idle':
                 return 'it is not idle'
             if s.get('activity') not in ('needs', 'parked', 'quiet') or s.get('state') in ('running', 'working'):
                 return 'it is working'
@@ -627,6 +681,18 @@ class Reaper:
         return dict(cfg, idle_h=wait, archived_h=max(cfg['archived_h'], wait), replaced_h=max(cfg['replaced_h'], wait),
                     stalled_h=max(cfg['stalled_h'], AUTO_STALLED_H, wait),  # the card still offers a stalled chat sooner
                     command_h=self.cmd_wait())  # 0: a chat held by a leftover command is left (the setting, or no check)
+
+    def sleep_wait(self, m, d, acfg, backs):
+        """(hours it stays up once its cache is cold, seconds it has to be quiet) for a chat the rules named (sleep.wait_h).
+        One held by a leftover command, or stalled, has a wait of its own, and an older helper gets the waits from before."""
+        if d['reason'] in ('stalled', 'command') or SLEEP_CHECK not in (m.get('features') or []):
+            return acfg['idle_h'], acfg[d['reason'] + '_h'] * 3600
+        mem = m.get('mem') or {}
+        codex = any(s.get('sid') == d['sid'] and s.get('agent') == 'codex' for s in m.get('sessions') or [])  # its computer reads its box
+        h = sleep_mod.wait_h(acfg['idle_h'], mem.get('free_mb'), mem.get('total_mb'), d.get('mb'), self.key(d) in backs,
+                             codex or self.draft_sure(self.key(d), self.app.clock()))
+        own = acfg['idle_h'] if d['reason'] == 'idle' else acfg[d['reason'] + '_h']
+        return h, max(sleep_mod.QUIET_MIN_H, h if h < acfg['idle_h'] else own) * 3600
 
     def auto_used(self, now):
         """{key: when a resume, relaunch or start of that chat last finished}. Bringing a chat up writes nothing to
@@ -676,12 +742,23 @@ class Reaper:
         wait), a resume or relaunch inside that wait counted as use, then auto_refusal on each as the apps see it."""
         skip, used = self._auto_later, self.auto_used(now)
         acfg = self.auto_cfg(cfg)
+        sooner = dict(acfg, idle_h=min(acfg['idle_h'], sleep_mod.QUIET_MIN_H))  # each chat's own wait follows (sleep_wait)
+        backs = {f'{r.get("machine")}/{r.get("sid")}' for r in self.entries()
+                 if r.get('by') == 'auto' and r.get('sid') and now - (r.get('at') or 0) < sleep_mod.BACK_S}
+        self.drafts()
         keep = set(self.keep())
-        if durable.broken(self.keep_path):
-            return []  # which chats are kept is not known: nothing stops until it is saved again
-        pick = lambda ms: [d for d in self.decide(ms, now, acfg, keep, opened, asked=True)
-                           if d.get('sid') and d['reason'] in AUTO_REASONS and skip.get(self.key(d), 0) <= now
-                           and (self.key(d) not in used or now - used[self.key(d)] >= acfg[d['reason'] + '_h'] * 3600)]
+        if durable.broken(self.keep_path) or durable.broken(self.tabs_path):
+            return []  # which chats are kept, or have unsent text, is not known: nothing stops until it is saved again
+
+        def pick(ms):
+            by, out = {m['name']: m for m in ms}, []
+            for d in self.decide(ms, now, sooner, keep, opened, asked=True):
+                if not d.get('sid') or d['reason'] not in AUTO_REASONS or skip.get(self.key(d), 0) > now:
+                    continue
+                cold_h, quiet = self.sleep_wait(by[d['machine']], d, acfg, backs)
+                if d['quiet_s'] >= quiet and now - used.get(self.key(d), NEVER) >= quiet:
+                    out.append(dict(d, cold_s=cold_h * 3600, wait_s=quiet))
+            return out
         if not pick(self.app.fleet.snapshot()['machines']):
             return []  # the usual answer, and a cheap one
         snap = self.app.sessions(all=True)  # as the apps see them (held messages, hook pings, stars), hidden chats too
@@ -692,14 +769,14 @@ class Reaper:
         out = []
         for d in pick(snap['machines']):
             m, r = rows.get((d['machine'], d['sid']), (None, None))
-            if (r is not None and self.auto_refusal(m, self.seen(m, r, now), now, acfg['idle_h'] * 3600, d) is None
+            if (r is not None and self.auto_refusal(m, self.seen(m, r, now), now, d['cold_s'], d) is None
                     and not self.auto_waited_on(d['machine'], d['sid'])):
                 out.append(d)
         return out
 
     def auto(self, cfg):
         """Stop idle chats, when the setting is on: a few at a time, each one checked three times. The server's own
-        view first (auto_due), again after its machine was asked for a fresh list, and last by the machine itself,
+        view first (auto_due), again right before its stop with a fresh list from its machine, and last by the machine itself,
         which stops the chat only if nothing would be cut off at that moment (the agent's stop with if_idle).
         The same look cleans up the leftover processes Claude started itself. And, whether the setting is on or
         not, since they stop nothing: it starts the day's look at one chat with a scheduled task, and drops the
@@ -718,22 +795,17 @@ class Reaper:
         if not on:
             return []
         opened = self.open_now()
-        todo = self.auto_due(cfg, now, opened)[:AUTO_BATCH] if self._sure() else []  # a hub that does not answer may have terminals open
+        todo = self.auto_due(cfg, now, opened)[:AUTO_BATCH] if self.open_sure() else []  # a hub that does not answer may have terminals open
         if not todo:
             return []
-        for name in {d['machine'] for d in todo}:
-            self.app.fleet.poll_one(name)
-        self._open = (NEVER, self._open[1])  # asked again: a terminal opened a moment ago counts
-        opened = self.open_now()
-        still = {self.key(d): d for d in self.auto_due(cfg, now, opened)} if self._sure() else {}
-        feats = {m['name']: m.get('features') or [] for m in self.app.fleet.snapshot()['machines']}
-        acfg, stopped = self.auto_cfg(cfg), []
-        for k in [self.key(d) for d in todo]:
-            d = still.get(k)
+        stopped = []
+        for k, name in [(self.key(d), d['machine']) for d in todo]:
+            d = self.auto_still(cfg, k, name)
             if not d:
-                continue  # used, opened, starred or asked about since the first look
+                continue  # used, opened, starred, typed in or asked about since the first look
+            feats = {m['name']: m.get('features') or [] for m in self.app.fleet.snapshot()['machines']}
             # idle_s: the wait, so the machine can hold its own clock and the chat's process against it
-            req = {'verb': 'stop', 'sid': d['sid'], 'if_idle': True, 'idle_s': int(acfg[d['reason'] + '_h'] * 3600)}
+            req = {'verb': 'stop', 'sid': d['sid'], 'if_idle': True, 'idle_s': int(d['wait_s'])}
             if 'stop_notes' in feats.get(d['machine'], ()):  # an older helper is sent what it always was
                 cmd = self.cmd_wait()
                 if d.get('asked'):
@@ -768,8 +840,6 @@ class Reaper:
                                    'text': was.get('needs') if isinstance(was.get('needs'), str) and was['needs'].strip()
                                    else said if isinstance(said, str) and said.strip() else ASKED_TEXT}, now)
             if note:
-                if (d.get('was') or {}).get('prompt'):
-                    note['prompt'] = True  # it was stopped at a prompt, which only the person can answer
                 self.note_put(k, note)
             self._log(dict({'at': now, 'machine': d['machine'], 'sid': d['sid'], 'title': d.get('title'), 'reason': d['reason'],
                             'mb': d['mb'], 'idle_h': d['idle_h'], 'by': 'auto'}, **({'note': note['kind']} if note else {})))
@@ -779,6 +849,15 @@ class Reaper:
             for name in {k.split('/', 1)[0] for k in stopped}:
                 self.app._refresh_soon(name, 1)
         return stopped
+
+    def auto_still(self, cfg, key, machine):
+        """The chat with this key as auto_due names it now, right before its stop, or None: the stop of the one before it
+        can take a minute. Its machine and the hub are asked again first, since they take the longest."""
+        self.app.fleet.poll_one(machine)
+        self._open = (NEVER, self._open[1])  # asked again: a terminal opened a moment ago counts
+        opened = self.open_now()
+        due = self.auto_due(cfg, self.app.clock(), opened) if self.open_sure() else []
+        return next((d for d in due if self.key(d) == key), None)
 
     def auto_procs(self, now):
         """Leftover processes Claude started itself, six hours old: stopped without a click, one machine a look.
@@ -928,36 +1007,18 @@ class Reaper:
                 out[(r['machine'], r['sid'])] = r
         return out
 
-    # ---- after each poll: tell the phone when there is something new to clean up (once a day at most)
+    # ---- after each poll. Nobody is told about chats that could stop: that is Switchboard's own work (#645)
     def run(self):
         if not self.busy.acquire(blocking=False):
             return
         try:
             cfg = self.config()
+            if cfg['enabled']:
+                self.open_now()  # at every poll: only answers without a gap say that a chat is not open (_heard)
             try:
                 self.auto(cfg)  # with the card off it stops nothing: only the day's look at scheduled chats is left
             except Exception:
                 log('stopping idle chats failed: ' + traceback.format_exc())
-            if not cfg['enabled'] or not self.open_known():
-                return  # (which chats are open is not known: what was seen stays seen, so nothing is told twice)
-            now, items = self.app.clock(), self.decisions(cfg)
-            try:  # what stops by itself is nobody's to hear about: the notification says "only if you say so"
-                self.auto_marks(items, None, now)
-                items = [d for d in items if not d.get('auto')]
-            except Exception:
-                pass
-            seen = jload(self.seen_path, {})
-            was = json.dumps(seen, sort_keys=True)
-            keys = {self.key(d) for d in items}
-            new = [d for d in items if self.key(d) not in seen.get('keys', {})]
-            seen['keys'] = {k: seen.get('keys', {}).get(k, now) for k in keys}  # forget what went away
-            tell = new and now - (seen.get('pushed') or 0) >= PUSH_EVERY
-            if tell:
-                seen['pushed'] = now
-            if json.dumps(seen, sort_keys=True) != was:  # not at every poll: each write is forced to disk
-                jsave(self.seen_path, seen)  # written down first: a push that fails is not sent again at every poll
-            if tell:
-                self.app._push(*self.notice(items, bool(self.auto_wait())), 'cleanup', 'cleanup')
         except Exception:
             log('cleanup failed: ' + traceback.format_exc())
         finally:
@@ -966,16 +1027,6 @@ class Reaper:
     @staticmethod
     def key(d):
         return f'{d["machine"]}/{d.get("sid") or "pid:" + str(d.get("pid"))}'
-
-    @staticmethod
-    def notice(items, auto=False):
-        """The words of the notification. With "Stop idle chats" on, these are the ones it would not stop itself."""
-        n, mb = len(items), sum(d['mb'] or 0 for d in items)
-        what = 'chat isn\'t' if n == 1 else 'chats aren\'t'
-        title = f'{n} {what} in use'
-        body = (f"They're using {mb_text(mb)}. " if mb and n > 1 else f"It's using {mb_text(mb)}. " if mb else '') + \
-            ('Tap to take a look. These stop only if you say so.' if auto else 'Tap to take a look. Nothing stops unless you say so.')
-        return title, body, CLEANUP_URL
 
     # ---- what a person asked for
     def stop(self, items):
@@ -1087,7 +1138,9 @@ class Reaper:
             stopped.append({'machine': r['machine'], 'label': self.app._label(r['machine']), 'sid': r['sid'],
                             'title': s.get('title') or r.get('title'), 'reason': r.get('reason'), 'at': r['at'], 'mb': r.get('mb'),
                             'by': r.get('by') or 'user'})
-        out = {'ok': True, 'enabled': cfg['enabled'], 'items': items, 'count': len(items),
+        for d in items:
+            d.pop('quiet_s', None)
+        out = {'ok': True, 'enabled': cfg['enabled'], 'show': False, 'items': items, 'count': len(items),  # show: for older apps only
                'mb': sum(d['mb'] or 0 for d in items), 'stopped': stopped}
         if cfg['enabled'] and not self.open_known(snap is not None):
             out['note'] = OPEN_UNKNOWN  # the list is short because of this, not because every chat is in use
@@ -1148,7 +1201,7 @@ class Reaper:
                         # nobody chose this stop, so it moves nothing: the chat stays on the board as long as it
                         # would have running, and goes to Older when it would have
                         s['stale'] = snap.get('now', r['at']) - (s.get('active') or s.get('mtime') or r['at']) > fleet_mod.STALE_OPEN
-        snap['cleanup'] = {k: rep[k] for k in ('items', 'count', 'mb', 'stopped', 'note') if k in rep}
+        snap['cleanup'] = {k: rep[k] for k in ('show', 'items', 'count', 'mb', 'stopped', 'note') if k in rep}
         try:
             if old_notes:
                 self.forget(self.notes_path, old_notes)
@@ -2365,6 +2418,7 @@ class Dispatch:
         self.polled = {}
         self.threads, self.reaper, self.stars, self.later = None, None, None, None  # Features hands them over: origins follow threads, stops respect Keep and stars
         self.subs = None  # subchats.SubChats: tasks with `sub` are the sub-chats a chat started
+        self.todo = None  # todo.Todo
         self.passing = threading.Lock()
         self.arriving = {}  # {id: Event} of tasks on their way in: not unknown, and not lost for having no job yet
         # {"machine/sid": {'machine', 'sid', 'id', 'at'}}: the chat that sent this one, or {'mine': True, 'at'} once
@@ -2843,7 +2897,7 @@ class Dispatch:
     def decorate(self, snap):
         self.mark(snap['machines'])
         snap['origins'] = True  # rows say who sent them: an app need not guess from "(for <machine>)" names
-        snap['features'] = [subchats_mod.FEATURE]  # what this server can do that an older one would leave out without a word
+        snap['features'] = [subchats_mod.FEATURE, todo_mod.FEATURE]  # what an older server would leave out without a word
 
     # ---- after each poll: follow the tasks nobody is checking, and stop the ones that are finished
     def after_poll(self):
@@ -2936,7 +2990,7 @@ class Dispatch:
         if self.app.guard.held(name, sid):
             return
         if self.reaper is not None:
-            if k in self.reaper.keep() or not self.reaper.open_sure() or (name, row.get('bg_id')) in self.reaper.open_now():
+            if k in self.reaper.drafts() or k in self.reaper.keep() or not self.reaper.open_sure() or (name, row.get('bg_id')) in self.reaper.open_now():
                 return  # (the hub does not say what is open: looked at again after the next poll)
         if Reaper.spoken_for(dict(row, star=bool(self.stars and self.stars.starred(name, sid)))):
             return
@@ -3840,6 +3894,11 @@ class Started:
                 self.dispatch.subs.mark(snap['machines'])
         except Exception:
             log('started: could not mark sub-chats: ' + traceback.format_exc(limit=1))
+        try:
+            if self.dispatch.todo:
+                self.dispatch.todo.mark(snap['machines'])
+        except Exception:
+            log('started: could not mark checklists: ' + traceback.format_exc(limit=1))
         self.flush()
         return snap
 
@@ -3851,6 +3910,7 @@ class Features:
         self.app, self.cfg_dir, self.HttpError = app, Path(cfg_dir), http_error
         self._told = None  # told_since
         self.reaper = Reaper(app, self.cfg_dir / 'reaper.json')
+        self.wakes = sleep_mod.Wakes(app, http_error)
         self.threads = Threads(app)
         self.auto = Auto(app, self.cfg_dir / 'caps.json', http_error)
         self.dispatch = Dispatch(app, self.auto, http_error)
@@ -3858,6 +3918,7 @@ class Features:
         self.dispatch.threads, self.dispatch.reaper, self.dispatch.later = self.threads, self.reaper, self.later
         self.later.dispatch = self.dispatch
         self.subs = self.dispatch.subs = self.threads.subs = subchats_mod.SubChats(app, self.dispatch, http_error, log)
+        self.todo = self.dispatch.todo = todo_mod.Todo(app, self.dispatch, self.subs, http_error, log)
         self.started = Started(app, self.threads, self.dispatch)
         if hasattr(app.fleet, 'asked'):
             app.fleet.asked = self.reaper.asked
@@ -3927,6 +3988,10 @@ class Features:
             self.changes.after_poll()
         except Exception:
             log('pull requests failed: ' + traceback.format_exc())
+        try:
+            self.todo.tick()
+        except Exception:
+            log('checklists failed: ' + traceback.format_exc())
 
     def decorate(self, snap):
         for m in snap['machines']:  # the fleet's stored rows stay as the machines sent them
@@ -3988,6 +4053,11 @@ class Features:
             return self.app._call(self.app._machine(m.group(1)), {'verb': 'summary', 'sid': m.group(2)}, timeout=30)
         if path.startswith(('/api/changes/', '/api/pr/')):
             return self.changes.get(path, query)
+        if path == '/api/todo':
+            return self.todo.all()
+        m = re.fullmatch(r'/api/todo/([a-z0-9]+)/([0-9a-f-]{36})', path)
+        if m:
+            return self.todo.one(m.group(1), m.group(2))
         if path == '/api/later':
             return {'ok': True, 'items': self.later.all()}
         m = re.fullmatch(r'/api/later/(q-[0-9a-f]{12})', path)
@@ -3999,7 +4069,7 @@ class Features:
             return self.dispatch.status(m.group(1), {'machine': one('machine'), 'sid': one('sid')})
         return None
 
-    def post(self, path, body, origin='web'):
+    def post(self, path, body, origin='web', peer=None):
         if path.startswith('/api/library/'):
             return self.library.post(path, body)
         if path == '/api/route':
@@ -4013,6 +4083,12 @@ class Features:
             return self.later.post(body)
         if path == '/api/dispatch':
             return self.dispatch.start(body)
+        if path == '/api/todo':
+            return self.todo.act(body)
+        if path == '/api/todo/send':
+            return self.todo.send(body, origin, peer)
+        if path == '/api/todo/agent':  # user_todo, from a chat
+            return self.todo.agent(body)
         if path == '/api/subchats':  # start_chat, from a chat
             return self.subs.start(body)
         m = re.fullmatch(r'/api/subchats/(d-[0-9a-f]{12})/tell', path)
@@ -4023,11 +4099,13 @@ class Features:
         m = re.fullmatch(r'/api/dispatch/(d-[0-9a-f]{12})/pass_on', path)
         if m:
             return self.dispatch.pass_on(m.group(1), body.get('from'))
+        if path == '/api/wake':
+            return self.wakes.post(body)
         if path == '/api/cleanup':
             return self.cleanup(body)
         if path == '/api/tabs':
             try:
-                return {'ok': True, 'tabs': self.reaper.set_tabs(body.get('device'), body.get('tabs'))}
+                return {'ok': True, 'tabs': self.reaper.set_tabs(body.get('device'), body.get('tabs'), body.get('drafts'))}
             except ValueError as e:
                 raise self.HttpError(400, str(e))
         if path == '/api/search/index':
@@ -4192,6 +4270,10 @@ class Features:
             log('job_done failed: ' + traceback.format_exc())
         try:
             self.subs.job_done(job)
+        except Exception:
+            log('job_done failed: ' + traceback.format_exc())
+        try:
+            self.todo.job_done(jid, job)
         except Exception:
             log('job_done failed: ' + traceback.format_exc())
         try:

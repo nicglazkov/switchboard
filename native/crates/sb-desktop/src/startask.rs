@@ -5,8 +5,6 @@
 //! Neither answer is marked as the usual one, and none has the keyboard: Enter only presses a button that was reached
 //! with Tab.
 
-use std::time::{Duration, Instant};
-
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px, relative,
@@ -18,9 +16,6 @@ use sb_core::talk::{Outcome, outcome};
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::ui;
-
-/// How long the buttons stay dead after the open questions changed.
-const QUIET: Duration = Duration::from_millis(500);
 
 /// Where the card is drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,19 +58,12 @@ impl AppState {
         self.start_sent.retain(|k, how| listed.contains(k) || *how == Sent::Going);
         let mut open = ids(self.snap.sessions().iter().flat_map(|s| self.open_starts(s)).collect());
         open.sort();
-        if open != self.start_open {
-            self.start_open = open;
-            self.start_moved = Some(Instant::now());
-        }
-    }
-
-    fn starts_quiet(&self) -> bool {
-        self.start_moved.is_some_and(|t| t.elapsed() < QUIET)
+        self.start_quiet.see(open);
     }
 
     /// The person's answer. One click is one answer, whichever window it comes from.
     pub fn answer_start(&mut self, key: &str, id: &str, yes: bool, cx: &mut Context<Self>) {
-        if self.starts_quiet()
+        if self.start_quiet.dead(None)
             || self.needs_home(cx)
             || matches!(self.start_sent.get(id), Some(Sent::Going | Sent::Done))
         {
@@ -246,10 +234,11 @@ pub fn start_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
             // (the button's id has the question's: a press that began on another question's button is no click here)
             .on_click(move |ev: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                if ev.click_count() > 1 {
-                    return;
-                }
-                app.update(cx, |s, cx| s.answer_start(&key, &qid, yes, cx));
+                app.update(cx, |s, cx| {
+                    if !s.start_quiet.dead(Some(ev)) {
+                        s.answer_start(&key, &qid, yes, cx);
+                    }
+                });
             })
     };
     let trouble = match sent {
@@ -344,7 +333,7 @@ mod tests {
             s.settle_starts();
             s.answer_start("studio:a", "q-1", true, cx);
             assert_eq!(s.start_sent.get("q-1"), None, "it just came up");
-            s.start_moved = None;
+            s.start_quiet.wake();
             s.answer_start("studio:a", "q-1", true, cx);
             assert_eq!(s.start_sent.get("q-1"), Some(&Sent::Going));
             // The server has it, and the next question stands in its place.

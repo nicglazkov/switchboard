@@ -1597,6 +1597,96 @@ class ChatsTest(CodexBase):
         rows = self.sb.codex_rows(NOW + 10, alive=self.run.alive)
         self.assertEqual([r['bg_id'] for r in rows], [new['bg_id']])  # one row a chat: its newest run
 
+    def test_one_nobody_uses_is_put_to_sleep_and_every_doubt_leaves_it(self):
+        """#645: the same questions an idle Claude chat is asked, on its own computer at the moment of the stop."""
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        tp = rollout(self.chome('personal') / 'sessions' / '2026' / '12' / '18' / f'rollout-x-{SID_X}.jsonl', SID_X, str(self.root / 'proj'))
+        self.hook('SessionStart', run, transcript_path=tp)
+        self.hook('UserPromptSubmit', run, prompt='x', transcript_path=tp)
+        self.hook('Stop', run, transcript_path=tp)
+        os.utime(tp, (NOW + 5, NOW + 5))
+        self.sb.codex_run_update(run, {'pid': 4000, 'pid_at': None})
+        rec, late = self.sb.codex_find(SID_X), NOW + 9000
+        empty = '\x1b[1m\u203a\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n\x1b[2m  ? for shortcuts\x1b[0m\n'
+        procs = {4000: {'ppid': 1, 'name': 'python3', 'age': 9000, 'mb': 20}, 4001: {'ppid': 4000, 'name': 'codex', 'age': 9000, 'mb': 400}}
+
+        def why(rec=rec, now=late, procs=procs, screen=empty, clients='', code=0, burn=False, idle_s=1800, then=None):
+            at = {'screen': screen, 'clients': clients}
+
+            def tmux(argv, **kw):
+                return subprocess.CompletedProcess(argv, code, at['screen' if 'capture-pane' in argv else 'clients'], '')
+
+            def look(pids):  # it takes seconds, and then may have changed something
+                if callable(then):
+                    then()
+                else:
+                    at.update(then or {})
+                return burn
+            with mock.patch.object(self.sb, 'cpu_burning', look):
+                return self.sb.codex_idle_refusal(rec, now, idle_s, alive={run}, procs=procs, runner=tmux)
+        self.assertIsNone(why())
+        shell = {**procs, 4002: {'ppid': 4001, 'name': 'bash', 'age': 50, 'mb': 2}}
+        node = {**procs, 4002: {'ppid': 4001, 'name': 'node', 'age': 50, 'mb': 2}}
+        # the tool servers in its settings are its own, with the shell that npx puts between; the same program doing something else isn't
+        (self.chome('personal') / 'config.toml').write_text('model = "m"\n\n[mcp_servers.pages]\ncommand = "npx"\nargs = [\n  "-y",\n  "@made/pages",\n]\n'
+                                                           "[mcp_servers.pages.env]\nA = \"b\"\n[mcp_servers.local]\ncommand = '/opt/tool'\n")
+        tool = {**procs, 4002: {'ppid': 4001, 'name': 'node', 'age': 40, 'mb': 2}, 4003: {'ppid': 4002, 'name': 'sh', 'age': 40, 'mb': 2},
+                4004: {'ppid': 4003, 'name': 'node', 'age': 40, 'mb': 2}, 4005: {'ppid': 4001, 'name': 'tool', 'age': 40, 'mb': 2},
+                4006: {'ppid': 4001, 'name': 'python3', 'age': 40, 'mb': 2}}
+        lines = {4001: ['codex', '-c', 'mcp_servers.switchboard.command="python3"', '-c', 'mcp_servers.switchboard.args=["/x/sb.py", "mcp"]'],
+                 4002: ['npm exec @made/pages'], 4005: ['/opt/tool'], 4006: ['python3', '/x/sb.py', 'mcp']}
+        for name, change, own in (('all in its settings', {}, True), ('another script', {4006: ['python3', '/x/dev.py']}, False),
+                                  ('another package', {4002: ['npm', 'exec', '@made/other']}, False), ('one that does not say', {4005: None}, False)):
+            with self.subTest(name), mock.patch.object(self.sb, '_cmdlines', lambda pids, c=change: {p: a for p, a in {**lines, **c}.items() if a and p in pids}):
+                self.assertEqual(why(procs=tool) is None, own)
+        settings, ran = self.chome('personal') / 'config.toml', lambda *a: (lambda pids: {4002: list(a)} if 4002 in pids else {})
+        toml = lambda cmd, *a, more='': f'[mcp_servers.t]\ncommand = {json.dumps(cmd)}\nargs = [{", ".join(map(json.dumps, a))}{more}]\n'
+        for text, argv, own in ((toml('/opt/tool', 'serve'), ('node', '/x/vite.js', 'serve'), False),
+                                (toml('/opt/tool', '--port', '3000'), ('node', '/x/next', 'dev', '-p', '3000'), False),
+                                (toml('/opt/tool', '.'), ('node', '/x/dev.js', '.'), False),
+                                (toml('node', '/x/t.js', more=", # don't change\n"), ('node', '/x/dev.js'), False),
+                                (toml('node', '/x/t.js', more=", # don't change\n"), ('node', '/x/t.js'), False),
+                                (toml('node'), ('node', '/x/dev.js'), False),
+                                (toml('npx', '-y', 'serve'), ('npm', 'run', 'serve'), False), (toml('npx', '-y', 'serve'), ('node', '/x/vite.js', 'serve'), False),
+                                (toml('/opt/tool', 'serve'), ('node', '/opt/tool', 'serve', '--more'), False),
+                                (toml('/opt/tool', 'serve'), ('node', '/opt/tool', 'serve'), True), (toml('/opt/tool', 'serve'), ('/opt/tool', 'serve'), True),
+                                (toml('npx', '-y', 'pages'), ('node', '/usr/bin/npx', '-y', 'pages'), True), (toml('uvx', 'pages'), ('/x/uv', 'tool', 'uvx', 'pages'), True)):
+            settings.write_text(text)
+            with self.subTest(argv, settings=text), mock.patch.object(self.sb, '_cmdlines', ran(*argv)):
+                self.assertEqual(why(procs=node) is None, own)
+        unknown = dict(self.sb.codex_tail_info(tp), turn_open=None)
+        for name, kw in (('used lately', {'now': NOW + 60}), ('a command runs', {'procs': shell}), ('no process list', {'procs': {}}),
+                         ('its process is young', {'procs': {**procs, 4000: dict(procs[4000], age=60)}}),
+                         ('something is typed', {'screen': empty.replace('\x1b[2mAsk Codex to do anything', 'half a thought')}),
+                         ('a command that is no shell', {'procs': node}), ('one nobody knows the age of', {'procs': {**node, 4002: dict(node[4002], age=None)}}),
+                         ('a second codex', {'procs': {**procs, 4002: {'ppid': 4001, 'name': 'codex', 'age': 50, 'mb': 2}}}),
+                         ('no Codex under it', {'procs': {4000: procs[4000]}}),
+                         ('typed in during the look', {'then': {'screen': empty.replace('\x1b[2mAsk Codex to do anything', 'half a thought')}}),
+                         ('opened during the look', {'then': {'clients': '/dev/ttys004\n'}}),
+                         ('a message during the look', {'then': lambda: self.sb.codex_run_update(run, {'prompt_at': late, 'status': 'busy'})}),
+                         ('no box on the screen', {'screen': 'Pick one\n1. Yes\n'}), ('open in a terminal', {'clients': '/dev/ttys004\n'}),
+                         ('tmux does not answer', {'code': 1}), ('it uses the processor', {'burn': True}), ('nobody can tell if it does', {'burn': None}),
+                         ('nothing was sent in it', {'rec': dict(rec, unsent=True)}), ('it is the user\'s own', {'rec': dict(rec, ext=True)}),
+                         ('its conversation is gone', {'rec': dict(rec, transcript=str(self.tmp / 'gone.jsonl'))})):
+            with self.subTest(name):
+                self.assertTrue(why(**kw))
+                self.sb.codex_run_update(run, {k: rec.get(k) for k in ('prompt_at', 'status')})
+        with mock.patch.object(self.sb, 'codex_tail_info', lambda tp: unknown):
+            self.assertTrue(why(), 'nobody knows if a turn is open')
+        self.assertIsNone(why())
+        self.sb.codex_run_update(run, {'prompt_at': late})
+        self.assertTrue(why(), 'a message came in during the look')
+
+    def test_what_is_typed_in_its_box_is_seen_whatever_its_color(self):
+        see = self.sb.codex_box_empty
+        self.assertTrue(see('\u203a \x1b[2mhint\x1b[22m\n'))
+        self.assertFalse(see('\u203a \x1b[38;5;2mtyped\x1b[0m\n'), 'the 2 in a color is not dim')
+        self.assertFalse(see('\u203a old message\n\u203a first line\n  second line\n'))
+        self.assertTrue(see('\u203a an old message\n\n\u203a \x1b[38;2;2;2;2;2mhint\n'), 'the last box counts')
+        self.assertIsNone(see(''))
+
     def running(self):
         self.add()
         r = self.start()

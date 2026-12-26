@@ -4,13 +4,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString, SystemNotification};
 use sb_core::accounts::Agent;
 use sb_core::actions::{self, ActionId};
-use sb_core::api::{ApiCleanItem, ApiJob, ApiPrefs, ApiThreadChat};
+use sb_core::api::{ApiJob, ApiPrefs, ApiThreadChat};
+use sb_core::asleep::Way;
 use sb_core::durable;
 use sb_core::setup::{self, Op, Reply};
 use sb_core::talk::{self, Outcome};
@@ -110,10 +112,29 @@ pub fn copy_text(cx: &mut App, text: String) {
 const HIDE_SECS: f64 = 30.0;
 /// The open tabs go to the server at least this often, even unchanged (it forgets an app silent for 30 days).
 const TABS_RESEND: f64 = 86400.0;
+/// What is typed is written down once nothing was typed for this long.
+const TYPED_PAUSE: Duration = Duration::from_millis(700);
+/// Text that may have been deleted counts as a draft for this long.
+const MAYBE_DRAFT_S: f64 = 86400.0;
+/// The server takes no more than this many chats with something typed.
+const DRAFTS_MAX: usize = 200;
+
+/// A chat to start again, by itself: the board may not have it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asleep {
+    pub machine: String,
+    pub sid: String,
+    pub title: String,
+    pub label: String,
+}
+
+/// The open tabs, and the chats with something typed and not sent. The second goes along also when it's empty: it
+/// tells the server that this app names them.
+type TabsSaid = (Vec<String>, Vec<String>);
 
 /// The open tabs need sending: never sent this run, changed since, or last sent a day ago.
-fn tabs_due(sent: Option<&(Vec<String>, f64)>, tabs: &[String], now: f64) -> bool {
-    sent.is_none_or(|(keys, at)| keys != tabs || now - at >= TABS_RESEND)
+fn tabs_due(sent: Option<&(TabsSaid, f64)>, tabs: &TabsSaid, now: f64) -> bool {
+    sent.is_none_or(|(said, at)| said != tabs || now - at >= TABS_RESEND)
 }
 
 /// Why the settings in use are not simply what settings.json held. Each carries the name the file as it was
@@ -450,6 +471,13 @@ pub struct Settings {
     pub tabs: Vec<String>,
     #[serde(default)]
     pub tab: usize,
+    /// Chats with something typed in their terminal and not sent (chat keys, never the text). Kept here because the
+    /// text is still in the terminal after this app is closed and opened again.
+    #[serde(default)]
+    pub drafts: Vec<String>,
+    /// Those whose text may have been deleted since, and when that was: a draft for one more day.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub drafts_maybe: HashMap<String, f64>,
     /// Tab groups folded on this Mac (group ids). Groups themselves are shared through the server; folding is not.
     #[serde(default)]
     pub folded_groups: Vec<String>,
@@ -569,6 +597,8 @@ pub enum AppEvent {
     Select(String),
     /// The list of a chat's sub-chats, asked for from its own page: the board shows it.
     Subs(String),
+    /// The text in this chat's box changed: every tab that has the chat shows the same.
+    Typed(String),
     /// "Try again" after the harbor went away.
     Harbor,
     /// Run setup again, from Settings: the board window opens it.
@@ -615,6 +645,11 @@ pub enum AppEvent {
         label: String,
         title: String,
     },
+    /// A sleeping chat the board doesn't have (from History, or the chat a summary was made of): its conversation,
+    /// and the question whether to start it.
+    OpenAsleep(Asleep),
+    /// "Send now" on another chat's list, for this one, which is asleep: it opens and asks whether to start it.
+    SendAsleep(String),
     /// v2, from Files: a new session in that folder.
     NewIn {
         machine: String,
@@ -731,7 +766,6 @@ pub enum BusyRetry {
         id: ActionId,
         key: String,
     },
-    Clean(Vec<ApiCleanItem>),
     Continue {
         key: String,
         to: String,
@@ -790,9 +824,8 @@ pub struct AppState {
     /// showing, and the ones folded over their chat's page.
     pub start_sent: HashMap<String, sb_core::startask::Sent>,
     pub start_all: HashSet<String>,
-    /// The questions of that kind that were open, and when that last changed: their buttons stay dead for a moment then.
-    pub start_open: Vec<String>,
-    pub start_moved: Option<std::time::Instant>,
+    /// The questions of that kind that are open: their buttons stay dead for a moment after that changed.
+    pub start_quiet: crate::ui::Quiet<Vec<String>>,
     pub start_shut: HashSet<String>,
     /// Chats whose Start fresh was clicked in their own terminal: that tab opens the new chat when it is ready.
     pub fresh_here: HashSet<String>,
@@ -803,7 +836,7 @@ pub struct AppState {
     /// Only these are called off when the chat opens again.
     close_stop: HashSet<String>,
     close_jobs: HashSet<String>,
-    /// Chats the person stopped from this app (Stop, Dismiss, Hand off and stop, the cleanup card): key -> when.
+    /// Chats the person stopped from this app (Stop, Dismiss, Hand off and stop): key -> when.
     /// A terminal tab whose chat ends then says so as it always did, where one Switchboard stopped by itself
     /// becomes a stopped tab without a word (term/park.rs).
     user_stops: std::collections::HashMap<String, f64>,
@@ -823,18 +856,14 @@ pub struct AppState {
     /// wait for that answer.
     pub group_ids: HashMap<String, String>,
     pub group_waiting: Vec<sb_core::groups::Op>,
-    /// v2, the cleanup card: rows being stopped or kept, and rows put off with "Not now" (until the list changes).
-    pub clean_busy: HashSet<String>,
     /// The saved tabs the server last took and when (None: not yet this run), and whether a send is out. A chat open
     /// in a tab is never offered for stopping, even while this app is closed.
-    tabs_sent: Option<(Vec<String>, f64)>,
+    tabs_sent: Option<(TabsSaid, f64)>,
     tabs_sending: bool,
     /// A relaunch, stop, move or fresh start that would cut off a chat's own work: asked before anything happens.
     pub busy_ask: Option<BusyAsk>,
     /// A move to a folder Claude was never let into: asked before it is sent again.
     pub trust_ask: Option<TrustAsk>,
-    /// Cleanup items put off with "Not now", each with when it may be offered again.
-    pub clean_later: HashMap<String, f64>,
     /// v2: the New sheet's memory (last used, presets) and the flags the server passes; fetched when the sheet opens.
     pub prefs: Option<ApiPrefs>,
     /// The models the machines' Claude Code takes (GET /api/models), read with the prefs; None from an older server.
@@ -896,6 +925,11 @@ pub struct AppState {
     edits: u64,
     seq: u64,
     settings_path: Option<PathBuf>,
+    typed: crate::typed::Typed,
+    /// The pause in typing after which it is written down.
+    typed_wait: gpui::Task<()>,
+    /// The chats whose text is on its way into a terminal (`typed_hold`).
+    typed_held: HashMap<String, std::rc::Weak<()>>,
     /// The minute last drawn, so ages like "14m" move on without a redraw every second.
     minute: i64,
     /// The last `tick` found something that counts in seconds: one more redraw when it stops.
@@ -1002,44 +1036,6 @@ pub fn init_for_test(cx: &mut App) -> Entity<AppState> {
     AppState::init(cx)
 }
 
-#[cfg(test)]
-mod clean_later_tests {
-    use super::{CLEAN_LATER_S, put_off};
-    use std::collections::HashMap;
-
-    #[test]
-    fn not_now_puts_the_card_away_until_its_time_is_over_or_something_new_joins() {
-        let now = 1_000_000.0;
-        let keys = vec!["studio/a".to_string(), "studio/pid:42".to_string()];
-        let mut later: HashMap<String, f64> = HashMap::new();
-        assert!(!put_off(&later, &keys, now), "nothing was put off");
-        later.extend(keys.iter().map(|k| (k.clone(), now + CLEAN_LATER_S)));
-        assert!(put_off(&later, &keys, now + 60.0));
-        assert!(put_off(&later, &keys, now + CLEAN_LATER_S - 1.0));
-        assert!(!put_off(&later, &keys, now + CLEAN_LATER_S), "the wait is over: they are offered again");
-        let mut more = keys.clone();
-        more.push("tower/b".to_string());
-        assert!(!put_off(&later, &more, now + 60.0), "a new one joined: the card is back with all of them");
-        assert!(!put_off(&later, &[], now), "no items, no card to keep away");
-    }
-}
-
-/// How long "Not now" on the cleanup card puts its items off.
-pub const CLEAN_LATER_S: f64 = 4.0 * 3600.0;
-
-/// The cleanup card stays away: every item it would offer was put off with "Not now" and none of those waits is
-/// over. One new item, or one whose time is up, brings the card back with all of them.
-pub fn put_off(later: &HashMap<String, f64>, keys: &[String], now: f64) -> bool {
-    !keys.is_empty() && keys.iter().all(|k| later.get(k).is_some_and(|until| *until > now))
-}
-
-pub fn clean_key(d: &ApiCleanItem) -> String {
-    match (&d.sid, d.pid) {
-        (Some(sid), _) => format!("{}/{sid}", d.machine),
-        (None, pid) => format!("{}/pid:{}", d.machine, pid.unwrap_or(0)),
-    }
-}
-
 impl AppState {
     /// Builds the state from the disk cache (no network), installs it as a global and starts the refresh and tick loops.
     pub fn init(cx: &mut App) -> Entity<AppState> {
@@ -1101,8 +1097,7 @@ impl AppState {
                 busy: HashSet::new(),
                 start_sent: HashMap::new(),
                 start_all: HashSet::new(),
-                start_open: Vec::new(),
-                start_moved: None,
+                start_quiet: Default::default(),
                 start_shut: HashSet::new(),
                 fresh_here: HashSet::new(),
                 stop_off: HashSet::new(),
@@ -1116,12 +1111,10 @@ impl AppState {
                 groups_server: Vec::new(),
                 group_ids: HashMap::new(),
                 group_waiting: Vec::new(),
-                clean_busy: HashSet::new(),
                 tabs_sent: None,
                 tabs_sending: false,
                 busy_ask: None,
                 trust_ask: None,
-                clean_later: HashMap::new(),
                 prefs: None,
                 models: None,
                 browser_win: None,
@@ -1158,6 +1151,9 @@ impl AppState {
                 again: false,
                 edits: 0,
                 seq: 0,
+                typed: crate::typed::Typed::load(settings_path.as_deref().map(crate::typed::path), AppState::now()),
+                typed_wait: gpui::Task::ready(()),
+                typed_held: HashMap::new(),
                 settings_path,
                 minute: 0,
                 counted: false,
@@ -2113,7 +2109,9 @@ impl AppState {
     /// when that changed since it last took it, and once a day anyway: the server forgets an app it has not heard
     /// from in 30 days. A failed send goes again on the next refresh.
     fn send_tabs(&mut self, cx: &mut Context<Self>) {
-        let tabs = self.settings.tabs.clone();
+        self.drop_drafts();
+        self.typed.tidy(Self::now());
+        let tabs = (self.settings.tabs.clone(), self.settings.drafts.clone());
         let now = Self::now();
         if self.tabs_sending || !tabs_due(self.tabs_sent.as_ref(), &tabs, now) {
             return;
@@ -2123,7 +2121,7 @@ impl AppState {
         let sent = tabs.clone();
         self.call(
             cx,
-            move |core| core.report_tabs(&device, &tabs),
+            move |core| core.report_tabs(&device, &tabs.0, &tabs.1),
             move |st, res, _| {
                 st.tabs_sending = false;
                 match res {
@@ -2192,7 +2190,6 @@ impl AppState {
         let Some(w) = when else { return };
         match ask.retry {
             BusyRetry::Act { id, key } => self.act_when(id, &key, Some(w), cx),
-            BusyRetry::Clean(items) => self.clean_stop_when(items, Some(w), cx),
             BusyRetry::Continue { key, to } => self.continue_when(&key, &to, Some(w), cx),
             BusyRetry::Relaunch { key, body } => self.relaunch(&key, body, Some(w), cx),
         }
@@ -2372,6 +2369,57 @@ impl AppState {
     /// The job `id` starts a chat that has a page in place of a terminal.
     pub fn talk_job(&self, id: &str) -> bool {
         self.talk_jobs.contains(id)
+    }
+
+    /// What was typed in the box of `chat` and not sent (typed.rs).
+    pub fn typed(&self, chat: &str) -> Option<&str> {
+        self.typed.get(chat)
+    }
+
+    pub fn typed_put(&mut self, chat: &str, text: &str, cx: &mut Context<Self>) {
+        self.typed.put(chat, text, Self::now());
+        self.typed_changed(chat, cx);
+    }
+
+    /// The hub has all of `text` from the box of `chat`.
+    pub fn typed_taken(&mut self, chat: &str, text: &str, cx: &mut Context<Self>) {
+        self.typed.taken(chat, text, Self::now());
+        self.typed_changed(chat, cx);
+    }
+
+    fn typed_changed(&mut self, chat: &str, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::Typed(chat.to_string()));
+        self.typed_wait = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TYPED_PAUSE).await;
+            let _ = this.update(cx, |s, _| s.typed_flush());
+        });
+    }
+
+    #[cfg(test)]
+    pub fn typed_at(&mut self, file: PathBuf) {
+        self.typed = crate::typed::Typed::load(Some(file), Self::now());
+    }
+
+    /// Writes down what was typed, without waiting for the pause.
+    pub fn typed_flush(&mut self) {
+        self.typed.flush(Self::now());
+    }
+
+    pub fn typed_carry(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        self.typed.carry(from, to, Self::now());
+        cx.emit(AppEvent::Typed(from.to_string()));
+        cx.emit(AppEvent::Typed(to.to_string()));
+    }
+
+    /// The right to put the text of `chat` into its terminal, for as long as the answer is kept: with the chat in two
+    /// tabs it goes in once. None while another tab has it.
+    pub fn typed_hold(&mut self, chat: &str) -> Option<Rc<()>> {
+        if self.typed_held.get(chat).is_some_and(|h| h.strong_count() > 0) {
+            return None;
+        }
+        let hold = Rc::new(());
+        self.typed_held.insert(chat.to_string(), Rc::downgrade(&hold));
+        Some(hold)
     }
 
     /// The messages to `chat` that are not settled, oldest first.
@@ -2655,148 +2703,7 @@ impl AppState {
         );
     }
 
-    // ---------- v2: the cleanup card, prefs, rename ----------
-
-    /// Stops what the card lists (one row or all of them). Only ever on a click.
-    pub fn clean_stop(&mut self, items: Vec<ApiCleanItem>, cx: &mut Context<Self>) {
-        self.clean_stop_when(items, None, cx)
-    }
-
-    pub fn clean_stop_when(&mut self, items: Vec<ApiCleanItem>, when: Option<&'static str>, cx: &mut Context<Self>) {
-        let again = items.clone();
-        let info = items.clone();
-        let keys: Vec<String> = items.iter().map(clean_key).filter(|k| !self.clean_busy.contains(k)).collect();
-        if keys.is_empty() {
-            return;
-        }
-        self.clean_busy.extend(keys.iter().cloned());
-        let now = Self::now();
-        for d in &items {
-            if let Some(sid) = &d.sid {
-                self.user_stops.insert(format!("{}:{sid}", d.machine), now);
-            }
-        }
-        cx.notify();
-        let (n, mb) = (items.len(), items.iter().filter_map(|d| d.mb).sum::<f64>());
-        self.call(
-            cx,
-            move |core| core.cleanup_stop(&items, when),
-            move |st, res, cx| {
-                for k in &keys {
-                    st.clean_busy.remove(k);
-                }
-                match res {
-                    Err(CoreError::Busy { message, busy }) => {
-                        st.ask_busy("Stop", message, busy, BusyRetry::Clean(again), cx);
-                    }
-                    // What the server did not stop (in use again, kept, or Claude Code could not stop it) is still
-                    // running: say so instead of "Stopped".
-                    Ok(r) if !r.not_stopped.is_empty() => {
-                        for (k, jid) in &r.queued {
-                            let Some(d) = info
-                                .iter()
-                                .find(|d| d.sid.as_ref().is_some_and(|s| format!("{}/{s}", d.machine) == *k))
-                            else {
-                                continue;
-                            };
-                            let label = d.label.clone().unwrap_or_else(|| d.machine.clone());
-                            let key = d.sid.as_ref().map(|s| format!("{}:{s}", d.machine));
-                            st.start_job(jid, JobKind::Stop, key, &label, &label, d.title.clone(), None, cx);
-                        }
-                        let left = r.not_stopped.len();
-                        let why =
-                            r.not_stopped.iter().map(|(_, e)| e.as_str()).find(|e| !e.is_empty()).map(str::to_string);
-                        let title = if left < n {
-                            format!("Stopped {}, {left} still running", n - left)
-                        } else if n == 1 {
-                            "Didn't stop it".into()
-                        } else {
-                            format!("Didn't stop {n}")
-                        };
-                        st.toast(title, Some(why.unwrap_or_else(|| "In use again, or kept.".into())), true, cx)
-                    }
-                    // Those still working wait for it, each with its own card (Stop now, Keep running).
-                    Ok(r) if !r.queued.is_empty() => {
-                        let queued = r.queued;
-                        for (k, jid) in &queued {
-                            let Some(d) = info
-                                .iter()
-                                .find(|d| d.sid.as_ref().is_some_and(|s| format!("{}/{s}", d.machine) == *k))
-                            else {
-                                continue;
-                            };
-                            let label = d.label.clone().unwrap_or_else(|| d.machine.clone());
-                            let key = d.sid.as_ref().map(|s| format!("{}:{s}", d.machine));
-                            st.start_job(jid, JobKind::Stop, key, &label, &label, d.title.clone(), None, cx);
-                        }
-                        if queued.len() < n {
-                            let left = n - queued.len();
-                            st.toast(
-                                format!("Stopped {left}"),
-                                Some("The rest stop when their work is done.".into()),
-                                false,
-                                cx,
-                            )
-                        }
-                    }
-                    Ok(_) => {
-                        let one = (n == 1).then(|| info[0].clone());
-                        let title = match one.as_ref().and_then(|d| d.title.as_deref()) {
-                            Some(t) => format!("Stopped {}", names::split(t).0),
-                            None if n == 1 => "Stopped".to_string(),
-                            None => format!("Stopped {n}"),
-                        };
-                        let sub = if mb > 0.0 {
-                            format!("About {} freed. It wakes up when you open it.", fmt::mem(mb))
-                        } else {
-                            "It wakes up when you open it.".into()
-                        };
-                        let act = one.and_then(|d| {
-                            d.sid.clone().map(|sid| NoticeAct::Resume {
-                                machine: d.machine.clone(),
-                                sid,
-                                title: d.title.clone(),
-                            })
-                        });
-                        st.toast_with(title, Some(sub), false, act, cx)
-                    }
-                    Err(e) => st.toast(e.to_string(), None, true, cx),
-                }
-                st.refresh_in(Duration::from_millis(400), cx);
-                cx.notify();
-            },
-        );
-    }
-
-    /// "Keep": leave it running; the card never suggests it again.
-    pub fn clean_keep(&mut self, item: ApiCleanItem, cx: &mut Context<Self>) {
-        let k = clean_key(&item);
-        if !self.clean_busy.insert(k.clone()) {
-            return;
-        }
-        cx.notify();
-        self.call(
-            cx,
-            move |core| core.cleanup_keep(&item),
-            move |st, res, cx| {
-                st.clean_busy.remove(&k);
-                if let Err(e) = res {
-                    st.toast(e.to_string(), None, true, cx);
-                }
-                st.refresh_in(Duration::from_millis(300), cx);
-                cx.notify();
-            },
-        );
-    }
-
-    /// "Not now": the card goes away until something new joins it or the put-off time is over (CLEAN_LATER_S), then
-    /// it offers them again. There is no list of what was put off.
-    pub fn clean_later(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
-        let now = Self::now();
-        self.clean_later.retain(|_, until| *until > now);
-        self.clean_later.extend(keys.into_iter().map(|k| (k, now + CLEAN_LATER_S)));
-        cx.notify();
-    }
+    // ---------- v2: prefs, rename ----------
 
     /// Resume a chat by its id: the board's own action when it is on the board, else a resume job from here.
     pub fn resume_chat(&mut self, machine: &str, sid: &str, title: Option<String>, cx: &mut Context<Self>) {
@@ -4413,50 +4320,94 @@ impl AppState {
         );
     }
 
-    /// Resume and open: the resume job, whose id `done` hears. The terminal tab follows the job and asks for its
-    /// ticket when it ends.
-    pub fn resume_for_term(
+    /// Starts a sleeping chat for its tab, as it is or from a summary: `done` hears the job's id, or None when the
+    /// chat is up already. The tab follows the job. `told`: the server knows /api/wake; an older one gets the action
+    /// that does the same. The chat need not be on the board (History).
+    pub fn start_asleep(
         &mut self,
-        key: &str,
-        done: impl FnOnce(Result<String, String>, &mut App) + 'static,
+        chat: Asleep,
+        way: Way,
+        told: bool,
+        done: impl FnOnce(Result<Option<String>, String>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let Some(s) = self.snap.session(key) else {
-            return cx.defer(move |cx| done(Err("This chat isn't in the list anymore.".into()), cx));
+        let Asleep { machine, sid, title, label } = chat;
+        let key = format!("{machine}:{sid}");
+        let (topic, tag) = names::split(&title);
+        let (verb, kind, name) = match way {
+            Way::Whole => ("resume", JobKind::Resume, names::resumed(&topic)),
+            Way::Summary => ("fresh", JobKind::Fresh, names::fresh(&topic, names::fresh_n(tag.as_deref()))),
         };
-        let (machine, sid, title, label, topic) =
-            (s.machine.clone(), s.sid.clone(), s.title.clone(), s.machine_label.clone(), s.topic.clone());
-        let busy = format!("{key}:resume");
+        let busy = format!("{key}:{verb}");
         self.busy.insert(busy.clone());
-        let key = key.to_string();
         cx.notify();
         self.call(
             cx,
-            move |core| core.act(&machine, "resume", &sid, None),
+            move |core| {
+                if told {
+                    return core.start_asleep(&machine, &sid, way);
+                }
+                match core.act(&machine, verb, &sid, None)? {
+                    None => Err(CoreError::Bad("The server started it but didn't say which job it is.".into())),
+                    job => Ok(job),
+                }
+            },
             move |st, res, cx| {
                 st.busy.remove(&busy);
-                match res {
-                    Ok(Some(jid)) => {
-                        st.start_job(
-                            &jid,
-                            JobKind::Resume,
-                            Some(key),
-                            &label,
-                            &label,
-                            Some(title),
-                            Some(names::resumed(&topic)),
-                            cx,
-                        );
-                        cx.defer(move |cx| done(Ok(jid), cx));
-                    }
-                    Ok(None) => cx.defer(move |cx| {
-                        done(Err("The server took the resume but didn't say which job it is.".into()), cx)
-                    }),
-                    Err(e) => cx.defer(move |cx| done(Err(e.to_string()), cx)),
+                if let Ok(Some(jid)) = &res {
+                    st.start_job(jid, kind, Some(key), &label, &label, Some(title), Some(name), cx);
                 }
+                cx.defer(move |cx| done(res.map_err(|e| e.to_string()), cx));
                 cx.notify();
             },
         );
+    }
+
+    /// Something is typed in this chat's terminal and not sent, or no longer: the server is told, and a chat with a
+    /// draft isn't put to sleep.
+    ///
+    /// `maybe`: the text may be gone (Escape twice, Ctrl+U), which nobody can tell from here. It counts for a day.
+    pub fn draft(&mut self, key: &str, on: bool, maybe: bool, cx: &mut Context<Self>) {
+        let drafts = &mut self.settings.drafts;
+        let has = drafts.iter().any(|k| k == key);
+        let doubt = self.settings.drafts_maybe.contains_key(key);
+        if has == on && doubt == (on && maybe) || !has && maybe {
+            return; // (the last: its day is over)
+        }
+        if on && maybe {
+            self.settings.drafts_maybe.insert(key.to_string(), Self::now());
+        } else {
+            self.settings.drafts_maybe.remove(key);
+        }
+        if has == on {
+            return self.save_settings_quietly();
+        }
+        if on {
+            drafts.push(key.to_string());
+            let over = drafts.len().saturating_sub(DRAFTS_MAX);
+            drafts.drain(..over);
+        } else {
+            drafts.retain(|k| k != key);
+        }
+        self.save_settings_quietly();
+        self.send_tabs(cx);
+    }
+
+    /// What was typed in a terminal goes with it once its chat has stopped.
+    fn drop_drafts(&mut self) {
+        let (snap, now) = (&self.snap, Self::now());
+        let maybe = &self.settings.drafts_maybe;
+        let gone = |k: &String| {
+            let off = snap.machine(k.split(':').next().unwrap_or_default()).is_none_or(|m| m.is_offline());
+            let stopped = self.live && !off && snap.session(k).is_some_and(|s| !s.alive);
+            stopped || maybe.get(k).is_some_and(|at| now - at >= MAYBE_DRAFT_S)
+        };
+        if self.settings.drafts.iter().any(gone) {
+            let kept: Vec<String> = self.settings.drafts.iter().filter(|k| !gone(k)).cloned().collect();
+            self.settings.drafts_maybe.retain(|k, _| kept.contains(k));
+            self.settings.drafts = kept;
+            self.save_settings_quietly();
+        }
     }
 
     // ---------- jobs ----------
@@ -4635,6 +4586,26 @@ fn show_all_step(prefs: &mut Option<ApiPrefs>, on: bool) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn text_that_may_be_deleted_is_a_draft_for_a_day(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            a.draft("studio:a", true, false, cx);
+            a.draft("studio:b", true, false, cx);
+            a.draft("studio:a", true, true, cx);
+            a.drop_drafts();
+            assert_eq!(a.settings.drafts, ["studio:a", "studio:b"]);
+            *a.settings.drafts_maybe.get_mut("studio:a").unwrap() -= super::MAYBE_DRAFT_S;
+            a.drop_drafts();
+            assert_eq!(a.settings.drafts, ["studio:b"]);
+            // an arrow key in that box doesn't start another day, and typing does make it a draft again
+            a.draft("studio:a", true, true, cx);
+            assert_eq!(a.settings.drafts, ["studio:b"]);
+            a.draft("studio:a", true, false, cx);
+            assert!(a.settings.drafts.len() == 2 && a.settings.drafts_maybe.is_empty());
+        });
+    }
+
     #[test]
     fn only_web_mail_and_settings_links_open() {
         for ok in [
@@ -4800,12 +4771,14 @@ mod tests {
 
     #[test]
     fn unchanged_tabs_still_go_once_a_day() {
-        let tabs = vec!["studio:a".to_string()];
+        let tabs = (vec!["studio:a".to_string()], Vec::new());
         assert!(super::tabs_due(None, &tabs, 1000.0), "the first refresh sends them");
         let sent = (tabs.clone(), 1000.0);
         assert!(!super::tabs_due(Some(&sent), &tabs, 1000.0 + 3600.0), "unchanged within the day: not again");
         assert!(super::tabs_due(Some(&sent), &tabs, 1000.0 + 86400.0), "a day later: again");
-        assert!(super::tabs_due(Some(&sent), &["studio:b".to_string()], 1001.0), "changed: at once");
+        assert!(super::tabs_due(Some(&sent), &(vec!["studio:b".to_string()], Vec::new()), 1001.0), "changed: at once");
+        let draft = (tabs.0.clone(), tabs.0.clone());
+        assert!(super::tabs_due(Some(&sent), &draft, 1001.0), "something typed: at once");
     }
 
     fn job(id: &str, kind: super::JobKind, key: Option<&str>) -> super::Job {
