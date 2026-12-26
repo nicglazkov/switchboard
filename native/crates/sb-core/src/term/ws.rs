@@ -40,6 +40,8 @@ use smol::channel::{Receiver, Sender, bounded, unbounded};
 use smol::io::{AsyncRead, AsyncWrite};
 use smol::{Async, Timer};
 
+use crate::keys::{HttpNode, NodeControl};
+
 /// How often the client pings, and how long silence may last before the connection counts as lost.
 pub const PING_EVERY: Duration = Duration::from_secs(20);
 pub const SILENCE: Duration = Duration::from_secs(50);
@@ -238,6 +240,9 @@ pub fn connect(url: String, user_agent: String, private: bool) -> Conn {
     let spawned = thread::Builder::new().name("sb-term-ws".into()).spawn({
         let from_tx = from_tx.clone();
         move || {
+            // (a test's own hub is on a port of its own too, and nobody there asks the node of the computer it runs on)
+            let node = || HttpNode::local().status().ok();
+            let url = if cfg!(test) { url } else { crate::keys::hub_here(url, node) };
             let mut rec = super::rec::Recorder::from_env("term", private);
             if let Some(r) = rec.as_mut() {
                 // the size the hub was asked for, not the ticket

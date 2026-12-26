@@ -38,9 +38,18 @@ $Py = (Get-Content (Join-Path $Base 'python.txt') -ErrorAction SilentlyContinue 
 $Me = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $NodeHome = $Me
 $Cfg = Join-Path $Me '.config\switchboard'
-$Port = if ($env:SWITCHBOARD_PORT) { $env:SWITCHBOARD_PORT } else { '8130' }
-$DlPort = if ($env:SWITCHBOARD_DOWNLOADS_PORT) { $env:SWITCHBOARD_DOWNLOADS_PORT } else { '8131' }
-$HubPort = if ($env:SWITCHBOARD_HUB_PORT) { $env:SWITCHBOARD_HUB_PORT } else { '8132' }
+# The ports: from the environment, else from ports.json (server\ports.py writes it when another program had one of the
+# usual ones), else the usual ones. A server in a folder of its own has them in env.txt.
+$PortsFile = Join-Path $(if ($env:SWITCHBOARD_CONFIG_DIR) { $env:SWITCHBOARD_CONFIG_DIR } else { Join-Path $Me '.config\switchboard' }) 'ports.json'
+$KeptPorts = if ($Base.TrimEnd('\') -eq $RealBase.TrimEnd('\')) { try { Get-Content -Raw -LiteralPath $PortsFile -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
+function PortOf([string]$set, [string]$name, [string]$usual) {
+    if ($set) { return $set }
+    if ($KeptPorts -and "$($KeptPorts.$name)" -match '^\d+$') { return "$($KeptPorts.$name)" }
+    return $usual
+}
+$Port = PortOf $env:SWITCHBOARD_PORT 'server' '8130'
+$DlPort = PortOf $env:SWITCHBOARD_DOWNLOADS_PORT 'downloads' '8131'
+$HubPort = PortOf $env:SWITCHBOARD_HUB_PORT 'hub' '8132'
 $HubUrl = if ($env:SWITCHBOARD_HUB_URL) { $env:SWITCHBOARD_HUB_URL } else { "http://127.0.0.1:$HubPort" }
 $HubWait = if ($env:SWITCHBOARD_HUB_WAIT) { [int]$env:SWITCHBOARD_HUB_WAIT } else { 10 }
 $NodeCfg = if ($env:SWITCHBOARD_NODE_CONFIG) { $env:SWITCHBOARD_NODE_CONFIG } else { Join-Path $NodeHome '.config\switchboard\node.json' }
@@ -117,6 +126,7 @@ function Status {
     else { Write-Host "  downloads  http://127.0.0.1:$DlPort  $(Up "http://127.0.0.1:$DlPort/node/SHA256SUMS")" }
     if ($keys -eq 'both') { Write-Host '  keys       on: computers connect with a key or by address' }
     if ($keys -eq 'only') { Write-Host '  keys       only: computers connect with a key, and the ports are closed to the network' }
+    if ($keys -ne 'off') { Quietly { & $Py $KeysPy old 2>$null } | ForEach-Object { Write-Host "  $_" } }
 }
 
 # keys on|only|off|status. The mode is one word in server.json (server\keys.py writes it, and refuses "only" while

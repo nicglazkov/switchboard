@@ -123,7 +123,8 @@ class Windows(unittest.TestCase):
         (cim / 'CimCmdlets.psm1').write_text(CIM)
         self.port = free_port()
         self.env = dict(HOME=str(self.home), LOCALAPPDATA=str(self.base.parent), PATH=f'{self.fake}:/usr/bin:/bin', LANG='C.UTF-8',
-                        SWITCHBOARD_PORT=str(self.port), SWITCHBOARD_INSTALL_WAIT='4', FAKE_LOG=str(self.log),
+                        SWITCHBOARD_PORT=str(self.port), SWITCHBOARD_DOWNLOADS_PORT=str(free_port()),
+                        SWITCHBOARD_HUB_PORT=str(free_port()), SWITCHBOARD_INSTALL_WAIT='4', FAKE_LOG=str(self.log),
                         DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1', POWERSHELL_TELEMETRY_OPTOUT='1')
 
     def cleanup(self):
@@ -140,6 +141,8 @@ class Windows(unittest.TestCase):
         for sub in ('server', 'agent', 'scripts/install', 'native/dist', 'python/tree/python'):
             (d / sub).mkdir(parents=True)
         (d / 'server' / 'server.py').write_text(f'VERSION = {version!r}\n' + server)
+        for f in ('ports.py', 'durable.py'):
+            shutil.copy(ROOT / 'server' / f, d / 'server' / f)
         (d / 'agent' / 'sb.py').write_text('# the agent\n')
         (d / 'VERSION').write_text(f'{version} (abc1234)\n')
         for f in ('switchboard-hub.exe', 'switchboard-node.exe'):
@@ -270,6 +273,23 @@ class FailedUpdate(Windows):
                           'Switchboard 1.0.0 is running now.', out)
             self.assertEqual((self.answer(), self.files()), ('1.0.0', before))
         self.installed('2.0.0')
+
+    def test_the_ports_go_back_too(self):
+        self.installed()
+        cfg = self.home / '.config' / 'switchboard'
+        before, kept = self.files(), (cfg / 'ports.json').read_bytes()
+        new = []
+        while len(new) < 3:
+            p = str(free_port())
+            if p not in new and p not in self.env.values():
+                new.append(p)
+        for what, args, kw, env in (('the new server does not start', (), dict(server=BAD), {}),
+                                    ('nothing new was to start', ('-NoStart',), {}, dict(FAKE_NO_TASK='SwitchboardDownloads'))):
+            with self.subTest(what):
+                code, out = self.install(self.kit('2.0.0', **kw), '-Ports', ','.join(new), *args, **env)
+                self.assertEqual(code, 1, out)
+                self.assertIn('Switchboard 1.0.0 is running now.', out)
+                self.assertEqual((self.answer(), self.files(), (cfg / 'ports.json').read_bytes()), ('1.0.0', before, kept))
 
     def test_a_copy_that_fails_never_stops_the_server(self):
         self.installed()
@@ -407,12 +427,43 @@ class Again(Windows):
     def test_a_server_run_by_hand_keeps_its_ports(self):
         code, out = self.install(self.kit('1.0.0'), '-NoTasks', SWITCHBOARD_HUB_PORT='9132')
         self.assertEqual(code, 0, out)
-        code, out = self.install(self.kit('2.0.0'), '-NoTasks', SWITCHBOARD_PORT=None)
+        code, out = self.install(self.kit('2.0.0'), '-NoTasks', SWITCHBOARD_PORT=None, SWITCHBOARD_DOWNLOADS_PORT=None, SWITCHBOARD_HUB_PORT=None)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.calls().count('ctl restart'), 1)
         kept = (self.base / 'env.txt').read_text('utf-16')
         self.assertIn(f'SWITCHBOARD_PORT={self.port}', kept)
         self.assertIn('SWITCHBOARD_HUB_PORT=9132', kept)
+
+    def other_program(self):
+        """Another program that listens on the server's port."""
+        s = socket.create_server(('127.0.0.1', self.port))
+        self.addCleanup(s.close)
+        return s
+
+    def test_a_port_another_program_has(self):
+        self.other_program()
+        code, out = self.install(self.kit('1.0.0'))
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, rf'already uses port {self.port}\.')
+        self.assertIn('-OtherPorts', out)
+        self.assertFalse((self.base / 'app').exists())
+
+    def test_other_ports_and_an_update_that_keeps_them(self):
+        self.other_program()
+        was = [int(self.env[k]) for k in ('SWITCHBOARD_PORT', 'SWITCHBOARD_DOWNLOADS_PORT', 'SWITCHBOARD_HUB_PORT')]
+        kit = self.kit('1.0.0')
+        code, out = self.install(kit, '-OtherPorts')
+        self.assertEqual(code, 0, out)
+        kept = json.loads((self.home / '.config' / 'switchboard' / 'ports.json').read_text())
+        self.assertNotEqual(kept['server'], was[0])
+        self.assertEqual([kept['downloads'], kept['hub']], was[1:])
+        self.port = kept['server']
+        self.assertEqual(self.answer(), '1.0.0')
+        # an update says nothing about ports; the stand-in server reads its port from the environment
+        code, out = self.install(self.kit('2.0.0'), SWITCHBOARD_PORT=str(self.port), SWITCHBOARD_DOWNLOADS_PORT=None, SWITCHBOARD_HUB_PORT=None)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.answer(), '2.0.0')
+        self.assertIn(f'SWITCHBOARD_HUB_LISTEN=0.0.0.0:{was[2]}', (self.base / 'SwitchboardHub.vbs').read_text('utf-16'))
 
     def test_keys_only_is_not_opened(self):
         kit = self.kit('1.0.0')

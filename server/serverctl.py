@@ -16,6 +16,7 @@ from pathlib import Path
 
 import durable
 import logfile
+import ports
 import releases as releases_mod
 
 KIT = 'switchboard-server-kit.tar.gz'
@@ -34,10 +35,9 @@ APP = SHARE / 'app'
 BIN = HOME / '.local' / 'bin'
 HERE = Path(__file__).resolve().parent
 # This computer's own hub and downloads, for the two checks below. A run beside the installed one (a test, a second
-# copy) names its own: SWITCHBOARD_HUB_URL or SWITCHBOARD_HUB_PORT as nodes.py and term.py read them, and
-# SWITCHBOARD_DOWNLOADS_PORT.
-HUB_URL = (os.environ.get('SWITCHBOARD_HUB_URL') or f"http://127.0.0.1:{os.environ.get('SWITCHBOARD_HUB_PORT') or 8132}").rstrip('/')
-DOWNLOADS_URL = f"http://127.0.0.1:{os.environ.get('SWITCHBOARD_DOWNLOADS_PORT') or 8131}"
+# copy) names its own: SWITCHBOARD_HUB_URL, or a port as ports.py reads them.
+HUB_URL = (os.environ.get('SWITCHBOARD_HUB_URL') or f'http://127.0.0.1:{ports.read()[2]}').rstrip('/')
+DOWNLOADS_URL = f'http://127.0.0.1:{ports.read()[1]}'
 
 
 def codeprint(root):

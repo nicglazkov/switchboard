@@ -44,7 +44,8 @@ class Lookup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for d in ('server', 'install'):
                 Path(tmp, d).mkdir()
-            shutil.copy(ROOT / 'server' / 'addresses.py', Path(tmp, 'server'))
+            for f in ('addresses.py', 'ports.py'):
+                shutil.copy(ROOT / 'server' / f, Path(tmp, 'server'))
             shutil.copy(ROOT / 'scripts' / 'install' / 'setup.py', Path(tmp, 'install'))
             r = subprocess.run([sys.executable, '-c', 'import setup; print(setup._lookup().__class__.__module__)'],
                                cwd=Path(tmp, 'install'), capture_output=True, text=True)

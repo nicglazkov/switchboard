@@ -10,7 +10,8 @@ launch: it could not be reached, or it says itself that it doesn't have it. Unti
 too. Each try has the same `want`, the id its computer knows the start by (agent/sb.py came_before). When nobody can tell (no answer came back, or the server stopped in between) it is
 `unclear`: shown, and started again only when a person says so.
 
-One launch at a time per computer, in the order of the list.
+One launch at a time per computer, in the order of the list. A task a chat sent (`dispatch`) also needs a place under the limits
+in subchats.py: one sent while there is none waits here. It holds up nobody who has a place.
 
 States: waiting, starting, then started, failed, unclear or cancelled.
 """
@@ -163,8 +164,42 @@ class Later:
             return bool(self.app.feat.auto.candidates()[0])
         return bool((self.app.fleet.state.get(name) or {}).get('online'))
 
-    def _waits(self, it, now):
-        """What an item waits for, in plain words; None when it can start."""
+    def places(self):
+        """The places taken now (subchats.Places). None when that can't be said. For a decision, dispatch.placing is held."""
+        with self.lock:  # first: from here on such a task is `starting` here, in its own record, or in both
+            if not self.mem.open():
+                return None
+            going = [it['dispatch'] for it in self.items if it['state'] == 'starting' and it.get('dispatch')]
+        p = self.dispatch.subs.places()
+        for did in going if p else ():
+            p.take(did)
+        return p
+
+    def _once(self):
+        """places(), counted when the first one asks and then the same for all of a list."""
+        got = []
+        return lambda: (got or got.append(self.places()) or got)[0]
+
+    def must_wait(self, rec):
+        """Has a task that a chat sends now to wait in line? Also when there is a place and others are due before it."""
+        now, places = self.app.clock(), self.places()
+        if places is None or places.full(rec['from'], rec['machine']):
+            return True
+        with self.lock:
+            return any(it['state'] == 'waiting' and it.get('dispatch') and self._due(it, now) is None for it in self.items)
+
+    def _waits(self, it, now, places):
+        """What an item waits for, in plain words; None when it can start. places: a function that says them."""
+        why = self._due(it, now)
+        if why or not it.get('dispatch'):
+            return why
+        p = places()
+        if p is None:
+            return "Waiting until Switchboard can read which chats are working."
+        return p.full((p.recs.get(it['dispatch']) or {}).get('from'), it['machine'])
+
+    def _due(self, it, now):
+        """The same without the limits: its rule, and its computer."""
         w = it['when']
         if w['kind'] != 'on' and now < w['at']:
             return f'Waiting for the {WINDOWS.get(w.get("window"), "plan")} limit to reset.' if w['kind'] == 'reset' \
@@ -202,10 +237,30 @@ class Later:
         """Start what is due. Runs after every poll, and right after a change."""
         if not self.ready() or not self.app.jobs_open():
             return  # it waits: what started already isn't known now
-        now, go, lost = self.app.clock(), [], []
         with self.lock:
             if not any(it['state'] == 'waiting' for it in self.items):
                 return
+        now, go, lost = self.app.clock(), [], []
+        with self.dispatch.placing:
+            places = self._once()
+            if any(it['state'] == 'waiting' and it.get('dispatch') for it in list(self.items)):
+                places()  # (counted with no lock of the queue's held)
+            self._pick(now, places, go, lost)
+        for it in lost:
+            self._tell(it)
+        for it in go:
+            try:
+                self._tell(it)
+                self.app._submit(it['kind'], it['machine'], it['plan'], it['title'], jid=it['job'], start_id=it['want'])
+            except Exception as e:
+                log('a queued chat could not be started: ' + traceback.format_exc(limit=2))
+                self.finished(it['job'], {'state': 'error', 'error': str(e)})
+        if go or lost:
+            self.app.bump()
+
+    def _pick(self, now, places, go, lost):
+        """Write down what starts now (go) and what never will (lost)."""
+        with self.lock:
             before = json.dumps(self.items)
             taken = {it['machine'] for it in self.items if it['state'] == 'starting'}
             for it in self.items:
@@ -214,8 +269,13 @@ class Later:
                 if it['machine'] != 'auto' and it['machine'] not in self.app.fleet.machines:
                     it.update(state='failed', over=now, error='Its computer was removed from Switchboard.')
                     lost.append(dict(it))
-                elif it['machine'] not in taken and self._waits(it, now) is None:
+                elif it.get('dispatch') and self.dispatch.sent.asked(it['dispatch']):  # it came back here while its stop was on the way
+                    it.update(state='cancelled', over=now)
+                    lost.append(dict(it))
+                elif it['machine'] not in taken and self._waits(it, now, places) is None:
                     taken.add(it['machine'])
+                    if it.get('dispatch'):
+                        places().take(it['dispatch'])
                     it.update(state='starting', job='s-' + uuid.uuid4().hex[:12], begun=now)
                     it.setdefault('want', os.urandom(6).hex())
                     for k in ('error', 'need', 'after', 'over'):
@@ -227,18 +287,9 @@ class Later:
                 self._save()
             except OSError:  # not on disk, so nothing is sent: a restart would send it a second time
                 self.items = json.loads(before)
+                go.clear()
+                lost.clear()
                 log('could not save later.json, so nothing was started: ' + traceback.format_exc(limit=1))
-                return
-        for it in lost:
-            self._tell(it)
-        for it in go:
-            try:
-                self._tell(it)
-                self.app._submit(it['kind'], it['machine'], it['plan'], it['title'], jid=it['job'], start_id=it['want'])
-            except Exception as e:
-                log('a queued chat could not be started: ' + traceback.format_exc(limit=2))
-                self.finished(it['job'], {'state': 'error', 'error': str(e)})
-        self.app.bump()
 
     def finished(self, jid, job):
         """Its launch job ended (App._finish). True when the item went back to waiting, so nothing has failed."""
@@ -301,7 +352,7 @@ class Later:
             return it is not None
 
     # ---- what the apps see
-    def view(self, it, whole=False):
+    def view(self, it, whole=False, places=None):
         req, now = it['plan']['req'], self.app.clock()
         prompt = str(it.get('task') or req.get('prompt') or '')
         out = {'id': it['id'], 'state': it['state'], 'machine': it['machine'],
@@ -316,7 +367,7 @@ class Later:
             if it.get(k):
                 out[k] = it[k]
         if it['state'] == 'waiting':
-            out['waiting'] = self._waits(it, now) or f'Next to start on {out["label"]}.'
+            out['waiting'] = self._waits(it, now, places or self.places) or f'Next to start on {out["label"]}.'
         elif it['state'] == 'starting':
             out['waiting'] = f'Starting on {out["label"]}.'
         sent = bool(it.get('dispatch'))
@@ -329,7 +380,8 @@ class Later:
         with self.lock:
             live = [it for it in self.items if it['state'] in LIVE]
             over = sorted((it for it in self.items if it['state'] not in LIVE), key=lambda it: -(it.get('over') or 0))
-            return [self.view(it) for it in live + over]
+            places = self._once()
+            return [self.view(it, places=places) for it in live + over]
 
     def decorate(self, snap):
         snap['later'] = self.all()

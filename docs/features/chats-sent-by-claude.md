@@ -4,7 +4,7 @@ description: A chat can send a task to another computer, where a new chat does i
 
 # Chats sent by Claude
 
-<p class="sb-meta">Last validated: Dec 25, 2026</p>
+<p class="sb-meta">Last validated: Dec 26, 2026</p>
 
 A Claude Code chat can send a task to another of your computers, where a new chat does the work and reports
 back. Switchboard marks that new chat **Sent by Claude** and keeps it out of the columns of the board, the
@@ -24,7 +24,9 @@ returns to the chat that asked.</figcaption>
 
 1. Your chat sends the task. A new chat starts on the other computer and appears under that computer's row, in
    the line **Sent by Claude**. The new chat gets only the task and sees nothing else of your chat.
-2. The new chat finishes and its report goes back to your chat, which reads it and carries on.
+2. The new chat finishes and its report goes back to your chat, which reads it and carries on. The report has the result, the
+   files it changed, the checks it ran and what's left, in the new chat's own words. Switchboard doesn't check them. A
+   report without those parts counts too, and your chat is told when one is missing.
 
 The chat that sent the task shows a count in its details, such as "1 task out: 1 working".
 
@@ -65,6 +67,39 @@ with a note that it may have started, and Claude is told to ask you before it se
 Sometimes a computer is too busy to say whether the new chat started. The task then waits for the chat to show up in
 that computer's list, and goes on from there. It fails when the computer has answered for 2 minutes without
 the chat. The chat may still have run, so Claude is told to ask you before it sends the task again.
+
+### How many work at a time
+
+Chats can start many others, so there's a limit on how many work at once:
+
+| Where | At a time |
+|---|---|
+| Started by one chat | 5 |
+| On one computer | 5 |
+| On all your computers | 12 |
+
+A task over a limit waits in line and starts by itself, in order, once a chat before it is done. The chat that sent it is
+told that it waits and why. A full computer or a busy chat doesn't hold up tasks that have room somewhere else. The line is
+kept if the Switchboard server restarts.
+
+[Chats a chat starts next to it](#chats-a-chat-starts-next-to-it) count too. The chats you start yourself don't. A sent
+chat that asked something in its report doesn't count while it's quiet, but one that is paused at a prompt does. If a
+computer goes offline, its chats count as they were last seen, since nobody knows whether they finished.
+
+One chat can have 20 tasks in line, and all chats together 80, so there's always room for the chats you plan yourself. Over
+that, nothing is sent and the chat is told why.
+
+Switchboard keeps every task until it's over, and its report for a week after that. If you remove a computer from
+Switchboard, its open tasks end an hour later with a note that nobody knows how they went.
+
+### What the sending chat can do with its tasks
+
+A chat can list the tasks it sent, write to one that has reported, and stop one, also one in line. It can't see or stop
+what another chat sent. When you moved a sent chat to your own chats, the sender can't write to it or stop it anymore.
+
+If the sent chat may do more than its sender, you're asked before a message goes out. A stop counts only once the
+computer says that the chat has ended. If the computer is offline, the task stays open and Switchboard stops it when the
+computer is back.
 
 ### When a sent chat needs you
 
@@ -138,7 +173,7 @@ starts only once.
 If the server or the connection stops right as the task starts, Switchboard asks the computer whether the task got
 there. When it can't find out, it says so to the chat that sent the task and doesn't send it again.
 
-The apps don't list waiting tasks yet, so you can't cancel one there.
+The apps don't list waiting tasks yet, so you can't cancel one there. Ask the chat that sent it to stop it.
 
 ## Chats a chat starts next to it
 
@@ -164,7 +199,7 @@ It isn't hidden like a sent task, and the apps can show it under its parent. Old
   line that says so, and a reply you type there goes to the chat and doesn't answer the question.
 - **Folder**: it works in its parent's folder unless you ask for another. You're asked first when that one isn't inside the
   parent's, or is on another computer. In the same folder both chats can change the same files, so the parent is told about it.
-- **Limits**: 5 of a chat's own chats can work at a time, and they can't start their own. Quiet ones don't count. Usage
+- **Limits**: 5 of a chat's own chats can work at a time, with the tasks it sent counted in, and they can't start their own. Quiet ones don't count. Usage
   counts as for any chat.
 - **Questions**: a question goes to **Needs you** with the parent's name. The parent can answer one at the end of a report.
   Only you can answer a permission prompt, or a question that was put to you.

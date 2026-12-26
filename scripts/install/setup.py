@@ -12,15 +12,34 @@ Claude folder. Run it on the server machine after install-server (`switchboard s
   setup.py --set ai_chat_names=on turn an optional setting on or off (again for each one)
   setup.py --yes                  take the suggested answer everywhere and ask nothing
 
-It talks only to the server on this machine (http://127.0.0.1:8130) and writes ~/.config/switchboard/server.json.
+It talks only to the server on this machine (http://127.0.0.1:8130, or the port in ports.json) and writes ~/.config/switchboard/server.json.
 Python 3.9 or newer, nothing to install.
 """
 import argparse, json, os, re, shutil, socket, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
-# (a server run on other ports, or with its settings elsewhere, says so in the environment, as for the server itself)
-PORT, HUB_PORT, DOWNLOADS_PORT = (int(os.environ.get(f'SWITCHBOARD_{k}') or n)
-                                  for k, n in (('PORT', 8130), ('HUB_PORT', 8132), ('DOWNLOADS_PORT', 8131)))
+
+def _server_folder(file):
+    """The server's own code: beside this file's folder in an installed copy, at the top of the repo or the kit."""
+    here = Path(__file__).resolve().parent
+    return next((str(d) for d in (here.parent / 'server', here.parents[1] / 'server') if (d / file).is_file()), None)
+
+
+def _ports():
+    """The server's own ports.py. A server on other ports has them in ports.json, or in the environment."""
+    folder = _server_folder('ports.py')
+    if folder is None:
+        raise SystemExit('setup: the server\'s files are not here. Install the server again.')
+    sys.path.insert(0, folder)
+    try:
+        import ports
+    finally:
+        sys.path.remove(folder)
+    return ports
+
+
+ports = _ports()
+PORT, DOWNLOADS_PORT, HUB_PORT = ports.read()
 LOCAL = f'http://127.0.0.1:{PORT}'
 CFG = Path(os.environ.get('SWITCHBOARD_CONFIG_DIR') or Path.home() / '.config' / 'switchboard')
 KEY = Path.home() / '.ssh' / 'switchboard_ed25519'
@@ -105,8 +124,7 @@ def server_json(address, others, old=None, port=PORT):
 def server_modules():
     """(durable, keys): the server's own code for reading and writing server.json. It is beside this file's folder
     where the server is installed, and one folder further up in a copy of the repository."""
-    here = Path(__file__).resolve().parent
-    folder = next((str(d) for d in (here.parent / 'server', here.parent.parent / 'server') if (d / 'durable.py').is_file()), None)
+    folder = _server_folder('durable.py')
     if folder is None:
         raise SystemExit('setup: the server\'s files are not here. Install the server again.')
     sys.path.insert(0, folder)
@@ -312,10 +330,12 @@ def link_lines(address, code):
     """What to paste on the new machine. The install script comes from the server's downloads, so nothing here
     depends on the internet."""
     dl = f'http://{address}:{DOWNLOADS_PORT}'
-    unix = f'curl -fsSL {dl}/install-agent.sh | bash -s -- --server {address} --code {code}'
+    at = (PORT, DOWNLOADS_PORT, HUB_PORT)
+    more, more_win = ports.unix_args(at), ports.windows_args(at)
+    unix = f'curl -fsSL {dl}/install-agent.sh | bash -s -- --server {address} --code {code}{more}'
     unix_nocurl = (f'python3 -c "import urllib.request,sys; sys.stdout.write(urllib.request.urlopen(\'{dl}/install-agent.sh\')'
-                   f'.read().decode())" | bash -s -- --server {address} --code {code}')
-    win = f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {address} -Code {code}'
+                   f'.read().decode())" | bash -s -- --server {address} --code {code}{more}')
+    win = f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {address} -Code {code}{more_win}'
     return {'mac': unix, 'linux': unix, 'linux (no curl)': unix_nocurl, 'windows': win}
 
 
@@ -362,9 +382,10 @@ def ssh_key():
 
 def ssh_lines(address, pub):
     dl = f'http://{address}:{DOWNLOADS_PORT}'
-    return {'mac': f'curl -fsSL {dl}/install-agent.sh | bash -s -- --server {address} --ssh-key "{pub}"',
-            'linux': f'curl -fsSL {dl}/install-agent.sh | bash -s -- --server {address} --ssh-key "{pub}"',
-            'windows': f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {address} -SshKey "{pub}"'}
+    at = (PORT, DOWNLOADS_PORT, HUB_PORT)
+    unix = f'curl -fsSL {dl}/install-agent.sh | bash -s -- --server {address} --ssh-key "{pub}"{ports.unix_args(at)}'
+    return {'mac': unix, 'linux': unix,
+            'windows': f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {address} -SshKey "{pub}"{ports.windows_args(at)}'}
 
 
 def known_host(host):

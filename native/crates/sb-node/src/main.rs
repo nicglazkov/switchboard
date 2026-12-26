@@ -1090,6 +1090,7 @@ fn usage() -> i32 {
     complain!("       switchboard-node block <name> | unblock <name>");
     complain!("       switchboard-node home status");
     complain!("       switchboard-node home stay");
+    complain!("       switchboard-node home checked");
     complain!("       switchboard-node home move <computer> [--retire] | --resume | --undo");
     complain!("       switchboard-node home backup [--to FILE]");
     complain!("       switchboard-node home restore <file>");

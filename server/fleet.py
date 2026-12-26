@@ -163,8 +163,8 @@ def helper_servers(origins, keys='off', port=8130):
     """Where each computer's helper reports: the poll's "servers" (docs/plans/2026-11-22-keys-phase-1-2.md, 3.8).
 
     With keys off this is the server's own addresses, as it always was. With keys on ("both" or "only"), this
-    computer's own address comes first: on the home computer that is the server itself, and on a paired computer it
-    is the node's forwarder into the tunnel. A computer with neither is refused there at once, and its helper goes
+    computer's own address comes first: on the home computer that is the server itself, at its `port`, and on a paired
+    computer it is the node's forwarder into the tunnel, always at 8130 (_list_req picks which). A computer with neither is refused there at once, and its helper goes
     on to the next address. In "only" the addresses on the network are left out: nothing listens on them."""
     origins = [o for o in origins or [] if isinstance(o, str)]
     if keys not in ('both', 'only'):
@@ -458,6 +458,7 @@ class Fleet:
         self.by_user = True  # whether the change being saved is one the user made (False: a machine reported it)
         self.closed = False  # fleet.json was lost: machines that link from now on are kept to their Claude folders
         self.servers = []  # the server's own addresses, told to each machine's agent (where its hooks report)
+        self.own_machine = lambda: None  # the name the hub has for this home computer (nodes.own_machine)
         self.keys = 'off'  # server.json's "keys" (keys.py): with keys on, helpers report to 127.0.0.1 first
         self.port = 8130   # the server's own port, for that address
         self.budget_view = None  # set by the server: the usage budget's status, sent with every poll (budget.py)
@@ -669,7 +670,10 @@ class Fleet:
         if isinstance(m.get('roam'), bool):  # nobody chose it here: the computer keeps the limit it has (#597)
             req['roam'] = m['roam']
         req.update({k: True for k in ANSWERS if m.get(k) is True})  # a helper that isn't told so has it off
-        servers = helper_servers(self.servers, getattr(self, 'keys', 'off'), getattr(self, 'port', 8130))
+        port = getattr(self, 'port', 8130)
+        if port != 8130 and m.get('target') != f'node:{self.own_machine()}':
+            port = 8130  # not this home computer: 8130 is what its node listens on, whatever port the server has here
+        servers = helper_servers(self.servers, getattr(self, 'keys', 'off'), port)
         if servers:
             req['servers'] = servers
         if getattr(self, 'summary_model', None):

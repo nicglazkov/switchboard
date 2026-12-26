@@ -392,7 +392,7 @@ class RightsTest(Base):
         self.no(404, self.start, sid=OTHER, id=did)
         self.no(404, self.app.post, f'/api/dispatch/{did}/pass_on', {'from': {'machine': 'desk', 'sid': OTHER}})
         task = self.app.post('/api/dispatch', {'from': {'machine': 'desk', 'sid': FROM}, 'machine': 'tower', 'task': 'x', 'folder': ''})['id']
-        self.no(404, self.tell, task)  # a run_on task is no sub-chat
+        self.no(409, self.tell, task)  # still working. A task sent with run_on is written to the same way (test_sent_tasks)
 
 
 class Limits(Base):
@@ -2101,7 +2101,7 @@ class HelperTest(unittest.TestCase):
         self.assertIn(flags[1], argv)
         tool = self.sb.codex_tool(run)
         listed = self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}, tool, self.sb.CODEX_TOOLS)['result']['tools']
-        self.assertEqual({t['name'] for t in listed}, {'machines', 'start_chat', 'tell_chat', 'check', 'user_todo'})
+        self.assertEqual({t['name'] for t in listed}, {'machines', 'start_chat', 'tell_chat', 'check', 'tasks', 'stop_task', 'user_todo'})
         no = self.sb.mcp_handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'run_on'}}, tool, self.sb.CODEX_TOOLS)
         self.assertEqual(no['error']['code'], -32602)
         self.sb.hub = lambda method, path, body=None: self.sent.append(body) or {'ok': True, 'id': body['id'], 'machine': 'desk'}

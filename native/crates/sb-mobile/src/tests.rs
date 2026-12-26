@@ -323,6 +323,7 @@ impl HomeSide {
             epoch: 1,
             turn: 0,
             seq,
+            since: None,
             at: unix_now(),
             relay: None,
             devices,

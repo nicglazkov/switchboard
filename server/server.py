@@ -23,6 +23,7 @@ import options as options_mod  # noqa: E402
 import addresses as addresses_mod  # noqa: E402
 import bonjour as bonjour_mod  # noqa: E402
 import keys as keys_mod  # noqa: E402
+import ports as ports_mod  # noqa: E402
 import homestate  # noqa: E402
 import logfile  # noqa: E402
 import releases as releases_mod  # noqa: E402
@@ -30,9 +31,9 @@ import serverctl  # noqa: E402
 import updates as updates_mod  # noqa: E402
 from guard import GuardTimer  # noqa: E402
 
-# 8130, unless a run beside the installed one (a test, a second copy) names its own. The same run names its folders
-# with SWITCHBOARD_CONFIG_DIR and SWITCHBOARD_STATE_DIR (folders, below).
-PORT = int(os.environ.get('SWITCHBOARD_PORT') or 8130)
+# 8130, unless ports.json names another (ports.py), or a run beside the installed one (a test, a second copy) names its
+# own. The same run names its folders with SWITCHBOARD_CONFIG_DIR and SWITCHBOARD_STATE_DIR (folders, below).
+PORT = ports_mod.read()[0]
 LOCAL_HOSTS = ('localhost', '127.0.0.1')
 ACTION_VERBS = {'resume', 'fresh', 'handoff', 'stop', 'dismiss', 'pass'}
 MODES = {'normal', 'max', 'ultracode'}
@@ -484,6 +485,7 @@ class App:
             fleet.on_save = self._fleet_saved
             fleet.servers = list(server_cfg.origins) if server_cfg else []
             fleet.keys, fleet.port = (server_cfg.keys if server_cfg else keys_mod.OFF), PORT
+            fleet.own_machine = lambda: nodes_mod.own_machine(self.cfg_dir)
             fleet.closed = durable.broken(self.fleet_cfg.path) and not self._fleet_shut  # fleet.json was lost: see FleetConfig.load
         self._migrate_options()
         self._tell_helpers(self._prefs_raw())
@@ -2065,10 +2067,11 @@ class App:
         server takes POST /api/keys/mode) and "here" (the question came from this computer itself, see asked_here)."""
         days = min(keys_mod.DAYS_MAX, max(keys_mod.DAYS_MIN, int(days))) if str(days).isdigit() else self.ready_days()
         cfg = self.server_cfg
-        devices, home, err = None, None, None
+        devices, home, err, old = None, None, None, None
         try:
             devices = nodes_mod.devices()['devices']
-            home = nodes_mod.node_status().get('machine')
+            node = nodes_mod.node_status()
+            home, old = node.get('machine'), nodes_mod.too_old(node)
         except OSError as e:
             err = str(e) if devices is None else None  # the list is enough; which computer is home is a refinement
         gone = set(self.fleet.unlinked)  # linked computers the hub no longer lists (nodes.sync): removed, or forgotten
@@ -2076,7 +2079,7 @@ class App:
                      'gone': n in gone and str(m.get('target') or '').startswith(nodes_mod.PREFIX)}
                     for n in list(self.fleet.order) for m in [self.fleet.machines.get(n) or {}]]
         r = keys_mod.readiness(cfg.keys if cfg else keys_mod.OFF, machines, devices, self.direct.view(), self.clock(),
-                               days=days, home=home, node_error=err,
+                               days=days, home=home, node_error=err, node_old=old,
                                settings_lost=bool(cfg and cfg.status == durable.BROKEN))
         return dict(r, switch=cfg is not None, here=self.asked_here(peer))
 
@@ -3645,6 +3648,8 @@ class App:
         if path == '/api/pair_device':  # a code and a link that pair one more device with this home computer
             try:
                 return nodes_mod.pair_device()
+            except nodes_mod.TooOld as e:
+                raise HttpError(409, str(e))
             except OSError as e:
                 raise HttpError(502, f'The node on this computer could not make a code ({e}).')
         if path == '/api/keys/mode':  # keys off, on beside the addresses, or only

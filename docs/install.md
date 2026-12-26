@@ -23,7 +23,7 @@ To go through all three in one sitting, see [Quickstart](quickstart.md).
 
 | Part | Runs on | Also needs |
 |---|---|---|
-| The home computer | macOS or Linux. Windows works [with less](#a-windows-server) | Ports 8130, 8131 and 8132 free. The installer checks, and names a port that is taken. It doesn't need Claude Code |
+| The home computer | macOS or Linux. Windows works [with less](#a-windows-server) | Ports 8130, 8131 and 8132 free. The installer checks, names the program that has one, and can [use another](#when-a-port-is-taken). It doesn't need Claude Code |
 | Each computer with Claude Code | macOS, Linux or Windows | Claude Code, installed and signed in |
 | The app | macOS 11 or newer, Windows, or Linux x86_64 | Nothing |
 
@@ -173,12 +173,30 @@ Flags for the installer go at the end of the line, after the `--kit` address.
 | `--no-setup` | Skips first-run setup |
 | `--no-link` | Doesn't link the home computer to its own server |
 | `--keys` | Turns device keys on. See [With device keys](#with-device-keys) |
+| `--other-ports` | Uses a free port in the place of one another program has. See [When a port is taken](#when-a-port-is-taken) |
+| `--ports A,B,C` | Uses these ports for the server, the downloads and the hub |
 | `--set SETTING=on` | Turns an optional setting on, or off with `=off`. Repeat it for more. See [Optional settings without questions](#optional-settings) |
 | `--yes`, `-y` | Asks nothing, and skips first-run setup |
 | `--plain` | Prints plain lines with no colors or spinner |
 | `--uninstall` | Removes the home computer's software. See [Uninstall](#uninstalling) |
 
 `get-server.sh` itself takes `--kit URL|FILE` and `--sha256 HEX`. Every other flag goes to the installer.
+
+### When a port is taken {#when-a-port-is-taken}
+
+When something else already uses 8130, 8131 or 8132, the installer says which program it is, and whether it is
+another Switchboard. If it can't find the name, it says so. It never stops the other program.
+
+In a terminal it asks whether to use other ports. In an install that asks nothing, add `--other-ports`, or
+`-OtherPorts` on Windows. The first free port ten or more higher is used, so 8130 becomes 8140.
+
+The ports are kept in `~/.config/switchboard/ports.json`. Updates use them too, and the lines and codes for adding a
+computer carry them. The app's own setup offers the same with a button.
+
+If you change the ports of a home computer you already use, devices paired with a [device key](#with-device-keys) go
+on as they were. Phones, apps and computers that use its address have to be connected again at the new one.
+An update leaves the home computer's own `switchboard-node` as it is, and one from version 0.9.33 or older doesn't
+find the server on other ports. `switchboard status` then prints the line that replaces it.
 
 ### Optional settings without questions {#optional-settings}
 
@@ -443,6 +461,8 @@ computers.
 | `-NoHub` | Skips the hub: no terminals, and computers are added over ssh. Removes one that's already installed |
 | `-NoLink` | Doesn't link this PC to its own server |
 | `-Keys` | Turns keys on at the end and prints a code for the next computer |
+| `-OtherPorts` | Uses a free port in the place of one another program has. See [When a port is taken](#when-a-port-is-taken) |
+| `-Ports A,B,C` | Uses these ports for the server, the downloads and the hub |
 | `-NoStart` | Installs, and starts nothing |
 | `-NoSetup` | Skips first-run setup |
 | `-NoTasks` | Registers no logon tasks and removes this install's own, so the server doesn't start when you sign in. Use it for updates too |

@@ -3,6 +3,32 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.34 (2026-12-26)
+
+### Added
+
+- When another program has one of Switchboard's ports, the installer and the app's setup name it if they can, and can use another port. Not yet tried with services on a Mac or Windows.
+- Chats can list, message and stop the tasks they sent to your other computers. Not yet tried with real chats.
+- After you restore the home computer from a backup, Switchboard asks you to check which devices are paired. Run switchboard-node home checked there when you have. Tried in containers only.
+
+### Changed
+
+- Server: update the home computer first and then your other computers. The new tools for sent tasks need this version on both.
+- Each chat can have 5 tasks and chats of its own working. Another task waits, also when 5 work on its computer or 12 in all, and starts by itself. Not tried with real chats.
+- A chat that gets a task is asked to report the result, the files changed, the checks run and what's left. Chats already running keep the old wording. Not yet tried with real chats.
+
+### Fixed
+
+- Chats now show the messages you typed while Claude was working. They were missing before. The chat's computer needs this version. Not yet tried in the app itself.
+- Search finds messages you typed while Claude was working, on computers with this version. The first search after the update reads them again and may show only some results. Tested with made-up chats only.
+- Sent tasks that aren't finished are no longer forgotten after a week. Not yet tried with real chats.
+- Device keys also work on a home computer that uses other ports. Tried in Linux containers only, and not with a phone.
+- If the home computer's clock was wrong, its list of devices reaches the other computers again once the clock is right. Tried in containers only.
+- iPhone: in app 1.15, a message lost when the connection drops goes back to its message box with a note. A picture counts as added once it has arrived. Not yet tried on a phone.
+- iPhone: in app 1.16, the chat list keeps up while many chats are busy, also on a slow connection. Not yet tried in the app itself.
+- iPhone: in app 1.16, a message you sent stays marked as sending until it's really in the chat, and one slow read no longer opens the terminal. Not yet tried in the app itself.
+- iPhone: in app 1.16, a budget change is saved even when you leave the page right after making it. Not yet tried in the app itself.
+
 ## 0.9.33 (2026-12-26)
 
 ### Changed

@@ -725,6 +725,23 @@ mod tests {
     }
 
     #[test]
+    fn a_message_taken_into_the_turn_that_was_going_is_there_once() {
+        let mut p = page();
+        p.take(
+            Some(40),
+            slice(serde_json::json!({"items": [said("text", "40.0", "Looking")], "end": 60, "working": true})),
+        );
+        let a = p.send("and the footer").unwrap();
+        p.sent(&a.id, Outcome::Done);
+        let mut joined = said("user", "60.0", "and the footer");
+        joined["mid"] = true.into();
+        p.take(Some(60), slice(serde_json::json!({"items": [joined], "end": 90})));
+        assert!(p.out().is_empty());
+        assert_eq!(p.rows(), [Row::You("hello"), Row::Said("Looking"), Row::You("and the footer")]);
+        assert!(p.working);
+    }
+
+    #[test]
     fn a_refused_message_comes_back_to_the_box() {
         let mut p = page();
         let a = p.send("go on").unwrap();

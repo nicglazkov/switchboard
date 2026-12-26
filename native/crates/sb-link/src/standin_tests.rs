@@ -166,6 +166,7 @@ fn lab_settling(settle: Duration) -> (Arc<Lab>, Arc<StandIn>) {
         epoch: 1,
         turn: 0,
         seq: 3,
+        since: None,
         at: unix(),
         relay: None,
         devices,

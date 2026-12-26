@@ -102,8 +102,7 @@ class DispatchServer(unittest.TestCase):
         self.assertEqual(start['name'], 'Build the iOS widget and run its tests (for Tower)')
         self.assertEqual(start['folder'], 'switchboard')
         self.assertTrue(start['prompt'].startswith('Build the iOS widget and run its tests.\n\n'))
-        self.assertIn('You were sent this by a Claude Code session on Tower. Do the work here, then end with a short report: '
-                      'what you did, what changed (paths), what is left.', start['prompt'])
+        self.assertIn('You were sent this by a Claude Code session on Tower. Do the work here, then end with a short report ', start['prompt'])
         w = self.until(r['id'], 'working')
         self.assertEqual((w['sid'], w['url'], w['report']), (CHILD, 'https://claude.ai/code/session_CHILD', None))
         self.f.row.update(status='idle', ctx=0)  # idle before any reply: not done yet
@@ -507,7 +506,7 @@ class Mcp(unittest.TestCase):
         self.assertIn('tools', r['result']['capabilities'])
         self.assertIsNone(self.sb.mcp_handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
         names = [t['name'] for t in self.rpc('tools/list')['result']['tools']]
-        self.assertEqual(names, ['machines', 'run_on', 'start_chat', 'tell_chat', 'check', 'user_todo', 'continue_on', 'computer_use', 'publish_tool', 'library', 'usage'])
+        self.assertEqual(names, ['machines', 'run_on', 'start_chat', 'tell_chat', 'check', 'tasks', 'stop_task', 'user_todo', 'continue_on', 'computer_use', 'publish_tool', 'library', 'usage'])
         self.assertEqual(self.rpc('ping')['result'], {})
         self.assertEqual(self.rpc('nope')['error']['code'], -32601)
         self.assertEqual(self.rpc('tools/call', {'name': 'rm_rf'})['error']['code'], -32602)
@@ -712,7 +711,7 @@ class Mcp(unittest.TestCase):
         got = {r['id']: r for r in map(json.loads, p.stdout.splitlines())}
         self.assertEqual(sorted(got), [1, 2, 3])
         self.assertEqual(got[1]['result']['protocolVersion'], '2025-06-18')
-        self.assertEqual(len(got[2]['result']['tools']), 11)
+        self.assertEqual(len(got[2]['result']['tools']), 13)
         self.assertTrue(got[3]['result']['isError'])
         self.assertEqual(p.stderr, '')
 

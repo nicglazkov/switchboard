@@ -224,6 +224,8 @@ async fn computer_at(dir: &Path, hub: SocketAddr, server: SocketAddr, bind: Sock
         hub_forward: Some(free_port().await),
         hub,
         bind: Some(bind),
+        server_in: None,
+        hub_in: None,
         away_after: Duration::from_millis(600),
     };
     Shared::new(places, ports, None, "").with_clocks(quick())
@@ -313,6 +315,56 @@ fn every_address_can_be_moved_and_none_off_this_computer() {
     assert!(Ports::new(&main).unwrap_err().contains("tunnel listener"));
     let same = |k: &str| k.starts_with("SWITCHBOARD_NODE_HUB").then(|| "127.0.0.1:9000".to_string());
     assert!(Ports::new(&same).is_err());
+}
+
+#[test]
+fn home_leads_to_the_ports_the_installer_picked_and_a_paired_computer_keeps_its_own() {
+    let d = scratch("ports");
+    let dir = d.display().to_string();
+    let env = |k: &str| (k == "SWITCHBOARD_CONFIG_DIR").then(|| dir.clone());
+    let p = Ports::new(&env).unwrap();
+    assert_eq!((p.server_now(), p.hub_now()), (local(8130), local(8132)));
+    // (the port the other devices call has a file of its own, and neither says anything about the other)
+    std::fs::write(d.join("node-port.json"), r#"{"v": 1, "usual": [8150, 8150], "server": 8150}"#).unwrap();
+    assert_eq!((p.server_now(), p.hub_now()), (local(8130), local(8132)));
+    std::fs::write(d.join("ports.json"), r#"{"server": 8140, "downloads": 8131, "hub": 8142}"#).unwrap();
+    assert_eq!((p.server_now(), p.hub_now(), p.hub_target), (local(8140), local(8142), local(8136)));
+    assert_eq!((p.api_forward, p.hub_forward), (Some(local(8130)), Some(local(8132))));
+    // what the environment says comes first
+    let set = |k: &str| (k == "SWITCHBOARD_NODE_API_TARGET").then(|| "127.0.0.1:9130".to_string()).or_else(|| env(k));
+    let p = Ports::new(&set).unwrap();
+    assert_eq!((p.server_now(), p.hub_now()), (local(9130), local(8142)));
+    let main = |k: &str| (k == "SWITCHBOARD_NODE_HUB_TARGET").then(|| "127.0.0.1:8142".to_string()).or_else(|| env(k));
+    assert!(Ports::new(&main).unwrap_err().contains("tunnel listener"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_home_that_changes_its_ports_keeps_its_devices() {
+    let (_hub, hub_addr) = fake_hub().await;
+    let (old, new) = (fake_server("the old port").await, fake_server("the new port").await);
+    let (hd, md) = (scratch("home"), scratch("member"));
+    let k = Arc::try_unwrap(computer(&hd, hub_addr, old).await).ok().unwrap();
+    let ports = Ports { server_in: Some(hd.clone()), ..k.ports.clone() };
+    let home = Arc::new(Shared { ports, ..k });
+    keys_on(&hd);
+    home.tick().await;
+    let (_, v) = control(&home, "GET", "/status", None).await;
+    assert_eq!(v["server"], old.to_string(), "{v}");
+    let (_, v) = control(&home, "POST", "/pair/new", Some(json!({}))).await;
+    let member = computer(&md, hub_addr, hub_addr).await;
+    member.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    member.tick().await;
+    looking_at(&[&home, &member], || connected(&member)).await;
+    let here = member.ports.api_forward.unwrap();
+    assert!(get_through(here).await.unwrap().ends_with("the old port"));
+
+    let file = json!({"server": new.port(), "downloads": 2001, "hub": 2002});
+    std::fs::write(hd.join("ports.json"), file.to_string()).unwrap();
+    assert!(get_through(here).await.unwrap().ends_with("the new port"), "at once, on the connection there is");
+    assert_eq!(control(&home, "GET", "/status", None).await.1["server"], new.to_string());
+    for k in [&home, &member] {
+        k.shutdown().await;
+    }
 }
 
 #[test]
@@ -1146,9 +1198,16 @@ async fn a_home_that_starts_at_another_address_is_found_there_by_the_computer_it
     };
     looking_at(&[&home, &member], || connected(&member) && knows_it()).await;
     home.shutdown().await;
+    // (it may be held for a moment longer: the endpoint may close its socket on another thread, and a program that
+    // another test starts gets a copy of it. In the app a start waits this long, and then takes another port)
+    let mut taken = None;
+    let free = until("its port is free", || {
+        taken = std::net::UdpSocket::bind(was).ok();
+        taken.is_some()
+    });
+    tokio::time::timeout(port::LET_GO_IN, free).await.expect("home lets go of its port while a start waits for it");
     until("it hears that home is gone", || !connected(&member)).await;
 
-    let taken = tokio::net::UdpSocket::bind(was).await.unwrap();
     let now = free_port().await;
     let home = computer_at(&hd, hub_addr, hub_addr, now).await;
     let home_id = member.status().unwrap().home.unwrap().id;
@@ -1593,6 +1652,7 @@ fn sb_link_clean(name: &str) -> String {
         epoch: 1,
         turn: 0,
         seq: 1,
+        since: None,
         at: 1,
         relay: None,
         devices: vec![],
@@ -1616,6 +1676,7 @@ async fn a_list_sent_while_keys_are_not_running_is_kept_for_when_they_are() {
         epoch: 1,
         turn: 0,
         seq: 7,
+        since: None,
         at: unix_now(),
         relay: None,
         devices: vec![],

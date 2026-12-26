@@ -29,6 +29,9 @@
 #   -HubBinary PATH   use this switchboard-hub.exe instead of the one in native\dist
 #   -NodeDir DIR      take the switchboard-node builds for the downloads from here first, then from native\dist
 #   -NoHub            skip the hub (no terminals, no linked computers; computers are reached over ssh)
+#   -OtherPorts       when another program has one of the ports 8130, 8131 or 8132, use a free one in its place. Which
+#                     ones is kept in ports.json in .config\switchboard, and updates use them too
+#   -Ports A,B,C      use these ports for the server, the downloads and the hub
 #   -NoLink           don't link this PC to its own server
 #   -Keys             turn keys on at the end (switchboard.ps1 keys on) and print a code for the next computer.
 #                     "Keys only" stays as it is: this never opens the ports again
@@ -46,7 +49,8 @@
 #                     env.txt there); the helper for Claude Code and the settings still go under USERPROFILE.
 #   -Uninstall        stop and remove everything this put in place (settings and history are kept)
 param([switch]$NoStart, [switch]$NoSetup, [switch]$Uninstall, [string]$HubBinary = '', [string]$NodeDir = '',
-      [switch]$NoHub, [switch]$NoLink, [switch]$Keys, [switch]$NoTasks, [switch]$Standby, [string[]]$Set = @())
+      [switch]$NoHub, [switch]$NoLink, [switch]$Keys, [switch]$NoTasks, [switch]$Standby, [string[]]$Set = @(),
+      [switch]$OtherPorts, [string[]]$Ports = @())
 if ($Standby) { $NoStart = $true; $NoTasks = $true; $NoLink = $true; $NoSetup = $true }
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -79,21 +83,30 @@ if (($NoTasks -or ($Uninstall -and $ByHandHere)) -and (Test-Path $EnvFile)) {
         if ($l -match '^\s*(SWITCHBOARD_[A-Z0-9_]+)=(.*)$' -and -not (Test-Path "Env:$($Matches[1])")) { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2].Trim() }
     }
 }
-$Port = if ($env:SWITCHBOARD_PORT) { $env:SWITCHBOARD_PORT } else { '8130' }
+# The ports: from the environment, else from ports.json (server\ports.py writes it when another program had one of the
+# usual ones), else the usual ones. A server in a folder of its own has them in env.txt.
+$PortsFile = Join-Path $(if ($env:SWITCHBOARD_CONFIG_DIR) { $env:SWITCHBOARD_CONFIG_DIR } else { Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) '.config\switchboard' }) 'ports.json'
+$KeptPorts = if (-not $env:SWITCHBOARD_BASE) { try { Get-Content -Raw -LiteralPath $PortsFile -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
+function PortOf([string]$set, [string]$name, [string]$usual) {
+    if ($set) { return $set }
+    if ($KeptPorts -and "$($KeptPorts.$name)" -match '^\d+$') { return "$($KeptPorts.$name)" }
+    return $usual
+}
+$Port = PortOf $env:SWITCHBOARD_PORT 'server' '8130'
 # The ports whose dns-sd is this server's. When nothing says which port a server in its own folder has, none is: the
 # usual port is the one of the real server then.
 $OurPorts = @(@($NotedPort, $env:SWITCHBOARD_PORT) | Where-Object { $_ })
 if (-not $OurPorts -and -not $env:SWITCHBOARD_BASE -and (-not $ByHandHere -or (Test-Path $EnvFile))) { $OurPorts = @($Port) }
-$DlPort = if ($env:SWITCHBOARD_DOWNLOADS_PORT) { $env:SWITCHBOARD_DOWNLOADS_PORT } else { '8131' }
-$HubPort = if ($env:SWITCHBOARD_HUB_PORT) { $env:SWITCHBOARD_HUB_PORT } else { '8132' }
+$DlPort = PortOf $env:SWITCHBOARD_DOWNLOADS_PORT 'downloads' '8131'
+$HubPort = PortOf $env:SWITCHBOARD_HUB_PORT 'hub' '8132'
 # The version in a server's folder ('' when it does not say), and whether a server answers here within some seconds.
 function VersionOf([string]$dir) {
     $l = Get-Content -LiteralPath (Join-Path $dir 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1
     return ("$l".Trim() -split '\s+')[0]
 }
-function Answers([int]$seconds) {
+function Answers([int]$seconds, [string]$at = $Port) {
     foreach ($i in 1..$seconds) {
-        try { Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$Port/api/summary" -TimeoutSec 2 | Out-Null; return $true } catch { if ($i -lt $seconds) { Start-Sleep 1 } }
+        try { Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$at/api/summary" -TimeoutSec 2 | Out-Null; return $true } catch { if ($i -lt $seconds) { Start-Sleep 1 } }
     }
     return $false
 }
@@ -367,6 +380,57 @@ else {
     Say 'over ssh. To add it later, run this again with -HubBinary PATH.'
 }
 
+# ---------------------------------------------------------------- the ports
+# server\ports.py says which are taken, and by which program. That program is never stopped.
+function PortsPy([string[]]$a) {
+    $out = @(Quietly { & $Py -B (Join-Path $Repo 'server\ports.py') @a 2>$null | ForEach-Object { "$_" } })
+    $script:Rc = $LASTEXITCODE
+    return $out
+}
+$HereBefore = Test-Path $App
+$WasPort = $Port
+$WasPorts = "$Port,$DlPort,$HubPort"
+$NowPorts = if ($Ports.Count) { ($Ports -join ',') -replace '[\s,]+', ',' } else { $WasPorts }
+if ($Ports.Count) {
+    PortsPy @('check', $NowPorts) | Out-Null
+    if ($script:Rc -ne 0) { Die '-Ports takes three different ports from 1024 to 65535 (not 8136 or 8137), like 8140,8141,8142.' }
+}
+# (without a hub nothing opens its port)
+$Skip = @(if (-not $HubSrc -and ($NoHub -or -not (Test-Path $HubExe))) { "--skip=$(($NowPorts -split ',')[-1])" })
+if ($HereBefore -and $OtherPorts) {
+    $got = @(PortsPy (@('pick', $NowPorts, '--ours') + $Skip))
+    if ($script:Rc -ne 0) { Die 'no free port was found.' }
+    $NowPorts = $got[0] -replace ' ', ','
+}
+# (what the Switchboard that is here listens on is its own)
+if ($HereBefore) { $Skip += $WasPorts -split ',' | ForEach-Object { "--skip=$_" } }
+$Taken = @(PortsPy (@('taken', $NowPorts) + $Skip) | Where-Object { $_ })
+if ($script:Rc -ne 0) { Die 'the ports could not be checked.' }
+if ($Taken.Count) {
+    $Taken | ForEach-Object { Say ($_ -split "`t", 2)[1] }
+    if (-not $OtherPorts -and -not $NoStart -and -not $NoSetup -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        $OtherPorts = (Read-Host 'Use other ports for Switchboard? [Y/n]') -match '^\s*(y|yes)?\s*$'
+    }
+    if ($OtherPorts) {
+        $got = @(PortsPy (@('pick', $NowPorts) + $Skip))
+        if ($script:Rc -ne 0) { Die 'no free port was found.' }
+        $NowPorts = $got[0] -replace ' ', ','
+        Say "Using ports $($NowPorts -replace ',', ', ') instead."
+    } elseif (-not $NoStart) { Die 'Nothing was installed. To use other ports, run this again with -OtherPorts.' }
+}
+$Port, $DlPort, $HubPort = $NowPorts -split ','
+$NewPorts = $NowPorts -ne $WasPorts
+# (what the environment said, for the server from before if it goes back)
+$WasEnv = @{}
+foreach ($n in 'SWITCHBOARD_PORT', 'SWITCHBOARD_DOWNLOADS_PORT', 'SWITCHBOARD_HUB_PORT', 'SWITCHBOARD_HUB_LISTEN') { $WasEnv[$n] = [Environment]::GetEnvironmentVariable($n) }
+# (what switchboard.ps1 and the server read comes from the environment first. A server in a folder of its own keeps them in
+# env.txt, and ports.json is the real one's)
+if ($env:SWITCHBOARD_PORT -or ($NewPorts -and $env:SWITCHBOARD_BASE)) { $env:SWITCHBOARD_PORT = $Port }
+if ($env:SWITCHBOARD_DOWNLOADS_PORT -or ($NewPorts -and $env:SWITCHBOARD_BASE)) { $env:SWITCHBOARD_DOWNLOADS_PORT = $DlPort }
+if ($env:SWITCHBOARD_HUB_PORT -or ($NewPorts -and $env:SWITCHBOARD_BASE)) { $env:SWITCHBOARD_HUB_PORT = $HubPort }
+$PortsBefore = if ($KeptPorts) { "$($KeptPorts.server),$($KeptPorts.downloads),$($KeptPorts.hub)" } else { '8130,8131,8132' }
+$PortsKept = $false
+
 # ---------------------------------------------------------------- the server
 Step 'Putting the server in place'
 # First everything new, beside what is here and with the server still running: a copy that fails changes nothing.
@@ -418,6 +482,10 @@ try {
 $listen = $env:SWITCHBOARD_HUB_LISTEN
 if (-not $listen -and "$(Get-Content -Raw (Join-Path $Base 'SwitchboardHub.vbs') -ErrorAction SilentlyContinue)" -match 'SWITCHBOARD_HUB_LISTEN=(?!0\.0\.0\.0:)([0-9a-fA-F.:\[\]]+)') { $listen = $Matches[1] }
 if (-not $listen) { $listen = "0.0.0.0:$HubPort" }
+elseif ($NewPorts) {  # the same address, on the new port
+    $listen = $listen -replace ':\d+$', ":$HubPort"
+    if ($env:SWITCHBOARD_HUB_LISTEN) { $env:SWITCHBOARD_HUB_LISTEN = $listen }
+}
 $ByHandNote = Join-Path $Base 'by-hand.txt'
 # What starts when you sign in, and how to turn it off. Said before it's set up, and again at the end.
 $LoginWords = if ($NoTasks) { @("The server doesn't start by itself. After a restart, run: powershell -File `"$Ctl`" start") } else {
@@ -468,7 +536,7 @@ $Gone = @()
 
 $HadOld = Test-Path $App
 $HubLeaves = $NoHub -and (Test-Path $HubExe)
-$WasUp = $HadOld -and ($Again -or (Answers 1))  # ($Again: it may not answer yet)
+$WasUp = $HadOld -and ($Again -or (Answers 1 $WasPort))  # ($Again: it may not answer yet)
 $Done = $false
 $Why = 'stopped before it finished'
 try {
@@ -478,6 +546,13 @@ try {
     # From here to the end, what fails goes to the finally below. Nothing in here may end the script itself.
     if ($HadOld) { Set-Content -LiteralPath $HadList -Encoding unicode -Value (@($Items | Where-Object { Test-Path -LiteralPath (Join-Path $Base $_) }) + @(if ($WasUp) { '*running' })) }
     StopServer
+    # (ports in the environment that the file can't keep stay there alone)
+    PortsPy @('check', $NowPorts) | Out-Null
+    if (-not $env:SWITCHBOARD_BASE -and $NowPorts -ne $PortsBefore -and $script:Rc -eq 0) {
+        $PortsKept = $true
+        PortsPy @('save', $NowPorts) | Out-Null
+        if ($script:Rc -ne 0) { throw 'the ports could not be written to ports.json' }
+    }
     SetAside 'app'
     MoveTo $NewApp $App
     if ($HubSrc -or $NoHub) { SetAside 'switchboard-hub.exe'; SetAside 'SwitchboardHub.vbs' }
@@ -561,7 +636,13 @@ try {
     if (-not $Done) {
         Remove-Item -Recurse -Force $New, "$OwnPy.new" -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $HadList) {
+            if ($NewPorts) { $OurPorts = @($OurPorts) + $Port }  # (the new one may have announced itself already)
             StopServer
+            if ($PortsKept) { PortsPy @('save', $PortsBefore) | Out-Null }
+            $Port = $WasPort
+            foreach ($n in $WasEnv.Keys) {
+                if ($WasEnv[$n]) { Set-Item -Path "Env:$n" -Value $WasEnv[$n] } else { Remove-Item -Path "Env:$n" -ErrorAction SilentlyContinue }
+            }
             Start-Sleep 1
             $back = PutBack
             foreach ($t in $Gone) { try { LogonTask $t } catch { $Why += ". Also, $($_.Exception.Message)" } }
@@ -596,6 +677,16 @@ if ($NoStart) {
 }
 $v = VersionOf $App
 if ($v) { Say "Switchboard $v is running now." }
+if ($NewPorts) {
+    Say "Ports $Port, $DlPort and $HubPort, for the server, the downloads and the hub"
+    if ($HereBefore) {
+        Say "The ports changed. Phones, apps and computers that use this computer's address have to be connected again, at the new one."
+        # (an update leaves the switchboard-node that is here as it is, and the status above says when it is too old for this)
+        $KeysPy = Join-Path $App 'server\keys.py'
+        $on = (Quietly { & $Py $KeysPy mode 2>$null } | Select-Object -First 1) -in 'both', 'only'
+        if ($on -and -not (Quietly { & $Py $KeysPy old 2>$null })) { Say 'Devices paired with a key go on as they are.' }
+    }
+}
 
 # ---------------------------------------------------------------- this PC, linked to its own server
 if ($HasHub -and -not $NoLink) {

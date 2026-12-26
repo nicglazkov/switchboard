@@ -767,6 +767,7 @@ esac
             epoch: 1,
             turn: 0,
             seq,
+            since: None,
             at: now_f64() as u64,
             relay: None,
             devices: vec![

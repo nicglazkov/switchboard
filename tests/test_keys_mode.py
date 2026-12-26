@@ -202,6 +202,13 @@ Next: run "switchboard code" here, and on each other computer run the line it pr
 Check it with: switchboard-node status
 ''')
 
+    def test_wait_names_a_node_that_looks_at_the_wrong_ports(self):
+        keys.set_mode(self.cfg / 'server.json', 'both')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(nodes, 'too_old', return_value='the node is old.'):
+            code = keys.main(['wait', '--config', str(self.cfg), '--control', self.srv.url, '--within', '5'])
+        self.assertEqual((code, out.getvalue()), (1, 'Keys are on in server.json, but the node is old.\n'))
+
     def test_wait_after_off_and_only(self):
         for mode, words in (('off', 'Keys are off. Computers reach this home computer by address, as before.\n'),
                             ('only', 'This home computer now uses keys only: its ports are closed to the network.\n'

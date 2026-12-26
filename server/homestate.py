@@ -43,12 +43,14 @@ STEPPED_DOWN = "This computer was the home computer until it moved. It isn't ans
 # This computer's own, in either folder: never packed, and never taken from an archive.
 OWN_NAMES = {
     'node.json', 'node-port.json', 'blocked.json', 'home-move.json', 'home-arrive.json', 'home-taking.json', 'home-witness.json',
-    'home-stopping.json', 'home-other.json', MARKER,
+    'home-stopping.json', 'home-other.json', 'home-owed.json', MARKER,
     # built again when needed
     'browse_index.json', 'machines.json',
     # the installed programs, their logs and downloads, and where a move or a backup keeps its own files
     'app', 'app.old', 'app.new', 'python', 'python.old', 'downloads', 'logs', 'run', 'update', 'env',
     'home-incoming', 'home-outgoing', 'home-backup', 'own-terminals',
+    # the ports this computer had free (ports.py)
+    'ports.json',
 }
 OWN_STARTS = ('device.key', 'member.key')
 OWN_ENDS = ('.lock', '.log', '.tmp')

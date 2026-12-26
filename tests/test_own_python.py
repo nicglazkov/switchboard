@@ -72,7 +72,7 @@ class OwnPython(scripts.Installs):
         self.assertEqual(self.answer(), '1.0.0')
         self.assertEqual((own / '.pin').read_text().strip(), self.pin)
         self.assertTrue(any('server.py' in l for l in self.ran_with_own()), 'the server runs with it')
-        self.assertTrue(any('server/downloads.py --port 8131' in l for l in self.ran_with_own()), 'and so do the downloads')
+        self.assertTrue(any(f"server/downloads.py --port {self.env['SWITCHBOARD_DOWNLOADS_PORT']}" in l for l in self.ran_with_own()), 'and so do the downloads')
         # the computers added to this server download it from there, with a list to check it against
         dl = self.share / 'downloads' / 'python'
         self.assertEqual(sorted(p.name for p in dl.iterdir()), ['SHA256SUMS'] + sorted(f'python-{k}.tar.gz' for k in KINDS))

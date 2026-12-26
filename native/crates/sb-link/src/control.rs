@@ -136,6 +136,9 @@ pub struct Status {
     pub home: Option<HomeRow>,
     #[serde(default)]
     pub forwarders: Vec<ForwardRow>,
+    /// Home: where its devices are led to, the server here. One that doesn't say only knows port 8130.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
     /// How many devices are paired (home).
     #[serde(default)]
     pub devices: usize,

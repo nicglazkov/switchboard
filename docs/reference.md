@@ -57,6 +57,7 @@ These files are in `~/.config/switchboard/`.
 | File | What it holds |
 |---|---|
 | `server.json` | Where the server listens and who it answers |
+| `ports.json` | The ports of the server, the downloads and the hub, when they aren't the usual ones |
 | `fleet.json` | Your computers |
 | `setup.json` | What first-run setup has done |
 | `budget.json` | Your daily budget |
@@ -64,7 +65,7 @@ These files are in `~/.config/switchboard/`.
 | `apns.json` and `apns/` | The key for iPhone notifications, when you set one |
 | `term.key` | The key the server and the hub share for terminals |
 | `device.key` | This computer's device key, with `keys.lock` and `keys-next.lock` beside it |
-| `node-port.json` | The UDP port this computer listens on for your other devices, with device keys |
+| `node-port.json` | The UDP port this computer listens on for your other devices, with device keys. It has nothing to do with `ports.json` |
 | `blocked.json` | The devices blocked on this computer, with device keys |
 | `backup.key` | The key that seals backups of the home computer, made from the recovery code, with device keys |
 | `home-move.json`, `home-stepdown.json` | A move of the home computer that is under way, and the note that this computer was the home computer and has stopped answering as it, with device keys |
@@ -230,11 +231,11 @@ your home folder as `~`. See [Get help](support.md).
 | Variable | What it does | Default |
 |---|---|---|
 | `SWITCHBOARD_RELEASES` | Where updates come from: `owner/name` for another GitHub repository, or `off` for none. | `nicglazkov/switchboard` |
-| `SWITCHBOARD_DOWNLOADS` | The address that new computers download `sb.py` and `switchboard-node` from. | The home computer's own port 8131 |
+| `SWITCHBOARD_DOWNLOADS` | The address that new computers download `sb.py` and `switchboard-node` from. | The home computer's own downloads port |
 | `SWITCHBOARD_TZ` | The time zone for days in usage and budget. The installer writes it to `~/.local/share/switchboard/env`. | The computer's time zone |
-| `SWITCHBOARD_HUB_PORT` | The port the server expects the hub on. | `8132` |
-| `SWITCHBOARD_PORT` | The port the server listens on. | `8130` |
-| `SWITCHBOARD_DOWNLOADS_PORT` | The port the downloads are served on. | `8131` |
+| `SWITCHBOARD_HUB_PORT` | The port the server expects the hub on. | `hub` in `ports.json`, else `8132` |
+| `SWITCHBOARD_PORT` | The port the server listens on. | `server` in `ports.json`, else `8130` |
+| `SWITCHBOARD_DOWNLOADS_PORT` | The port the downloads are served on. | `downloads` in `ports.json`, else `8131` |
 | `SWITCHBOARD_HUB_URL` | The hub's address as the server reaches it. | `http://127.0.0.1:8132` |
 | `SWITCHBOARD_CONFIG_DIR` | Another folder for settings files. | `~/.config/switchboard` |
 | `SWITCHBOARD_STATE_DIR` | Another folder for state files. | `~/.local/share/switchboard` |
@@ -261,7 +262,7 @@ your home folder as `~`. See [Get help](support.md).
 | `SWITCHBOARD_RELAY` | The relay to use for this run. | The saved relay |
 | `SWITCHBOARD_PAIRED` | Another `paired.json`. | `~/.local/share/switchboard/paired.json` |
 | `SWITCHBOARD_NODE_CONTROL` | Where the control API listens. | `127.0.0.1:8137` |
-| `SWITCHBOARD_NODE_API_TARGET` | On the home computer, where connections for the server are handed. | `127.0.0.1:8130` |
+| `SWITCHBOARD_NODE_API_TARGET` | On the home computer, where connections for the server are handed. | The port in `ports.json`, else `127.0.0.1:8130` |
 | `SWITCHBOARD_NODE_HUB_TARGET` | On the home computer, where connections for the hub are handed. | `127.0.0.1:8136` |
 | `SWITCHBOARD_NODE_API_FORWARD` | On a paired computer, the address that leads to the home computer's server, or `off`. | `127.0.0.1:8130` |
 | `SWITCHBOARD_NODE_HUB_FORWARD` | On a paired computer, the address that leads to the home computer's hub, or `off`. | `127.0.0.1:8132` |

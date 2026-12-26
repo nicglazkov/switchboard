@@ -7,7 +7,7 @@
 //! ```text
 //! envelope: {"v":1,"body":"<base64url, no padding>","sig":"<base64url, 64 bytes>"}
 //! sig      = Ed25519(home key, "switchboard roster 1\n" || body bytes)
-//! body     = {"home","home_name","restore"?:{"at","id"},"epoch","turn"?,"seq","at","relay","devices":[{"id","name","kind","machine"?,"ver"?,"own"?,"addrs"}]}
+//! body     = {"home","home_name","restore"?:{"at","id"},"epoch","turn"?,"seq","since"?,"at","relay","devices":[{"id","name","kind","machine"?,"ver"?,"own"?,"addrs"}]}
 //! ```
 //!
 //! The rules, each with a test below:
@@ -19,7 +19,10 @@
 //!   `epoch`, `seq` and `at`.) A device keeps only the best it
 //!   has seen (`RosterCache`), in a store whose copy always matches the last save, so falling back to the copy
 //!   never brings an older roster (and with it a removed device) back.
-//! - **Not from the future.** An `at` more than ten minutes ahead of this device's clock is refused.
+//! - **Not from the future.** An `at` more than ten minutes ahead of this device's clock is refused. Such a list is not
+//!   used to let anybody in, but a device that a newer one no longer names is refused from then on
+//!   (`Blocks::block_missing`). A home computer whose clock was ahead signs the list again once the clock is right,
+//!   with a higher `seq`, so that one takes the place of the one dated ahead.
 //! - **Not for ever.** A roster is honoured for seven days after home signed it. After that it lets nobody in.
 //! - **A local block** refuses one device on this computer only, until home changes the list (`Blocks`).
 //!
@@ -151,6 +154,9 @@ pub struct Body {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub turn: u64,
     pub seq: u64,
+    /// The `seq` at which what the list says last changed, when home has only dated it again since (`redated`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
     /// When home signed it, in seconds since 1970.
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,13 +208,6 @@ impl RosterError {
     }
 }
 
-impl RosterError {
-    /// Whether the list may still be needed: what it says was not taken, and may be another time.
-    pub fn keeps(&self) -> bool {
-        matches!(self, RosterError::NotSaved | RosterError::NotUsed | RosterError::Ahead)
-    }
-}
-
 impl fmt::Display for RosterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -241,6 +240,15 @@ impl Roster {
     pub fn stamp(&self) -> Stamp {
         let b = &self.body;
         Stamp { restore: b.restore, epoch: b.epoch, turn: b.turn, seq: b.seq, at: b.at }
+    }
+
+    /// The same, with the number at which home last decided about its devices: what a block here goes by.
+    pub fn decided(&self) -> Stamp {
+        Stamp { seq: self.decided_at(), ..self.stamp() }
+    }
+
+    pub fn decided_at(&self) -> u64 {
+        self.body.since.unwrap_or(self.body.seq).min(self.body.seq)
     }
 
     /// When it stops being honoured.
@@ -348,13 +356,16 @@ pub fn verify(envelope: &Envelope, home: &DeviceId, now: Option<u64>) -> Result<
 #[derive(Serialize, Deserialize)]
 struct CacheFile {
     v: u32,
-    roster: Envelope,
+    /// None: the only list that ever came is dated ahead (`before`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster: Option<Envelope>,
     /// See `RosterCache::unshown`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     before: Vec<Before>,
 }
 
-/// The last list of a home computer that another one took the place of.
+/// The last list of a home computer that another one took the place of, or one that is dated ahead of the clock here
+/// and newer than the list in use.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Before {
     list: Envelope,
@@ -381,9 +392,26 @@ pub struct RosterCache {
     held: Mutex<Held>,
 }
 
-fn file(roster: &Roster, before: &[(Arc<Roster>, Option<Claim>)]) -> CacheFile {
+fn file(roster: Option<&Roster>, before: &[(Arc<Roster>, Option<Claim>)]) -> CacheFile {
     let before = before.iter().map(|(b, told)| Before { list: b.envelope.clone(), told: *told }).collect();
-    CacheFile { v: VERSION, roster: roster.envelope.clone(), before }
+    CacheFile { v: VERSION, roster: roster.map(|r| r.envelope.clone()), before }
+}
+
+/// Puts a list with those to show to the next home computer: the newest one of each home, and `BEFORE_MAX` in all.
+/// False when it is there already, or a newer one.
+fn put_before(before: &mut Vec<(Arc<Roster>, Option<Claim>)>, list: Arc<Roster>) -> bool {
+    let stamp = list.stamp();
+    if before.iter().any(|(b, _)| b.stamp().claim() == stamp.claim() && b.stamp() >= stamp) {
+        return false;
+    }
+    before.retain(|(b, _)| b.stamp().claim() != stamp.claim());
+    if before.len() >= BEFORE_MAX {
+        // (one that a home computer has looked at goes first)
+        let at = before.iter().position(|(_, told)| told.is_some()).unwrap_or(0);
+        before.remove(at);
+    }
+    before.push((list, None));
+    true
 }
 
 impl RosterCache {
@@ -394,9 +422,9 @@ impl RosterCache {
         let shown = store.path().display().to_string();
         let mut held = Held::default();
         match store.load_json::<CacheFile>() {
-            (Some(f), status) => match verify(&f.roster, &home, None) {
+            (Some(f), status) => match f.roster.as_ref().map(|r| verify(r, &home, None)).transpose() {
                 Ok(r) => {
-                    held.roster = Some(Arc::new(r));
+                    held.roster = r.map(Arc::new);
                     held.before = f
                         .before
                         .iter()
@@ -447,7 +475,8 @@ impl RosterCache {
     /// Err: it is not a roster from home; the one held stays.
     ///
     /// A list with another claim (the home computer moved, or was brought back from a backup) takes the place of
-    /// the last one of the home before it. That one is kept too, to show it to the next one (`unshown`).
+    /// the last one of the home before it. That one is kept too, to show it to the next one (`unshown`). So is one
+    /// that is refused as dated ahead: a home that is brought back may have nobody else to hear of it from.
     pub fn offer(&self, envelope: &Envelope, now: u64) -> Result<bool, RosterError> {
         self.put(envelope, now, true)
     }
@@ -457,17 +486,31 @@ impl RosterCache {
         self.put(envelope, now, false)
     }
 
-    /// The last lists of the home computers before this one (it moved, or was brought back from a backup), without
-    /// those that the home computer of the list held now has looked at. A home that was brought back learns from
-    /// them which devices were removed after the backup was made, and these may be the only copies there are.
-    pub fn unshown(&self) -> Vec<Arc<Roster>> {
+    /// The last lists of the home computers before the one that is home now (it moved, or was brought back from a
+    /// backup), also those that were dated ahead of the clock here and never in use, without those that it has looked
+    /// at. A home that was brought back learns from them which devices were removed after the backup was made, and
+    /// these may be the only copies there are.
+    ///
+    /// `answers` is the claim of the home computer that answers, when that is known: while the clock here is behind,
+    /// its list can't be taken, and the one in use is still from a home before it.
+    pub fn unshown(&self, answers: Option<Claim>) -> Vec<Arc<Roster>> {
         let held = self.held();
-        let Some(now) = held.roster.as_ref().map(|r| r.stamp().claim()) else { return vec![] };
+        let Some(now) = held.roster.as_ref().map(|r| r.stamp().claim()).max(answers) else { return vec![] };
         let new = |told: &Option<Claim>| told.is_none_or(|t| !t.same_home(&now));
-        held.before.iter().filter(|(_, told)| new(told)).map(|(b, _)| b.clone()).collect()
+        // (one dated ahead may be from the home computer in use, or from one after it)
+        let earlier = |b: &Roster| b.stamp().claim() < now;
+        held.before.iter().filter(|(b, told)| earlier(b) && new(told)).map(|(b, _)| b.clone()).collect()
     }
 
-    /// Everything this device holds: the list in use, and the last ones of the home computers before it.
+    /// The lists held that are newer than the one in use: they are dated ahead of the clock here.
+    pub fn ahead(&self) -> Vec<Arc<Roster>> {
+        let held = self.held();
+        let now = held.roster.as_ref().map(|r| r.stamp());
+        held.before.iter().map(|(b, _)| b).filter(|b| Some(b.stamp()) > now).cloned().collect()
+    }
+
+    /// Everything this device holds: the list in use, the last ones of the home computers before it, and those dated
+    /// ahead of the clock here.
     pub fn all(&self) -> Vec<Arc<Roster>> {
         let held = self.held();
         held.roster.iter().chain(held.before.iter().map(|(b, _)| b)).cloned().collect()
@@ -481,13 +524,34 @@ impl RosterCache {
             b.1 = Some(home);
         }
         // (when this can't be saved, it is shown once more after a restart)
-        if let Some(r) = &held.roster {
-            let _ = self.store.put_json(&file(r, &held.before), true);
+        let _ = self.store.put_json(&file(held.roster.as_deref(), &held.before), true);
+    }
+
+    /// Keeps a list that is dated ahead of the clock here, when it is newer than the one in use.
+    fn keep_ahead(&self, list: Roster) {
+        let mut held = self.held();
+        if held.roster.as_ref().is_some_and(|have| list.stamp() <= have.stamp())
+            || !put_before(&mut held.before, Arc::new(list))
+        {
+            return;
+        }
+        if let Err(e) = self.store.put_json(&file(held.roster.as_deref(), &held.before), true) {
+            held.note = Some(format!(
+                "{} could not be saved ({e}). A list of devices dated ahead of the clock here is kept until this \
+                 program stops.",
+                self.store.path().display()
+            ));
         }
     }
 
     fn put(&self, envelope: &Envelope, now: u64, keep: bool) -> Result<bool, RosterError> {
-        let next = verify(envelope, &self.home, Some(now))?;
+        let next = match verify(envelope, &self.home, Some(now)) {
+            Err(RosterError::Ahead) if keep => {
+                self.keep_ahead(verify(envelope, &self.home, None)?);
+                return Err(RosterError::Ahead);
+            }
+            next => next?,
+        };
         let mut held = self.held();
         if held.roster.as_ref().is_some_and(|have| next.stamp() <= have.stamp()) {
             return Ok(false);
@@ -499,15 +563,11 @@ impl RosterCache {
             held.before.clear();
         }
         if let Some(r) = replaced {
-            held.before.retain(|(b, _)| b.stamp().claim() != r.stamp().claim());
-            if held.before.len() >= BEFORE_MAX {
-                // (one that a home computer has looked at goes first)
-                let at = held.before.iter().position(|(_, told)| told.is_some()).unwrap_or(0);
-                held.before.remove(at);
-            }
-            held.before.push((r, None));
+            put_before(&mut held.before, r);
         }
-        if let Err(e) = self.store.put_json(&file(&next, &held.before), true) {
+        // (one of this home's own that was dated ahead has done its work once a list as new is in use)
+        held.before.retain(|(b, _)| b.stamp().claim() != next.stamp().claim() || b.stamp() > next.stamp());
+        if let Err(e) = self.store.put_json(&file(Some(&next), &held.before), true) {
             held.note = Some(format!(
                 "{} could not be saved ({e}). The newer list of devices is in use until this program stops.",
                 self.store.path().display()
@@ -526,13 +586,27 @@ pub struct Block {
     pub id: DeviceId,
     #[serde(default)]
     pub name: String,
-    /// The roster held when the block was made. The block ends when home changes the list: a higher
-    /// `(epoch, seq)`. Home signing the same list again (a new `at`) does not end it.
+    /// The roster held when the block was made (`Roster::decided`). The block ends when home changes the list: a
+    /// higher `(epoch, seq)`. Home signing the same list again (a new `at`) does not end it.
     pub epoch: u64,
     pub seq: u64,
     /// When, in seconds since 1970.
     #[serde(default)]
     pub at: u64,
+    /// For a device that a newer list, dated ahead of this computer's clock, no longer names: that list. The block
+    /// then ends once a list is held that is as new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Stamp>,
+}
+
+impl Block {
+    /// Whether it still counts while the roster with `held` (`Roster::decided`) is in use.
+    fn holds(&self, held: Stamp) -> bool {
+        match self.until {
+            Some(u) => (held.claim(), held.seq) < (u.claim(), u.seq),
+            None => (held.epoch, held.seq) <= (self.epoch, self.seq),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -583,11 +657,41 @@ impl Blocks {
     /// Blocks `id` from now on. It is on disk when this returns Ok.
     pub fn block(&self, id: DeviceId, name: &str, held: Stamp, now: u64) -> std::io::Result<()> {
         let mut list = self.list_mut();
+        // (one that waits for a newer list goes on waiting for it)
+        let until = list.iter().find(|b| b.id == id && b.holds(held)).and_then(|b| b.until);
         let mut next: Vec<Block> = list.iter().filter(|b| b.id != id).cloned().collect();
-        next.push(Block { id, name: crate::clean(name, NAME_MAX), epoch: held.epoch, seq: held.seq, at: now });
+        next.push(Block { id, name: crate::clean(name, NAME_MAX), epoch: held.epoch, seq: held.seq, at: now, until });
         self.save(&next)?;
         *list = next;
         Ok(())
+    }
+
+    /// `ahead` is newer than the roster held, and its date keeps it from being taken here. Blocks the devices that it
+    /// no longer names, until a list as new is held. The names of those that were not blocked so far. In force at
+    /// once, also when it could not be saved: the second value says why not.
+    pub fn block_missing(&self, held: &Roster, ahead: &Roster, now: u64) -> (Vec<String>, Option<std::io::Error>) {
+        if self.unread || ahead.stamp() <= held.stamp() {
+            return (vec![], None);
+        }
+        let (have, until) = (held.decided(), ahead.decided());
+        let mut list = self.list_mut();
+        let mut names = vec![];
+        for d in held.body.devices.iter().filter(|d| !ahead.lists(&d.id)) {
+            let was = list.iter().position(|b| b.id == d.id && b.holds(have));
+            if was.and_then(|i| list[i].until).is_some_and(|u| (u.claim(), u.seq) >= (until.claim(), until.seq)) {
+                continue;
+            }
+            if was.is_none() {
+                names.push(d.name.clone());
+            }
+            list.retain(|b| b.id != d.id);
+            let (name, epoch, seq) = (d.name.clone(), have.epoch, have.seq);
+            list.push(Block { id: d.id, name, epoch, seq, at: now, until: Some(until) });
+        }
+        // (saved again each time it is shown, for a disk that refused it before)
+        let mine = list.iter().any(|b| b.until.is_some());
+        let trouble = if mine { self.save(&list).err() } else { None };
+        (names, trouble)
     }
 
     /// Ok(false) when it was not blocked.
@@ -602,18 +706,17 @@ impl Blocks {
         Ok(true)
     }
 
-    /// Whether `id` is blocked under the roster `held`.
+    /// Whether `id` is blocked under the roster `held` (`Roster::decided`).
     pub fn blocks(&self, id: &DeviceId, held: Stamp) -> bool {
-        self.unread || self.list_mut().iter().any(|b| b.id == *id && (held.epoch, held.seq) <= (b.epoch, b.seq))
+        self.unread || self.list_mut().iter().any(|b| b.id == *id && b.holds(held))
     }
 
     /// Drops the blocks a roster with `held` has ended. Best effort: a block that is not dropped is not in
     /// force either (`blocks` compares).
     pub fn prune(&self, held: Stamp) {
         let mut list = self.list_mut();
-        if list.iter().any(|b| (held.epoch, held.seq) > (b.epoch, b.seq)) {
-            let next: Vec<Block> =
-                list.iter().filter(|b| (held.epoch, held.seq) <= (b.epoch, b.seq)).cloned().collect();
+        if list.iter().any(|b| !b.holds(held)) {
+            let next: Vec<Block> = list.iter().filter(|b| b.holds(held)).cloned().collect();
             if self.save(&next).is_ok() {
                 *list = next;
             }
@@ -685,7 +788,7 @@ impl RosterGate {
         if !roster.lists(id) {
             return Err(Refused::NotOnRoster);
         }
-        if self.blocks.blocks(id, roster.stamp()) {
+        if self.blocks.blocks(id, roster.decided()) {
             return Err(Refused::Blocked);
         }
         Ok(())
@@ -730,6 +833,7 @@ mod tests {
             epoch,
             turn: 0,
             seq,
+            since: None,
             at,
             relay: Some("https://relay.example.com".into()),
             devices: devices.to_vec(),
@@ -935,7 +1039,7 @@ mod tests {
         let home = DeviceKey::generate();
         let path = scratch("roster-before").join("roster.json");
         let cache = RosterCache::load(&path, home.id());
-        let unshown = |c: &RosterCache| c.unshown().iter().map(|r| r.stamp()).collect::<Vec<_>>();
+        let unshown = |c: &RosterCache| c.unshown(None).iter().map(|r| r.stamp()).collect::<Vec<_>>();
         for seq in 1..=4 {
             assert_eq!(cache.offer(&signed(&home, 1, seq, T0, &[]), T0), Ok(true));
             assert!(unshown(&cache).is_empty(), "the same home goes on");
@@ -968,11 +1072,57 @@ mod tests {
         for id in 5..=11 {
             cache.offer(&list(id, 1).envelope, T0).unwrap();
         }
-        let kept: Vec<_> = cache.unshown().iter().map(|r| r.body.restore.unwrap().id).collect();
+        let kept: Vec<_> = cache.unshown(None).iter().map(|r| r.body.restore.unwrap().id).collect();
         assert_eq!(kept, [2, 4, 5, 6, 7, 8, 9, 10]);
         // the home computer keeps none of its own
         cache.offer_own(&list(12, 1).envelope, T0).unwrap();
         assert_eq!(cache.all().len(), 1);
+    }
+
+    #[test]
+    fn a_list_dated_ahead_is_kept_for_the_next_home() {
+        let home = DeviceKey::generate();
+        let path = scratch("roster-kept-ahead").join("roster.json");
+        let cache = RosterCache::load(&path, home.id());
+        let unshown = |c: &RosterCache| c.unshown(None).iter().map(|r| r.stamp()).collect::<Vec<_>>();
+        let held = |c: &RosterCache| c.all().iter().map(|r| r.stamp()).collect::<Vec<_>>();
+        let late = T0 + 86_400;
+        let offer = |c: &RosterCache, seq, at| c.offer(&signed(&home, 1, seq, at, &[]), T0);
+        // also when it is the first one that ever came
+        assert_eq!(offer(&cache, 3, late), Err(RosterError::Ahead));
+        let cache = RosterCache::load(&path, home.id());
+        assert_eq!((cache.trouble(), cache.get().is_none(), held(&cache)), (None, true, vec![stamp(1, 3, late)]));
+        assert_eq!(cache.ahead()[0].stamp(), stamp(1, 3, late));
+        // a list as new, with a date that can be, takes its place
+        assert_eq!(offer(&cache, 4, T0), Ok(true));
+        assert_eq!(held(&cache), [stamp(1, 4, T0)]);
+        assert_eq!(offer(&cache, 3, late), Err(RosterError::Ahead));
+        assert!(cache.all().len() == 1 && cache.ahead().is_empty(), "no newer than the one in use");
+        // the newest one stays beside the list in use, and is nothing to show to the home that signed it
+        for seq in [6, 8, 7] {
+            assert_eq!(offer(&cache, seq, late), Err(RosterError::Ahead));
+        }
+        assert_eq!(offer(&cache, 5, T0), Ok(true));
+        assert_eq!((held(&cache), unshown(&cache)), (vec![stamp(1, 5, T0), stamp(1, 8, late)], vec![]));
+        // the next home is shown that one, not the older one that was in use, also after a restart
+        let cache = RosterCache::load(&path, home.id());
+        assert_eq!(cache.ahead()[0].stamp(), stamp(1, 8, late));
+        let by_next = |seq, at| {
+            let next = Body { restore: Some(Restore { at: T0, id: 1 }), ..body(&home, 2, seq, at, &[]) };
+            sign(&home, next).unwrap()
+        };
+        let next = by_next(2, T0);
+        // ... and while the clock here is behind, so that the next home's own list can't be taken either
+        assert_eq!(cache.offer(&by_next(1, late).envelope, T0), Err(RosterError::Ahead));
+        let answers = Some(next.stamp().claim());
+        assert_eq!(cache.unshown(answers).iter().map(|r| r.stamp()).collect::<Vec<_>>(), [stamp(1, 8, late)]);
+        assert_eq!(cache.ahead().len(), 2, "that one doesn't hide the other");
+        assert!(cache.unshown(Some(stamp(1, 8, late).claim())).is_empty(), "nothing to show to the one before");
+        assert_eq!(cache.offer(&next.envelope, T0), Ok(true));
+        assert!(unshown(&cache) == [stamp(1, 8, late)] && cache.ahead().is_empty());
+        cache.shown(stamp(1, 8, late), next.stamp().claim());
+        let cache = RosterCache::load(&path, home.id());
+        assert_eq!((unshown(&cache), cache.all().len()), (vec![], 2));
     }
 
     #[test]
@@ -1069,7 +1219,8 @@ mod tests {
         let path = d.join("roster.json");
         // someone writes a roster of another key's into the file
         let other = DeviceKey::generate();
-        let planted = CacheFile { v: 1, roster: signed(&other, 5, 5, T0, std::slice::from_ref(&a)), before: vec![] };
+        let planted =
+            CacheFile { v: 1, roster: Some(signed(&other, 5, 5, T0, std::slice::from_ref(&a))), before: vec![] };
         fs::write(&path, serde_json::to_vec(&planted).unwrap()).unwrap();
         let cache = Arc::new(RosterCache::load(&path, home.id()));
         assert!(cache.get().is_none());
@@ -1153,6 +1304,69 @@ mod tests {
         assert!(again.blocks.unblock(&b.id).unwrap());
         assert!(!again.blocks.unblock(&b.id).unwrap());
         assert_eq!(again.check(&b.id), Ok(()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_block_lasts_while_home_only_dates_its_list_again() {
+        let home = DeviceKey::generate();
+        let (_, a) = dev("A", Kind::Computer);
+        let d = scratch("roster-block-redated");
+        let gate = gate_at(&d, &home, Arc::new(AtomicU64::new(T0)));
+        let list = |seq, since, at| {
+            sign(&home, Body { since, ..body(&home, 1, seq, at, std::slice::from_ref(&a)) }).unwrap().envelope
+        };
+        gate.cache.offer(&list(4, None, T0 + 500), T0).unwrap();
+        gate.blocks.block(a.id, "A", gate.cache.get().unwrap().decided(), T0).unwrap();
+        // the clock at home was ahead: the same list, with a higher number and an earlier date
+        assert_eq!(gate.cache.offer(&list(5, Some(4), T0), T0), Ok(true));
+        gate.blocks.prune(gate.cache.get().unwrap().decided());
+        assert_eq!(gate.check(&a.id), Err(Refused::Blocked));
+        assert_eq!(gate.cache.offer(&list(6, None, T0), T0), Ok(true));
+        assert_eq!(gate.check(&a.id), Ok(()), "home changed the list");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_device_that_a_newer_list_dated_ahead_no_longer_names_is_refused_until_a_list_as_new_is_held() {
+        let home = DeviceKey::generate();
+        let ((_, a), (_, b)) = (dev("A", Kind::Computer), dev("B", Kind::Computer));
+        let d = scratch("roster-block-ahead");
+        let gate = gate_at(&d, &home, Arc::new(AtomicU64::new(T0)));
+        let both = [a.clone(), b.clone()];
+        let held = |g: &RosterGate| g.cache.get().unwrap();
+        let read = |e: &Envelope| verify(e, &home.id(), None).unwrap();
+        gate.cache.offer(&signed(&home, 1, 4, T0, &both), T0).unwrap();
+        let late = T0 + 86_400;
+        // nothing comes of a list that is no newer, or that names the same devices
+        for e in [signed(&home, 1, 3, late, &[]), signed(&home, 1, 4, late, &both), signed(&home, 1, 5, late, &both)] {
+            assert_eq!(gate.cache.offer(&e, T0), Err(RosterError::Ahead));
+            assert!(gate.blocks.block_missing(&held(&gate), &read(&e), T0).0.is_empty());
+        }
+        assert_eq!(gate.check(&b.id), Ok(()));
+        let ahead = read(&signed(&home, 1, 6, late, std::slice::from_ref(&a)));
+        assert_eq!(gate.blocks.block_missing(&held(&gate), &ahead, T0).0, ["B"]);
+        assert!(gate.blocks.block_missing(&held(&gate), &ahead, T0).0.is_empty(), "said once");
+        assert_eq!((gate.check(&a.id), gate.check(&b.id)), (Ok(()), Err(Refused::Blocked)));
+        // it is there after a restart, and a block by hand on top of it does not shorten it
+        let gate = gate_at(&d, &home, Arc::new(AtomicU64::new(T0)));
+        gate.blocks.block(b.id, "B", held(&gate).decided(), T0).unwrap();
+        gate.cache.offer(&signed(&home, 1, 5, T0, &both), T0).unwrap();
+        gate.blocks.prune(held(&gate).decided());
+        assert_eq!(gate.check(&b.id), Err(Refused::Blocked), "that one is older than the list dated ahead");
+        // home dates it again: the block has done its work, and the list says the rest
+        let again = Body { since: Some(6), ..body(&home, 1, 7, T0, std::slice::from_ref(&a)) };
+        gate.cache.offer(&sign(&home, again).unwrap().envelope, T0).unwrap();
+        gate.blocks.prune(held(&gate).decided());
+        assert!(gate.blocks.list().is_empty());
+        assert_eq!(gate.check(&b.id), Err(Refused::NotOnRoster));
+        // (a restored home outranks a higher epoch, and its list is waited for in the same way)
+        let mut other = body(&home, 1, 2, late, std::slice::from_ref(&b));
+        other.restore = Some(Restore { at: T0, id: 1 });
+        gate.cache.offer(&signed(&home, 9, 1, T0, &both), T0).unwrap();
+        let other = sign(&home, other).unwrap();
+        assert_eq!(gate.blocks.block_missing(&held(&gate), &other, T0).0, ["A"]);
+        assert_eq!(gate.check(&a.id), Err(Refused::Blocked));
         let _ = fs::remove_dir_all(&d);
     }
 

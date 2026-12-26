@@ -110,6 +110,7 @@ class Scripts(unittest.TestCase):
         self.bin = self.home / '.local' / 'bin'
         self.env = dict(HOME=str(self.home), PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin', TZ='UTC', NO_COLOR='1',
                         LANG='C', DBUS_SESSION_BUS_ADDRESS='unix:path=/nowhere', SWITCHBOARD_CGROUP='/dev/null', SWITCHBOARD_APPLICATIONS=str(self.tmp / 'Applications'), SB_TEST_PORT=str(self.port), SWITCHBOARD_INSTALL_CHECK_URL=self.url,
+                        SWITCHBOARD_PORT=str(self.port), SWITCHBOARD_DOWNLOADS_PORT=str(free_port()), SWITCHBOARD_HUB_PORT=str(free_port()),
                         SWITCHBOARD_RETRY_SLEEP='0.01', FAKE_LOG=str(self.tmp / 'calls.log'),
                         # no test reaches a hub that really runs on this computer: nothing listens on this port
                         SWITCHBOARD_HUB_URL=f'http://127.0.0.1:{free_port()}', SWITCHBOARD_HUB_WAIT='1',
@@ -180,6 +181,8 @@ class Scripts(unittest.TestCase):
         for sub in ('server', 'agent', 'scripts/install', 'native/crates/sb-core/src/term'):
             (d / sub).mkdir(parents=True)
         (d / 'server' / 'server.py').write_text(f'VERSION = {version!r}\n' + server)
+        for f in ('ports.py', 'durable.py'):
+            shutil.copy(ROOT / 'server' / f, d / 'server' / f)
         (d / 'agent' / 'sb.py').write_text('# the agent\n')
         (d / 'native/crates/sb-core/src/term/schemes.json').write_text('{}')
         (d / 'VERSION').write_text(f'{version} (abc1234)\n')
@@ -892,9 +895,10 @@ class KeysStay(Installs):
 
     def test_settings_added_to_env_stay(self):
         self.share.mkdir(parents=True)
-        (self.share / 'env').write_text('export SWITCHBOARD_TZ=Old/Zone\nexport SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132\n')
+        listen = f"127.0.0.1:{self.env['SWITCHBOARD_HUB_PORT']}"
+        (self.share / 'env').write_text(f'export SWITCHBOARD_TZ=Old/Zone\nexport SWITCHBOARD_HUB_LISTEN={listen}\n')
         self.go('1.0.0')
-        self.assertEqual((self.share / 'env').read_text(), 'export SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132\nexport SWITCHBOARD_TZ=UTC\n')
+        self.assertEqual((self.share / 'env').read_text(), f'export SWITCHBOARD_HUB_LISTEN={listen}\nexport SWITCHBOARD_TZ=UTC\n')
 
 
 NODE = '''#!/bin/sh
@@ -1039,6 +1043,10 @@ class ServiceFiles(Scripts):
     """A home folder whose name has a space, an ampersand, angle brackets and a percent sign in it."""
     FOLDER = 'R&D 100% <lab>'
     systemctl = LOGGED
+
+    def setUp(self):
+        super().setUp()
+        self.env['SWITCHBOARD_HUB_PORT'] = '8132'  # (nothing is started here, and the files are read for it)
 
     def install(self, system, *args, **env):
         self.shim('uname', UNAME % system)
@@ -1200,8 +1208,9 @@ class ServiceFiles(Scripts):
         self.assertEqual(len(list(agents.glob('*.plist'))), 2)
 
     def test_a_hub_kept_to_one_address_stays_there_when_what_starts_it_changes(self):
-        for system, where, line in (('Darwin', 'Library/LaunchAgents/com.switchboard.hub.plist', '<string>127.0.0.1:8132</string>'),
-                                    ('Linux', '.config/systemd/user/switchboard-hub.service', 'SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132')):
+        port = self.env['SWITCHBOARD_HUB_PORT'] = str(free_port())  # (here the hub is started)
+        for system, where, line in (('Darwin', 'Library/LaunchAgents/com.switchboard.hub.plist', f'<string>127.0.0.1:{port}</string>'),
+                                    ('Linux', '.config/systemd/user/switchboard-hub.service', f'SWITCHBOARD_HUB_LISTEN=127.0.0.1:{port}')):
             def go(version, *args):
                 for name, text in (('uname', UNAME % system), ('launchctl', LOGGED), ('systemctl', LOGGED)):
                     self.shim(name, text)
@@ -1209,11 +1218,11 @@ class ServiceFiles(Scripts):
                                        str(self.shim('hub-A', HUB % 'A')), *args, SWITCHBOARD_INSTALL_WAIT='1')[1]
             unit, env = self.home / where, self.share / 'env'
             go('1.0.0', '--service')
-            self.assertIn('0.0.0.0:8132', unit.read_text())
-            unit.write_text(unit.read_text().replace('0.0.0.0:8132', '127.0.0.1:8132'))
+            self.assertIn(f'0.0.0.0:{port}', unit.read_text())
+            unit.write_text(unit.read_text().replace(f'0.0.0.0:{port}', f'127.0.0.1:{port}'))
             go('2.0.0', '--no-service')
             self.assertFalse(unit.exists())
-            self.assertIn('export SWITCHBOARD_HUB_LISTEN=127.0.0.1:8132\n', env.read_text())
+            self.assertIn(f'export SWITCHBOARD_HUB_LISTEN=127.0.0.1:{port}\n', env.read_text())
             go('3.0.0', '--service')
             self.assertIn(line, unit.read_text(), system)
             env.unlink()

@@ -179,8 +179,8 @@ connection it opens one stream to home and writes one line of JSON, `{"to":"api"
 on it copies bytes both ways.
 
 Home's side reads the line and connects to the local address its own settings give for that name: the server
-on `127.0.0.1:8130` for `api`, the hub's tunnel listener on `127.0.0.1:8136` for `hub`. A name it has no address
-for is refused, so the other side never picks an address.
+on `127.0.0.1:8130` for `api` (or the port `ports.json` gives it), the hub's tunnel listener on `127.0.0.1:8136` for
+`hub`. A name it has no address for is refused, so the other side never picks an address.
 
 Who may open a stream is decided before that. The endpoint refuses a device that isn't on the paired list when
 its connection arrives, when the connection is taken, and again at every stream. A device that is removed is
@@ -299,11 +299,11 @@ are when it stalls. The card for a saved address that doesn't answer has no pict
 the checks and words are plain code in `sb-core/src/hostsetup.rs`). It checks that this is not a laptop (a built-in
 battery from `pmset -g batt` or a laptop model name on a Mac, `/sys/class/power_supply` and the chassis type on Linux,
 `GetSystemPowerStatus` on Windows; a laptop needs an explicit "use it anyway"), that Python 3.9 or newer is there,
-that ports 8130 to 8132 are free, and whether the search found another server (a warning, not a stop). Then it runs
+that ports 8130 to 8132 (or the ones in `ports.json`) are free, with a button to use others, and whether the search found another server (a warning, not a stop). Then it runs
 the installer from the app's server kit as the user, never with sudo:
 `install-server.sh --yes --no-setup`, plus `--hub-binary` when the kit has a hub or `--no-hub` when it does not, with
 stdout piped. Each `== <step>` line the installer prints moves the progress list on; a failure shows its last lines
-and "Try again". When it is done the app saves `http://localhost:8130` and shows the optional
+and "Try again". When it is done the app saves the server's address on `localhost` and shows the optional
 settings from `GET /api/setup/options`, with a row for this computer's own notifications. Switches only change what is
 picked (`hostsetup::Choices`) and raise or lower that setting's flag; the button sends the ones that differ in one POST,
 so closing setup changes nothing. After that come the accounts, the phone, the other computers and the first chat, each

@@ -50,6 +50,7 @@ class Base(unittest.TestCase):
         put(c / 'node-port.json', '{}')
         put(c / 'home-move.json', '{}')
         put(c / 'home-other.json', '{}')
+        put(c / 'home-owed.json', '{}')
         put(c / 'home-change.lock', '')
         put(c / 'home-stepdown.json', '{}')
         put(c / 'fleet.json.bad-20261122-101010', 'zeros')

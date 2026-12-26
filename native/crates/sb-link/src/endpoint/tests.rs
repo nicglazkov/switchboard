@@ -537,6 +537,7 @@ fn listed(home: &DeviceKey, seq: u64, at: u64, ids: &[DeviceId]) -> roster::Enve
         epoch: 1,
         turn: 0,
         seq,
+        since: None,
         at,
         relay: None,
         devices,

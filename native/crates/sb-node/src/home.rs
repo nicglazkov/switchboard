@@ -111,6 +111,8 @@ const ARRIVE_JOURNAL: &str = "home-arrive.json";
 const TAKING: &str = "home-taking.json";
 /// There from before this computer stands down until its server was stopped.
 const STOPPING: &str = "home-stopping.json";
+/// The last list signed here, after another computer became home, until that one has looked at it (`Owed`).
+const OWED: &str = "home-owed.json";
 /// Where another computer may hold this home's key, and whether that one still has to step back (`Other`).
 const OTHER: &str = "home-other.json";
 /// Held by the one helper or command on this computer that is changing what makes a computer the home computer.
@@ -133,6 +135,10 @@ pub const STOOD_DOWN: &str = "This computer was the home computer until it moved
 pub const MOVING: &str = "The home computer is moving to another computer. Try again when that's done.";
 const NO_PARTS: &str = "That computer doesn't have the parts a home computer needs. Install them there first: \
                         install-server.sh --standby";
+/// What the status says after a restore until `home_checked`.
+pub(super) const CHECK: &str = "This home computer was brought back from a backup, and nobody has checked its list of \
+                                devices since. Look at the list with switchboard-node devices and remove what doesn't \
+                                belong there. Then run: switchboard-node home checked";
 const NOBODY_HOME: &str = "This computer has stepped down and the other computer hasn't confirmed that it took \
                            over, so this computer keeps asking it. To ask now, run: switchboard-node home move \
                            --resume. If the other computer is broken for good, restore a backup here: \
@@ -358,6 +364,8 @@ pub struct Kit {
     arrived: AtomicBool,
     /// `finish_stop` is at work.
     stopping: AtomicBool,
+    /// `tell_the_home_after` is at work.
+    telling: AtomicBool,
     /// While the home computer is moving, nobody is paired or removed.
     frozen: AtomicBool,
     /// Until then the files are not looked at: an answer is on its way to the computer that asked.
@@ -507,6 +515,7 @@ impl Kit {
             down: Mutex::new(None),
             arrived: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            telling: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
             hold: Mutex::new(None),
             #[cfg(test)]
@@ -836,19 +845,63 @@ fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     Store::new(path).private().load_json::<T>().0
 }
 
-/// The lists in `WITNESS`. Versions before 0.9.24 kept one.
-pub(super) fn witnesses(path: &Path) -> Vec<Envelope> {
+/// A list in `WITNESS`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Witness {
+    #[serde(flatten)]
+    pub list: Envelope,
+    /// The last home computer here that looked at it and took what counts for it. It isn't shown to that one again. It
+    /// is to the next one: the same backup may be restored here once more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<Claim>,
+}
+
+/// The lists in `WITNESS`, the last one kept first. Versions before 0.9.24 kept one.
+pub(super) fn witnesses(path: &Path) -> Vec<Witness> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum File {
-        Many(Vec<Envelope>),
-        One(Envelope),
+        Many(Vec<Witness>),
+        One(Witness),
     }
     match load(path) {
         Some(File::Many(l)) => l,
         Some(File::One(e)) => vec![e],
         None => vec![],
     }
+}
+
+/// The lists to keep of `held`, which this computer has just now, and `old`, which it kept before. Only the newest one
+/// of each home computer: it says all that the ones before it say. Those that a home computer here has used are never
+/// dropped. Of the others there are `WITNESSES_MAX`, and the ones kept longest go first.
+pub(super) fn keep(home: &DeviceId, held: &[Arc<Roster>], old: Vec<Witness>) -> Vec<Witness> {
+    let held = held.iter().map(|r| Witness { list: r.envelope.clone(), told: None });
+    let mut out: Vec<(roster::Stamp, Witness)> = vec![];
+    for w in held.chain(old) {
+        let Ok(stamp) = roster::verify(&w.list, home, None).map(|r| r.stamp()) else { continue };
+        // (versions before claims have an epoch only, which any of them may have raised)
+        let named = stamp.restore.is_some() || stamp.turn != 0;
+        let same = |s: &roster::Stamp| s.claim().same_home(&stamp.claim()) && (named || s.epoch == stamp.claim().epoch);
+        match out.iter_mut().find(|(s, _)| same(s)) {
+            Some((s, kept)) => {
+                let told = kept.told.or(w.told);
+                if stamp > *s {
+                    (*s, *kept) = (stamp, w);
+                }
+                kept.told = told;
+            }
+            None => out.push((stamp, w)),
+        }
+    }
+    let mut room = WITNESSES_MAX;
+    out.retain(|(_, w)| {
+        w.told.is_some() || {
+            let fits = room > 0;
+            room = room.saturating_sub(1);
+            fits
+        }
+    });
+    out.into_iter().map(|(_, w)| w).collect()
 }
 
 fn save<T: Serialize>(path: &Path, v: &T) -> Result<(), Refusal> {
@@ -1098,6 +1151,19 @@ pub(super) fn homes_before(cache: &RosterCache) -> Vec<Vec<SocketAddr>> {
         }
     }
     places
+}
+
+/// What a computer that stepped back still has to show the one that is home now: that one may have been brought back
+/// from a backup, and what was removed here since may be written nowhere else.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Owed {
+    v: u32,
+    home: String,
+    list: Envelope,
+    #[serde(default)]
+    relay: Option<String>,
+    #[serde(default)]
+    addrs: Vec<SocketAddr>,
 }
 
 /// Another computer that may hold this home's key (`home-other.json`).
@@ -1471,13 +1537,8 @@ impl Shared {
             if self.kit.mover.status(&self.kit.folders).await?.staged.is_some() {
                 // the lists held here are shown to the home computer that comes in their place (`ask_witnesses`)
                 let witness = self.kit.file(WITNESS);
-                let mut lists: Vec<Envelope> =
-                    RosterCache::load(&self.places.roster, j.home).all().iter().map(|r| r.envelope.clone()).collect();
-                for e in witnesses(&witness) {
-                    if !lists.contains(&e) && lists.len() < WITNESSES_MAX {
-                        lists.push(e);
-                    }
-                }
+                let held = RosterCache::load(&self.places.roster, j.home).all();
+                let lists = keep(&j.home, &held, witnesses(&witness));
                 if !lists.is_empty() {
                     save(&witness, &lists)?;
                 }
@@ -1507,7 +1568,7 @@ impl Shared {
         }
         save(&self.kit.file(OTHER), &Other { v: 1, old: j.old_id.filter(|_| j.restored.is_none()), addrs })?;
         cfg.home = None;
-        cfg.hub = self.ports.hub.to_string();
+        cfg.hub = self.ports.hub_now().to_string();
         crate::save_to(&self.places.config, &cfg)
             .map_err(|e| Refusal::new("save", format!("The settings couldn't be saved ({e}).")))?;
         let paired = Paired::load(&self.places.paired);
@@ -1550,6 +1611,7 @@ impl Shared {
             let over = c.lines.len().saturating_sub(LINES_MAX);
             c.lines.drain(..over);
             c.restored = Some(at);
+            c.check = true;
         }
         if let Some(at) = j.restored {
             // (above the restore the backup itself comes from, whatever this computer's clock says)
@@ -1607,13 +1669,13 @@ impl Shared {
     fn home_sees_from(self: &Arc<Shared>, envelope: &Envelope, live: bool) -> Result<bool, RosterError> {
         // (stopping, or not started yet: nobody has looked at the list)
         let Some(rt) = self.runtime() else { return Err(RosterError::NotSaved) };
-        // (a list from a computer whose clock is ahead says who is home as well as any other. Nothing else it says
-        // is taken.)
+        // (its date doesn't matter here. A list that was signed while a clock was ahead says who is home and which
+        // devices were removed as well as any other, and the clock here may be the wrong one. Phones are added by it
+        // only in the first days after a restore, by the clock here.)
         let theirs = roster::verify(envelope, &rt.id, None)?;
-        let dated = roster::verify(envelope, &rt.id, Some(unix_now()));
         let seen: Vec<_> = theirs.device(&rt.id).map(|d| d.addrs.clone()).unwrap_or_default();
-        self.weigh(&rt, theirs.stamp().claim(), dated.as_ref().ok(), (!live).then_some(seen))?;
-        dated.map(|_| false)
+        self.weigh(&rt, theirs.stamp().claim(), Some(&theirs), (!live).then_some(seen))?;
+        Ok(false)
     }
 
     /// Another computer answered as this home, or did once, with this claim. Of two claims the higher one is home
@@ -1663,6 +1725,12 @@ impl Shared {
                 }
                 return Err(RosterError::NotUsed);
             }
+            // (the one that is home now shows its list, and a list names the places its home is at. What it hears from
+            // here so far is a claim)
+            if let (Some(l), Some(mine)) = (list, home.held.get()) {
+                let addrs = l.device(&rt.id).map(|d| d.addrs.clone()).unwrap_or_default();
+                self.owe(rt, &mine, addrs);
+            }
             self.stand_down(&rt.id, theirs);
             return Ok(());
         }
@@ -1672,7 +1740,7 @@ impl Shared {
         c.upgrade(&home.paired);
         // (a restore that is still to come was noted with a wrong clock: then nobody is added)
         let days = |t: u64| t.saturating_sub(3600)..t.saturating_add(roster::HONOURED);
-        let recent = c.restored.is_some_and(|t| days(t).contains(&unix_now()));
+        let recent = c.restored.is_some_and(|t| days(t).contains(&self.clock.now()));
         let line = list.and_then(|l| c.lines.iter().position(|line| line.signed(&l.stamp())));
         let mut done = Ok(());
         if line.is_none() && list.is_some() && theirs.restore != mine.restore {
@@ -1718,8 +1786,9 @@ impl Shared {
     /// list signed here back to it. Anybody else is told nothing.
     ///
     /// The list has to be from the last seven days: a home that is on signs every six hours, and what a device that
-    /// was removed long ago holds is older. One that was removed since, and holds a list of the other home from these
-    /// days, does get the answer: nothing here tells it from a device in use.
+    /// was removed long ago holds is older. One with a time still to come gets no answer either. One that was removed
+    /// since, and holds a list of the other home from these days, does get the answer: nothing here tells it from a
+    /// device in use.
     ///
     /// Another computer that answers as this home (`ask_other_homes`) is told the claim here, signed: that names no
     /// device. One that would have to step back for it isn't told by a computer that is stepping back itself.
@@ -1741,13 +1810,19 @@ impl Shared {
         let (theirs, mine) = (list.stamp(), self.claim_now(&rt));
         if shown.as_home {
             let tell = if mine > theirs.claim() { self.kit.stood_down().is_none() } else { mine != theirs.claim() };
-            return tell
-                .then(|| roster::sign_claim(&home.key, mine).ok())
-                .flatten()
-                .and_then(|e| serde_json::to_vec(&e).ok());
+            return tell.then(|| roster::sign_claim(&home.key, mine).ok()).flatten().and_then(|e| {
+                // (what the list says couldn't be saved here just now: the other one shows it again)
+                let later = matches!(seen, Err(RosterError::NotSaved));
+                let mut v = serde_json::to_value(&e).ok()?;
+                if later {
+                    v["later"] = true.into();
+                }
+                serde_json::to_vec(&v).ok()
+            });
         }
-        // (one with a time still to come was turned down as `Ahead`)
-        if !matches!(seen, Ok(_) | Err(RosterError::NotUsed)) || list.stale(unix_now()) {
+        let (now, at) = (self.clock.now(), list.body.at);
+        let recent = !list.stale(now) && at <= now.saturating_add(roster::AHEAD_MAX);
+        if !matches!(seen, Ok(_) | Err(RosterError::NotUsed)) || !recent {
             return None;
         }
         let c = Store::new(&self.places.roster_state).private().bak(Bak::Fresh).load_json::<Counters>().0?;
@@ -1858,6 +1933,57 @@ impl Shared {
         }
         self.reload.notify_one();
         tokio::spawn(self.clone().stop_server());
+        tokio::spawn(self.clone().tell_the_home_after());
+    }
+
+    /// Notes that the computer that is home now has to be shown `list`, the last one signed here.
+    fn owe(&self, rt: &Runtime, list: &Roster, addrs: Vec<SocketAddr>) {
+        let (home, relay) = (rt.id.to_string(), rt.relay.0.clone());
+        let owed = Owed { v: 1, home, list: list.envelope.clone(), relay, addrs };
+        if let Err(e) = save(&self.kit.file(OWED), &owed) {
+            log(format!("keys: {}", e.text));
+        }
+    }
+
+    /// On a computer that stepped back: shows the last list signed here to the computer that is home now, until that one
+    /// has looked at it. The list only goes to whoever proves that it holds this home's key.
+    async fn tell_the_home_after(self: Arc<Shared>) {
+        if self.kit.telling.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut wait = Duration::from_secs(5);
+        while let Some(owed) = load::<Owed>(&self.kit.file(OWED)) {
+            if self.over.load(Ordering::SeqCst) {
+                break;
+            }
+            // (home again: the list is among those it looks at itself)
+            let done = self.kit.stood_down().is_none() && matches!(self.role(), Role::Home);
+            if done || self.has_looked_at(&owed).await {
+                let _ = std::fs::remove_file(self.kit.file(OWED));
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(Duration::from_secs(600));
+        }
+        self.kit.telling.store(false, Ordering::SeqCst);
+    }
+
+    async fn has_looked_at(&self, owed: &Owed) -> bool {
+        let Ok(id) = owed.home.parse::<DeviceId>() else { return true };
+        let Ok(mine) = roster::verify(&owed.list, &id, None) else { return true };
+        let e = &owed.list;
+        let body = json!({"v": e.v, "body": e.body, "sig": e.sig, "as_home": true}).to_string();
+        let peer = Peer { id, relay: owed.relay.clone(), addrs: owed.addrs.clone() };
+        let Ok(line) = Line::open(self, &DeviceKey::generate(), peer.clone()).await else { return false };
+        let said = tokio::time::timeout(Duration::from_secs(8), line.ep.show(&peer, body.as_bytes())).await;
+        line.close().await;
+        let Ok(Ok(said)) = said else { return false };
+        let later = serde_json::from_slice::<Value>(&said).is_ok_and(|v| v["later"] == true);
+        // (a version before claims says it with its list)
+        let theirs = serde_json::from_slice::<Envelope>(&said).ok().and_then(|e| {
+            roster::verify_claim(&e, &id).or_else(|_| roster::verify(&e, &id, None).map(|r| r.stamp().claim())).ok()
+        });
+        !later && theirs.is_some_and(|c| c > mine.stamp().claim())
     }
 
     /// Stops the server of a computer that stood down, and tries again until that worked.
@@ -1882,6 +2008,7 @@ impl Shared {
 
     /// At the start: a helper before this one stood down and was stopped before the server was.
     pub(super) fn finish_stop(self: &Arc<Shared>) {
+        tokio::spawn(self.clone().tell_the_home_after());
         if self.kit.stop_is_due() {
             tokio::spawn(self.clone().stop_server());
         } else {
@@ -1895,16 +2022,22 @@ impl Shared {
     pub(super) async fn ask_witnesses(self: &Arc<Shared>, rt: &Arc<Runtime>) -> bool {
         // the lists this computer held before it became the home computer
         let witness = self.kit.file(WITNESS);
-        let lists = witnesses(&witness);
-        // (those that were not used are kept: what they say couldn't be saved just now, or this computer's clock is
-        // behind, or they are for another restore here)
-        let left: Vec<_> = lists.iter().filter(|e| self.home_sees(e).is_err_and(|e| e.keeps())).collect();
-        if left.is_empty() {
-            let _ = std::fs::remove_file(&witness);
-        } else if left.len() < lists.len() {
-            let _ = save(&witness, &left);
-        }
+        let mut lists = witnesses(&witness);
         let Some(home) = &rt.home else { return true };
+        let mine = self.claim_now(rt);
+        let mut changed = false;
+        // (all of them are kept. One that was not used, because what it says couldn't be saved just now or it is for
+        // another restore here, is looked at again)
+        for w in lists.iter_mut().filter(|w| w.told.is_none_or(|t| !t.same_home(&mine))) {
+            // (a home computer that has stepped back, or was stopped, takes nothing from any list)
+            let used = self.home_sees(&w.list).is_ok() && self.kit.stood_down().is_none();
+            if used && !rt.stopped.load(Ordering::SeqCst) {
+                (w.told, changed) = (Some(mine), true);
+            }
+        }
+        if changed {
+            let _ = save(&witness, &lists);
+        }
         let Some(held) = home.held.get() else { return false };
         let others: Vec<_> = held.body.devices.iter().filter(|d| d.id != rt.id && d.kind == Kind::Computer).collect();
         // (opening it compares the two lists, which is the whole point; the stream itself is not used)
@@ -1937,20 +2070,29 @@ impl Shared {
         let Ok(body) = serde_json::to_vec(&json!({"v": e.v, "body": e.body, "sig": e.sig, "as_home": true})) else {
             return;
         };
+        let (held, mine_now) = (&*held, self.claim_now(rt));
         // (each on an endpoint of its own, with a key made for it: a computer can't call its own id)
         let ask = |(relay, addrs): (Option<String>, Vec<SocketAddr>)| {
             let body = &body;
             async move {
                 let peer = Peer { id: rt.id, relay, addrs };
+                let at = peer.addrs.clone();
                 let line = Line::open(self, &DeviceKey::generate(), peer.clone()).await.ok()?;
                 let said = tokio::time::timeout(Duration::from_secs(5), line.ep.show(&peer, body)).await;
                 line.close().await;
-                serde_json::from_slice::<Envelope>(&said.ok()?.ok()?).ok()
+                let said = said.ok()?.ok()?;
+                let later = serde_json::from_slice::<Value>(&said).is_ok_and(|v| v["later"] == true);
+                Some((serde_json::from_slice::<Envelope>(&said).ok()?, later, at))
             }
         };
-        for e in futures_util::future::join_all(places.into_iter().map(ask)).await.into_iter().flatten() {
+        for (e, later, at) in futures_util::future::join_all(places.into_iter().map(ask)).await.into_iter().flatten() {
             match roster::verify_claim(&e, &rt.id) {
-                Ok(theirs) => drop(self.weigh(rt, theirs, None, None)),
+                Ok(theirs) => {
+                    if later && theirs > mine_now {
+                        self.owe(rt, held, at.clone()); // (it knows the list, and couldn't save what it says)
+                    }
+                    drop(self.weigh(rt, theirs, None, None))
+                }
                 Err(_) => drop(self.home_sees_from(&e, true)), // (an older version that took this one's changes sends its list)
             }
         }
@@ -1975,7 +2117,7 @@ impl Shared {
             if let Ok(Ok(said)) = said
                 && let Ok(theirs) = serde_json::from_slice::<Envelope>(&said)
             {
-                let _ = take_roster(&m.cache, &m.blocks, Some(&rt.ep), &theirs);
+                let _ = take_roster(&m.cache, &m.blocks, Some(&rt.ep), &theirs, self.clock.now());
             }
         }
     }
@@ -2042,7 +2184,7 @@ impl Shared {
             if how == sb_core::durable::Status::Broken && store.kept().is_none() {
                 return Err(Refusal::new("save", "The list's numbers can't be read right now. Try again in a moment."));
             }
-            let (mut c, mine, now) = (c.unwrap_or_default(), self.claim_now(&rt), unix_now());
+            let (mut c, mine, now) = (c.unwrap_or_default(), self.claim_now(&rt), self.clock.now());
             c.upgrade(&home.paired);
             // (no restore is later than either)
             let known = theirs.restore.max(mine.restore).map_or(0, |r| r.at.saturating_add(1));
@@ -2066,6 +2208,50 @@ impl Shared {
 
     pub(super) fn epoch_now(&self, rt: &Runtime) -> u64 {
         self.claim_now(rt).epoch
+    }
+
+    /// Whether this home computer was brought back from a backup and nobody has said since that they looked at its
+    /// list of devices.
+    pub fn to_check(&self) -> bool {
+        Store::new(&self.places.roster_state)
+            .private()
+            .bak(Bak::Fresh)
+            .load_json::<Counters>()
+            .0
+            .is_some_and(|c| c.check)
+    }
+
+    /// A person says that they looked at the list of devices after a restore. No clock ends that by itself.
+    pub async fn home_checked(self: &Arc<Shared>) -> Result<Value, Refusal> {
+        if self.kit.frozen() {
+            return Err(Refusal::new("moving", MOVING));
+        }
+        let rt = self.runtime().ok_or_else(|| self.idle())?;
+        Shared::home_of(&rt).map_err(|e| Refusal::new("not_home", e))?;
+        // (a move that begins now would pack the old state)
+        let _one = self
+            .kit
+            .one
+            .try_lock()
+            .map_err(|_| Refusal::new("busy", "A move, a backup or a restore is under way here."))?;
+        let _files = self.kit.changing(TURN).await?;
+        let _claim = self.kit.claiming.lock().unwrap_or_else(|e| e.into_inner());
+        if self.kit.stood_down().is_some() {
+            return Err(self.idle());
+        }
+        let store = Store::new(&self.places.roster_state).private().bak(Bak::Fresh);
+        let (c, how) = store.load_json::<Counters>();
+        if how == sb_core::durable::Status::Broken && store.kept().is_none() {
+            return Err(Refusal::new("save", "The list's numbers can't be read right now. Try again in a moment."));
+        }
+        if let Some(mut c) = c.filter(|c| c.check) {
+            c.check = false;
+            store
+                .put_json(&c, true)
+                .map_err(|e| Refusal::new("save", format!("The list's numbers couldn't be saved ({e}).")))?;
+            log("keys: the list of devices was checked after the restore, as said here");
+        }
+        Ok(json!({"ok": true}))
     }
 
     /// What this computer bases on that it is home.
@@ -3070,12 +3256,13 @@ impl Shared {
         }
         // what this computer held of the home's list, as one of its computers or as the home computer until it stepped
         // back: usually newer than the backup
-        let witness = RosterCache::load(&self.places.roster, home).get();
+        let held = RosterCache::load(&self.places.roster, home);
+        let witness = held.get();
         // The restore outranks every other one this computer knows of, also when its clock is behind.
         let was = Store::new(&self.places.roster_state).private().bak(Bak::Fresh).load_json::<Counters>().0;
         let was = was.map(|c| [c.claim().restore, c.adopted.and_then(|s| s.restore), c.above.and_then(|s| s.restore)]);
-        let known = [note.as_ref().and_then(|n| n.restore), witness.as_ref().and_then(|w| w.body.restore)];
-        let known = was.into_iter().flatten().chain(known).flatten().map(|r| r.at).max().unwrap_or(0);
+        let lists = held.all().into_iter().map(|l| l.body.restore).chain([note.as_ref().and_then(|n| n.restore)]);
+        let known = was.into_iter().flatten().chain(lists).flatten().map(|r| r.at).max().unwrap_or(0);
         let failed = |e: std::io::Error| Refusal::new("failed", format!("The backup couldn't be unpacked here ({e})."));
         let tar = private_dir(&self.kit.folders.state, INCOMING).map_err(failed)?.join("restore.tar");
         let (from, to) = (file.to_path_buf(), tar.clone());
@@ -3112,7 +3299,7 @@ impl Shared {
                 "Another switchboard-node on this computer is using its key. Stop it and try again.",
             ));
         }
-        let now = unix_now();
+        let now = self.clock.now();
         let restore = Restore { at: now.max(known.max(header.made).saturating_add(1)), id: roster::random_id() };
         let journal = ArriveJournal {
             v: 1,
@@ -3176,6 +3363,7 @@ impl Shared {
                 .map(|c| json!({"restored": c.restore.map(|r| r.at), "line": CLAIMED})),
             "move": journal.map(|j| json!({"state": j.state, "to": j.target.name, "started": j.started, "retire": j.retire})),
             "arriving": self.kit.file(ARRIVE_JOURNAL).exists(),
+            "check": (role == "home" && self.to_check()).then(|| json!({"line": CHECK})),
             "backup": {
                 "code_made": self.kit.file(BACKUP_KEY).exists(),
                 "code_waits": self.kit.new_code.lock().unwrap_or_else(|e| e.into_inner()).is_some(),

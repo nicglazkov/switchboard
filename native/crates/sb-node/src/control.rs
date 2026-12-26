@@ -13,7 +13,7 @@
 //!                                      ("replace": true moves a computer that is paired with another home)
 //!   GET  /devices                      home: {"ok", "devices": [...], "removing": [<name>]} ("removing": computers
 //!                                      that were removed and that the hub has not forgotten yet), or 409 while the
-//!                                      list can't be read
+//!                                      list can't be read. "check": true after a restore, until POST /home/checked
 //!   POST /devices/remove {"id"}        home: forget a device and cut it off: {"ok", "waiting"?}. "waiting": true
 //!                                      says the hub still has to forget it, which is tried until it has
 //!   (GET /devices also carries "ver" and "answers_away" on a computer's row once it has been sent the list of
@@ -28,7 +28,8 @@
 //!
 //!   GET  /home/status                  {"ok", "role": home | member | off, "can_host", "epoch", "stood_down":
 //!                                      {why, at, line} | null, "claimed": {restored, line} | null (another
-//!                                      computer that can't be reached was made home),
+//!                                      computer that can't be reached was made home), "check": {line} | null (after
+//!                                      a restore, until POST /home/checked),
 //!                                      "move": {state, to, started, retire} | null,
 //!                                      "arriving", "backup": {"code_made", "code_waits"}, "running": {"what":
 //!                                      move | backup | restore, "since"} | null, "failed": {"what", "error"} |
@@ -40,6 +41,8 @@
 //!                                      undone, "home": {id, name}, "retired", "gap_ms", "epoch"}
 //!   POST /home/stay {}                 home: this one stays home, and the computer in "claimed" steps back when it
 //!                                      comes back: {"ok", "epoch"}
+//!   POST /home/checked {}              home: a person looked at the list of devices after a restore, so nothing asks
+//!                                      for that any more: {"ok"}
 //!   POST /home/backup {"to"?: <file>}  home: {"ok", "file", "bytes", "epoch", "code": <recovery code> | null}.
 //!                                      The code is there only in the answer to the backup that made it.
 //!   POST /home/restore {"file", "code"}   a computer that is not home: become the home computer in that backup.
@@ -54,6 +57,7 @@
 //!   /home/move  busy, unfinished, nothing, not_home, not_found, unreachable, version, refused, no_parts, held,
 //!               save, failed, key, endpoint, no_answer, committed, unsure, stood_down
 //!   /home/stay  nothing, busy, not_home, not_running, off, moving, stood_down, save
+//!   /home/checked  busy, not_home, not_running, off, moving, stood_down, save
 //!   /home/backup   not_home, busy, no_parts, key, failed, save, held
 //!   /home/restore  bad_code, busy, unfinished, no_parts, not_backup, newer, wrong_code, damaged, failed, is_home,
 //!               other_home, held, key_in_use, save
@@ -168,7 +172,8 @@ async fn devices(State(k): State<Arc<Shared>>) -> Response {
     match k.devices() {
         // ("roster": the list of devices as home last signed it, for the server's own pages)
         // ("removing": computers that were removed and that the hub has not forgotten yet)
-        Ok(d) => answer(json!({"ok": true, "devices": d, "removing": k.removing(),
+        // ("check": nobody has looked at the list since this home computer was brought back from a backup)
+        Ok(d) => answer(json!({"ok": true, "devices": d, "removing": k.removing(), "check": k.to_check(),
                                "roster": k.status().ok().and_then(|s| s.roster)})),
         Err(e) => refuse(StatusCode::CONFLICT, e),
     }
@@ -243,6 +248,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/home/status", get(home_status))
         .route("/home/move", post(home_move))
         .route("/home/stay", post(home_stay))
+        .route("/home/checked", post(home_checked))
         .route("/home/backup", post(home_backup))
         .route("/home/restore", post(home_restore))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
@@ -256,6 +262,13 @@ async fn home_status(State(k): State<Arc<Shared>>) -> Response {
 
 async fn home_stay(State(k): State<Arc<Shared>>) -> Response {
     match k.home_stay().await {
+        Ok(v) => answer(v),
+        Err(e) => refuse_as(StatusCode::CONFLICT, &e),
+    }
+}
+
+async fn home_checked(State(k): State<Arc<Shared>>) -> Response {
+    match k.home_checked().await {
         Ok(v) => answer(v),
         Err(e) => refuse_as(StatusCode::CONFLICT, &e),
     }
@@ -579,7 +592,7 @@ fn standby_note(there: &str) -> String {
     )
 }
 
-/// `home status | stay | move | backup | restore`: where the home computer is, keeping it here, moving it, a copy of
+/// `home status | stay | checked | move | backup | restore`: where the home computer is, keeping it here, moving it, a copy of
 /// it, and bringing it back from one.
 pub async fn home_cmd(args: &[String]) -> i32 {
     let k = match shared() {
@@ -603,6 +616,9 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                     say!("{line}");
                 }
                 if let Some(line) = v["claimed"]["line"].as_str() {
+                    say!("{line}");
+                }
+                if let Some(line) = v["check"]["line"].as_str() {
                     say!("{line}");
                 }
                 for line in under_way(&v) {
@@ -638,6 +654,14 @@ pub async fn home_cmd(args: &[String]) -> i32 {
         Some("stay") => match ask(&k, "POST", "/home/stay", Some(json!({})), 30).await {
             Asked::Yes(_) => {
                 say!("This computer stays the home computer. The other one steps back when it comes back.");
+                0
+            }
+            Asked::No(why) => crate::fail(&why, 1),
+            Asked::Nobody => crate::fail(NOT_RUNNING, 1),
+        },
+        Some("checked") => match ask(&k, "POST", "/home/checked", Some(json!({})), 30).await {
+            Asked::Yes(_) => {
+                say!("Noted: you checked the list of devices.");
                 0
             }
             Asked::No(why) => crate::fail(&why, 1),
@@ -759,6 +783,9 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                     );
                     say!(
                         "A device that was removed after the backup is removed again as soon as another of your computers connects."
+                    );
+                    say!(
+                        "Check the list above and remove what doesn't belong there: switchboard-node forget <name>. Then run: switchboard-node home checked"
                     );
                     say!(
                         "If the old home computer still exists, don't start it. If it does start, it stands down on its own once it reaches this one."
@@ -1013,6 +1040,7 @@ mod tests {
                 refused: false,
             }),
             forwarders: vec![],
+            server: None,
             devices: 0,
             updates: vec![],
             addrs: vec![],

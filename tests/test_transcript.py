@@ -93,6 +93,23 @@ class TranscriptTest(RpcBase):
         self.assertEqual(it[3]['text'], 'typed')
         self.assertEqual(it[6]['text'], 'API Error: overloaded')
 
+    def test_a_message_taken_into_the_turn_that_was_going_is_one(self):
+        def queued(uid, **a):
+            return entry('attachment', '2026-10-01T00:00:03Z', uuid=uid, attachment=dict({'type': 'queued_command', 'commandMode': 'prompt', 'origin': {'kind': 'human'}}, **a))
+        self.write([
+            user('2026-10-01T00:00:01Z', 'Start', uuid='u1'),
+            queued('q1', prompt='And the footer too'),
+            queued('q2', prompt=[{'type': 'text', 'text': 'Like this'}, {'type': 'image', 'source': {}}]),
+            queued('q3', prompt='from another chat', origin={'kind': 'peer', 'from': 'x'}),
+            queued('q4', prompt='<task-notification>done</task-notification>', commandMode='task-notification'),
+            queued('q5', prompt='a reminder', isMeta=True),
+            entry('attachment', '2026-10-01T00:00:03Z', uuid='q6', attachment={'type': 'file', 'prompt': 'no'}),
+            entry('attachment', '2026-10-01T00:00:03Z', uuid='q7', attachment='odd'),
+        ])
+        it = self.read()['items']
+        self.assertEqual([(i['k'], i['text'], i.get('images'), i.get('mid')) for i in it],
+                         [('user', 'Start', None, None), ('user', 'And the footer too', None, True), ('user', 'Like this', 1, True)])
+
     def test_to_dos_questions_plans_agents_and_other_tools(self):
         self.write([
             tool('2026-10-01T00:00:01Z', 'TodoWrite', {'todos': [{'content': 'Find it', 'status': 'completed'}, {'content': 'Move it', 'status': 'in_progress'}, {'content': 'x', 'status': 'odd'}]}, 'a'),

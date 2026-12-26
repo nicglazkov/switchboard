@@ -17,7 +17,7 @@
 use crate::endpoint::{LinkEndpoint, LinkStream, Peer, Tunnel};
 use crate::http1;
 use crate::identity::DeviceId;
-use crate::roster::{Envelope, RosterCache, RosterDevice, RosterError, Stamp};
+use crate::roster::{Claim, Envelope, Roster, RosterCache, RosterDevice, RosterError, Stamp};
 use crate::tunnel::{self, Target};
 use std::collections::HashMap;
 use std::io;
@@ -34,6 +34,8 @@ pub const COMPARE_WAIT: Duration = Duration::from_secs(5);
 pub const REACH_WAIT: Duration = Duration::from_secs(6);
 /// How long the home computer may take to hand over its list.
 pub const PULL_WAIT: Duration = Duration::from_secs(15);
+/// How often a home computer that refuses this device is shown a list again that isn't in use here.
+const MORE_EVERY: Duration = Duration::from_secs(3600);
 /// The most a list of devices may be on the wire.
 const LIST_MAX: usize = 256 * 1024;
 
@@ -57,6 +59,10 @@ pub struct Others {
     carried: Mutex<Option<Envelope>>,
     /// How often `show_before` has tried since there was nothing to show.
     tries: AtomicU32,
+    /// When a home computer that refuses this device was last shown each list that isn't in use (`show_more`).
+    more: Mutex<Vec<(Stamp, Instant)>>,
+    /// The newest home computer that has answered `pull`, also when its list couldn't be taken here.
+    answers: Mutex<Option<Claim>>,
 }
 
 /// A new stream on `tunnel` that starts with the line saying where it goes.
@@ -69,7 +75,17 @@ pub async fn open_to(tunnel: &Tunnel, target: Target) -> io::Result<LinkStream> 
 
 impl Others {
     pub fn new(ep: Arc<LinkEndpoint>, cache: Arc<RosterCache>, take: Take, note: Note) -> Others {
-        Others { ep, cache, take, note, kept: Mutex::default(), carried: Mutex::default(), tries: AtomicU32::new(0) }
+        Others {
+            ep,
+            cache,
+            take,
+            note,
+            kept: Mutex::default(),
+            carried: Mutex::default(),
+            tries: AtomicU32::new(0),
+            more: Mutex::default(),
+            answers: Mutex::default(),
+        }
     }
 
     /// The connection to `device`, and whether it is time the two compared their lists of devices.
@@ -169,6 +185,7 @@ impl Others {
     /// not on it), and `pull` hands it to the home computer that does answer, which then stands down.
     /// Ok(true): an answer is being carried.
     pub async fn show(&self, home: &Peer) -> Result<bool, String> {
+        self.show_more(home).await?;
         let Some(mine) = self.cache.get() else { return Ok(false) };
         let body = serde_json::to_vec(&mine.envelope).map_err(|e| e.to_string())?;
         let answer = self.ep.show(home, &body).await.map_err(|e| e.to_string())?;
@@ -189,10 +206,49 @@ impl Others {
         Ok(true)
     }
 
+    /// The first part of `show`: the lists that are not in use, those of homes before and those dated ahead of the
+    /// clock here. What they say was removed may be known to nobody else. A home that refuses this device doesn't say
+    /// what it did with them, so each is shown again after a while.
+    async fn show_more(&self, home: &Peer) -> Result<(), String> {
+        for list in self.not_in_use() {
+            let stamp = list.stamp();
+            {
+                let mut more = self.more.lock().unwrap_or_else(|e| e.into_inner());
+                more.retain(|(_, at)| at.elapsed() < MORE_EVERY);
+                if more.iter().any(|(s, _)| *s == stamp) {
+                    continue;
+                }
+            }
+            let body = serde_json::to_vec(&list.envelope).map_err(|e| e.to_string())?;
+            self.ep.show(home, &body).await.map_err(|e| e.to_string())?;
+            self.more.lock().unwrap_or_else(|e| e.into_inner()).push((stamp, Instant::now()));
+        }
+        Ok(())
+    }
+
+    /// What `show_more` shows, each once.
+    fn not_in_use(&self) -> Vec<Arc<Roster>> {
+        let mut lists = self.unshown_lists();
+        for l in self.cache.ahead() {
+            if lists.iter().all(|have| have.stamp() != l.stamp()) {
+                lists.push(l);
+            }
+        }
+        lists
+    }
+
+    fn answers(&self) -> Option<Claim> {
+        *self.answers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn unshown_lists(&self) -> Vec<Arc<Roster>> {
+        self.cache.unshown(self.answers())
+    }
+
     /// Whether the home computer still has to be shown a list that it may not know (`RosterCache::unshown`): then
     /// `pull` is worth calling again soon. After a minute of that, the usual pace will do.
     pub fn unshown(&self) -> bool {
-        let owed = !self.cache.unshown().is_empty();
+        let owed = !self.unshown_lists().is_empty();
         if !owed {
             self.tries.store(0, Ordering::Relaxed);
         }
@@ -203,8 +259,8 @@ impl Others {
     /// device holds now came from the home computer itself, or from another device that was faster, and does not
     /// say what was removed after the backup it was brought back from.
     async fn show_before(&self, home: &Tunnel) {
-        let Some(held) = self.cache.get().map(|r| r.stamp().claim()) else { return };
-        for before in self.cache.unshown() {
+        let Some(held) = self.cache.stamp().map(|s| s.claim()).max(self.answers()) else { return };
+        for before in self.unshown_lists() {
             self.tries.fetch_add(1, Ordering::Relaxed);
             let Ok(body) = serde_json::to_vec(&before.envelope) else { continue };
             let told = async {
@@ -215,8 +271,8 @@ impl Others {
             let Ok(Ok(a)) = tokio::time::timeout(PULL_WAIT, told).await else { return };
             let v: serde_json::Value = serde_json::from_slice(&a.body).unwrap_or_default();
             let have = serde_json::from_value::<Stamp>(v["have"].clone()).ok();
-            // (an older home computer that still answers has not signed the list held here, and is not the one to
-            // tell)
+            // (an older home computer that still answers has not signed the newest list seen here, and is not
+            // the one to tell)
             if a.status == 200 && have.is_some_and(|h| h.claim() >= held) {
                 self.cache.shown(before.stamp(), held);
             }
@@ -264,6 +320,10 @@ impl Others {
             return Err(format!("the home computer answered {}", a.status));
         }
         let envelope: Envelope = serde_json::from_slice(&a.body).map_err(|e| e.to_string())?;
+        if let Ok(theirs) = crate::roster::verify(&envelope, &self.cache.home(), None) {
+            let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+            *answers = (*answers).max(Some(theirs.stamp().claim()));
+        }
         let took = (self.take)(&envelope).map_err(|e| e.to_string());
         self.show_before(home).await;
         took

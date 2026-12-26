@@ -23,8 +23,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import keys as keys_mod  # noqa: E402
 import logfile  # noqa: E402
+import ports  # noqa: E402
 
-PORT = 8131
+PORT = ports.read()[1]
 CONTROL = {c: f'\\x{c:02x}' for c in [*range(0x20), *range(0x7f, 0xa0)]}  # as http.server writes them: no made-up lines
 
 

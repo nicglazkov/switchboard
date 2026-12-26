@@ -61,6 +61,19 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// This computer's clock, for everything the lists of devices are dated and judged by. A test can set it wrong.
+#[derive(Clone, Default)]
+struct Clock(#[cfg(test)] Arc<std::sync::atomic::AtomicI64>);
+
+impl Clock {
+    fn now(&self) -> u64 {
+        #[cfg(test)]
+        return unix_now().saturating_add_signed(self.0.load(Ordering::SeqCst));
+        #[cfg(not(test))]
+        unix_now()
+    }
+}
+
 /// The files keys use.
 #[derive(Debug, Clone)]
 pub struct Places {
@@ -140,7 +153,8 @@ pub fn removing_line(name: &str) -> String {
 pub struct Ports {
     /// The control API.
     pub control: SocketAddr,
-    /// Home: where a tunnel's "api" and "hub" streams go.
+    /// Home: where a tunnel's "api" and "hub" streams go. `api_target` and `hub` are what they are without a
+    /// ports.json: `server_now` and `hub_now` say where the two are.
     pub api_target: SocketAddr,
     pub hub_target: SocketAddr,
     /// Member: the ports that lead to home's server and hub. None: not opened.
@@ -150,6 +164,11 @@ pub struct Ports {
     pub hub: SocketAddr,
     /// One UDP address for the endpoint instead of every interface.
     pub bind: Option<SocketAddr>,
+    /// Home: the folder with the ports.json that says which ports the server and the hub have, each unless the
+    /// environment gave its address. It is read each time, so a home computer that changes its ports keeps its devices.
+    /// The port the devices call is another matter, and stays (node-port.json, port.rs).
+    pub server_in: Option<PathBuf>,
+    pub hub_in: Option<PathBuf>,
     /// Member: how long the home computer may be out of reach before this computer's two ports answer
     /// without it.
     pub away_after: Duration,
@@ -180,7 +199,10 @@ impl Ports {
             Some(v) => loopback_addr(name, &v).map(Some),
             None => Ok(Some(local(default))),
         };
+        let kept = |name: &str| env(name).is_none().then(|| sb_hub::config::config_dir(&crate::home(), env));
         let ports = Ports {
+            server_in: kept("SWITCHBOARD_NODE_API_TARGET"),
+            hub_in: kept("SWITCHBOARD_NODE_HUB"),
             control: at("SWITCHBOARD_NODE_CONTROL", sb_link::control::PORT)?,
             api_target: at("SWITCHBOARD_NODE_API_TARGET", 8130)?,
             hub_target: at("SWITCHBOARD_NODE_HUB_TARGET", sb_hub::config::TUNNEL_PORT)?,
@@ -204,7 +226,7 @@ impl Ports {
         };
         // What comes out of a tunnel goes to the hub's tunnel listener, which has none of the routes the hub
         // keeps for this computer. Never to the hub's main port.
-        if ports.hub_target == ports.hub || ports.hub_target.port() == sb_hub::config::PORT {
+        if ports.hub_target == ports.hub_now() || ports.hub_target.port() == sb_hub::config::PORT {
             return Err(format!(
                 "SWITCHBOARD_NODE_HUB_TARGET: {} is the hub's own port. Tunnels go to its tunnel listener ({}).",
                 ports.hub_target,
@@ -212,6 +234,16 @@ impl Ports {
             ));
         }
         Ok(ports)
+    }
+
+    /// Home: the server's address.
+    pub fn server_now(&self) -> SocketAddr {
+        self.server_in.as_deref().and_then(sb_core::ports::kept).map_or(self.api_target, |p| local(p[0]))
+    }
+
+    /// Home: the hub's.
+    pub fn hub_now(&self) -> SocketAddr {
+        self.hub_in.as_deref().and_then(sb_core::ports::kept).map_or(self.hub, |p| local(p[2]))
     }
 }
 
@@ -343,6 +375,10 @@ struct Counters {
     /// of them is answered with the list signed here (`home_shown`), however often that one has signed its own again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     over: Vec<Claim>,
+    /// Since this home computer was brought back from a backup nobody has said that they looked at its list of devices
+    /// (`home_checked`). It goes along when the home computer moves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    check: bool,
 }
 
 /// A home computer up to the moment a backup of it was made, and what is known of it since.
@@ -389,20 +425,39 @@ impl Counters {
 }
 
 /// Takes a list of devices the home computer signed, if it is newer than the one held: the blocks it outdates
-/// end, and devices it no longer names are cut off at once.
+/// end, and devices it no longer names are cut off at once. One that is newer and dated ahead of the clock here isn't
+/// taken, but the devices it no longer names are blocked here until one that is as new can be.
 fn take_roster(
     cache: &RosterCache,
     blocks: &Blocks,
     ep: Option<&LinkEndpoint>,
     envelope: &Envelope,
+    now: u64,
 ) -> Result<bool, RosterError> {
-    let took = cache.offer(envelope, unix_now());
+    let took = cache.offer(envelope, now);
     if let Some(t) = cache.trouble() {
         log(format!("keys: {t}"));
     }
+    if took == Err(RosterError::Ahead)
+        && let (Some(held), Ok(ahead)) = (cache.get(), roster::verify(envelope, &cache.home(), None))
+    {
+        let (names, trouble) = blocks.block_missing(&held, &ahead, now);
+        for name in &names {
+            log(format!(
+                "keys: {name} is blocked on this computer. A newer list of devices doesn't name it, and that list is \
+                 dated ahead of the clock here, so the rest of it waits."
+            ));
+        }
+        if let Some(e) = trouble {
+            log(format!("keys: the devices blocked here could not be saved ({e})"));
+        }
+        if !names.is_empty() {
+            ep.map(|ep| ep.sweep());
+        }
+    }
     if took? {
         if let Some(r) = cache.get() {
-            blocks.prune(r.stamp());
+            blocks.prune(r.decided());
             log(format!(
                 "keys: took the home computer's list of devices (number {}, {} on it)",
                 r.body.seq,
@@ -457,6 +512,7 @@ struct MemberLists {
     cache: Arc<RosterCache>,
     blocks: Arc<Blocks>,
     ep: Arc<LinkEndpoint>,
+    clock: Clock,
 }
 
 impl own::Lists for MemberLists {
@@ -464,7 +520,7 @@ impl own::Lists for MemberLists {
         self.cache.get()
     }
     fn offer(&self, envelope: &Envelope) -> Result<bool, RosterError> {
-        take_roster(&self.cache, &self.blocks, Some(&self.ep), envelope)
+        take_roster(&self.cache, &self.blocks, Some(&self.ep), envelope, self.clock.now())
     }
 }
 
@@ -478,6 +534,8 @@ struct HomeSide {
     held: Arc<RosterCache>,
     /// Held while the list is signed, so two changes never sign with one number.
     signing: tokio::sync::Mutex<()>,
+    /// Since when the last list has been dated ahead of the clock here.
+    ahead: Mutex<Option<std::time::Instant>>,
     /// When this home computer last looked for one that replaced it (home.rs `look_around`).
     looked: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// The linked computers the list was sent to since this helper started: whether each took it (false: its
@@ -648,6 +706,7 @@ impl Runtime {
 pub struct Shared {
     pub places: Places,
     pub ports: Ports,
+    clock: Clock,
     env_relay: Option<String>,
     built_in: String,
     clocks: Clocks,
@@ -747,6 +806,12 @@ async fn open_later(addr: SocketAddr, target: Target, standin: Arc<StandIn>, for
     standin.serve(listener, target).await;
 }
 
+/// How long the clock has to say that the last list was dated ahead before home dates it again.
+#[cfg(not(test))]
+const REDATE_AFTER: Duration = Duration::from_secs(600);
+#[cfg(test)]
+const REDATE_AFTER: Duration = Duration::from_secs(2);
+
 /// How often home asks the hub again to forget a computer that was removed.
 const FORGET_EVERY: Duration = Duration::from_secs(5);
 
@@ -769,6 +834,7 @@ impl Shared {
             ports,
             env_relay,
             built_in: built_in.to_string(),
+            clock: Clock::default(),
             clocks: Clocks::default(),
             runtime: RwLock::new(None),
             busy: tokio::sync::Mutex::new(()),
@@ -1239,6 +1305,7 @@ impl Shared {
                     key: DeviceKey::from_bytes(*key.secret_bytes()),
                     held: held.clone(),
                     signing: tokio::sync::Mutex::new(()),
+                    ahead: Mutex::default(),
                     looked: tokio::sync::Mutex::new(just_arrived.then(std::time::Instant::now)),
                     took: Mutex::default(),
                     asked: Mutex::default(),
@@ -1270,7 +1337,8 @@ impl Shared {
                     home: Some(home),
                     member: None,
                 });
-                let targets = Targets { api: Some(self.ports.api_target), hub: Some(self.ports.hub_target) };
+                let ports = self.ports.clone();
+                let targets = Arc::new(move || Targets { api: Some(ports.server_now()), hub: Some(ports.hub_target) });
                 let (tx, mut rx) = mpsc::channel::<PairIncoming>(8);
                 let (owns, own_streams) = mpsc::channel::<OwnIncoming>(64);
                 // A home that was moved or restored before first asks whether it was replaced, and only then lets
@@ -1286,7 +1354,7 @@ impl Shared {
                     if most > 0 {
                         let _ = tokio::time::timeout(Duration::from_secs(most), first.wait_for(|done| *done)).await;
                     }
-                    ep.serve_with(targets, tx, Some(owns)).await
+                    ep.serve_where(targets, tx, Some(owns)).await
                 });
                 rt.spawn(own::serve(surface, own_streams));
                 let (me, r) = (self.clone(), rt.clone());
@@ -1342,14 +1410,22 @@ impl Shared {
                     log(format!("keys: {t}"));
                 }
                 let blocks = Arc::new(Blocks::load(&self.places.blocked));
-                let gate = Arc::new(RosterGate::new(cache.clone(), blocks.clone()));
+                let gate = Arc::new(RosterGate::new(cache.clone(), blocks.clone()).with_clock({
+                    let clock = self.clock.clone();
+                    move || clock.now()
+                }));
                 let (ep, port_in_use) =
                     self.listen(&key, self.options(&relay.0, true, false), gate).await.map_err(bound)?;
                 let peer = Peer { id: home.id, relay: relay.0.clone(), addrs: home.addrs.clone() };
                 let tunnel = Tunnel::new(ep.clone(), peer);
                 let mut tasks = vec![tokio::spawn(tunnel.clone().run())];
                 let machine = self.config().map(|c| c.machine).unwrap_or_default();
-                let lists = Arc::new(MemberLists { cache: cache.clone(), blocks: blocks.clone(), ep: ep.clone() });
+                let lists = Arc::new(MemberLists {
+                    cache: cache.clone(),
+                    blocks: blocks.clone(),
+                    ep: ep.clone(),
+                    clock: self.clock.clone(),
+                });
                 let surface = Surface::new(id, false, self.places.config.clone(), &machine, lists);
                 surface.set_moves(Arc::new(home::Taker { shared: Arc::downgrade(self), home: home.id }));
                 let (pairs, _nobody_pairs_here) = mpsc::channel::<PairIncoming>(1);
@@ -1362,8 +1438,8 @@ impl Shared {
                 // The two ports that lead to the home computer, and stand in for it while it is away
                 // (sb-link standin.rs).
                 let take: sb_link::reach::Take = {
-                    let (cache, blocks, ep) = (cache.clone(), blocks.clone(), ep.clone());
-                    Arc::new(move |envelope: &Envelope| take_roster(&cache, &blocks, Some(&ep), envelope))
+                    let (cache, blocks, ep, clock) = (cache.clone(), blocks.clone(), ep.clone(), self.clock.clone());
+                    Arc::new(move |e: &Envelope| take_roster(&cache, &blocks, Some(&ep), e, clock.now()))
                 };
                 let reach = Arc::new(Reach {
                     id,
@@ -1626,7 +1702,7 @@ impl Shared {
     }
 
     async fn hub(&self, method: &str, path: &str, body: Option<&Value>, secs: u64) -> Result<(u16, Value), String> {
-        crate::http_json(&self.ports.hub.to_string(), method, path, body, Duration::from_secs(secs)).await
+        crate::http_json(&self.ports.hub_now().to_string(), method, path, body, Duration::from_secs(secs)).await
     }
 
     /// Adds a device that proved it holds a code or link: a computer also gets a name and a token at the hub,
@@ -1810,6 +1886,11 @@ impl Shared {
 
     /// Signs the list of devices again when it changed, or when the last one is `RESIGN_EVERY` old, and sends
     /// it to every linked computer. A change in who is on it raises `seq`; anything else moves `at` only.
+    ///
+    /// A last list that is dated well ahead of the clock here was signed while the clock was ahead (or the clock is
+    /// behind now, which looks the same from here). The next change is dated by the clock and wins by its number. With
+    /// no change, that is done once the clock has said so for REDATE_AFTER: a computer that starts with a wrong clock
+    /// has it put right within minutes.
     pub async fn publish(&self, rt: &Runtime) {
         let Some(home) = &rt.home else { return };
         let signed = {
@@ -1893,25 +1974,33 @@ impl Shared {
                 (claim, c.seq) = (l.stamp().claim(), l.body.seq);
             }
             (c.v, c.restore, c.epoch, c.turn) = (1, claim.restore, claim.epoch.max(1), claim.turn);
-            let now = unix_now();
-            let at = now.max(last.as_ref().map_or(0, |l| l.body.at + 1));
-            let body = |seq: u64, devices: Vec<RosterDevice>| Body {
+            let now = self.clock.now();
+            let ahead = last.as_ref().is_some_and(|l| l.body.at > now.saturating_add(roster::AHEAD_MAX));
+            let redate = {
+                let mut since = inside(&home.ahead);
+                *since = since.filter(|_| ahead).or(ahead.then(std::time::Instant::now));
+                since.is_some_and(|t| t.elapsed() >= REDATE_AFTER)
+            };
+            let after = now.max(last.as_ref().map_or(0, |l| l.body.at.saturating_add(1)));
+            let body = |seq: u64, since: Option<u64>, at: u64, devices: Vec<RosterDevice>| Body {
                 home: rt.id,
                 home_name: label.clone(),
                 restore: c.restore,
                 epoch: c.epoch,
                 turn: c.turn,
                 seq,
+                since,
                 at,
                 relay: rt.relay.0.clone(),
                 devices,
             };
             let no = |e: RosterError| log(format!("keys: the list of devices could not be signed ({e})"));
             // Signed once to see it as the others will (names tidied), and compared with the last one.
-            let draft = match roster::sign(&home.key, body(c.seq, devices)) {
-                Ok(r) => r,
-                Err(e) => return no(e),
-            };
+            let draft =
+                match roster::sign(&home.key, body(c.seq, last.as_ref().and_then(|l| l.body.since), after, devices)) {
+                    Ok(r) => r,
+                    Err(e) => return no(e),
+                };
             let who = |b: &Body| {
                 let devices: Vec<_> =
                     b.devices.iter().map(|d| (d.id, d.name.clone(), d.kind, d.machine.clone())).collect();
@@ -1931,13 +2020,14 @@ impl Shared {
             };
             if let Some(l) = &last
                 && same
+                && !redate
                 && vers(&l.body) == vers(&draft.body)
                 && !news(l)
                 && now < l.body.at + roster::RESIGN_EVERY
             {
                 return;
             }
-            let signed = if same {
+            let signed = if same && !redate {
                 draft
             } else {
                 // the number is on disk before any list carries it, so it is never given out twice
@@ -1948,16 +2038,22 @@ impl Shared {
                         self.places.roster_state.display()
                     ));
                 }
-                match roster::sign(&home.key, body(c.seq, draft.body.devices)) {
+                // (dated again only: what was decided about the devices is as old as before)
+                let since = last.as_ref().filter(|_| same).map(|l| l.decided_at());
+                let at = if ahead { now } else { after };
+                match roster::sign(&home.key, body(c.seq, since, at, draft.body.devices)) {
                     Ok(r) => r,
                     Err(e) => return no(e),
                 }
             };
-            if let Err(e) = home.held.offer_own(&signed.envelope, at) {
+            if let Err(e) = home.held.offer_own(&signed.envelope, signed.body.at) {
                 return no(e);
             }
             if let Some(t) = home.held.trouble() {
                 log(format!("keys: {t}"));
+            }
+            if ahead && signed.body.at == now {
+                log("keys: the last list of devices was dated ahead of this computer's clock, so it was signed again");
             }
             if !same {
                 log(format!(
@@ -2028,13 +2124,16 @@ impl Shared {
             return json!({"ok": false, "is_home": true, "error": "This is the home computer."});
         }
         let done = match rt.as_ref().and_then(|r| r.member.as_ref().map(|m| (r, m))) {
-            Some((r, m)) => take_roster(&m.cache, &m.blocks, Some(&r.ep), &envelope).map(|t| (t, m.cache.stamp())),
+            Some((r, m)) => {
+                let took = take_roster(&m.cache, &m.blocks, Some(&r.ep), &envelope, self.clock.now());
+                took.map(|t| (t, m.cache.stamp()))
+            }
             // keys are not running here just now: the list is kept for when they are
             None => match self.config().and_then(|c| c.home) {
                 Some(h) => {
                     let cache = RosterCache::load(&self.places.roster, h.id);
                     let blocks = Blocks::load(&self.places.blocked);
-                    take_roster(&cache, &blocks, None, &envelope).map(|t| (t, cache.stamp()))
+                    take_roster(&cache, &blocks, None, &envelope, self.clock.now()).map(|t| (t, cache.stamp()))
                 }
                 None => return refuse("not_here", "This computer isn't paired with a home computer.".into()),
             },
@@ -2059,7 +2158,7 @@ impl Shared {
         let Some(r) = self.roster() else {
             return Ok(json!({"ok": true, "roster": null, "devices": []}));
         };
-        let blocked = |id: &DeviceId| rt.member.as_ref().is_some_and(|m| m.blocks.blocks(id, r.stamp()));
+        let blocked = |id: &DeviceId| rt.member.as_ref().is_some_and(|m| m.blocks.blocks(id, r.decided()));
         let devices: Vec<Value> = r
             .body
             .devices
@@ -2092,7 +2191,7 @@ impl Shared {
             return Err("That's this computer.".into());
         }
         m.blocks
-            .block(*id, &device.name, r.stamp(), unix_now())
+            .block(*id, &device.name, r.decided(), unix_now())
             .map_err(|e| format!("{} couldn't be saved ({e}).", self.places.blocked.display()))?;
         rt.ep.cut(id);
         rt.ep.sweep();
@@ -2514,7 +2613,7 @@ impl Shared {
                     "The list of devices blocked here can't be read, so this computer won't answer any device.".into(),
                 );
             }
-            if m.cache.get().is_some_and(|r| r.stale(unix_now())) {
+            if m.cache.get().is_some_and(|r| r.stale(self.clock.now())) {
                 problems.push(
                     "The home computer's list of devices is more than 7 days old, so this computer won't answer any device until it reaches the home computer again."
                         .into(),
@@ -2546,6 +2645,7 @@ impl Shared {
                 problems.push("The list of paired devices can't be read, so every device is refused.".into());
             }
             problems.extend(self.other_claim(&rt).map(|_| home::CLAIMED.to_string()));
+            problems.extend(self.to_check().then(|| home::CHECK.to_string()));
             problems.extend(self.removing().iter().map(|n| removing_line(n)));
             let asked = h.asked.lock().unwrap_or_else(|e| e.into_inner());
             updates = asked
@@ -2565,6 +2665,7 @@ impl Shared {
             relay,
             home,
             forwarders,
+            server: rt.home.is_some().then(|| self.ports.server_now().to_string()),
             devices,
             updates,
             addrs: if rt.home.is_some() { rt.ep.addrs().iter().map(|a| a.to_string()).collect() } else { vec![] },

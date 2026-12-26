@@ -6,6 +6,8 @@
 #
 # Options:
 #   --server ADDR     the Switchboard server (an address or name; its downloads are at http://ADDR:8131)
+#   --downloads-port N, --hub-port N   the server's downloads and hub, when they aren't on 8131 and 8132 (the line
+#                     from Add a computer has these when they are needed)
 #   --code CODE       link with this code from Add a computer (needs the hub; no ssh into this computer)
 #   --pair CODE       join a home computer that uses keys, with the code or the link "switchboard code" printed
 #                     there (no address to type; needs --node PATH, or --server ADDR to download the node)
@@ -23,10 +25,12 @@
 # one does not run here.
 set -euo pipefail
 
-SERVER="" CODE="" SSHKEY="" NAME="" LABEL="" SB_SRC="" NODE_SRC="" UPDATE=0 PAIR="" RELAY=""
+SERVER="" CODE="" SSHKEY="" NAME="" LABEL="" SB_SRC="" NODE_SRC="" UPDATE=0 PAIR="" RELAY="" DL_PORT=8131 HUB_PORT=8132
 while [ $# -gt 0 ]; do
   case "$1" in
     --server) SERVER="$2"; shift ;;
+    --downloads-port) DL_PORT="$2"; shift ;;
+    --hub-port) HUB_PORT="$2"; shift ;;
     --code) CODE="$2"; shift ;;
     --pair) PAIR="$2"; shift ;;
     --relay) RELAY="$2"; shift ;;
@@ -51,6 +55,9 @@ case "$(uname -s)" in
   *) die "this script is for macOS and Linux. On Windows, use install-agent.ps1 in PowerShell." ;;
 esac
 [ -z "$SERVER" ] || printf '%s' "$SERVER" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.:_-]*$|^\[[0-9A-Fa-f:.]+\]$' || die "--server takes an address or a name, like 10.0.0.5 or studio.local"
+for p in "$DL_PORT" "$HUB_PORT"; do
+  case "$p" in ""|*[!0-9]*|??????*) die "--downloads-port and --hub-port take a port, like 8141" ;; esac
+done
 [ -z "$CODE" ] || printf '%s' "$CODE" | grep -Eq '^[A-Za-z0-9-]{4,20}$' || die "--code takes the code shown in Add a computer"
 [ -z "$CODE$SSHKEY" ] || [ -n "$SERVER" ] || [ -n "$NODE_SRC" ] || die "--code needs --server (where to link)"
 # --pair: a short code (letters, digits and dashes) or a switchboard://pair/ link. Checked before anything is changed.
@@ -73,7 +80,7 @@ sha() {  # $1 = file
   else "$PY" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; fi
 }
 DL=""
-[ -n "$SERVER" ] && DL="http://$SERVER:8131/node"
+[ -n "$SERVER" ] && DL="http://$SERVER:$DL_PORT/node"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -84,7 +91,7 @@ PY_OWN="$HOME/.local/share/switchboard/python"
 py_runs() { "$1" -c 'import sys, ssl, hashlib; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; }
 PY=""
 own_python() {  # downloads and unpacks the server's Python for this kind of computer; 1 when there is none to use
-  local name="python-$OSN-$ARCH.tar.gz" base="http://$SERVER:8131/python" want
+  local name="python-$OSN-$ARCH.tar.gz" base="http://$SERVER:$DL_PORT/python" want
   [ -n "$SERVER" ] && [ -n "$ARCH" ] || return 1
   fetch "$base/SHA256SUMS" "$TMP/python.sums" 2>/dev/null || return 1
   want=$(awk -v n="$name" '$2 == n || $2 == "*"n {print $1; exit}' "$TMP/python.sums")
@@ -178,7 +185,7 @@ if [ -n "$CODE$PAIR" ]; then
     if [ -n "$LABEL" ]; then args+=(--name "$LABEL"); elif [ -n "$NAME" ]; then args+=(--name "$NAME"); fi
     "$NODE" "${args[@]}" || die "pairing failed (see above). A code or a link works once, for a few minutes: get a new one with 'switchboard code' on the home computer."
   else
-    args=(pair "$SERVER:8132" "$CODE")
+    args=(pair "$SERVER:$HUB_PORT" "$CODE")
     [ -n "$NAME" ] && args+=(--name "$NAME")
     [ -n "$LABEL" ] && args+=(--label "$LABEL")
     "$NODE" "${args[@]}" || die "linking failed (see above). Codes work once, for 10 minutes: get a new one with 'switchboard setup --code' on the server."

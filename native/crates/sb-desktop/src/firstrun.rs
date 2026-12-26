@@ -53,7 +53,7 @@ fn search_network(ua: String) -> std::io::Result<smol::channel::Receiver<Heard>>
     std::thread::Builder::new().name("sb-find".into()).spawn(move || {
         let here_tx = tx.clone();
         let here = std::thread::spawn(move || {
-            let url = format!("http://127.0.0.1:{}", sb_core::net::PORT);
+            let url = format!("http://127.0.0.1:{}", sb_core::ports::here()[0]);
             if let Some(s) = sb_core::net::summary_at(&url, &ua) {
                 let addrs = s.addresses.map(|a| a.list.into_iter().map(|x| x.url).collect()).unwrap_or_default();
                 let _ = here_tx.send_blocking(Heard::Here(url, addrs));

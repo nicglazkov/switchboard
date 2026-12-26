@@ -588,13 +588,23 @@ impl LinkEndpoint {
         pairs: mpsc::Sender<PairIncoming>,
         owns: Option<mpsc::Sender<OwnIncoming>>,
     ) {
-        let targets = Arc::new(targets);
+        self.serve_where(Arc::new(move || targets.clone()), pairs, owns).await
+    }
+
+    /// `serve_with`, asking at every stream where the targets are: home's server may move to another port while
+    /// devices are connected, and none of them has to connect again.
+    pub async fn serve_where(
+        self: &Arc<Self>,
+        targets: Arc<dyn Fn() -> Targets + Send + Sync>,
+        pairs: mpsc::Sender<PairIncoming>,
+        owns: Option<mpsc::Sender<OwnIncoming>>,
+    ) {
         while let Some(incoming) = self.ep.accept().await {
             let (me, targets, pairs, owns) = (self.clone(), targets.clone(), pairs.clone(), owns.clone());
             tokio::spawn(async move {
                 let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(10), incoming).await else { return };
                 if conn.alpn() == ALPN_TUNNEL {
-                    me.serve_tunnel(conn, &targets, owns.as_ref()).await;
+                    me.serve_tunnel(conn, &*targets, owns.as_ref()).await;
                 } else if conn.alpn() == ALPN_PAIR {
                     me.take_pair(conn, &pairs).await;
                 } else if conn.alpn() == ALPN_LIST {
@@ -609,7 +619,7 @@ impl LinkEndpoint {
     async fn serve_tunnel(
         self: &Arc<Self>,
         conn: Connection,
-        targets: &Arc<Targets>,
+        targets: &(dyn Fn() -> Targets + Send + Sync),
         owns: Option<&mpsc::Sender<OwnIncoming>>,
     ) {
         let id = DeviceId(*conn.remote_id().as_bytes());
@@ -636,7 +646,7 @@ impl LinkEndpoint {
             if let (Some(PathKind::Direct), _, Some(at)) = path_of(&conn) {
                 self.called.lock().unwrap_or_else(|e| e.into_inner()).insert(id, at);
             }
-            let (targets, owns) = (targets.clone(), owns.cloned());
+            let (targets, owns) = (targets(), owns.cloned());
             tokio::spawn(async move {
                 let mut stream = LinkStream::new(send, recv);
                 let Ok(target) = tunnel::read_header(&mut stream).await else { return };

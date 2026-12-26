@@ -81,6 +81,26 @@ class HelperSearch(SearchBase):
         r = self.rpc('transcript', SID_1, at=len(json.dumps(dict(said('user', 'hi'), cwd=self.cwd))) + 1)
         self.assertTrue(any(x['text'].endswith('zebra') for x in r['items'] if x['k'] == 'text'))
 
+    def test_a_message_typed_while_claude_worked_is_found(self):
+        def queued(text, at, **a):
+            return {'type': 'attachment', 'uuid': f'q{at}', 'timestamp': _iso(NOW - 5000 + at), 'attachment': dict(
+                {'type': 'queued_command', 'commandMode': 'prompt', 'origin': {'kind': 'human'}, 'prompt': text}, **a)}
+        self.chat(SID_1, [
+            said('user', 'Plan the garden'), said('assistant', 'On it', 1),
+            queued('Leave room for the marigold', 2),
+            queued([{'type': 'text', 'text': 'and a zinnia'}], 3),
+            queued('marigold from another chat', 4, origin={'kind': 'peer', 'from': 'x'}),
+            queued('<task-notification>marigold</task-notification>', 5, commandMode='task-notification'),
+            queued('marigold reminder', 6, isMeta=True)])
+        now, self.sb.SEARCH_V, self.sb._SAID_CLAUDE = (self.sb.SEARCH_V, self.sb._SAID_CLAUDE), 2, self.sb.re.compile(rb'"type"\s*:\s*"(?:text|user)"')
+        self.assertEqual((self.sids('garden'), self.sids('marigold')), ([SID_1], []), 'as the index was before')
+        self.sb.SEARCH_V, self.sb._SAID_CLAUDE = now
+        c = self.find('marigold')['chats'][0]
+        self.assertEqual((c['count'], c['last'], c['hits'][0]['who']), (1, NOW - 4998, 'you'))
+        self.assertEqual((self.find('zinnia')['chats'][0]['count'], self.find('garden')['chats'][0]['count']), (1, 1))
+        o = c['hits'][0]['o']
+        self.assertEqual([x['text'] for x in self.rpc('transcript', SID_1, at=o)['items'] if x['o'] == o], ['Leave room for the marigold'])
+
     def test_codex_chats_scripts_and_filters(self):
         self.write([meta(SID_X, self.cwd), ev('user_message', 1, message='Water the ferns'), ev('agent_message', 2, message='Ferns watered.')])
         self.chat(SID_1, [said('user', 'Ferns again'), said('assistant', 'Sure', 1)], cwd=str(self.root))

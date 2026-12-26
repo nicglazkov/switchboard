@@ -188,11 +188,19 @@ When it ends, the computer is the home computer as it was when the backup was ma
 
 - Chats, settings and devices paired since the backup are lost. Pair those devices again.
 - A device you removed after the backup is removed again as soon as another of your computers connects that knows of
-  the removal.
+  the removal. The old home computer tells it too, if it's still there and steps back because of the restore.
 
 Check the list of devices after a restore with `switchboard-node devices`, and remove what doesn't belong there. The
 home computer can only learn of a removal from a computer or phone that knows of it, and it doesn't take over one
-made on another restored home computer, for example in a trial.
+made on another restored home computer, for example in a trial. `switchboard-node status` on the home computer and the
+**Devices** page in the Mac, Windows and Linux app ask you to check until you've run this on the home computer:
+
+```text
+switchboard-node home checked
+```
+
+You can restore the same backup in the same place more than once. The home computer keeps what it learned about
+removals the first time and uses it again.
 
 **Never start the old home computer after a restore**, and never restore one backup on two computers. If two
 computers do answer as the home computer, the one you restored last stays, also when the other one took over in a
@@ -230,6 +238,18 @@ encrypted all along with FileVault, BitLocker or LUKS. `--retire` alone isn't en
 A move doesn't help if somebody else may have copied the key, because the key that moves is the same key. Set up
 a new home computer and pair every device again.
 
+## If a clock is wrong
+
+The home computer dates its list of devices, and the others don't take a list dated more than ten minutes ahead of
+their own clock.
+
+- If the home computer's clock was ahead, set it right. The next change to the list goes out with the right date. If
+  nothing changes, the list goes out again ten minutes later. Until then the others keep the list they have, but they
+  stop answering a device you removed as soon as they hear of the newer one.
+- If another computer's clock is behind, the same happens there until that clock is right.
+- If the home computer's clock is behind, changes still reach the others. If it's more than seven days behind, they
+  answer no device until it's right.
+
 ## Limitations
 
 - The apps have no screens for this, and there are no scheduled backups.
@@ -243,6 +263,8 @@ a new home computer and pair every device again.
   computer.
 - If you restore on two computers that know nothing of each other, the one whose clock says the later time stays. If
   a clock is wrong, that can be the wrong one. Restore again on the computer that stepped back, and it stays.
+- A computer on version 0.9.32 or older hears of a removal made while the home computer's clock was ahead only once
+  that clock is right.
 - A home computer on version 0.9.22 or older doesn't always step back at once. It does when it hears of a list with a
   higher number, which the restored one makes as soon as it has seen the other's list.
 - An old home computer that starts from an old copy answers as home until it reaches the new one. Until then, a

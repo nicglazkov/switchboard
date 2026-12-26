@@ -9,8 +9,9 @@ import base64, hashlib, hmac, json, os, re, secrets, time
 from pathlib import Path
 
 import durable
+import ports
 
-HUB_PORT = int(os.environ.get('SWITCHBOARD_HUB_PORT') or 8132)
+HUB_PORT = ports.read()[2]
 TTL = 60
 KEY_LEN = 32
 BG_RE = re.compile(r'[0-9a-f]{8,64}')

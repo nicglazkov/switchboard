@@ -7,11 +7,12 @@ The hub owns pairing and the links (native/crates/sb-hub/src/nodeapi.rs). The se
 - sends their RPCs through the hub (transport: POST http://127.0.0.1:8132/internal/rpc/<name>), ssh for the rest;
 - answers POST /api/pair (Add a machine) with a code from the hub and the command to run on the new machine.
 """
-import http.client, ipaddress, json, os, re, socket, time, urllib.error, urllib.request
+import http.client, ipaddress, json, os, re, shlex, socket, sys, time, urllib.error, urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import fleet as fleet_mod
+import ports as ports_mod
 import releases as releases_mod
 from term import HUB_PORT, ws_host
 
@@ -143,13 +144,13 @@ def sync(fleet, hub=None):
 
 # The installers put the server in <base>/app/server and what other machines download in <base>/downloads/node, served
 # on DOWNLOADS_PORT (install-server.sh). That folder always holds this server's own version of the node and agent.
-DOWNLOADS_PORT = 8131
+DOWNLOADS_PORT = ports_mod.read()[1]
 KIT_NODE = Path(__file__).resolve().parents[2] / 'downloads' / 'node'
 
 
 def downloads_base(cfg_dir, host=None, kit_node=KIT_NODE):
     """Where the node and the agent download from, first that says: SWITCHBOARD_DOWNLOADS; <config>/downloads.json's
-    "node"; this server's own downloads on `host`:8131, when the installer set them up; the "node" folder next to
+    "node"; this server's own downloads on `host`, when the installer set them up; the "node" folder next to
     downloads.json's "url" (publish.sh writes the app page there, publish-node.sh the node beside it); the newest
     GitHub release (releases.py). None when nothing does."""
     if os.environ.get('SWITCHBOARD_DOWNLOADS'):
@@ -190,8 +191,10 @@ def agent_lines(host, code):
     """The same link through this server's own install script (install-agent.sh and .ps1 in its downloads): it also
     brings Switchboard's own Python when the new computer has none, and checks each download against SHA256SUMS."""
     dl = f'http://{host}:{DOWNLOADS_PORT}'
-    unix = f'curl -fsSL {dl}/install-agent.sh | bash -s -- --server {host} --code {code}'
-    win = f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {host} -Code {code}'
+    ports = (0, DOWNLOADS_PORT, HUB_PORT)
+    unix = f'curl -fsSL {dl}/install-agent.sh | bash -s -- --server {host} --code {code}' + ports_mod.unix_args(ports)
+    win = (f'& ([scriptblock]::Create((iwr -UseBasicParsing {dl}/install-agent.ps1).Content)) -Server {host} -Code {code}'
+           + ports_mod.windows_args(ports))
     return {'mac': unix, 'linux': unix, 'windows': win}
 
 
@@ -327,12 +330,66 @@ def devices(control=None):
     answer = {'ok': True, 'devices': out, 'roster': roster}
     # computers that were removed and that the hub has not forgotten yet, by name: there only while there are any
     removing = [n[:64] for n in v.get('removing') or [] if isinstance(n, str) and n]
-    return dict(answer, removing=removing) if removing else answer
+    if removing:
+        answer['removing'] = removing
+    # nobody has looked at the list since this home computer was brought back from a backup
+    if v.get('check') is True:
+        answer['check'] = True
+    return answer
+
+
+def own_machine(cfg_dir):
+    """The name the hub has for this computer, from switchboard-node's file (node.json), or None when it isn't linked."""
+    try:
+        d = json.loads(Path(os.environ.get('SWITCHBOARD_NODE_CONFIG') or Path(cfg_dir) / 'node.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return None
+    return d.get('machine') if isinstance(d, dict) else None
+
+
+class TooOld(OSError):
+    """The node here is there and can't do what was asked before it is updated."""
+
+
+def _moved():
+    """The server's and the hub's port when ports.json gives them others than the usual ones, else None. Ports from the
+    environment don't count: a home that sets those tells its node the same way (SWITCHBOARD_NODE_API_TARGET)."""
+    at = ports_mod.kept(ports_mod.folder())
+    return at[::2] if at and at == ports_mod.read() and at[::2] != ports_mod.USUAL[::2] else None
+
+
+def newer_line(kit_node=None, system=None):
+    """The line that puts the switchboard-node this server hands out in place of the one that runs here, or None when it
+    has none. An update of the home computer leaves its node as it is."""
+    system = system or sys.platform
+    name = {'win32': 'switchboard-node.exe', 'darwin': 'switchboard-node-mac'}.get(system, 'switchboard-node-linux')
+    f = Path(kit_node or KIT_NODE) / name
+    if not f.is_file():
+        return None
+    return f'& "{f}" install' if system == 'win32' else f'chmod +x {shlex.quote(str(f))} && {shlex.quote(str(f))} install'
+
+
+def too_old(status):
+    """What to say when the node here can't lead devices to this server, else None. One from before ports.json only knows
+    the usual ports, and doesn't name the server it leads to ("server" in its status)."""
+    now, usual = _moved(), ports_mod.USUAL[::2]
+    if not now or status.get('role') != 'home' or status.get('server'):
+        return None
+    line = newer_line()
+    # (it leads them to the server; the hub's port it needs to add or remove one)
+    cant = "devices can't connect" if now[0] != usual[0] else "no device can be added or removed"
+    return ('switchboard-node on this home computer is an older version. It looks for the server and the hub on ports %d and '
+            '%d, but they are on %d and %d, so %s with a key. '
+            % (usual + now + (cant,)) + (f'To replace it, run this on the home computer: {line}' if line else 'Install the new one on the home computer.'))
 
 
 def pair_device(control=None):
     """POST /api/pair_device: {"ok": true, "code", "link", "expires"}, a code and a link that pair one device.
     "code" is null when this home computer has no relay: the link still pairs it."""
+    if _moved():
+        why = too_old(node_status(control))
+        if why:  # a device that pairs now would only say that this home computer is away
+            raise TooOld(why)
     v = control_call('POST', '/pair/new', {}, control=control)
     if not isinstance(v.get('link'), str) or not (v.get('code') is None or isinstance(v.get('code'), str)):
         raise OSError("the node's answer could not be read")

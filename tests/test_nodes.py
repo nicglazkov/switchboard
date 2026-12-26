@@ -408,6 +408,21 @@ class ControlProxyTest(unittest.TestCase):
         self.assertIn('application/json', headers['content-type'])
         self.assertNotIn('origin', headers)
 
+    def test_no_code_while_the_helper_here_looks_at_the_wrong_ports(self):
+        at = mock.Mock(return_value=(8140, 8131, 8132))
+        with mock.patch.multiple(nodes.ports_mod, read=at, kept=at):
+            self.control.role = 'home'
+            with self.assertRaises(server.HttpError) as e:
+                self.app.post('/api/pair_device', {})
+            self.assertEqual(e.exception.code, 409)
+            self.assertTrue(str(e.exception).startswith('switchboard-node on this home computer is an older version.'))
+            self.assertNotIn('/pair/new', [s[1] for s in self.control.seen])
+            why = [b['text'] for b in self.app.get('/api/keys/readiness')['blockers'] if b['kind'] == 'node']
+            self.assertEqual(len(why), 1)
+            self.assertIn('8140 and 8132', why[0])
+            self.control.leads_to = '127.0.0.1:8140'
+            self.assertTrue(self.app.post('/api/pair_device', {})['ok'])
+
     def test_remove_a_device(self):
         gone = self.control.devices[1]['id']
         self.assertEqual(self.app.post('/api/keys/devices', {'remove': gone}), {'ok': True})
@@ -467,6 +482,12 @@ class ControlProxyTest(unittest.TestCase):
             self.assertEqual(self.app.post('/api/keys/devices', {'remove': 'id-tower-0001'}), {'ok': True, 'waiting': True})
             self.assertEqual(self.app.get('/api/keys/devices')['removing'], ['Lab'])
         self.assertNotIn('removing', self.app.get('/api/keys/devices'))
+
+    def test_a_list_nobody_checked_since_a_restore_says_so(self):
+        real = nodes.control_call
+        for said, passed in ((True, True), (False, None), ('yes', None), (None, None)):
+            with mock.patch.object(nodes, 'control_call', lambda *a, **kw: dict(real(*a, **kw), check=said)):
+                self.assertEqual(self.app.get('/api/keys/devices').get('check'), passed)
 
     def test_a_device_the_node_refuses_to_remove_keeps_its_computer(self):
         f = self.app.fleet

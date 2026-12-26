@@ -44,6 +44,7 @@ pub mod model;
 pub mod names;
 pub mod net;
 pub mod places;
+pub mod ports;
 pub mod quiet;
 pub mod search;
 pub mod servers;
@@ -202,9 +203,9 @@ impl Core {
         self.client.keys_devices()
     }
 
-    /// ... and the names of the computers that were removed and that the hub has not forgotten yet.
-    pub fn keys_devices_and_removing(&self) -> Result<(Vec<keys::Device>, Vec<String>), CoreError> {
-        self.client.keys_devices_and_removing()
+    /// ... and what the home computer says about the list as a whole.
+    pub fn keys_devices_and_notes(&self) -> Result<(Vec<keys::Device>, keys::ListNotes), CoreError> {
+        self.client.keys_devices_and_notes()
     }
 
     /// The phones that get notifications and aren't paired.

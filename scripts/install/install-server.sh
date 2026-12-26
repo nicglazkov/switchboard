@@ -16,6 +16,9 @@
 #   --hub-binary PATH   use this switchboard-hub instead of building one
 #   --node-dir DIR      a folder with switchboard-node-mac, switchboard-node-linux and switchboard-node.exe
 #   --no-hub            skip the hub (no terminals, no linked computers; computers are reached over ssh)
+#   --other-ports       when another program has one of the ports 8130, 8131 or 8132, use a free one in its place.
+#                       Which ones is kept in ~/.config/switchboard/ports.json, and updates use them too
+#   --ports A,B,C       use these ports for the server, the downloads and the hub
 #   --no-service        don't start Switchboard when you log in: plain background processes. What an earlier install
 #                       set to start with the computer is turned off (--standby does that too). Updates keep it that way
 #   --service           start it when you log in again, after --no-service
@@ -65,12 +68,14 @@ DL="$SHARE/downloads/node"
 LOGF="$SHARE/logs/install.log"
 
 HUB_BIN="" NODE_DIR="" NO_HUB=0 NO_SERVICE=0 NO_START=0 NO_SETUP=0 NO_LINK=0 YES=0 UNINSTALL=0 PLAIN=0 KEYS=0
-STANDBY=0 SETS="" SERVICE=0
+STANDBY=0 SETS="" SERVICE=0 OTHER_PORTS=0 PORTS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --hub-binary) HUB_BIN="$2"; shift ;;
     --node-dir) NODE_DIR="$2"; shift ;;
     --no-hub) NO_HUB=1 ;;
+    --other-ports) OTHER_PORTS=1 ;;
+    --ports) PORTS="${2:-}"; shift ;;
     --no-service) NO_SERVICE=1 ;;
     --service) SERVICE=1 ;;
     --no-start) NO_START=1 ;;
@@ -215,6 +220,9 @@ CUR="" DIE_MSG="" STEP_N=0 STEP_TOTAL=0 T0=0 LOG_MARK=0
 # update leaves the server that was working, not the new files with nothing running.
 # SWAPPED: 0 nothing to go back to, 1 the new server hasn't answered, 2 it has, and what was kept is being removed.
 SWAPPED=0 STOPPED=0 WAS_UP=0 PUT_BACK=0 SAID_BACK=0 PY_NEW=0 WENT_OFF="" BY_HAND_WAS=0 UNIT_BACK=0 IN_PLACE=0 RESTART=0 FINISHED=0
+# What named the ports before this install moved them (ports_aside), and what the environment said of them.
+PORTS_OLD="$SHARE/run/ports-was"
+ENV_PORT="${SWITCHBOARD_PORT:-}" ENV_DL_PORT="${SWITCHBOARD_DOWNLOADS_PORT:-}" ENV_HUB_PORT="${SWITCHBOARD_HUB_PORT:-}"
 BACK_NOTE="The server that was here before was put back."
 NOT_BACK_NOTE="The server that was here before could not be put back as a whole. Its files are kept in $(tilde "$SHARE"). Run this again to put it back."
 
@@ -240,7 +248,7 @@ put_back() {
 is_back() {
   local f
   [ ! -e "$SHARE/app.old" ] && [ -f "$APP/server/server.py" ] && [ ! -e "$SHARE/python.old" ] || return 1
-  [ ! -e "$BIN/switchboard-hub.old" ] && [ ! -e "$HUB_UNIT.old" ] || return 1
+  [ ! -e "$BIN/switchboard-hub.old" ] && [ ! -e "$HUB_UNIT.old" ] && [ ! -e "$PORTS_OLD" ] || return 1
   for f in $WENT_OFF; do [ -f "$SVC_DIR/$f" ] || return 1; done
 }
 # A folder's .old goes back in its place. Each move looks first at what is there: mv puts a folder inside one that exists.
@@ -254,9 +262,52 @@ folder_back() {  # $1 = the folder
   fi
   [ -e "$1.old" ] || [ ! -e "$1" ] || rm -rf "$1.bad"
 }
+# Stops a service whose file was taken away before, and it no longer starts with the computer. (The link by hand too:
+# systemctl may not turn off what has no file any more.)
+unit_off() {
+  systemctl --user stop "$1" >/dev/null 2>&1 || true
+  systemctl --user disable --now "$1" >/dev/null 2>&1 || true
+  rm -f "$HOME/.config/systemd/user/default.target.wants/${1:?}.service"
+}
+
+# An install that moves the ports writes them in ports.json, in env and in the service files. All of those are kept until
+# the new server has answered, on the disk, so that the next install can go back after one that was killed.
+ports_aside() {
+  local f
+  [ "$SWAPPED" = 1 ] || return 0
+  rm -rf "${PORTS_OLD:?}" "$PORTS_OLD.new"
+  mkdir -p "$PORTS_OLD.new" && printf '%s\n' "$PORTS_FILE" >"$PORTS_OLD.new/ports" || return 1
+  [ ! -f "$SHARE/env" ] || cp -p "$SHARE/env" "$PORTS_OLD.new/env" || return 1
+  for f in $SVC_FILES; do [ ! -f "$SVC_DIR/$f" ] || cp -p "$SVC_DIR/$f" "$PORTS_OLD.new/$f" || return 1; done
+  mv "$PORTS_OLD.new" "$PORTS_OLD"
+}
+ports_back() {
+  local f py="${PY:-}" ok=1
+  [ -d "$PORTS_OLD" ] || return 0
+  # (before this install has looked for a Python: the one the old server runs with)
+  [ -x "$py" ] || py="$SHARE/python/bin/python3"
+  [ -x "$py" ] || py=$(command -v python3)
+  "$py" -B "$REPO/server/ports.py" save "$(cat "$PORTS_OLD/ports")" || ok=0
+  if [ ! -f "$PORTS_OLD/env" ]; then rm -f "$SHARE/env"
+  else cp -p "$PORTS_OLD/env" "$SHARE/env.new" && mv -f "$SHARE/env.new" "$SHARE/env" || ok=0; fi
+  for f in $SVC_FILES; do
+    rm -f "$SVC_DIR/$f.new"
+    if [ -f "$PORTS_OLD/$f" ]; then cp -p "$PORTS_OLD/$f" "$SVC_DIR/$f.back" && mv -f "$SVC_DIR/$f.back" "$SVC_DIR/$f" || ok=0
+    elif [ -f "$SVC_DIR/$f" ]; then  # (this install made it, and it has the new ports)
+      if [ "$OSN" = mac ]; then launchctl bootout "gui/$(id -u)/${f%.plist}"; else unit_off "${f%.service}"; fi
+      rm -f "$SVC_DIR/$f"
+    fi
+  done
+  [ "$OSN" = mac ] || systemctl --user daemon-reload
+  [ "$ok" = 0 ] || rm -rf "${PORTS_OLD:?}"
+}
 put_back_all() {
   {
     [ "$STOPPED" = 1 ] && "$BIN/switchboard" stop
+    # (as it was: the environment comes before ports.json for all that is started here)
+    [ -z "$ENV_PORT" ] || export SWITCHBOARD_PORT="$ENV_PORT"
+    [ -z "$ENV_DL_PORT" ] || export SWITCHBOARD_DOWNLOADS_PORT="$ENV_DL_PORT"
+    [ -z "$ENV_HUB_PORT" ] || export SWITCHBOARD_HUB_PORT="$ENV_HUB_PORT"
     [ -f "$BIN/switchboard-hub.old" ] && mv -f "$BIN/switchboard-hub.old" "$BIN/switchboard-hub"
     if [ -f "$HUB_UNIT.old" ]; then UNIT_BACK=1; mv -f "$HUB_UNIT.old" "$HUB_UNIT"; fi
     [ "$UNIT_BACK" = 0 ] || [ "$MODE" != systemd ] || { systemctl --user daemon-reload; systemctl --user enable switchboard-hub; }
@@ -266,6 +317,7 @@ put_back_all() {
       [ -f "$SVC_DIR/$f" ] || mv -f "$SVC_OFF/$f" "$SVC_DIR/$f"  # (it may not have got to that one)
       [ "$OSN" = mac ] || { systemctl --user daemon-reload; systemctl --user enable "${f%.service}"; }
     done
+    ports_back  # (after the service files are back in their places, with the Python that is back)
     if [ "$BY_HAND_WAS" = 1 ]; then : >"$BY_HAND"; else rm -f "$BY_HAND"; fi
     # Last, because app.old says that this isn't finished: a run killed before it is put right by selfupdate.py.
     folder_back "$APP"
@@ -277,6 +329,7 @@ put_back_all() {
 keep_new() {
   IN_PLACE=1
   [ "$SWAPPED" = 0 ] || SWAPPED=2
+  rm -rf "${PORTS_OLD:?}" "$PORTS_OLD.new"  # (first: without it an old server that goes back stays on the new ports as a whole)
   # app.old goes in one move, so there is never half a server to go back to
   if [ -d "$SHARE/app.old" ]; then rm -rf "$SHARE/app.gone"; [ -e "$SHARE/app.gone" ] || mv "$SHARE/app.old" "$SHARE/app.gone" || true; fi
   rm -rf "$SHARE/app.gone" "$SHARE/app.old" "$BIN/switchboard-hub.old" "$HUB_UNIT.old" "$SHARE/python.old" "$SHARE"/app.bad* "$SHARE"/python.bad*
@@ -389,7 +442,7 @@ one_at_a_time() {
   [ "$rc" != 1 ] || die "An update is already running on this computer. If it never ends, restart the home computer."
   [ "$rc" = 0 ] || say "This computer could not lock a file (${why:-error $rc}). Don't start another install or update until this one ends."
   # An install that was killed left the old server in app.old. It goes back first: nobody knows if the new one works.
-  [ -d "$SHARE/app.old" ] || return 0
+  [ -d "$SHARE/app.old" ] || [ -d "$PORTS_OLD" ] || return 0
   # It is started too, so that it runs if this install ends before it has stopped anything itself.
   [ "$NO_START" = 1 ] || STOPPED=1
   SWAPPED=1
@@ -696,6 +749,94 @@ if [ "$NO_HUB" = 0 ]; then
   elif [ -n "$CARGO" ]; then HUB_SRC=build; fi
 fi
 
+# ---------------------------------------------------------------- the ports
+# server/ports.py knows them: from the environment, else from ports.json, else the usual ones. It also says which
+# program has one that is taken. That program is never stopped.
+ports_py() { "$PY" -B "$REPO/server/ports.py" "$@"; }
+# PORTS_WAS is what the Switchboard that is here uses, and PORTS_FILE what is kept for it, without the environment.
+PORTS_WAS="" PORTS_FILE="" TAKEN="" HERE_BEFORE=0
+[ ! -d "$APP" ] || HERE_BEFORE=1
+ports_look() {  # sets PORTS, and TAKEN: a line for each that another program has
+  local skip="" p
+  PORTS_WAS=$(ports_py get | tr ' ' ',')
+  PORTS_FILE=$(env -u SWITCHBOARD_PORT -u SWITCHBOARD_DOWNLOADS_PORT -u SWITCHBOARD_HUB_PORT "$PY" -B "$REPO/server/ports.py" get | tr ' ' ',')
+  if [ -n "$PORTS" ]; then
+    ports_py check "$PORTS" 2>/dev/null || die "--ports takes three different ports from 1024 to 65535 (not 8136 or 8137), like 8140,8141,8142"
+  else
+    PORTS="$PORTS_WAS"
+    # (ports in the environment that the file can't keep stay there alone, as before)
+    ports_py check "$PORTS" 2>/dev/null || PORTS_FILE="$PORTS"
+  fi
+  # (no hub: nothing opens its port)
+  if [ "$HUB_SRC" = none ] && { [ "$NO_HUB" = 1 ] || [ ! -x "$BIN/switchboard-hub" ]; }; then skip="--skip=${PORTS##*,}"; fi
+  if [ "$HERE_BEFORE" = 1 ] && [ "$OTHER_PORTS" = 1 ]; then PORTS=$(ports_py pick "$PORTS" --ours $skip | tr ' ' ','); fi
+  if [ "$HERE_BEFORE" = 1 ]; then  # what the Switchboard that is here listens on is its own
+    for p in ${PORTS_WAS//,/ }; do skip="$skip --skip=$p"; done
+  fi
+  # shellcheck disable=SC2086
+  TAKEN=$(ports_py taken "$PORTS" $skip) || die "the ports could not be checked."
+  if [ -n "$TAKEN" ] && [ "$OTHER_PORTS" = 1 ] && [ "$HERE_BEFORE" = 0 ]; then ports_other; fi
+  ports_set
+}
+ports_other() {
+  local skip=""
+  if [ "$HUB_SRC" = none ]; then skip="--skip=${PORTS##*,}"; fi
+  # shellcheck disable=SC2086
+  PORTS=$(ports_py pick "$PORTS" $skip | tr ' ' ',') || die "no free port was found."
+  [ -n "$PORTS" ] || die "no free port was found."
+  ports_set
+}
+ports_set() {
+  IFS=, read -r PORT DL_PORT HUB_PORT <<<"$PORTS"
+  # (what the switchboard command and the server read comes from the environment first)
+  [ -z "${SWITCHBOARD_PORT:-}" ] || export SWITCHBOARD_PORT="$PORT"
+  [ -z "${SWITCHBOARD_DOWNLOADS_PORT:-}" ] || export SWITCHBOARD_DOWNLOADS_PORT="$DL_PORT"
+  [ -z "${SWITCHBOARD_HUB_PORT:-}" ] || export SWITCHBOARD_HUB_PORT="$HUB_PORT"
+}
+ports_said() { printf '%s\n' "$TAKEN" | cut -f 2-; }
+ports_words() { printf '%s, %s and %s' "$PORT" "$DL_PORT" "$HUB_PORT"; }
+# Another program has a port and nobody said to use another. With nothing to start now, saying so is enough.
+ports_stop() {
+  [ "$NO_START" = 0 ] || return 0
+  die "$(ports_said | tr '\n' ' ')Nothing was installed. To use other ports, run this again with --other-ports."
+}
+ports_can_ask() { [ "$YES" = 0 ] && [ -t 0 ]; }
+ports_ask() {
+  local a
+  printf '\n  Use other ports for Switchboard? [Y/n] '
+  read -r a || a=n
+  case "$a" in ""|y|Y|yes|Yes) ports_other; printf '  Switchboard will use ports %s.\n' "$(ports_words)" ;; *) ports_stop ;; esac
+}
+# After the server has answered: what becomes of the devices paired with a key. An update leaves the switchboard-node
+# that is here as it is, and one from before ports.json doesn't find the server any more.
+ports_devices() {
+  local mode old
+  mode=$("$PY" "$APP/server/keys.py" mode 2>/dev/null) || return 0
+  [ "$mode" != off ] || return 0
+  old=$("$PY" "$APP/server/keys.py" old 2>/dev/null) || true
+  if [ -n "$old" ]; then  # (`switchboard status`, just before this, printed all of it)
+    warn "switchboard-node on this computer is too old for these ports"
+    warn "To see the line that replaces it: switchboard status"
+  elif [ "$HERE_BEFORE" = 1 ] && [ "$PORTS" != "$PORTS_WAS" ]; then
+    say "Devices paired with a key go on as they are."
+  fi
+}
+ports_keep() {
+  [ "$PORTS" != "$PORTS_FILE" ] || return 0
+  ports_aside || die "could not write in $(tilde "$SHARE/run")."
+  ports_py save "$PORTS" || die "could not write $(tilde "$CFG/ports.json")."
+  # A hub that was told where to listen (hub_listen) stays at that address, on the new port.
+  if grep -q '^export SWITCHBOARD_HUB_LISTEN=' "$SHARE/env" 2>/dev/null; then
+    sed "s/^\(export SWITCHBOARD_HUB_LISTEN=.*\):[0-9]*/\1:$HUB_PORT/" "$SHARE/env" > "$SHARE/env.new"
+    mv -f "$SHARE/env.new" "$SHARE/env"
+  fi
+  say "Ports $(ports_words), for the server, the downloads and the hub"
+  if [ "$HERE_BEFORE" = 1 ] && [ "$PORTS" != "$PORTS_WAS" ]; then
+    say "The ports changed. Phones, apps and computers that use this computer's address have to be connected again, at the new one."
+    warn "The ports changed: connect again what uses this computer's address"
+  fi
+}
+
 if [ "$FANCY" = 0 ]; then
   step "Checking this machine"
   if [ -z "$PY" ]; then py_missing; exit 1; fi
@@ -707,6 +848,13 @@ if [ "$FANCY" = 0 ]; then
   fi
   if command -v ssh >/dev/null; then say "ssh is here (for computers added over ssh)"; else say "No ssh client: computers can still link with a code, but not be added over ssh."; fi
   say "Time zone $TZNAME"
+  ports_look
+  if [ -n "$TAKEN" ]; then
+    if [ "$OTHER_PORTS" = 1 ]; then ports_said; say "Using ports $(ports_words) instead."
+    elif ports_can_ask; then ports_said; ports_ask
+    elif [ "$NO_START" = 1 ]; then ports_said
+    else ports_stop; fi
+  fi
 else
   header "server installer"
   section "Checking this computer"
@@ -748,30 +896,13 @@ else
   else row ok "Python" "$(py_ver)"; fi
 
   # Ports
-  busy=$("$PY" - <<'PY'
-import socket
-busy = []
-for p in (8130, 8131, 8132):
-    s = socket.socket()
-    # A server stopped a moment ago leaves connections waiting to close; only a listener counts as busy.
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        s.bind(('0.0.0.0', p))
-    except OSError:
-        busy.append(str(p))
-    finally:
-        s.close()
-print(' '.join(busy))
-PY
-)
-  if [ -z "$busy" ]; then row ok "Ports" "8130, 8131 and 8132 are free"
-  elif [ -d "$APP" ]; then row ok "Ports" "${busy// /, } in use by the Switchboard already here; it restarts"
-  else
-    row warn "Ports" "${busy// /, } in use by another program"
-    if [ "$OSN" = mac ]; then how="lsof -nP -iTCP:${busy%% *} -sTCP:LISTEN"; else how="ss -ltnp 'sport = :${busy%% *}'"; fi
-    note "${YEL}${G_WARN}${R}  Another program listens on ${busy// /, }, which Switchboard needs."
-    note "   See which one with ${ACC}$how${R}"
-  fi
+  ports_look
+  if [ -n "$TAKEN" ]; then
+    row warn "Ports" "$(printf '%s\n' "$TAKEN" | cut -f 1 | tr '\n' ' ' | sed 's/ $//; s/ /, /g') in use"
+    while IFS= read -r l; do note "${YEL}${G_WARN}${R}  $l"; done <<<"$(ports_said)"
+    [ "$OTHER_PORTS" = 0 ] || note "   Switchboard uses $(ports_words) instead."
+  elif [ "$HERE_BEFORE" = 1 ]; then row ok "Ports" "$(ports_words), for the Switchboard already here"
+  else row ok "Ports" "$(ports_words) are free"; fi
 
   # Services, and staying up after logout
   case "$MODE" in
@@ -839,6 +970,9 @@ PY
   row info "Time zone" "$TZNAME"
 
   if [ -n "$NOTES" ]; then printf '\n' >&3; printf '%s' "$NOTES" | sed 's/^/  /' >&3; fi
+  if [ -n "$TAKEN" ] && [ "$OTHER_PORTS" = 0 ]; then
+    if ports_can_ask; then ports_ask >&3; else ports_stop; fi
+  fi
 fi
 
 # ---------------------------------------------------------------- the server
@@ -981,7 +1115,7 @@ exec_of() {
   case "$1" in
     server) echo "$PY|-u|$APP/server/server.py" ;;
     hub) echo "$BIN/switchboard-hub" ;;
-    downloads) echo "$PY|$APP/server/downloads.py|--port|8131|--directory|$SHARE/downloads" ;;
+    downloads) echo "$PY|$APP/server/downloads.py|--port|$DL_PORT|--directory|$SHARE/downloads" ;;
   esac
 }
 desc_of() {
@@ -1028,14 +1162,6 @@ hub_listen() {
   case "$v" in *[!0-9a-fA-F.:\[\]]*) ;; *) printf '%s' "$v" ;; esac
 }
 
-# Stops a service whose file was taken away before, and it no longer starts with the computer. (The link by hand too:
-# systemctl may not turn off what has no file any more.)
-unit_off() {
-  systemctl --user stop "$1" >/dev/null 2>&1 || true
-  systemctl --user disable --now "$1" >/dev/null 2>&1 || true
-  rm -f "$HOME/.config/systemd/user/default.target.wants/${1:?}.service"
-}
-
 # --no-service and --standby: an earlier install's services would start the server again with the computer. Their
 # files are kept, for where the hub listens and for put_back; the next install that has services writes new ones.
 services_off() {  # $1 = where the hub listened
@@ -1050,15 +1176,17 @@ services_off() {  # $1 = where the hub listened
   [ -n "$WENT_OFF" ] || return 0
   [ "$OSN" = mac ] || systemctl --user daemon-reload >/dev/null 2>&1 || true
   # The switchboard command reads env where the services had this in their own files.
-  if [ "$1" != 0.0.0.0:8132 ] || grep -q '^export SWITCHBOARD_HUB_LISTEN=' "$SHARE/env" 2>/dev/null; then
+  if [ "$1" != "0.0.0.0:$HUB_PORT" ] || grep -q '^export SWITCHBOARD_HUB_LISTEN=' "$SHARE/env" 2>/dev/null; then
     { grep -v '^export SWITCHBOARD_HUB_LISTEN=' "$SHARE/env" 2>/dev/null || true; printf 'export SWITCHBOARD_HUB_LISTEN=%s\n' "$1"; } > "$SHARE/env.new"
     mv -f "$SHARE/env.new" "$SHARE/env"
   fi
   say "Switchboard no longer starts with this computer."
 }
 
-ANSWER_URL="${SWITCHBOARD_INSTALL_CHECK_URL:-http://127.0.0.1:8130/api/summary}"
-answers() { "$PY" -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2).close()' "$ANSWER_URL" 2>/dev/null; }
+ANSWER_URL="${SWITCHBOARD_INSTALL_CHECK_URL:-http://127.0.0.1:$PORT/api/summary}"
+answers() { "$PY" -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2).close()' "${1:-$ANSWER_URL}" 2>/dev/null; }
+# Whether the server that is here runs: it is on the ports from before, not on the ones this install gives it.
+was_running() { answers "${SWITCHBOARD_INSTALL_CHECK_URL:-http://127.0.0.1:${PORTS_WAS%%,*}/api/summary}"; }
 
 # With --no-hub, a hub from an earlier install goes: the server takes that file for "this home has a hub", and one
 # that never answers looks like a hub that is down. Until the new server has answered it is kept as .old (put_back).
@@ -1075,10 +1203,12 @@ hub_unit_out() {
 }
 
 s_services() {
-  if answers; then WAS_UP=1; fi
+  if was_running; then WAS_UP=1; fi
   STOPPED=1
-  local listen; listen=$(hub_listen); listen=${listen:-0.0.0.0:8132}
+  local listen; listen=$(hub_listen); listen=${listen:-0.0.0.0:$HUB_PORT}
   "$BIN/switchboard" stop >/dev/null 2>&1 || true
+  [ "$PORTS" = "$PORTS_FILE" ] || listen="${listen%:*}:$HUB_PORT"
+  ports_keep
   hub_out
   if [ "$STANDBY" = 0 ]; then
     if [ "$NO_SERVICE" = 1 ]; then : >"$BY_HAND"; else rm -f "$BY_HAND"; fi
@@ -1162,6 +1292,7 @@ s_start() {
   fi
   [ -n "$ok" ] || die "the server did not start. See: switchboard logs"
   keep_new
+  ports_devices
   [ "$MODE" = systemd ] && ! loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q yes && \
     say "Tip: to keep Switchboard running while you're logged out, run: sudo loginctl enable-linger $(id -un)"
   case ":$PATH:" in *":$BIN:"*) ;; *) say "Tip: add $BIN to your PATH to use the switchboard command." ;; esac
@@ -1381,7 +1512,7 @@ elif [ "$NO_START" = 1 ]; then
   cl ""
   cl "   Start it with ${ACC}switchboard start$R"
 else
-  parts="server :8130"; [ "$NO_HUB" = 0 ] && parts="$parts  $G_INFO  hub :8132"; parts="$parts  $G_INFO  downloads :8131"
+  parts="server :$PORT"; [ "$NO_HUB" = 0 ] && parts="$parts  $G_INFO  hub :$HUB_PORT"; parts="$parts  $G_INFO  downloads :$DL_PORT"
   cl "$B$GRN$G_OK$R  ${B}Switchboard is running$R"
   cl "   $D$parts$R"
 fi
@@ -1389,9 +1520,9 @@ cl ""
 if [ -n "$ADDRS" ]; then
   cl "${B}Open it at$R"
   aw=0
-  while IFS=$'\t' read -r a _; do u="http://$a:8130"; [ "${#u}" -gt "$aw" ] && aw=${#u}; done <<<"$ADDRS"
+  while IFS=$'\t' read -r a _; do u="http://$a:$PORT"; [ "${#u}" -gt "$aw" ] && aw=${#u}; done <<<"$ADDRS"
   while IFS=$'\t' read -r a n; do
-    u="http://$a:8130"
+    u="http://$a:$PORT"
     cl "   $ACC$u$R$(rep ' ' $((aw - ${#u} + 3)))$D$n$R"
   done <<<"$ADDRS"
   cl ""
@@ -1428,7 +1559,7 @@ if [ -n "$KEYS_CODE" ]; then printf '\n' >&3; keys_next | sed 's/^/  /' >&3; fi
 # A QR code of the first address, to open the board on a phone. Only when qrencode is already here.
 first=$(printf '%s\n' "$ADDRS" | head -n 1 | cut -f 1)
 if [ -n "$first" ] && [ "$NO_START" = 0 ] && [ "$UTF" = 1 ] && command -v qrencode >/dev/null && [ "$(cols)" -ge 40 ]; then
-  printf '\n  %sScan to open http://%s:8130 on your phone%s\n' "$D" "$first" "$R" >&3
-  qrencode -t ANSIUTF8 -m 2 "http://$first:8130" 2>/dev/null | sed 's/^/  /' >&3 || true
+  printf '\n  %sScan to open http://%s:%s on your phone%s\n' "$D" "$first" "$PORT" "$R" >&3
+  qrencode -t ANSIUTF8 -m 2 "http://$first:$PORT" 2>/dev/null | sed 's/^/  /' >&3 || true
 fi
 printf '\n  %sThe full install log is in %s%s\n\n' "$D" "$(tilde "$LOGF")" "$R" >&3

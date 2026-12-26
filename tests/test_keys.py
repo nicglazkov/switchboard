@@ -1,6 +1,6 @@
 """Keys on the server side (server/keys.py): server.json's "keys", who still connects by address, the report that
 says whether keys only is safe yet, and the downloads port that is not served with keys only."""
-import contextlib, io, json, socket, sys, threading, unittest, urllib.error, urllib.request
+import contextlib, io, json, os, socket, sys, threading, unittest, urllib.error, urllib.request
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
@@ -187,6 +187,20 @@ class HelperServersTest(unittest.TestCase):
         self.assertEqual(fleet.helper_servers(o, 'only'), ['http://127.0.0.1:8130'])
         self.assertEqual(fleet.helper_servers([], 'both', port=9000), ['http://127.0.0.1:9000'])
         self.assertEqual(fleet.helper_servers([], 'off'), [])
+
+    def test_a_home_with_another_port_and_a_paired_computer_each_get_their_own(self):
+        for mode, more in (('only', []), ('both', ['http://10.0.0.5:8140'])):
+            c, _ = config(keys=mode, origins=['http://10.0.0.5:8140'])
+            (c.path.parent / 'node.json').write_text(json.dumps({'machine': 'home', 'hub': '127.0.0.1:8142'}))
+            with mock.patch.object(server, 'PORT', 8140), mock.patch.dict(os.environ):
+                os.environ.pop('SWITCHBOARD_NODE_CONFIG', None)
+                app = app_for(c)
+                app.cfg_dir = c.path.parent
+                asked = lambda name: app.fleet._list_req({'name': name, 'target': f'node:{name}'})['servers']  # noqa: E731
+                self.assertEqual(asked('home'), ['http://127.0.0.1:8140'] + more)
+                self.assertEqual(asked('laptop'), ['http://127.0.0.1:8130'] + more, 'where its own node listens')
+                (c.path.parent / 'node.json').unlink()
+                self.assertEqual(asked('laptop'), ['http://127.0.0.1:8130'] + more)
 
     def test_a_fleet_nobody_told_about_keys_sends_what_it_always_sent(self):
         f = fleet.Fleet([dict(m) for m in MACH], Quiet())
@@ -444,6 +458,7 @@ class FakeControl:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         self.devices = [dev('lab'), dev('tower', last_seen=None, secret='never passed on')]
         self.machine, self.seen, self.fail, self.roster = 'studio', [], None, None
+        self.role = self.leads_to = None
         me = self
 
         class H(BaseHTTPRequestHandler):
@@ -465,7 +480,7 @@ class FakeControl:
                 if me.fail:
                     return self._send(*me.fail)
                 if (method, self.path) == ('GET', '/status'):
-                    return self._send(200, {'ok': True, 'machine': me.machine})
+                    return self._send(200, {'ok': True, 'machine': me.machine, 'role': me.role, 'server': me.leads_to})
                 if (method, self.path) == ('GET', '/devices'):
                     more = {} if me.roster is None else {'roster': me.roster}
                     return self._send(200, dict({'ok': True, 'devices': me.devices}, **more))

@@ -351,6 +351,30 @@ pub fn read_unpaired_phones(v: &Value) -> Option<Vec<PushPhone>> {
     Some(v.get("devices")?.as_array()?.iter().filter_map(one).collect())
 }
 
+/// What the same answer says about the list as a whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListNotes {
+    pub removing: Vec<String>,
+    /// Nobody has looked at the list since the home computer was brought back from a backup.
+    pub check: bool,
+}
+
+impl ListNotes {
+    pub fn read(v: &Value) -> ListNotes {
+        ListNotes { removing: read_removing(v), check: v.get("check").and_then(Value::as_bool) == Some(true) }
+    }
+
+    /// The lines under Devices.
+    pub fn lines(&self) -> Vec<String> {
+        let check = self.check.then(|| CHECK_LINE.to_string());
+        check.into_iter().chain(removing_line(&self.removing)).collect()
+    }
+}
+
+pub const CHECK_LINE: &str = "The home computer was brought back from a backup. Check this list and remove any device \
+                              that doesn't belong here. Then run this on the home computer: switchboard-node home \
+                              checked";
+
 /// `{"removing": ["Laptop"]}` in the same answer: computers that were removed and that the hub has not forgotten
 /// yet. Nothing from a server or a node that does not say.
 pub fn read_removing(v: &Value) -> Vec<String> {
@@ -548,6 +572,24 @@ pub fn home_here(n: &NodeStatus) -> Option<String> {
         .filter_map(|f| f.addr.parse::<std::net::SocketAddr>().ok())
         .find(|a| a.ip().is_loopback() && a.port() != 0)
         .map(|a| format!("http://{a}"))
+}
+
+/// The address a terminal on this computer is dialled at. The server names its hub's own port, at the host it was asked
+/// at. On a paired computer that host is this one, and the node carries the hub on its own port here (8132), whatever
+/// the port is on the home computer. `node` is asked only when the two can differ.
+pub fn hub_here(url: String, node: impl FnOnce() -> Option<NodeStatus>) -> String {
+    let Some(rest) = url.strip_prefix("ws://") else { return url };
+    let (at, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if !loopback_base(&format!("http://{at}")) || at.ends_with(&format!(":{}", crate::term::HUB_PORT)) {
+        return url;
+    }
+    node()
+        .filter(|n| n.role == Role::Member)
+        .and_then(|n| n.forwards.into_iter().find(|f| f.target == "hub" && f.ok))
+        .and_then(|f| f.addr.parse::<std::net::SocketAddr>().ok())
+        .filter(|a| a.ip().is_loopback() && a.port() != 0)
+        .map(|a| format!("ws://{a}{path}"))
+        .unwrap_or(url)
 }
 
 /// Joins a home (`NodeControl::join`) and then asks the node where on this computer it carries the home
@@ -2008,6 +2050,9 @@ mod tests {
         assert_eq!(one, ["Laptop"]);
         assert!(removing_line(&[]).is_none() && removing_line(&one).unwrap().starts_with("Laptop is removed"));
         assert!(removing_line(&["Laptop".into(), "Tower".into()]).unwrap().starts_with("Laptop, Tower are removed"));
+        assert!(ListNotes::read(&json!({"devices": [], "check": "yes"})).lines().is_empty());
+        let both = ListNotes::read(&json!({"devices": [], "check": true, "removing": ["Laptop"]})).lines();
+        assert!(both.len() == 2 && both[0] == CHECK_LINE && both[1].starts_with("Laptop is removed"));
     }
 
     #[test]
@@ -2614,6 +2659,16 @@ mod tests {
         let hub_only =
             read_status(&json!({"role": "member", "forwarders": [{"target": "hub", "addr": "127.0.0.1:8132"}]}));
         assert_eq!(home_here(&hub_only), None);
+        // a terminal at a home computer whose hub has another port goes through this computer's own
+        let ticket = || "ws://127.0.0.1:8142/term?t=x&cols=80".to_string();
+        let here = "ws://127.0.0.1:8132/term?t=x&cols=80";
+        assert_eq!(hub_here(ticket(), || Some(hub_only.clone())), here);
+        let home = NodeStatus { role: Role::Home, ..hub_only.clone() };
+        assert_eq!(hub_here(ticket(), || Some(home)), ticket(), "the home computer itself");
+        assert_eq!(hub_here(ticket(), || None), ticket());
+        for as_it_is in [here, "ws://192.0.2.10:8142/term?t=x", "ws://studio.local:8142/term", "wss://127.0.0.1:1/x"] {
+            assert_eq!(hub_here(as_it_is.into(), || panic!("nobody has to be asked")), as_it_is);
+        }
         for bad in ["192.0.2.10:8130", "studio.local:8130", "127.0.0.1", "127.0.0.1:0", ""] {
             assert_eq!(home_here(&member_at(Some(bad))), None, "{bad}");
         }

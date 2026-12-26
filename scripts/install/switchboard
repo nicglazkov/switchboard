@@ -18,12 +18,15 @@ PY="$SHARE/python/bin/python3"
 [ -x "$PY" ] || PY="$(command -v python3 || true)"
 case "$(uname -s)" in Darwin) OSN=mac ;; *) OSN=linux ;; esac
 # (these settings are for this script's own tests, and for a server run on other ports beside the real one)
-HUB_URL="${SWITCHBOARD_HUB_URL:-http://127.0.0.1:8132}"
 HUB_WAIT="${SWITCHBOARD_HUB_WAIT:-10}"
 NODE_CFG="${SWITCHBOARD_NODE_CONFIG:-$CFG/node.json}"
-PORT="${SWITCHBOARD_PORT:-8130}"
-DL_PORT="${SWITCHBOARD_DOWNLOADS_PORT:-8131}"
-HUB_PORT="${SWITCHBOARD_HUB_PORT:-8132}"
+# The ports: from the environment, else from ports.json (server/ports.py writes it when another program had one of the
+# usual ones), else the usual ones.
+kept_port() { sed -n "s/.*\"$1\": *\([0-9][0-9]*\).*/\1/p" "${SWITCHBOARD_CONFIG_DIR:-$CFG}/ports.json" 2>/dev/null | head -n 1; }
+PORT="${SWITCHBOARD_PORT:-$(kept_port server)}"; PORT="${PORT:-8130}"
+DL_PORT="${SWITCHBOARD_DOWNLOADS_PORT:-$(kept_port downloads)}"; DL_PORT="${DL_PORT:-8131}"
+HUB_PORT="${SWITCHBOARD_HUB_PORT:-$(kept_port hub)}"; HUB_PORT="${HUB_PORT:-8132}"
+HUB_URL="${SWITCHBOARD_HUB_URL:-http://127.0.0.1:$HUB_PORT}"
 
 mode() {
   if [ "$(uname -s)" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/com.switchboard.server.plist" ]; then
@@ -49,7 +52,9 @@ os.execvp(sys.argv[1], sys.argv[1:])'
 run_part() {
   case "$1" in
     server) exec nohup "$PY" -c "$APART" "$PY" -u "$APP/server/server.py" ;;
-    hub) exec nohup "$PY" -c "$APART" "$HOME/.local/bin/switchboard-hub" ;;
+    hub) # (env can name another address for it)
+      [ "$HUB_PORT" = 8132 ] || export SWITCHBOARD_HUB_LISTEN="${SWITCHBOARD_HUB_LISTEN:-0.0.0.0:$HUB_PORT}"
+      exec nohup "$PY" -c "$APART" "$HOME/.local/bin/switchboard-hub" ;;
     downloads) exec nohup "$PY" -c "$APART" "$PY" "$APP/server/downloads.py" --port "$DL_PORT" --directory "$SHARE/downloads" ;;
   esac
 }
@@ -208,6 +213,7 @@ status() {
     both) echo "  keys       on: computers connect with a key or by address" ;;
     only) echo "  keys       only: computers connect with a key, and the ports are closed to the network" ;;
   esac
+  [ "$keys" = off ] || keys_py old 2>/dev/null | sed 's/^/  /'
 }
 
 # ---------------------------------------------------------------- keys: how the other computers reach this one

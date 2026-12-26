@@ -19,6 +19,7 @@ import later as later_mod
 import library as library_mod
 import nodes as nodes_mod
 import projects as projects_mod
+import senttasks
 import serverctl
 import sleep as sleep_mod
 import subchats as subchats_mod
@@ -2355,13 +2356,13 @@ class Auto:
 
 
 # ---------------------------------------------------------------- v2: dispatch (one session asks another machine for work)
-DISPATCH_KEEP, DISPATCH_MAX = 7 * 86400, 300
+DISPATCH_KEEP, DISPATCH_MAX = 7 * 86400, 300  # tasks that are over: how long after their end, and how many. Others stay
 SUB_KEEP = 30 * 86400  # a chat's own sub-chats are written to for longer
 OLD_REPORT_S = 900     # a message is taken this long after it was sent, or the last report is what there is
-DISPATCH_NOTE = ('You were sent this by a Claude Code session on {a}. Do the work here, then end with a short report: '
-                 'what you did, what changed (paths), what is left. If you cannot go on without an answer, end with the question.')
+DISPATCH_NOTE = 'You were sent this by a Claude Code session on {a}. Do the work here, then ' + subchats_mod.REPORT
 TASK_MAX = 18_000
 QUESTION_MAX = 2000
+HEAD_ASKS_RE = re.compile(r'\W*what(.s| is) (left|next)[*_]*:[*_]*\s*\w', re.I)  # ... with the question right after it
 REPORT_HEAD_RE = re.compile(r'\s*#|\W*(what (i did|(has )?changed)|what(.s| is) (left|next))\b', re.I)  # a heading of the report, not a question
 NO_CHAT = 'session not found'  # how a helper says it has no chat with that id (find_session)
 ENDED = ('done', 'failed', 'stopped')  # a task that is over; 'asked' is not
@@ -2392,7 +2393,7 @@ def closing_question(text):
     n = len(lines)
     while n and (not lines[n - 1].strip() or (re.match(r'\s*([-*\u2022]|\(?\w{1,2}[.)])\s', lines[n - 1]) and not asks(lines[n - 1]))):
         n -= 1  # the choices, back to the line that asks
-    if not n or not asks(lines[n - 1]) or (n < len(lines) and REPORT_HEAD_RE.match(lines[n - 1])):
+    if not n or not asks(lines[n - 1]) or (n < len(lines) and REPORT_HEAD_RE.match(lines[n - 1]) and not HEAD_ASKS_RE.match(lines[n - 1])):
         return None
     first = n - 1
     while first and lines[first - 1].strip():
@@ -2424,17 +2425,19 @@ def quick_topic(task, room, any_name=True):
 class Dispatch:
     LINKS, topic = ORIGIN_LINKS, staticmethod(quick_topic)
     # what a task's record keeps of one turn of its chat: a message to it starts over (subchats.tell)
-    PER_TURN = ASK_KEYS + ('report', 'note', 'unread', 'blind', 'error', 'unsure', 'done_at', 'read_at', 'stopped', 'stop_after', 'stop_tries',
-                           'answered', 'without', 'launched', 'old', 'before', 'unsent')
+    PER_TURN = ASK_KEYS + ('report', 'report_end', 'note', 'unread', 'blind', 'error', 'unsure', 'done_at', 'read_at', 'stopped', 'stop_after', 'stop_tries',
+                           'answered', 'without', 'launched', 'old', 'before', 'unsent', 'stop')
 
     def __init__(self, app, auto, http_error):
         self.app, self.auto, self.HttpError = app, auto, http_error
         self.file = app.state_dir / 'dispatch.json'
         self.origins_file = app.state_dir / 'origins.json'
         self.lock = threading.Lock()
+        self.placing = threading.Lock()  # from counting who works to writing down who starts. Taken before any other, and never while a computer is called
         self.d, self.mem = {}, durable.Memory(self.file, self._take)
         self.polled = {}
         self.threads, self.reaper, self.stars, self.later = None, None, None, None  # Features hands them over: origins follow threads, stops respect Keep and stars
+        self.sent = senttasks.Sent(app, self, http_error, log)  # listing and stopping them
         self.subs = None  # subchats.SubChats: tasks with `sub` are the sub-chats a chat started
         self.todo = None  # todo.Todo
         self.passing = threading.Lock()
@@ -2471,10 +2474,11 @@ class Dispatch:
 
     def _held(self):  # caller holds lock
         now = self.app.clock()
-        waits = lambda k: self.d[k].get('state') == 'queued'  # not started yet, however long ago it was sent
-        for k in [k for k, r in self.d.items() if now - r.get('created', 0) > (SUB_KEEP if r.get('sub') else DISPATCH_KEEP) and not waits(k)]:
-            del self.d[k]
-        for k in sorted((k for k in self.d if not waits(k)), key=lambda k: self.d[k].get('created', 0))[:-DISPATCH_MAX]:
+        ended = lambda r: max(r.get('done_at') or 0, r.get('created') or 0)
+        over = {k: ended(r) for k, r in self.d.items() if r.get('state') in ENDED}  # any other isn't finished, however long ago it was sent
+        for k in [k for k, at in over.items() if now - at > (SUB_KEEP if self.d[k].get('sub') else DISPATCH_KEEP)]:
+            del self.d[k], over[k]
+        for k in sorted(over, key=over.get)[:-DISPATCH_MAX]:
             del self.d[k]
         return self.d
 
@@ -2566,9 +2570,16 @@ class Dispatch:
             rec.update(state='queued', later=self.later.new_id())
         if pick:
             rec.update(why=pick['why'], by=pick['by'])
-        with self.lock:  # before its launch goes out: a server that ends in between still knows the task
-            self.d[did] = rec
-            self._save()
+        with self.placing:
+            if not when and self.later.must_wait(rec):  # it waits in line, for its computer too if that goes off
+                when = {'kind': 'on'}
+                rec.update(job=None, state='queued', later=self.later.new_id())
+            why = self.subs.line_full(rec['from']) if when and self.subs else None
+            if why:
+                raise self.HttpError(409, why)
+            with self.lock:  # before its launch goes out: a server that ends in between still knows the task
+                self.d[did] = rec
+                self._save()
         try:
             if when:
                 self.later.add('start', target, plan, name, when, lid=rec['later'], dispatch=did)
@@ -2590,9 +2601,18 @@ class Dispatch:
         if rec.get('why'):
             out['why'] = rec['why']
         if rec.get('later'):
-            note = self.later.waiting(rec['later'])
+            note = self._line_note(rec)
             out.update(later=rec['later'], state='queued' if rec['state'] == 'queued' else 'starting', job=None, **({'note': note} if note else {}))
         return out
+
+    def _line_note(self, rec):
+        """Why a task waits, for the chat that sent it."""
+        note = self.later.waiting(rec['later']) if rec.get('later') else None
+        src = rec.get('from') or {}
+        if note and note.startswith(subchats_mod.NO_PLACE) and src.get('sid') and self.origin(ck(src['machine'], src['sid'])):
+            note += (" You're doing a sent task yourself, and that takes a place too, so don't wait for this one. Finish what you can, and say in "
+                     'your report that it is still in line.')
+        return note
 
     def _took(self, rec, j, now):
         """What a finished launch says goes into the task: the chat it started, or why it did not."""
@@ -2603,12 +2623,16 @@ class Dispatch:
             rec.update(sid=j.get('sid') if j['state'] == 'done' and j.get('sid') else was.get('sid'), url=j.get('url') or was.get('url'))
             if j['state'] == 'done':
                 rec['launched'] = j.get('finished') or now
+            elif rec.get('stop') and rec['sid']:  # stopped while it was on its way: that chat is still to be stopped, whether it arrived or not
+                rec.update(state='working', launched=now)
             else:
                 why = 'Switchboard was interrupted while it sent it.' if j.get('error') == LOST else j.get('error') or 'It gave no reason.'
                 rec.update(state='failed', done_at=now, unsure=unsure, unsent=True, error=('The message may not have reached that chat. Ask the user before you '
                            'send it again. ' if unsure else 'The message did not reach that chat. ') + why)
+                rec.pop('stop', None)
         elif j.get('state') == 'error':
             rec.update(state='failed', error=j.get('error') or "It didn't start.", done_at=now)
+            rec.pop('stop', None)
             if unsure:
                 rec['unsure'] = True
         elif j.get('state') == 'done' and j.get('sid'):
@@ -2621,7 +2645,8 @@ class Dispatch:
             self._unseen(rec, now)
 
     def _unseen(self, rec, now):
-        rec.pop('note', None)
+        for k in ('note', 'stop'):
+            rec.pop(k, None)
         rec.update(state='failed', done_at=now, unsure=True, error=f"The chat was started on {self.app._label(rec['machine'])}, but it never "
                    "showed up in the list there. It may still have run. Ask the user before you send the task again.")
 
@@ -2657,7 +2682,7 @@ class Dispatch:
             if rec is None or rec.get('sid'):
                 return
             was = rec.get('state')
-            for k in ('error', 'done_at'):
+            for k in ('error', 'done_at', 'unsure'):
                 rec.pop(k, None)
             if it['state'] == 'waiting':
                 rec.update(state='queued', job=None)
@@ -2669,8 +2694,11 @@ class Dispatch:
                 if self._origin(it['dispatch'], rec):
                     self._save_origins()
             else:
+                rec.pop('stop', None)
                 rec.update(state='failed', done_at=now, error='It was cancelled before it started.' if it['state'] == 'cancelled'
                            else it.get('error') or "It didn't start.")
+                if it['state'] == 'unclear':
+                    rec['unsure'] = True  # it may run, so it keeps its place for a while (SubChats._works)
                 if was == 'queued':
                     rec['created'] = now  # kept from here on, however long it waited
             self._save()
@@ -2931,20 +2959,26 @@ class Dispatch:
             if not (self.ready() and self.app.jobs_open() and self.later.ready()):
                 return  # a task whose job or place in the queue isn't known now would look lost
             self._settle(now)
+            self.sent.removed(now)
             with self.lock:
                 if self.omem.dirty:
                     self._save_origins()
                 todo = [(did, dict(r)) for did, r in self.d.items() if (r.get('sid') or r.get('bg_id')) and
                         (r.get('state') in ('starting', 'working', 'asked', 'stopped') or (r.get('state') == 'done' and 'stopped' not in r))]
-            todo.sort(key=lambda x: x[1].get('followed') or 0)
-            news = self.mem.dirty
+            # those on a computer that is away or gone come last: nothing is heard of them, and they'd hold up one that has finished
+            up = lambda r: bool((self.app.fleet.state.get(r.get('machine')) or {}).get('online'))
+            todo.sort(key=lambda x: (not up(x[1]), x[1].get('followed') or 0))
+            news, stops = self.mem.dirty, []
             for did, rec in todo[:SENT_PER_PASS]:
                 was = dict(rec)
                 rec['followed'] = now
                 try:
                     if not rec.get('sid'):
                         self._find(rec, now)
-                    if rec.get('sid') and rec['state'] != 'done':
+                    if rec.get('stop'):
+                        if rec.get('sid'):
+                            stops.append(did)
+                    elif rec.get('sid') and rec['state'] != 'done':
                         self._follow(rec, now, nudge=False)
                     if rec['state'] == 'done':
                         self._stop_done(rec, now)
@@ -2957,9 +2991,11 @@ class Dispatch:
                     if self._read_elsewhere(rec, was, cur):
                         continue
                     if cur.get('state') == 'done':  # a check() got there first: what it read stands
-                        rec.update({k: cur[k] for k in ('state', 'report', 'note', 'done_at', 'read_at') if k in cur})
+                        rec.update({k: cur[k] for k in ('state', 'report', 'report_end', 'note', 'done_at', 'read_at') if k in cur})
                         rec.pop('error', None)
                     self._same_ask(rec, cur)
+                    if cur.get('stop') and not was.get('stop') and rec['state'] not in ENDED:
+                        rec['stop'] = cur['stop']  # asked for meanwhile
                     if self._origin(did, rec):  # its chat was found just now
                         self._save_origins()
                     self.d[did] = rec
@@ -2970,12 +3006,17 @@ class Dispatch:
             if news:  # the rest once a pass, not once a task
                 with self.lock:
                     self._save()
+            for did in stops:  # asked for, and not over yet
+                self.sent.step(did)
         finally:
             self.passing.release()
 
     @staticmethod
     def _read_elsewhere(rec, was, cur):
-        """This look couldn't read the report, and another one at the same time could: what that one read stands."""
+        """This look couldn't read the report, and another one at the same time could: what that one read stands. So does an end that
+        came meanwhile (a stop), when this look still has it as open."""
+        if cur.get('state') in ENDED and was.get('state') not in ENDED and rec.get('state') not in ENDED:
+            return True
         return bool(rec.get('unread')) and any(cur.get(k) != was.get(k) for k in ('state', 'report', 'question'))
 
     @staticmethod
@@ -3056,7 +3097,7 @@ class Dispatch:
             return {'ok': True, 'id': did, 'state': 'starting', 'note': 'It is still being sent.'}
         if self.subs and src is not None and not self.subs.woken(did, src):
             return {'ok': True, 'id': did, 'state': 'unknown', 'note': f'{subchats_mod.NOT_YET} Call check again in a few seconds.'}
-        held = self.subs.waits(did, src) if self.subs and src is not None else None  # the person is asked about it first
+        held = self.subs.waits(did, src) if self.subs and src is not None and not self.subs.open_to(did, src) else None  # the person is asked about it first
         if held:
             return held
         if not rec:
@@ -3077,7 +3118,7 @@ class Dispatch:
                 rec = dict(self.d.get(did) or rec)
             was = dict(rec)
         if rec['state'] == 'queued':
-            rec['note'] = self.later.waiting(rec.get('later'))
+            rec['note'] = self._line_note(rec)
         elif rec['state'] not in ('done', 'failed'):
             with app.jobs_lock:
                 j = app.jobs.get(rec['job'])
@@ -3090,7 +3131,7 @@ class Dispatch:
                 self._find(rec, now)
                 if not rec.get('sid'):
                     self._poll_soon(rec['machine'])
-            if rec.get('sid') and rec['state'] not in ('done', 'failed'):
+            if rec.get('sid') and rec['state'] not in ('done', 'failed') and not rec.get('stop'):  # (Sent.step says when that one is over)
                 self._follow(rec, now)
             elif not j and self._launching(rec) and not (rec.get('later') and self.later.settle(rec['later'])):
                 self._took(rec, {'state': 'error', 'error': LOST}, now)
@@ -3099,8 +3140,8 @@ class Dispatch:
                     rec = dict(self.d[did])
                 elif did in self.d and self.d[did].get('job') == rec['job'] and (not was.get('sid') or self.d[did].get('sid') == was['sid']):
                     # (else it went back to the queue meanwhile, or was switched)
-                    for k in ('stopped', 'stop_tries', 'stop_after', 'followed'):  # what the pass after a poll wrote meanwhile
-                        if k in self.d[did]:
+                    for k in ('stopped', 'stop_tries', 'stop_after', 'followed', 'stop'):  # what the pass after a poll wrote meanwhile
+                        if k in self.d[did] and not (k == 'stop' and rec['state'] in ENDED):
                             rec[k] = self.d[did][k]
                     if self._origin(did, rec):
                         self._save_origins()
@@ -3126,6 +3167,10 @@ class Dispatch:
         for k in ('error', 'note', 'why', 'sub', 'agent'):
             if rec.get(k):
                 out[k] = rec[k]
+        end = rec.get('report_end') if out['report'] else None  # its last piece, when it was cut: that one starts in the middle of a line
+        parts = senttasks.report_parts(end.partition('\n')[2] if end else out['report'])
+        if parts:
+            out.update(report_parts=parts, **({'report_cut': True} if end else {}))  # (cut: a part that is missing may be in the text all the same)
         if rec['state'] == 'asked':
             blocked = bool(rec.get('blocked'))
             out.update(question=None if blocked else rec.get('question') or None, question_read=seen, asked=rec.get('asked'), **({'blocked': True} if blocked else {}))
@@ -3136,6 +3181,8 @@ class Dispatch:
                             'Answer it with tell_chat, or ask the user, who sees it in Needs you too.' if rec.get('sub') else
                             'The user sees the question in Needs you.' if rec.get('passed_on') else
                             "If you can't settle it, call check with pass_on and the user sees it in Needs you."))
+        if rec.get('stop') and rec['state'] not in ENDED:
+            out.update(stopping=True, note=self.sent.stopping_note(rec))
         if rec.get('switched'):
             out['note'] = ' '.join(x for x in (self.subs.switch_note(rec), out.get('note')) if x)
         return out
@@ -3151,10 +3198,12 @@ class Dispatch:
                  "If it asks for something that you can't settle, call check with pass_on and the user sees it in Needs you. If it doesn't, don't pass it on."))
 
     def _reader(self, did, src):
+        """A chat reads what it started or sent itself. The apps, and helpers from before they said so, name no chat."""
         with self.lock:
-            sub = (self.d.get(did) or {}).get('sub')
-        if sub and self.subs:
-            self.subs.mine(did, src)
+            rec = self.d.get(did) or {}
+            sub, known = rec.get('sub'), (rec.get('from') or {}).get('sid')
+        if self.subs and (sub or known and src and src.get('sid')):
+            self.subs.mine(did, src, not sub)
 
     def _ask(self, rec, now, kind, question, use, blocked=False):
         """The task waits for an answer. The same question found again keeps who read it and since when it waits. blocked: nobody knows
@@ -3276,7 +3325,7 @@ class Dispatch:
                 rec['note'] = "It hasn't answered the message yet."
                 poll_soon(rec['machine'])
                 return
-            rec['report'] = r.get('text') or ''
+            rec['report'], rec['report_end'] = r.get('text') or '', r.get('end')  # (its end, when the text was cut)
             if not rec['report']:
                 rec['note'] = 'It finished without writing a report.'
             self._ended(rec, row, r, now)
@@ -3336,7 +3385,7 @@ class Dispatch:
 
     @staticmethod
     def _over(rec, state, now):
-        for k in ASK_KEYS:
+        for k in ASK_KEYS + ('stop',):
             rec.pop(k, None)
         rec.update(state=state, done_at=now)
 
@@ -4037,6 +4086,7 @@ class Features:
             self.budget_for(aid).after_poll()  # each account's hard limit stops only its own chats
         try:
             self.dispatch.after_poll()
+            self.later.tick()  # a task that just ended makes room for the next in line
         except Exception:
             log('sent tasks failed: ' + traceback.format_exc())
         try:
@@ -4118,9 +4168,11 @@ class Features:
         m = re.fullmatch(r'/api/later/(q-[0-9a-f]{12})', path)
         if m:
             return self.later.get(m.group(1))
+        one = lambda k: (query.get(k) or [None])[0]
+        if path == '/api/dispatch':
+            return self.dispatch.sent.all({'machine': one('machine'), 'sid': one('sid')} if 'machine' in query or 'sid' in query else None)
         m = re.fullmatch(r'/api/dispatch/(d-[0-9a-f]{12})', path)
         if m:
-            one = lambda k: (query.get(k) or [None])[0]
             return self.dispatch.status(m.group(1), {'machine': one('machine'), 'sid': one('sid')})
         return None
 
@@ -4154,6 +4206,9 @@ class Features:
         m = re.fullmatch(r'/api/dispatch/(d-[0-9a-f]{12})/pass_on', path)
         if m:
             return self.dispatch.pass_on(m.group(1), body.get('from'))
+        m = re.fullmatch(r'/api/dispatch/(d-[0-9a-f]{12})/stop', path)
+        if m:
+            return self.dispatch.sent.stop(m.group(1), body.get('from'))
         if path == '/api/wake':
             return self.wakes.post(body)
         if path == '/api/cleanup':

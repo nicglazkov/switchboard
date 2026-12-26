@@ -81,7 +81,7 @@ class Control:
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 me.asked += 1
-                data = json.dumps({'ok': True, 'role': 'home'}).encode() if me.up else b'{"ok": false, "error": "keys are off"}'
+                data = json.dumps({'ok': True, 'role': 'home', 'server': '127.0.0.1:8130'}).encode() if me.up else b'{"ok": false, "error": "keys are off"}'
                 self.send_response(200 if me.up else 503)
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
@@ -241,7 +241,7 @@ class Keys(scripts.Scripts):
         # the command's own status has a line for keys once they are on, and says why the downloads are not there
         code, out = self.sb('status')
         self.assertIn('  keys       on: computers connect with a key or by address\n', out)
-        self.assertIn('  downloads  http://127.0.0.1:8131', out)
+        self.assertIn(f"  downloads  http://127.0.0.1:{self.env['SWITCHBOARD_DOWNLOADS_PORT']}", out)
         (self.cfg / 'server.json').write_text('{"keys": "only"}\n')
         code, out = self.sb('status')
         self.assertIn('  keys       only: computers connect with a key, and the ports are closed to the network\n', out)
@@ -301,7 +301,7 @@ class Downloads(scripts.Scripts):
         self.assertEqual(code, 0, out)
         pidfile = self.share / 'run' / 'downloads.pid'
         pid = int(pidfile.read_text())
-        want = f"{self.share}/app/server/downloads.py --port 8131 --directory {self.share}/downloads"
+        want = f"{self.share}/app/server/downloads.py --port {self.env['SWITCHBOARD_DOWNLOADS_PORT']} --directory {self.share}/downloads"
         deadline = time.time() + 5
         while want not in self.command_of(pid) and time.time() < deadline:
             time.sleep(0.1)
@@ -337,14 +337,15 @@ class Downloads(scripts.Scripts):
                 shutil.rmtree(self.tmp / 'kit-1.0.0', ignore_errors=True)
                 code, out = self.run_script(self.kit('1.0.0'), '--yes', '--no-setup', '--plain', '--no-start', '--no-hub')
                 self.assertEqual(code, 0, out)
+                port = self.env['SWITCHBOARD_DOWNLOADS_PORT']
                 py, app, dl = str(self.fake / 'python3'), str(self.share / 'app'), str(self.share / 'downloads')
                 if system == 'Darwin':
                     with open(self.home / 'Library/LaunchAgents/com.switchboard.downloads.plist', 'rb') as f:
                         args = plistlib.load(f)['ProgramArguments']
-                    self.assertEqual(args, [py, f'{app}/server/downloads.py', '--port', '8131', '--directory', dl])
+                    self.assertEqual(args, [py, f'{app}/server/downloads.py', '--port', port, '--directory', dl])
                 else:
                     unit = (self.home / '.config/systemd/user/switchboard-downloads.service').read_text()
-                    self.assertIn(f'\nExecStart="{py}" "{app}/server/downloads.py" "--port" "8131" "--directory" "{dl}"\n', unit)
+                    self.assertIn(f'\nExecStart="{py}" "{app}/server/downloads.py" "--port" "{port}" "--directory" "{dl}"\n', unit)
                     self.assertNotIn('http.server', unit)
 
 
@@ -542,7 +543,7 @@ class WindowsScripts(unittest.TestCase):
         task = [l.strip() for l in self.text('install-server.ps1').splitlines() if l.strip().startswith("Task 'SwitchboardDownloads'")]
         self.assertEqual(task, ['Task \'SwitchboardDownloads\' """$pyw"" ""$App\\server\\downloads.py"" --port $DlPort '
                                 '--directory ""$Dl""" (Join-Path $Logs \'downloads.log\')'])
-        self.assertIn("$DlPort = if ($env:SWITCHBOARD_DOWNLOADS_PORT) { $env:SWITCHBOARD_DOWNLOADS_PORT } else { '8131' }",
+        self.assertIn("$DlPort = PortOf $env:SWITCHBOARD_DOWNLOADS_PORT 'downloads' '8131'",
                       self.text('install-server.ps1'))
         ctl = self.text('switchboard.ps1')
         self.assertIn('-like "*$App\\server\\downloads.py*"', ctl)
@@ -593,7 +594,7 @@ class WindowsScripts(unittest.TestCase):
         # it listens for the computers linked to it, as on a Mac or Linux
         self.assertIn('if (-not $listen) { $listen = "0.0.0.0:$HubPort" }', inst)
         self.assertIn('Task \'SwitchboardHub\' """$HubExe""" (Join-Path $Logs \'hub.log\') "set ""SWITCHBOARD_HUB_LISTEN=$listen"" && "', inst)
-        self.assertIn('listen=${listen:-0.0.0.0:8132}', self.text('install-server.sh'))
+        self.assertIn('listen=${listen:-0.0.0.0:$HUB_PORT}', self.text('install-server.sh'))
         # stopped by where its program is, so another hub on this PC is left alone; a node it did not start too
         self.assertIn("Where-Object { $_.ExecutablePath -and ($exes -contains $_.ExecutablePath) }", ctl)
         self.assertIn('$exes = @($HubExe); if ($ByHand) { $exes += $NodeExe }', ctl)
@@ -606,7 +607,7 @@ class WindowsScripts(unittest.TestCase):
     def test_running_it_again_keeps_the_ports_where_the_hub_listens_and_keys_only(self):
         inst = self.text('install-server.ps1')
         # env.txt (what -NoTasks was run with) is read before the ports are worked out and before it is written again
-        self.assertLess(inst.index('foreach ($l in Get-Content $EnvFile)'), inst.index('$Port = if'))
+        self.assertLess(inst.index('foreach ($l in Get-Content $EnvFile)'), inst.index('$Port = PortOf'))
         self.assertLess(inst.index("(Join-Path $Base 'SwitchboardHub.vbs') -ErrorAction SilentlyContinue)\" -match"), inst.index("Task 'SwitchboardHub'"))
         self.assertIn("if (-not $only) { $said = @(Ctl-Out @('keys', 'on')) }", inst)
         for text in (inst, self.text('install-server.sh')):

@@ -5,6 +5,8 @@
 #   & ([scriptblock]::Create((iwr -UseBasicParsing http://<server>:8131/install-agent.ps1).Content)) -Server <server> -Code <code>
 #
 #   -Server ADDR    the Switchboard server (an address or name; its downloads are at http://ADDR:8131)
+#   -DownloadsPort N, -HubPort N   the server's downloads and hub, when they aren't on 8131 and 8132 (the line from
+#                   Add a computer has these when they are needed)
 #   -Code CODE      link with this code from Add a computer (no ssh into this PC)
 #   -Pair CODE      join a home computer that uses keys, with the code or the link "switchboard code" printed
 #                   there (no address to type; needs -Node PATH, or -Server ADDR to download the node)
@@ -29,6 +31,8 @@ param(
     [string]$Node = '',
     [string]$Pair = '',
     [string]$Relay = '',
+    [ValidateRange(1, 65535)][int]$DownloadsPort = 8131,
+    [ValidateRange(1, 65535)][int]$HubPort = 8132,
     [switch]$Update
 )
 $ErrorActionPreference = 'Stop'
@@ -56,7 +60,7 @@ if ($Relay -and -not $Pair) { Die '-Relay goes with -Pair' }
 if ($Relay -and $Relay -notmatch '^https?://[\]\[A-Za-z0-9.:_-]+(/[A-Za-z0-9._~:/%-]*)?$') { Die "-Relay takes a relay's address, like https://relay.example.com" }
 if ($Pair -and -not $Node -and -not $Server) { Die '-Pair needs switchboard-node: pass -Node PATH, or -Server ADDR to download it from a home computer that still answers by address.' }
 
-$Dl = if ($Server) { "http://${Server}:8131/node" } else { '' }
+$Dl = if ($Server) { "http://${Server}:$DownloadsPort/node" } else { '' }
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("switchboard-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $Tmp | Out-Null
 
@@ -111,9 +115,9 @@ if ((Test-Path (Join-Path $OwnPy 'python.exe')) -and (PyRuns (Join-Path $OwnPy '
 elseif ($Server -and [Environment]::Is64BitOperatingSystem) {
     try {
         $pyName = 'python-windows-x86_64.tar.gz'
-        $pin = PinOf (Invoke-WebRequest -UseBasicParsing -Uri "http://${Server}:8131/python/SHA256SUMS" -TimeoutSec 30).Content $pyName
+        $pin = PinOf (Invoke-WebRequest -UseBasicParsing -Uri "http://${Server}:$DownloadsPort/python/SHA256SUMS" -TimeoutSec 30).Content $pyName
         if ($pin) {
-            Invoke-WebRequest -UseBasicParsing -Uri "http://${Server}:8131/python/$pyName" -OutFile (Join-Path $Tmp $pyName) -TimeoutSec 600
+            Invoke-WebRequest -UseBasicParsing -Uri "http://${Server}:$DownloadsPort/python/$pyName" -OutFile (Join-Path $Tmp $pyName) -TimeoutSec 600
             $Py = OwnPython (Join-Path $Tmp $pyName) $pin
         }
     } catch {
@@ -211,7 +215,7 @@ try {
             & $exe @pairArgs
             if ($LASTEXITCODE -ne 0) { Die "pairing failed (see above). A code or a link works once, for a few minutes: get a new one with 'switchboard code' on the home computer." }
         } else {
-            $pairArgs = @('pair', "${Server}:8132", $Code)
+            $pairArgs = @('pair', "${Server}:$HubPort", $Code)
             if ($Name) { $pairArgs += @('--name', $Name) }
             if ($Label) { $pairArgs += @('--label', $Label) }
             & $exe @pairArgs

@@ -655,7 +655,11 @@ impl Client {
     pub fn new(candidates: Vec<String>, user_agent: &str) -> Client {
         let discover: Discover = Arc::new(|| {
             let mut found = crate::discover::browse(BROWSE_FOR);
-            found.push(format!("http://127.0.0.1:{PORT}"));
+            let own = crate::ports::here()[0];
+            found.push(format!("http://127.0.0.1:{own}"));
+            if own != PORT {
+                found.push(format!("http://127.0.0.1:{PORT}")); // (a computer that joined another home since)
+            }
             found
         });
         let resolver = Resolver::new(candidates, Duration::from_secs(60), http_probe(user_agent.to_string()))
@@ -1275,16 +1279,15 @@ impl Client {
 
     /// GET /api/keys/devices: the devices paired with the home computer.
     pub fn keys_devices(&self) -> Result<Vec<crate::keys::Device>, CoreError> {
-        self.keys_devices_and_removing().map(|(devices, _)| devices)
+        self.keys_devices_and_notes().map(|(devices, _)| devices)
     }
 
-    /// ... and the names of the computers that were removed and that the home computer's hub has not forgotten
-    /// yet (none from a server that does not say).
-    pub fn keys_devices_and_removing(&self) -> Result<(Vec<crate::keys::Device>, Vec<String>), CoreError> {
+    /// ... and what the home computer says about the list as a whole (nothing from a server that does not say).
+    pub fn keys_devices_and_notes(&self) -> Result<(Vec<crate::keys::Device>, crate::keys::ListNotes), CoreError> {
         let v: serde_json::Value = self.get_json("/api/keys/devices")?;
         let devices = crate::keys::read_devices(&v)
             .ok_or_else(|| CoreError::Bad("Unexpected reply: no list of devices".into()))?;
-        Ok((devices, crate::keys::read_removing(&v)))
+        Ok((devices, crate::keys::ListNotes::read(&v)))
     }
 
     /// GET /api/push/devices: the phones that get notifications and aren't paired. None from a server without the route.

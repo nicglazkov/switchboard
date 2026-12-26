@@ -28,7 +28,14 @@ CLAUDE, CODEX, AGY, ACP = 'claude', 'codex', 'antigravity', fleet_mod.ACP
 AGENTS = (CLAUDE, CODEX, *ACP)
 AGENT_WORD = {CLAUDE: 'Claude Code', CODEX: 'Codex', **{k: a['name'] for k, a in ACP.items()}}
 FEATURE = 'sub_chats'  # the server says it in GET /api/sessions, and each computer's helper in its own list: apps look at both
-WORK_MAX = 5            # sub-chats of one chat that work at a time, or wait for the person's yes; those a person started don't count
+# How much of what chats start works at a time: tasks they sent (run_on) and their sub-chats, counted together (Places). Those a person
+# started don't count. Over a limit a sub-chat is refused, and a task waits in line (later.py).
+WORK_MAX = 5            # of one chat, with those that wait for the person's yes
+COMPUTER_MAX = 5        # on one computer: all of one chat's can be there, and two chats can't pile up ten on it
+ALL_MAX = 12            # on all computers together: they share the plan
+LINE_MAX = 20           # tasks of one chat that wait in line
+LINES_MAX = 80          # and of all chats: the line has 100 places (later.MAX_WAITING), and the person's own plans need some
+NO_PLACE = 'Waiting for a place'  # how the reason of a task in line for a limit begins
 LINKS_KEEP = 3000
 HELD_KEEP, SAID_KEEP = 7 * 86400, 3000  # a start or message the person never answered; answers that are remembered
 SHOWN = 12               # rules named in a question; the others are counted
@@ -40,8 +47,10 @@ TASK_MAX, SAY_MAX = 18_000, 18_000
 COMMAND_RE = re.compile(r'[\s\x00-\x1f\x7f-\x9f]*!')  # Codex runs a first message that starts with ! as a shell command (#728)
 SID_RE = re.compile(r'[0-9a-f-]{36}')
 MESSAGE_RE = re.compile(r'[A-Za-z0-9_-]{8,64}')
-NOTE = ('Another chat on {a} started you with the task above. The user did not type it. Do the work, then end with a short '
-        'report: what you did, what changed (paths), what is left. If you cannot go on without an answer, end with the question.')
+REPORT = ('end with a short report in plain text under these four headings, exactly as written, each on a line of its own: "Result:" (what you '
+          'did and found), "Files changed:" (one path a line), "Checks run:" (each with how it went; say so when none ran), "What\'s left:". '
+          'Write None where there is nothing. If you cannot go on without an answer, end with the question.')  # read by senttasks.report_parts
+NOTE = 'Another chat on {a} started you with the task above. The user did not type it. Do the work, then ' + REPORT
 SAID = 'This message is from the chat that started you. The user did not type it.\n\n{text}'
 UNSURE = ('It may have started. Ask the user to look at the list in Switchboard before you start it again. To start another one '
           'anyway, give it a different name.')
@@ -147,6 +156,34 @@ class Unsure(Exception):
     def __init__(self, why, soon=False):
         super().__init__(why)
         self.soon = soon
+
+
+class Places:
+    """Who takes a place now, for the three limits. chats: {task: the chat it counts for, by its first id}, at: {task: its computer}.
+    A start or message that waits for the person's yes takes one of its chat's places and none on a computer."""
+    def __init__(self, app, recs, root):
+        self.app, self.recs, self.root, self.chats, self.at = app, recs, root, {}, {}
+
+    def take(self, did, chat=None):
+        rec = self.recs.get(did)
+        if rec:
+            self.at[did] = rec['machine']
+        if rec or chat:
+            self.chats[did] = self.root(chat or rec.get('from'))
+
+    def of(self, chat, but=None):
+        root = self.root(chat)
+        return sum(1 for did, k in self.chats.items() if k == root and did != but)
+
+    def full(self, chat, machine):
+        """Why a task has to wait, in plain words. None when it can start."""
+        if chat and self.of(chat) >= WORK_MAX:
+            return f'{NO_PLACE}: the chat that sent it has {WORK_MAX} chats working or waiting for an answer, the most at a time.'
+        if sum(1 for m in self.at.values() if m == machine) >= COMPUTER_MAX:
+            return f'{NO_PLACE} on {self.app._label(machine)}: {COMPUTER_MAX} chats that other chats started work there, the most at a time.'
+        if len(self.at) >= ALL_MAX:
+            return f'{NO_PLACE}: {ALL_MAX} chats that other chats started work on your computers, the most at a time.'
+        return None
 
 
 class SubChats:
@@ -752,26 +789,43 @@ class SubChats:
         if self.limited('send', name, sid):
             raise self.HttpError(409, "Another chat started this one, so it can't send tasks to other computers.")
 
-    def mine(self, did, src):
-        """The task record of this caller's own sub-chat, or a 404 that says no more than that."""
+    def mine(self, did, src, any_=False):
+        """The task record of this caller's own sub-chat, or a 404 that says no more than that. any_: also of a task it sent with run_on.
+        Another chat's gets a 409 then: a "no such task" would have it sent again."""
         name, sid = self._caller(src)
         with self.dispatch.lock:
             self.dispatch._need()
             rec = dict(self.dispatch.d.get(did) or {})
         up = rec.get('from') or {}
+        if any_ and rec and not rec.get('sub'):
+            if not up.get('sid'):
+                raise self.HttpError(409, "Switchboard doesn't know which chat sent that task, so only the user can message or stop it.")
+            if ck(up.get('machine'), up['sid']) not in self._line(ck(name, sid), self.dispatch._parents()):
+                raise self.HttpError(409, "Another chat sent that task, so this one can't read, message or stop it.")
+            return rec
         if not rec.get('sub') or ck(up.get('machine'), up.get('sid')) not in self._line(ck(name, sid), self.dispatch._parents()):
             raise self.HttpError(404, NO_CHAT)
         return rec
 
     def _askers(self, did):
-        """The chat that started this task, or whose start or message the person is asked about. Nobody for a task that isn't a sub-chat's."""
+        """The chat that started this task, or whose start or message the person is asked about. Nobody for a task of an unknown chat."""
         with self.dispatch.lock:
             self.dispatch._need()
             rec = self.dispatch.d.get(did) or {}
-            ups = [rec.get('from') or {}] if rec.get('sub') else []
+            ups = [rec['from']] if (rec.get('from') or {}).get('sid') else []
         with self.lock:
             ups += [self.held[did]] if did in self.held else []
         return {ck(u.get('machine'), u.get('sid')) for u in ups}
+
+    def open_to(self, did, src):
+        """May this one read the task without naming a chat? The apps do, and only a sub-chat's answers are for its parent alone."""
+        with self.dispatch.lock:
+            rec = self.dispatch.d.get(did)
+        return not (src or {}).get('sid') and rec is not None and not rec.get('sub')
+
+    def _is_sub(self, did):
+        with self.dispatch.lock:
+            return bool((self.dispatch.d.get(did) or {'sub': True}).get('sub'))  # (one that waits for its start has no record yet)
 
     def _waking(self, did, name, sid):
         """Can't it be said yet whether this caller started that task? A Claude chat goes on under a new id when it is woken, and may ask
@@ -793,6 +847,8 @@ class SubChats:
         locked meanwhile, and mine() has the last word all the same."""
         if not self._askers(did):
             return True
+        if self.open_to(did, src):
+            return True
         name, sid = self._caller(src)
         until = time.monotonic() + WAKE_LOOKS * WAKE_EVERY  # (a look at a slow computer takes a while too)
         for _ in range(WAKE_LOOKS):
@@ -809,6 +865,16 @@ class SubChats:
                 break
             self.app.sleep(WAKE_EVERY)
         return not self._waking(did, name, sid)
+
+    def just_woken(self, name, sid):
+        """May this caller be a chat that was woken a moment ago, so that nobody knows yet under which ids it sent tasks?"""
+        parents, seen = self.dispatch._parents(), ((self.dispatch.threads.chats if self.dispatch.threads else {}).get(ck(name, sid)) or {}).get('seen')
+        now = self.app.clock()
+        with self.app.jobs_lock:
+            return ck(name, sid) not in parents and any(
+                j.get('machine') == name and j.get('kind') in WAKES and (j.get('out') or j.get('inner')) and j.get('sid') in (None, sid)
+                and (seen is None or seen >= (j.get('out') or 0))
+                and (j.get('state') not in ('done', 'error') or j['state'] == 'done' and now - (j.get('finished') or 0) < WAKE_KEEP) for j in self.app.jobs.values())
 
     def _on(self):
         if not self.app.prefs()['chat_starts']:
@@ -892,6 +958,14 @@ class SubChats:
             out += self._wider(up, *tell)
         return out
 
+    def _tell_needs(self, home, up, rec, said):
+        """_needs of a message. A task sent with run_on follows its own computer's rules and works in its folder from the start, so what
+        counts there is only whether it may do more than its sender."""
+        if not rec.get('sub'):
+            return self._wider(up, rec, said)
+        return self._needs(home, up, rec.get('agent') or CLAUDE, rec['machine'], rec.get('folder'),
+                           rec.get('account') if rec.get('agent') not in ACP else None, (rec, said))
+
     def _lifts(self, name, folder):
         """What the person's own Antigravity settings on that computer let a chat there do without a question, as a need of _needs. Its
         helper goes by the same key (agy_lifts in sb.py), so a yes counts there until one of them changes."""
@@ -961,13 +1035,12 @@ class SubChats:
         if moved:
             raise self.HttpError(409, f'{moved} So the message was kept back.')
         with self.dispatch.lock:
-            rec = next((dict(r) for r in self.dispatch.d.values() if r.get('sub') and r['machine'] == name and r.get('state') == 'starting'
+            rec = next((dict(r) for r in self.dispatch.d.values() if r.get('machine') == name and r.get('state') == 'starting'
                         and (r.get('before') or {}).get('sid') == sid), None)
         if rec is None:
             return
         home, up = self._live(self._goes_on((rec.get('tell') or {}).get('from') or rec['from']))
-        needs = self._needs(home, up, rec.get('agent') or CLAUDE, name, rec.get('folder'), rec.get('account'),
-                            (dict(rec, sid=sid, told=(rec.get('told') or 1) - 1), (rec.get('tell') or {}).get('text')))
+        needs = self._tell_needs(home, up, dict(rec, sid=sid, told=(rec.get('told') or 1) - 1), (rec.get('tell') or {}).get('text'))
         if self._open_needs(home, up['sid'], needs):
             raise self.HttpError(409, 'That chat may do more than the chat that wrote to it may now, so the message was kept back. Sent again, it is '
                                       'held and the user is asked.')
@@ -1027,7 +1100,7 @@ class SubChats:
         with self.lock:
             h = self.held[did]
         what = 'before this chat starts' if h['kind'] == 'start' else 'before your message goes out'
-        out = {'ok': True, 'id': did, 'state': 'waiting', 'sub': True, 'agent': h.get('agent'), 'name': h.get('name'),
+        out = {'ok': True, 'id': did, 'state': 'waiting', 'sub': self._is_sub(did), 'agent': h.get('agent'), 'name': h.get('name'),
                'note': (h['switched'] + ' ' if h.get('switched') else '') +
                        f"Waiting for the user {what}. {h['q']['line']} The question is in Needs you, and only the user can answer it."}
         return out if h['kind'] == 'start' else dict(out, note=f"Your message waits for the user. {out['note']}")
@@ -1052,7 +1125,7 @@ class SubChats:
             return self._waiting(did)
         if h['kind'] == 'tell' and self.dispatch.d.get(did, {}).get('state') in ('starting', 'working'):
             return None
-        return {'ok': True, 'id': did, 'state': 'failed', 'sub': True, 'agent': h.get('agent'), 'name': h.get('name'), 'error': h['over']}
+        return {'ok': True, 'id': did, 'state': 'failed', 'sub': self._is_sub(did), 'agent': h.get('agent'), 'name': h.get('name'), 'error': h['over']}
 
     def _questions(self):
         """(chat) -> its open questions, the oldest first."""
@@ -1236,9 +1309,11 @@ class SubChats:
             if needs:
                 return self._hold('start', did, dict(body, id=did), home, up, agent, needs,
                                   {'model': body.get('model') or None, 'machine': target, 'folder': folder}, key=key, name=title)
-            with d.lock:  # before its launch goes out: a server that ends in between still knows it
-                d.d[did] = rec
-                d._save()
+            with d.placing:
+                self._room(home, up['sid'], did)  # (a task may have taken the last place since)
+                with d.lock:  # before its launch goes out: a server that ends in between still knows it
+                    d.d[did] = rec
+                    d._save()
             try:
                 app._submit('start', target, plan, title, rec['job'])
             except Exception:
@@ -1304,25 +1379,64 @@ class SubChats:
             return {k: dict(r) for k, r in self.dispatch.d.items()
                     if r.get('sub') and ck((r.get('from') or {}).get('machine'), (r.get('from') or {}).get('sid')) in line}
 
-    def _works(self, rec):
+    def _works(self, rec, machines=None):
         """Is this chat working, or on its way? One that sits there quiet isn't, also when it asked something in its report. What
-        a computer that is away was doing counts as it was last seen."""
+        a computer that is away was doing counts as it was last seen. A task sent with run_on is over once it reported: only a
+        person writes to it after that."""
+        if rec['state'] == 'queued':
+            return False  # in line
         if not rec.get('sid'):
             return rec['state'] != 'failed' or bool(rec.get('unsure')) and self.app.clock() - rec['created'] < SAME_FOR
         if rec['state'] in ('starting', 'working'):
             return True
-        m = next((m for m in self.app.fleet.snapshot()['machines'] if m['name'] == rec['machine']), None) or {}
+        if not rec.get('sub') and rec['state'] != 'asked':
+            return False
+        m = next((m for m in machines or self.app.fleet.snapshot()['machines'] if m['name'] == rec['machine']), None) or {}
         row = next((s for s in m.get('sessions') or [] if s.get('sid') == rec['sid']), None)
         if not m.get('online') or m.get('agents_ok') is False or row is None:
             return rec['state'] == 'asked' and rec.get('asked') != 'report'
         return row.get('status') in ('busy', 'waiting')
 
+    def places(self):
+        """The places taken now (Places). None while the files that say so can't be read: then nobody knows."""
+        d = self.dispatch
+        with self.lock:
+            if not self.asksm.open():
+                return None
+            held = {k: {'machine': h['machine'], 'sid': h['sid']} for k, h in self.held.items() if not h.get('over')}
+        with d.lock:
+            if not d._open():
+                return None
+            recs = {k: dict(r) for k, r in d.d.items() if isinstance(r.get('machine'), str) and isinstance(r.get('state'), str)
+                    and isinstance(r.get('created'), (int, float))}
+        parents, machines = d._parents(), self.app.fleet.snapshot()['machines']
+        # a chat goes on under new ids: it counts as the first of them
+        p = Places(self.app, recs, lambda c: self._line(ck((c or {}).get('machine'), (c or {}).get('sid')), parents)[-1])
+        for did, chat in held.items():
+            p.take(did, chat)
+        for did, rec in recs.items():
+            if rec['machine'] in self.app.fleet.machines and self._works(rec, machines):  # (one that was removed: nobody hears of it again)
+                p.take(did)
+        return p
+
+    def line_full(self, chat):
+        """Why this chat can't put one more task in the waiting line, or None."""
+        parents = self.dispatch._parents()
+        root = lambda c: self._line(ck((c or {}).get('machine'), (c or {}).get('sid')), parents)[-1]
+        with self.dispatch.lock:
+            ups = [r.get('from') for r in self.dispatch.d.values() if r.get('state') == 'queued']
+        if sum(1 for u in ups if root(u) == root(chat)) >= LINE_MAX:
+            return f'{LINE_MAX} tasks of this chat are waiting already, the most at a time. This one was not sent. Wait until some have started, or stop one.'
+        if len(ups) >= LINES_MAX:
+            return f'{LINES_MAX} tasks of all chats are waiting already, the most at a time. This one was not sent. Try again when some have started.'
+        return None
+
     def _room(self, name, sid, did):
         """May one more of this chat's sub-chats work? Called for a start and for a message, which wakes one."""
-        with self.lock:
-            held = [(k, h) for k, h in self.held.items() if k != did and not h.get('over')]
-        n = {k for k, r in self._all(name, sid).items() if k != did and self._works(r)} | {k for k, h in held if self._theirs(h, name, sid)}
-        if len(n) >= WORK_MAX:
+        p = self.dispatch.later.places()
+        if p is None:
+            raise self.HttpError(503, "Switchboard can't read right now which chats are working, so nothing was started or sent. Try again in a moment.")
+        if p.of({'machine': name, 'sid': sid}, did) >= WORK_MAX:
             raise self.HttpError(409, f'{WORK_MAX} chats of this chat are working or wait for the user, which is the most at a time. Wait with check until '
                                       'one is done.')
 
@@ -1349,7 +1463,8 @@ class SubChats:
 
     # ---- a message to one
     def tell(self, did, body):
-        """POST /api/subchats/<id>/tell {from, text, id?}: the caller's own sub-chat gets a message. The same id is one message."""
+        """POST /api/subchats/<id>/tell {from, text, id?}: the caller's own sub-chat, or the chat of a task it sent, gets a message. The
+        same id is one message."""
         d, text, mid = self.dispatch, body.get('text'), body.get('id')
         if not isinstance(text, str) or not text.strip() or len(text) > SAY_MAX:
             raise self.HttpError(400, f'Write a message of up to {SAY_MAX} characters.')
@@ -1360,16 +1475,21 @@ class SubChats:
         if not self.woken(did, body.get('from')):
             raise self.HttpError(409, f'{NOT_YET} Nothing was sent. Send it again in a few seconds.')
         with self.going:
-            last = self.mine(did, body.get('from')).get('tell') or {}
+            last = self.mine(did, body.get('from'), True).get('tell') or {}
             self._on()
             self.app.need_jobs()  # a switch may be on its way
-            self.app.fleet.look(self.mine(did, body.get('from'))['machine'])
+            self.app.fleet.look(self.mine(did, body.get('from'), True)['machine'])
             try:
                 self.follow(did)
             except Unsure as e:
                 raise self.HttpError(409, f"{e} So nothing was sent. {'Try again in a minute.' if e.soon else 'Ask the user which chat to use.'}")
             d.status(did)  # what it does now
-            rec = self.mine(did, body.get('from'))
+            rec = self.mine(did, body.get('from'), True)
+            why = None if rec.get('sub') else d.sent.persons(rec)
+            if why:
+                raise self.HttpError(409, f'{why} So only they can write to it, and nothing was sent.')
+            if rec.get('stop'):
+                raise self.HttpError(409, "It's being stopped, so nothing was sent.")
             told = {'note': self.switch_note(rec)} if rec.get('switched') else {}
             state, lost = rec['state'], rec['state'] == 'failed' and bool(rec.get('unsent'))
             if lost and rec.get('unsure') and last.get('text') == said and self.app.clock() - last['at'] < SAY_SAME:
@@ -1396,8 +1516,7 @@ class SubChats:
             if held and not held.get('over') and held.get('said') != said:
                 raise self.HttpError(409, 'Another message to that chat waits for the user. Wait with check until they answered.')
             self._room(home, up['sid'], did)
-            needs = self._needs(home, up, rec.get('agent') or CLAUDE, rec['machine'], rec.get('folder'),
-                                rec.get('account') if rec.get('agent') not in ACP else None, (rec, said))
+            needs = self._tell_needs(home, up, rec, said)
             agreed, needs = self._agreed(needs), self._open_needs(home, up['sid'], needs)
             if needs:
                 return self._hold('tell', did, dict(body, id=mid or 'm-' + os.urandom(8).hex()), home, up, rec.get('agent') or CLAUDE, needs,
@@ -1408,26 +1527,32 @@ class SubChats:
                 old = {'text': r.get('text') or '', 'at': r.get('at')}
             except self.HttpError as e:
                 raise self.HttpError(409, f"{self.app._label(rec['machine'])} can't reach that chat right now, so nothing was sent. {e}")
-            with d.lock:  # written down before it goes out: after a restart in between it counts as maybe sent, not as not sent
-                was = d.d.get(did)
-                if was is None:
-                    raise self.HttpError(404, NO_CHAT)
-                new = {k: v for k, v in was.items() if k not in d.PER_TURN + ('sid', 'url', 'bg_id')}
-                new.update(state='starting', job=None, told=(was.get('told') or 0) + 1,
-                           tell={'id': mid, 'text': said, 'at': self.app.clock(), 'from': {'machine': home, 'sid': up['sid']}}, old=old,
-                           before={k: was.get(k) for k in ('sid', 'url')})
-                d.d[did], d.arriving[did] = new, threading.Event()  # (arriving: it is not lost for having no job yet)
-                d._save()
+            with d.placing:
+                self._room(home, up['sid'], did)  # (a task may have taken the last place since)
+                with d.lock:  # written down before it goes out: after a restart in between it counts as maybe sent, not as not sent
+                    was = d.d.get(did)
+                    if was is None:
+                        raise self.HttpError(404, NO_CHAT)
+                    if was.get('stop') or any(was.get(k) != rec.get(k) for k in ('state', 'sid', 'job')):
+                        raise self.HttpError(409, 'It was stopped or changed meanwhile, so nothing was sent. Call check to see where it stands.')
+                    # (later: how its first launch went. This message has a job of its own)
+                    new = {k: v for k, v in was.items() if k not in d.PER_TURN + ('sid', 'url', 'bg_id', 'later')}
+                    new.update(state='starting', job=None, told=(was.get('told') or 0) + 1,
+                               tell={'id': mid, 'text': said, 'at': self.app.clock(), 'from': {'machine': home, 'sid': up['sid']}}, old=old,
+                               before={k: was.get(k) for k in ('sid', 'url')})
+                    d.d[did], d.arriving[did] = new, threading.Event()  # (arriving: it is not lost for having no job yet)
+                    d._save()
             try:
                 r = self._say(rec, SAID.format(text=text.strip()), 'm-' + os.urandom(8).hex() if lost else mid, agreed)  # (the job of the old id failed)
                 if r.get('ok') is False:
                     raise self.HttpError(409, r.get('error') or 'It could not take the message.')
                 with d.lock:
-                    new['job'] = r['job']
+                    d.d[did]['job'] = r['job']  # (not `new`: a stop meanwhile puts another one in its place)
                     d._save()
             except Exception:
                 with d.lock:  # it never went out: a job is what goes out, and there is none
-                    d.d[did] = was
+                    stop = d.d[did].get('stop')  # asked for meanwhile: one that isn't over is still to be stopped
+                    d.d[did] = dict(was, stop=stop) if stop and was['state'] in ('asked', 'working') else was
                     d._save()
                 raise
             finally:

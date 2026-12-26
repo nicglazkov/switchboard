@@ -22,9 +22,7 @@ use gpui::{
     ScrollHandle, Stateful, StatefulInteractiveElement, Styled, Toggled, Window, canvas, div, prelude::*, px, relative,
 };
 use sb_core::accounts::{Account, Agent, State};
-use sb_core::hostsetup::{
-    self, Check, Choices, Facts, Install, Key, Kit, LOCAL_URL, Mark, Os, Power, Python, StepState, Verdict,
-};
+use sb_core::hostsetup::{self, Check, Choices, Facts, Install, Key, Kit, Mark, Os, Power, Python, StepState, Verdict};
 use sb_core::keys;
 
 use crate::setupscene::{self, Held, Strip, Who, main_btn, named, side_btn};
@@ -209,6 +207,9 @@ pub struct Setup {
     power: Option<Power>,
     python: Option<Python>,
     busy: Option<Vec<u16>>,
+    /// Who has them, and the user's yes to other ports in their place.
+    who: Vec<String>,
+    other_ports: bool,
     kit: Option<Kit>,
     /// The kit was looked for (None before the first check).
     kit_looked: bool,
@@ -258,7 +259,7 @@ impl Setup {
         Setup {
             page: Page::Intro,
             again: false,
-            base: LOCAL_URL.into(),
+            base: hostsetup::local_url(),
             opt: 0,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -289,6 +290,8 @@ impl Setup {
             power: None,
             python: None,
             busy: None,
+            who: vec![],
+            other_ports: false,
             kit: None,
             kit_looked: false,
             installed: false,
@@ -363,7 +366,7 @@ impl BoardView {
         if self.setup.is_none() {
             let mut s = Setup::new(cx);
             let core = &self.app.read(cx).core;
-            s.base = core.server().or_else(|| core.servers().first().cloned()).unwrap_or_else(|| LOCAL_URL.into());
+            s.base = core.server().or_else(|| core.servers().first().cloned()).unwrap_or_else(hostsetup::local_url);
             (s.again, s.page) = (true, Page::Again);
             self.setup = Some(s);
             self.watch_phone(cx);
@@ -469,7 +472,7 @@ impl BoardView {
         let pass = s.pass;
         s.power = None;
         s.python = None;
-        s.busy = None;
+        (s.busy, s.who, s.other_ports) = (None, vec![], false);
         let os = s.os;
         // "Check again" looks for other servers again too: one that was switched off since is no longer in the way.
         if !self.find.started() || (pass > 1 && !self.find.searching()) {
@@ -480,12 +483,20 @@ impl BoardView {
                 .background_executor()
                 .spawn(async move {
                     let kit = Kit::find();
+                    let busy = hostsetup::busy_ports(&hostsetup::ports(os));
+                    let who = match (&kit, hostsetup::find_python(os)) {
+                        (Some(k), Python::Found { path, .. }) if !busy.is_empty() => {
+                            hostsetup::who_has(k, &path, &busy)
+                        }
+                        _ => vec![],
+                    };
                     (
                         hostsetup::detect_power(),
                         hostsetup::python_for(os, kit.as_ref()),
-                        hostsetup::busy_ports(hostsetup::ports(os)),
+                        busy,
                         kit,
                         hostsetup::server_installed(os),
+                        who,
                     )
                 })
                 .await;
@@ -497,7 +508,7 @@ impl BoardView {
                 {
                     (s.power, s.python, s.busy, s.kit) = (Some(looked.0), Some(looked.1), Some(looked.2), looked.3);
                     s.kit_looked = true;
-                    s.installed = looked.4;
+                    (s.installed, s.who) = (looked.4, looked.5);
                     s.install = Install::new(&hostsetup::plan(s.os, s.hub()));
                     cx.notify();
                 }
@@ -511,6 +522,8 @@ impl BoardView {
             power: s.power.clone(),
             python: s.python.clone(),
             busy: s.busy.clone(),
+            who: s.who.clone(),
+            other_ports: s.other_ports,
             searching: self.find.searching() || !self.find.started(),
             others: self.find.others(),
             here: self.find.here(),
@@ -537,7 +550,7 @@ impl BoardView {
             s.turn(Page::Failed);
             return;
         };
-        let (prog, args) = kit.command(s.os);
+        let (prog, args) = kit.command(s.os, s.other_ports);
         let py = match &s.python {
             Some(Python::Found { path, .. }) => Some(path.clone()),
             _ => None,
@@ -659,8 +672,9 @@ impl BoardView {
                         if a.settings.saved.servers.is_empty() && a.settings.notify.is_none() {
                             a.settings.notify = Some(false);
                         }
-                        a.use_server(LOCAL_URL, cx)
+                        a.use_server(&hostsetup::local_url(), cx)
                     });
+                    s.base = hostsetup::local_url(); // (the installer may have picked another port)
                     s.turn(Page::Home);
                     self.watch_phone(cx);
                 } else {
@@ -1176,6 +1190,18 @@ impl BoardView {
                     }))
                     .into_any_element()
             }),
+            (Key::Ports, Mark::Bad) => Some(
+                ui::line_btn(&t, "setup-other-ports", 28.)
+                    .px(px(12.))
+                    .child(format!("Use {}", hostsetup::other_ports_words(s.busy.as_ref().map_or(1, Vec::len))))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(s) = &mut this.setup {
+                            s.other_ports = true;
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
             (Key::Kit, _) => Some(
                 ui::link(&t, "setup-guide", "Open the setup guide")
                     .text_size(px(12.5))
@@ -1270,7 +1296,10 @@ impl BoardView {
                 "globe",
                 format!(
                     "It answers on ports {}, on your network only.",
-                    hostsetup::and_list(&hostsetup::ports(s.os).iter().map(|p| p.to_string()).collect::<Vec<_>>())
+                    hostsetup::ports_words(
+                        &hostsetup::ports(s.os),
+                        s.busy.as_deref().filter(|_| s.other_ports).unwrap_or(&[])
+                    )
                 ),
             ));
         Strip {
@@ -1604,12 +1633,16 @@ impl BoardView {
                 s.laptop_yes = what == "laptopyes";
                 s.page = Page::Checks;
             }
+            "otherports" => {
+                good(&mut s);
+                (s.busy, s.other_ports, s.page) = (Some(vec![8131]), true, Page::Checks);
+            }
             "blocked" => {
                 good(&mut s);
                 s.python = Some(Python::Missing(
                     "Python 3 comes with Apple's command line tools, which aren't installed yet.".into(),
                 ));
-                s.busy = Some(vec![8131]);
+                (s.busy, s.who) = (Some(vec![8131]), vec!["nginx already uses port 8131.".into()]);
                 let run = self.find.start();
                 self.find.add(run, "studio1", "http://studio1.local:8130");
                 self.find.finish(run, None);

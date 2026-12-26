@@ -12,15 +12,11 @@ use std::time::Duration;
 use crate::api::{ApiSetupOption, ApiSetupOptions};
 use crate::firstrun::Found;
 
-/// The server (8130), the downloads for Add a machine (8131) and the hub (8132).
-pub const PORTS: [u16; 3] = [8130, 8131, 8132];
-
-/// The ports the server set up on this kind of computer listens on: a Windows one has no hub.
-pub fn ports(os: Os) -> &'static [u16] {
-    match os {
-        Os::Windows => &PORTS[..2],
-        _ => &PORTS,
-    }
+/// The ports the server set up on this kind of computer listens on, or will: those in ports.json, else 8130 for the
+/// server, 8131 for the downloads for Add a machine and 8132 for the hub. A Windows one has no hub.
+pub fn ports(os: Os) -> Vec<u16> {
+    let all = crate::ports::here();
+    all[..if os == Os::Windows { 2 } else { 3 }].to_vec()
 }
 
 /// Where the installer puts the server, given the home folder (`%LOCALAPPDATA%` on Windows).
@@ -49,7 +45,9 @@ pub fn server_installed(os: Os) -> bool {
 }
 
 /// Where the app connects once the server runs here.
-pub const LOCAL_URL: &str = "http://localhost:8130";
+pub fn local_url() -> String {
+    format!("http://localhost:{}", crate::ports::here()[0])
+}
 
 /// The oldest Python the server runs on.
 pub const PYTHON_MIN: (u32, u32) = (3, 9);
@@ -362,6 +360,20 @@ pub fn busy_ports(ports: &[u16]) -> Vec<u16> {
         .collect()
 }
 
+/// Who has each of the ports, in the installer's own words ("nginx already uses port 8130."). `python` runs the kit's
+/// server/ports.py. Without one, or when it doesn't answer, the check says it without a name.
+pub fn who_has(kit: &Kit, python: &Path, busy: &[u16]) -> Vec<String> {
+    // (it takes three ports, and is told to skip the ones nothing was asked about)
+    let three: Vec<u16> = (0..3).map(|i| busy.get(i).copied().unwrap_or(i as u16 + 1)).collect();
+    let mut cmd = crate::quiet::command(python);
+    cmd.arg("-B").arg(kit.root.join("server/ports.py")).arg("taken");
+    cmd.arg(three.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(","));
+    cmd.args(three.iter().skip(busy.len()).map(|p| format!("--skip={p}")));
+    let Ok(out) = cmd.output() else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().filter_map(|l| l.split_once('\t')).map(|(_, said)| said.trim().to_string()).collect()
+}
+
 /// "8131", "8130 and 8132", "8130, 8131 and 8132".
 pub fn and_list(items: &[String]) -> String {
     match items {
@@ -409,6 +421,10 @@ pub struct Facts {
     pub power: Option<Power>,
     pub python: Option<Python>,
     pub busy: Option<Vec<u16>>,
+    /// Who has those ports, a sentence each (`who_has`).
+    pub who: Vec<String>,
+    /// The user said to use other ports in their place.
+    pub other_ports: bool,
     /// The search is still running.
     pub searching: bool,
     /// Servers on other computers.
@@ -513,15 +529,26 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
                     mark: Mark::Ok,
                     detail: "An earlier setup left part of it running. Setting it up again restarts it.".into(),
                 }
+            } else if f.other_ports {
+                Check {
+                    key: Key::Ports,
+                    title: format!("Switchboard will use {} in place of {}", free_ones(b.len()), and_list(&names)),
+                    mark: Mark::Ok,
+                    detail: "The other program stays as it is, and Switchboard remembers its own ports.".into(),
+                }
             } else {
+                let who = match f.who.as_slice() {
+                    [] => format!("Another program on {this} listens on {}.", and_list(&names)),
+                    who => who.join(" "),
+                };
                 Check {
                     key: Key::Ports,
                     title: format!("{one} {} {verb} in use", and_list(&names)),
                     mark: Mark::Bad,
                     detail: format!(
-                        "Another program on {this} listens on {}. Switchboard needs {all}. Quit that program, then \
-                         check again.",
-                        and_list(&names)
+                        "{who} Switchboard usually has {all}. Quit the other program and check again, or let \
+                         Switchboard use {}.",
+                        other_ports_words(b.len())
                     ),
                 }
             }
@@ -555,6 +582,26 @@ pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
         }
     });
     out
+}
+
+/// "another port" or "other ports", for so many that are in use.
+pub fn other_ports_words(n: usize) -> &'static str {
+    if n == 1 { "another port" } else { "other ports" }
+}
+
+fn free_ones(n: usize) -> &'static str {
+    if n == 1 { "a free port" } else { "free ports" }
+}
+
+/// The ports Switchboard will answer on, for the page before the installer runs: "8130, 8132 and a free port in place
+/// of 8131". `taken` are the ones it was told to leave to another program.
+pub fn ports_words(all: &[u16], taken: &[u16]) -> String {
+    let words = |v: Vec<&u16>| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    let mut out = words(all.iter().filter(|p| !taken.contains(p)).collect());
+    if !taken.is_empty() {
+        out.push(format!("{} in place of {}", free_ones(taken.len()), and_list(&words(taken.iter().collect()))));
+    }
+    and_list(&out)
 }
 
 fn capital(s: &str) -> String {
@@ -640,10 +687,11 @@ impl Kit {
         })
     }
 
-    /// The installer and its arguments, run as the user who runs the app (never with sudo).
-    pub fn command(&self, os: Os) -> (PathBuf, Vec<String>) {
+    /// The installer and its arguments, run as the user who runs the app (never with sudo). `other_ports`: it picks a
+    /// free port in the place of each that another program has.
+    pub fn command(&self, os: Os, other_ports: bool) -> (PathBuf, Vec<String>) {
         let script = |n: &str| self.root.join("scripts/install").join(n).display().to_string();
-        match os {
+        let (prog, mut args) = match os {
             Os::Windows => (
                 PathBuf::from("powershell.exe"),
                 ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
@@ -656,7 +704,11 @@ impl Kit {
                 PathBuf::from("/bin/bash"),
                 install_args(&script("install-server.sh"), self.hub(os).map(|h| h.display().to_string()).as_deref()),
             ),
+        };
+        if other_ports {
+            args.push(if os == Os::Windows { "-OtherPorts" } else { "--other-ports" }.into());
         }
+        (prog, args)
     }
 }
 
@@ -1087,6 +1139,8 @@ mod tests {
             power: Some(Power::Desktop),
             python: Some(Python::Found { path: "/usr/bin/python3".into(), version: "3.9.6".into() }),
             busy: Some(vec![]),
+            who: vec![],
+            other_ports: false,
             searching: false,
             others: vec![],
             here: None,
@@ -1131,6 +1185,17 @@ mod tests {
         let c = checks(Os::Linux, &Facts { busy: Some(vec![8130, 8132]), ..all_good() });
         assert_eq!(c.iter().find(|c| c.key == Key::Ports).unwrap().title, "Ports 8130 and 8132 are in use");
         assert_eq!(verdict(&c, true), Verdict::Blocked);
+        // The program is named when that's known, and other ports are one yes away.
+        let ports_of = |f: Facts| checks(Os::Linux, &f).into_iter().find(|c| c.key == Key::Ports).unwrap();
+        let named = Facts { busy: Some(vec![8131]), who: vec!["nginx already uses port 8131.".into()], ..all_good() };
+        let p = ports_of(named.clone());
+        assert!(p.detail.starts_with("nginx already uses port 8131. Switchboard usually has"), "{}", p.detail);
+        assert!(p.detail.ends_with("or let Switchboard use another port."), "{}", p.detail);
+        let p = ports_of(Facts { other_ports: true, ..named });
+        assert_eq!((p.mark, p.title.as_str()), (Mark::Ok, "Switchboard will use a free port in place of 8131"));
+        assert_eq!(ports_words(&[8130, 8131, 8132], &[8131]), "8130, 8132 and a free port in place of 8131");
+        assert_eq!(ports_words(&[8130, 8131], &[8130, 8131]), "free ports in place of 8130 and 8131");
+        assert_eq!(ports_words(&[8130, 8131, 8132], &[]), "8130, 8131 and 8132");
         // A setup that failed at its last step left its own services on the ports: trying again is not blocked.
         let c = checks(Os::Mac, &Facts { busy: Some(vec![8131, 8132]), installed: true, ..all_good() });
         let p = c.iter().find(|c| c.key == Key::Ports).unwrap();
@@ -1139,11 +1204,11 @@ mod tests {
         assert_eq!(verdict(&c, true), Verdict::Go);
         // A Windows server has no hub, so 8132 is not one of its ports.
         assert_eq!(ports(Os::Windows), &[8130, 8131]);
-        assert_eq!(ports(Os::Mac), &PORTS);
+        assert_eq!(ports(Os::Mac), &crate::ports::USUAL);
         let c = checks(Os::Windows, &all_good());
         assert_eq!(c.iter().find(|c| c.key == Key::Ports).unwrap().title, "Ports 8130 and 8131 are free");
         let c = checks(Os::Windows, &Facts { busy: Some(vec![8131]), ..all_good() });
-        assert!(c.iter().find(|c| c.key == Key::Ports).unwrap().detail.contains("needs 8130 and 8131."));
+        assert!(c.iter().find(|c| c.key == Key::Ports).unwrap().detail.contains("has 8130 and 8131."));
         assert!(app_dir(Os::Mac, Path::new("/Users/you")).ends_with(".local/share/switchboard/app"));
         assert!(app_dir(Os::Windows, Path::new("AppData")).ends_with("Switchboard/app"));
 
@@ -1199,10 +1264,12 @@ mod tests {
         }
         let k = Kit::at(&d).unwrap();
         assert_eq!(k.hub(Os::Mac), None);
-        assert_eq!(k.command(Os::Mac).1.last().map(String::as_str), Some("--no-hub"));
+        assert_eq!(k.command(Os::Mac, false).1.last().map(String::as_str), Some("--no-hub"));
         std::fs::create_dir_all(d.join("native/dist")).unwrap();
         std::fs::write(d.join("native/dist/switchboard-hub-mac"), "").unwrap();
-        let (prog, args) = k.command(Os::Mac);
+        assert_eq!(k.command(Os::Mac, true).1.last().map(String::as_str), Some("--other-ports"));
+        assert_eq!(k.command(Os::Windows, true).1.last().map(String::as_str), Some("-OtherPorts"));
+        let (prog, args) = k.command(Os::Mac, false);
         assert_eq!(prog, Path::new("/bin/bash"));
         assert!(Path::new(&args[0]).ends_with("scripts/install/install-server.sh"));
         assert_eq!(args[3], "--hub-binary");

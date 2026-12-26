@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 import durable
+import ports
 
 OFF, BOTH, ONLY = 'off', 'both', 'only'
 MODES = (OFF, BOTH, ONLY)
@@ -227,11 +228,12 @@ def ago(sec):
     return 'just now'
 
 
-def readiness(mode, machines, devices, direct, now, days=READY_DAYS, home=None, node_error=None, settings_lost=False):
+def readiness(mode, machines, devices, direct, now, days=READY_DAYS, home=None, node_error=None, settings_lost=False,
+              node_old=None):
     """Whether switching to "only" would cut anything off, worked out from what was seen and never assumed.
 
     machines: [{"name", "label", "gone"?}], every computer in the list ("gone": its link was removed, so the hub no
-    longer lists it). devices: the paired devices as the home node's
+    longer lists it). node_old: nodes.too_old. devices: the paired devices as the home node's
     control API lists them (nodes.devices), or None when it did not answer (node_error says why). direct: a
     Direct.view(). home: the name of this computer's own entry in `machines`, when the node says which it is; it
     needs no tunnel to reach itself.
@@ -256,6 +258,8 @@ def readiness(mode, machines, devices, direct, now, days=READY_DAYS, home=None, 
     if devices is None:
         block('node', 'The node on this home computer did not answer'
                       + (f' ({node_error})' if node_error else '') + ', so paired computers cannot be checked.')
+    elif node_old:
+        block('node', node_old)
     by_machine = {}
     for d in devices or []:
         if isinstance(d, dict) and d.get('kind') == 'computer' and isinstance(d.get('machine'), str):
@@ -491,7 +495,7 @@ def _wait(path, control, within):
     end = time.time() + within
     while True:
         try:
-            nodes.control_call('GET', '/status', timeout=3, control=control)
+            why = nodes.too_old(nodes.control_call('GET', '/status', timeout=3, control=control))
             break
         except OSError:
             if time.time() >= end:
@@ -499,6 +503,9 @@ def _wait(path, control, within):
                       'computer did not answer yet.\nCheck it with: switchboard-node status')
                 return 1
             time.sleep(0.5)
+    if why:
+        print(('Keys are on' if mode == BOTH else 'Keys only is set') + f' in server.json, but {why}')
+        return 1
     if mode == BOTH:
         print('Keys are on. This home computer still answers by address as well.\n'
               f'Next: run "{cmd("code")}" here, and on each other computer run the line it prints.\n'
@@ -511,16 +518,25 @@ def _wait(path, control, within):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='switchboard keys', description='How the other computers reach this home computer.')
-    ap.add_argument('what', choices=('on', 'only', 'off', 'status', 'wait', 'mode'))
+    ap.add_argument('what', choices=('on', 'only', 'off', 'status', 'wait', 'mode', 'old'))
     ap.add_argument('--force', action='store_true', help='with "only": switch although something may be cut off')
     ap.add_argument('--config', default=os.environ.get('SWITCHBOARD_CONFIG_DIR') or str(Path.home() / '.config' / 'switchboard'))
-    ap.add_argument('--server', default=f"http://127.0.0.1:{os.environ.get('SWITCHBOARD_PORT') or 8130}")
+    ap.add_argument('--server', default=f'http://127.0.0.1:{ports.read()[0]}')
     ap.add_argument('--control', default=None)
     ap.add_argument('--within', type=float, default=float(os.environ.get('SWITCHBOARD_KEYS_WAIT') or 30))
     a = ap.parse_args(argv)
     path = Path(a.config) / 'server.json'
     if a.what == 'mode':  # one word, for the switchboard command's status
         print(read_mode(path))
+        return 0
+    if a.what == 'old':  # what is wrong with an older node here, for the same status; nothing when all is well
+        import nodes
+        try:
+            why = nodes.too_old(nodes.control_call('GET', '/status', timeout=3, control=a.control)) if read_mode(path) != OFF else None
+        except OSError:
+            why = None
+        if why:
+            print(why)
         return 0
     if a.what == 'status':
         return _status(path, a.server)
