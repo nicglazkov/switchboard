@@ -246,7 +246,7 @@ def view(machines):
             if isinstance(info.get('allowed'), list) and info['allowed']:
                 allowed_sets.append([a for a in info['allowed'] if isinstance(a, str)])
         for s in m.get('sessions') or []:
-            mid = s.get('model') if isinstance(s.get('model'), str) and s.get('agent') not in ('antigravity', 'opencode') else ''  # (they have Claude models too, by names of their own)
+            mid = s.get('model') if isinstance(s.get('model'), str) and s.get('agent') not in ('antigravity', 'opencode', 'copilot') else ''  # (they have Claude models too, by names of their own)
             fam, ver = _version(mid)
             if fam and (fam not in newest or ver > newest[fam][0]):
                 newest[fam] = (ver, re.sub(r'(-\d{8})?(-[a-z]+)?(\[1m\])?$', '', mid))

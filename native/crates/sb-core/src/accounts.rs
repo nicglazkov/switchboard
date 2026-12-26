@@ -221,6 +221,8 @@ pub struct ApiAccountReply {
     pub antigravity: Option<crate::talk::ApiAcp>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub opencode: Option<crate::talk::ApiAcp>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub copilot: Option<crate::talk::ApiAcp>,
 }
 
 impl ApiAccountReply {
@@ -229,6 +231,7 @@ impl ApiAccountReply {
         match agent {
             Agent::Antigravity => return self.antigravity.as_ref()?.version.clone(),
             Agent::OpenCode => return self.opencode.as_ref()?.version.clone(),
+            Agent::Copilot => return self.copilot.as_ref()?.version.clone(),
             _ => {}
         }
         self.agent_setup.as_ref()?.get(agent.key())?.version.clone()
@@ -253,6 +256,8 @@ pub enum Agent {
     Antigravity,
     /// OpenCode, the same way. It needs no sign-in: it has free models, and a provider can be added in it.
     OpenCode,
+    /// GitHub's Copilot CLI, the same way (#716). It doesn't say whether it is signed in.
+    Copilot,
 }
 
 /// How an agent's mark is drawn: the shape is the agent, the letter inside says it again.
@@ -266,10 +271,10 @@ pub enum Shape {
 }
 
 impl Agent {
-    pub const ALL: [Agent; 6] =
-        [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Silk, Agent::Antigravity, Agent::OpenCode];
+    pub const ALL: [Agent; 7] =
+        [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Silk, Agent::Antigravity, Agent::OpenCode, Agent::Copilot];
     /// The agents whose chats have a page in place of a terminal (talk.rs). Each is on only while its setting is.
-    pub const ACP: [Agent; 2] = [Agent::Antigravity, Agent::OpenCode];
+    pub const ACP: [Agent; 3] = [Agent::Antigravity, Agent::OpenCode, Agent::Copilot];
     /// The agents the apps show: groups, the Add account choices and the switcher. Gemini CLI is left out while its
     /// support is on hold; its accounts are not listed.
     pub const SHOWN: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Silk];
@@ -294,6 +299,7 @@ impl Agent {
             "silk" => Agent::Silk,
             crate::talk::ANTIGRAVITY => Agent::Antigravity,
             crate::talk::OPENCODE => Agent::OpenCode,
+            crate::talk::COPILOT => Agent::Copilot,
             _ => return None,
         })
     }
@@ -305,6 +311,7 @@ impl Agent {
             Agent::Silk => "silk",
             Agent::Antigravity => crate::talk::ANTIGRAVITY,
             Agent::OpenCode => crate::talk::OPENCODE,
+            Agent::Copilot => crate::talk::COPILOT,
         }
     }
     pub fn name(self) -> &'static str {
@@ -315,6 +322,7 @@ impl Agent {
             Agent::Silk => "Silk Compute",
             Agent::Antigravity => "Antigravity",
             Agent::OpenCode => "OpenCode",
+            Agent::Copilot => "GitHub Copilot",
         }
     }
     pub fn letter(self) -> &'static str {
@@ -325,6 +333,7 @@ impl Agent {
             Agent::Silk => "S",
             Agent::Antigravity => "A",
             Agent::OpenCode => "O",
+            Agent::Copilot => "P",
         }
     }
     pub fn shape(self) -> Shape {
@@ -332,7 +341,7 @@ impl Agent {
             Agent::Claude => Shape::Circle,
             Agent::Codex => Shape::Hexagon,
             Agent::Gemini | Agent::Antigravity => Shape::Gem,
-            Agent::Silk | Agent::OpenCode => Shape::Square,
+            Agent::Silk | Agent::OpenCode | Agent::Copilot => Shape::Square,
         }
     }
     /// Claude Code and Codex accounts can be added from the apps; the others come with their adapters.
@@ -348,7 +357,21 @@ impl Agent {
             Agent::Silk => "https://silkcompute.com/docs/claude-code",
             Agent::Antigravity => "https://antigravity.google",
             Agent::OpenCode => "https://opencode.ai",
+            Agent::Copilot => "https://github.com/github/copilot-cli",
         }
+    }
+    /// For one of `ACP`: the setting of a computer that lets its questions be answered from Switchboard.
+    pub fn answers(self) -> &'static str {
+        match self {
+            Agent::OpenCode => "opencode_answers",
+            Agent::Copilot => "copilot_answers",
+            _ => "agy_answers",
+        }
+    }
+    /// Its name after "a" or "an".
+    pub fn a_name(self) -> String {
+        let an = self.name().starts_with(['A', 'O']);
+        format!("{} {}", if an { "an" } else { "a" }, self.name())
     }
 }
 
@@ -1517,6 +1540,7 @@ mod tests {
             computer_use: None,
             antigravity: None,
             opencode: None,
+            copilot: None,
             agent_setup: Default::default(),
             chrome_pref: false,
             setup: vec![],

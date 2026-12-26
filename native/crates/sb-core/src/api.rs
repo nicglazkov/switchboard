@@ -362,6 +362,9 @@ pub struct ApiMachine {
     /// OpenCode there, the same way.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub opencode: Option<crate::talk::ApiAcp>,
+    /// GitHub Copilot there, the same way.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub copilot: Option<crate::talk::ApiAcp>,
     /// Claude Code and Codex there: whether they can be installed or updated from here. Missing from an older server.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub agent_setup: Option<crate::setup::ApiSetups>,
@@ -544,6 +547,9 @@ pub struct ApiPrefs {
     /// OpenCode chats, the same way (#715).
     #[serde(default, deserialize_with = "lenient_opt")]
     pub opencode: Option<bool>,
+    /// GitHub Copilot chats, the same way (#716).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub copilot: Option<bool>,
     /// The opt-in switches (server/options.py): features that send chat text to Claude, and changes to each
     /// machine's own Claude setup. All off for a new server. Shown as the server words them.
     #[serde(default, deserialize_with = "lenient_vec")]
@@ -2392,7 +2398,10 @@ pub struct ApiMachineRow {
     /// The same for its OpenCode chats.
     #[serde(default)]
     pub opencode_answers: Option<bool>,
-    /// The file answer.on is there: they may be answered whatever the two say.
+    /// The same for its GitHub Copilot chats.
+    #[serde(default)]
+    pub copilot_answers: Option<bool>,
+    /// The file answer.on is there: they may be answered whatever the three say.
     #[serde(default)]
     pub answer_file: bool,
 }

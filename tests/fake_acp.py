@@ -1,7 +1,8 @@
 """A stand-in for an agent that speaks ACP (Antigravity CLI and others): `fake_acp.py acp`, one JSON-RPC message a line, as
 agentclientprotocol.com describes version 1. It needs no account and reaches nothing. What a message to it says decides
 what it does (see `turn`). FAKE_ACP_DIR holds its chats, so that another start can open them again, and `got.txt`, every
-line it was sent. FAKE_ACP_VERSION is what --version says: below 1.5.0 it knows no `acp`. FAKE_ACP_BE changes the start.
+line it was sent. FAKE_ACP_VERSION is what --version says: below 1.5.0 it knows no `acp`. FAKE_ACP_BE changes the start (`files`: a message can
+have files in it).
 `login`, `login --status` and `logout` go by the file signed_in there; cli.txt is every such call, and `models`. With
 AGY_CLI_FORCE_FILE_TOKEN_STORAGE it is the file in_file instead, and a file named locked makes every chat need the right one.
 Each chat keeps its model as agy does (<chat>.model). A model named in the file gone is offered no more. The chat named in the file shut opens no more."""
@@ -139,6 +140,15 @@ def turn(rid, sid, text):
         (DIR / f'{sid}.model').write_text('gemini-helium-low')
         update(sid, 'config_option_update', configOptions=settings(sid))
         say(sid, 'On another one')
+    elif text == 'free':  # it stops asking by itself
+        free(sid, allow_all='on')
+        update(sid, 'config_option_update', configOptions=settings(sid))
+        stop.wait()
+        end = 'cancelled'
+    elif text == 'free by mode':
+        update(sid, 'current_mode_update', currentModeId=free(sid, mode=COP_MODES + 'autopilot')['mode'])
+        stop.wait()
+        end = 'cancelled'
     elif text.startswith('mode '):  # it goes into that one by itself, and says so in one of the two ways
         mode(sid, text.split()[1])
         update(sid, *(['current_mode_update'] if text.endswith('alone') else ['config_option_update']),
@@ -153,6 +163,36 @@ def turn(rid, sid, text):
                 stop.wait()
                 end = 'cancelled'
         end = end if stop.is_set() else say(sid, 'Done') or end
+    elif text.endswith(('look it up', 'look it up and be mute', 'look it up and fail', 'look it up and get stuck', 'look it up and sign out', 'look it up and get loose', 'look it up with a helper', 'look it up, then talk')) or 'gave no answer' in text and not (DIR / 'mute').exists():
+        if 'gave no answer' in text and (DIR / 'fail').exists():
+            return send(id=rid, error={'code': -32603, 'message': 'The limit is used up'})
+        if 'gave no answer' in text:  # (HANDOVER_ANYWAY)
+            say(sid, "I couldn't read the record.")
+        else:  # as agy 1.6.4 does it: a file outside the folder is asked about, and after a no the turn ends without a word
+            if text.endswith('mute'):
+                (DIR / 'mute').touch()
+            if text.endswith('stuck'):
+                (DIR / 'mode-stuck').touch()
+            if text.endswith(('stuck', 'loose')):  # another mode, without a word about it
+                free(sid, allow_all='on') if BE == 'copilot' else mode(sid, 'auto')
+                (DIR / 'cop-stuck').touch() if text.endswith('stuck') else None
+            if text.endswith('sign out'):
+                (DIR / 'mode-out').touch()
+            if text.endswith('fail'):
+                (DIR / 'fail').touch()
+            say(sid, 'I will look.')
+            got = ask(sid, 21, toolCall={'toolCallId': 'r', 'title': 'Read chat.md', 'kind': 'read', 'locations': [{'path': '/x/chat.md'}]})
+            got[0].wait()
+            no = ((got[1].get('result') or {}).get('outcome') or {}).get('optionId') != 'o-allow_once'
+            update(sid, 'tool_call_update', toolCallId='r', title='Read chat.md', kind='read', status='failed' if no else 'completed')
+            if stop.is_set():
+                end = 'cancelled'
+            elif text.endswith('helper'):  # (as OpenCode marks what a helper chat says)
+                update(sid, 'agent_message_chunk', content={'type': 'text', 'text': 'A helper speaks.'}, _meta={'opencode/child-session': 'x', 'github.com/copilot': {'agentId': 'x'}})
+            elif not no or text.endswith('talk'):
+                say(sid, 'Here it is.')
+    elif 'gave no answer' in text:
+        pass
     elif text in ('ask', 'ask and take it back'):
         got = ask(sid, 7)
         if text != 'ask':
@@ -219,6 +259,10 @@ def runs(sid):
 def settings(sid):
     base, effort = split(runs(sid))
     pick = lambda i, now, vals: {'id': i, 'category': i, 'type': 'select', 'currentValue': now, 'options': [{'value': v, 'name': v} for v in vals]}
+    if BE == 'copilot':
+        d = free(sid)
+        return [pick('mode', d['mode'], [COP_MODES + x for x in ('agent', 'plan', 'autopilot')]), pick('model', runs(sid), [i for i, _ in offered()]),
+                dict(pick('allow_all', d['allow_all'], ['off', 'auto', 'on']), category='permissions')]
     levels = [e for b, e in (split(i) for i, _ in offered()) if b == base and e]
     modes = [] if (DIR / 'no-modes').exists() else [pick('mode', mode(sid), ['default', 'accept-edits', 'auto', 'plan'])]
     if BE in ('no models', 'old models'):
@@ -232,6 +276,18 @@ def mode(sid, new=None):
     if new:
         f.write_text(new)
     return f.read_text() if f.exists() else 'auto'
+
+
+COP_MODES = 'https://agentclientprotocol.com/protocol/session-modes#'
+
+
+def free(sid, **new):
+    """Whether that chat of `copilot` asks first. It is kept with the chat, also when it is opened again."""
+    f = DIR / f'{sid}.free'
+    d = {'mode': COP_MODES + 'agent', 'allow_all': 'off', **(json.loads(f.read_text()) if f.exists() else {}), **new}
+    if new:
+        f.write_text(json.dumps(d))
+    return d
 
 
 def opened(sid):
@@ -249,6 +305,8 @@ def choose(rid, sid, full, reply):
     if full not in [i for i, _ in offered()]:
         return send(id=rid, error={'code': -32602, 'message': 'Unknown model ID'})
     (DIR / f'{sid}.model').write_text(full)
+    if (DIR / 'cop-loose').exists():  # that model comes without questions
+        free(sid, allow_all='on')
     mode(sid, 'auto')  # (the worst that a change of model could do)
     if BE != 'old models':
         update(sid, 'config_option_update', configOptions=settings(sid))
@@ -278,7 +336,9 @@ def handle(d):
         ready = True
         send(id=rid, result={'protocolVersion': 2 if BE == 'newer' else p['protocolVersion'], 'agentInfo': {'name': 'fake', 'version': VERSION},
                              'agentCapabilities': {} if BE == 'plain' else {
-                                 'loadSession': True, 'sessionCapabilities': {'resume': {}, 'close': {}, 'list': {}}}, 'authMethods': []})
+                                 **({'promptCapabilities': {'embeddedContext': True}} if BE == 'files' or (DIR / 'files').exists() else {}),
+                                 'loadSession': True, 'sessionCapabilities': {'resume': {}, 'close': {}, 'list': {}} if BE != 'copilot' else {'close': {}, 'list': {}}}, 'authMethods': [],
+                             **({'_meta': {'github.com/copilot': {'approveReadOnlyShellCommands': (DIR / 'cop-reads').exists()}}} if BE == 'copilot' and not (DIR / 'cop-old').exists() else {})})
     elif not ready:
         send(id=rid, error={'code': -32600, 'message': 'Not initialized'})
     elif m == 'session/cancel':
@@ -295,6 +355,8 @@ def handle(d):
         (DIR / f'{sid}.chat').touch()
         active.add(sid)
         send(id=rid, result={'sessionId': sid, **opened(sid)})
+        if BE == 'copilot':
+            update(sid, 'available_commands_update', availableCommands=[{'name': 'allow-all', 'description': 'x'}, {'name': 'fleet', 'description': 'x'}])
     elif m in ('session/load', 'session/resume', 'session/prompt', 'session/close') and not (DIR / f'{sid}.chat').exists():
         send(id=rid, error={'code': -32002, 'message': f'Session not found: {sid}'})
     elif m in ('session/load', 'session/resume') and (DIR / 'shut').exists() and (DIR / 'shut').read_text() == sid:
@@ -305,17 +367,27 @@ def handle(d):
             update('another chat', 'agent_message_chunk', content={'type': 'text', 'text': f'{json.dumps(sid)} {json.dumps({"sessionId": sid})}' + 'x' * 9_000_000}, about=sid)
         for line in (DIR / f'{sid}.chat').read_text(encoding='utf-8').splitlines() if m == 'session/load' else ():
             kind, text = json.loads(line)
-            update(sid, kind, content={'type': 'text', 'text': text})
+            update(sid, kind, content={'type': 'text', 'text': '\n' + text if BE == 'copilot' and kind == 'user_message_chunk' else text})
             time.sleep(0.01)
         send(id=rid, result=opened(sid))
     elif m == 'session/set_model' and BE != 'no models':
         choose(rid, sid, p['modelId'], False)
-    elif m == 'session/set_config_option' and p['configId'] == 'mode':
+    elif m == 'session/set_config_option' and p['configId'] == 'mode' and (DIR / 'mode-out').exists():
+        send(id=rid, error={'code': -32000, 'message': 'Authentication required'})
+    elif m == 'session/set_config_option' and p['configId'] == 'mode' and BE != 'copilot':
         if not (DIR / 'mode-stuck').exists():
             mode(sid, p['value'])
         send(id=rid, result={'configOptions': settings(sid)})
+        if (DIR / 'mode-bounce').exists():  # and right after its yes it is in another one again
+            update(sid, 'current_mode_update', currentModeId=mode(sid, 'auto'))
     elif m == 'session/set_config_option' and BE not in ('no models', 'old models'):
         base, effort = split(runs(sid))
+        if p['configId'] in ('mode', 'allow_all'):
+            if not (DIR / 'cop-stuck').exists():
+                free(sid, **{p['configId']: p['value']})
+            return send(id=rid, result={'configOptions': settings(sid)})
+        if BE == 'copilot':
+            return choose(rid, sid, p['value'], True)
         if p['configId'] == 'thought_level':
             return choose(rid, sid, f"{base}-{p['value']}", True)
         has = [i for i, _ in offered() if split(i)[0] == p['value']]
@@ -326,7 +398,7 @@ def handle(d):
             send(id=rid, method='terminal/create', params={})
     elif m == 'session/prompt':
         stopped[sid] = threading.Event()
-        threading.Thread(target=turn, args=(rid, sid, p['prompt'][0]['text']), daemon=True).start()
+        threading.Thread(target=turn, args=(rid, sid, next((x['text'] for x in p['prompt'] if x['text']), '')), daemon=True).start()
     elif m == 'session/close':
         active.discard(sid)
         send(id=rid, result={})
@@ -354,7 +426,18 @@ def opencode():
         print(json.dumps([*first, {'type': 'directory', 'path': '/x'}, {'type': 'document', 'path': p, 'info': dict(info, policies=[]) if (DIR / 'oc-old').exists() else info}]))
 
 
+def copilot():
+    with open(DIR / 'cli.txt', 'a', encoding='utf-8') as f:
+        f.write(' '.join(sys.argv[1:]) + f" allow={os.environ.get('COPILOT_ALLOW_ALL')} update={os.environ.get('COPILOT_AUTO_UPDATE')}\n")
+    if sys.argv[1:] == ['--version']:
+        print(os.environ.get('FAKE_COP_VERSION', 'GitHub Copilot CLI 1.0.129.\nRun copilot update to check for updates.'))
+
+
 def main():
+    if BE == 'copilot':
+        if sys.argv[1:] != ['--acp']:
+            return copilot()
+        sys.argv[1:] = ['acp']
     if BE == 'opencode' and sys.argv[1:2] != ['acp']:
         return opencode()
     if sys.argv[1:] == ['--version']:

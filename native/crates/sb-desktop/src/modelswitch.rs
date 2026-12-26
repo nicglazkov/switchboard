@@ -1467,7 +1467,9 @@ impl ModelSwitch {
             _ => format!("{who} hasn't worked in {f} yet. Let it read and change files there?"),
         });
         let trust = ask.is_some();
-        let say = |text: String, ink| ui::wrap(text).text_size(px(12.5)).line_height(relative(1.4)).text_color(ink);
+        let say = |text: String, ink| {
+            crate::trust::lines(&text).text_size(px(12.5)).line_height(relative(1.4)).text_color(ink)
+        };
         let word = match (self.press.sending, trust) {
             (true, _) => "One moment".to_string(),
             (_, true) => "Yes, go on".to_string(),

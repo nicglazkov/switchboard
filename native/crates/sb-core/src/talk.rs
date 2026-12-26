@@ -1,4 +1,4 @@
-//! A chat without a terminal (Antigravity #95, OpenCode #715): its messages as the server gives them, what it asks,
+//! A chat without a terminal (Antigravity #95, OpenCode #715, GitHub Copilot #716): its messages as the server gives them, what it asks,
 //! and what is on its way to it. No drawing and no network here, only what the chat page of every window shows and
 //! may do.
 //!
@@ -17,6 +17,7 @@ use crate::api::{lenient_opt, lenient_vec};
 /// The agents' names in rows and requests.
 pub const ANTIGRAVITY: &str = "antigravity";
 pub const OPENCODE: &str = "opencode";
+pub const COPILOT: &str = "copilot";
 /// The longest message the server takes.
 pub const SAY_MAX: usize = 20_000;
 
@@ -31,9 +32,9 @@ pub fn new_id() -> String {
     format!("{:016x}{:016x}", half(1), half(2))
 }
 
-// ---------- a computer's Antigravity or OpenCode ----------
+// ---------- a computer's Antigravity, OpenCode or GitHub Copilot ----------
 
-/// `machines[].antigravity` and `.opencode`. Missing while the setting is off, and from a helper that can't do it yet.
+/// `machines[].antigravity`, `.opencode` and `.copilot`. Missing while the setting is off, and from a helper that can't do it yet.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiAcp {
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -68,11 +69,11 @@ pub fn agy_held_back(os: Option<&str>) -> bool {
     os == Some("windows") && !AGY_ON_WINDOWS
 }
 
-/// The same for either agent. OpenCode chats don't run on Windows yet (#715).
+/// The same for any agent. OpenCode (#715) and GitHub Copilot (#716) chats don't run on Windows yet.
 pub fn held_back(agent: Agent, os: Option<&str>) -> bool {
     match agent {
         Agent::Antigravity => agy_held_back(os),
-        Agent::OpenCode => os == Some("windows"),
+        Agent::OpenCode | Agent::Copilot => os == Some("windows"),
         _ => false,
     }
 }
@@ -228,7 +229,7 @@ pub struct ApiItem {
     /// A note: what happened ("stopped", "error").
     #[serde(default, deserialize_with = "lenient_opt")]
     pub what: Option<String>,
-    /// A note the app can help with: "sign_in", "agy_answers", "opencode_answers".
+    /// A note the app can help with: "sign_in", "agy_answers", "opencode_answers", "copilot_answers".
     #[serde(default, deserialize_with = "lenient_opt")]
     pub code: Option<String>,
 }
@@ -609,7 +610,7 @@ impl Page {
                     out.push(Row::Note {
                         text,
                         sign_in: code("sign_in"),
-                        answers: code("agy_answers") || code("opencode_answers"),
+                        answers: Agent::ACP.iter().any(|a| code(a.answers())),
                     })
                 }
                 // (this one comes with no words of its own)

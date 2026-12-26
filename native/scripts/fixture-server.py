@@ -1400,7 +1400,13 @@ OC_ON = {'studio': {'state': 'ok', 'version': '2.6.7', 'need': '2.6.7', 'models'
          'laptop': {'state': 'missing', 'need': '2.6.7'}}
 if OC_MODE == 'missing':
     OC_ON['studio'] = OC_ON['laptop']
-ACP = bool(AGY or OC_MODE)
+# SB_FIXTURE_COPILOT=1: GitHub Copilot (#716) the same way, with one chat, which asks (=missing: Studio doesn't have it, =off: its setting is off).
+COP_MODE = os.environ.get('SB_FIXTURE_COPILOT') or ''
+COP_ON = {'studio': {'state': 'ok', 'version': '1.0.129', 'need': '1.0.129', 'models': [{'id': 'auto', 'label': 'Auto'}, {'id': 'house-large', 'label': 'House Large'}]},
+          'laptop': {'state': 'missing', 'need': '1.0.129'}}
+if COP_MODE == 'missing':
+    COP_ON['studio'] = COP_ON['laptop']
+ACP = bool(AGY or OC_MODE or COP_MODE)
 OC_CHATS = {'o1': ('Sort the seed list', 'waiting', 12_400), 'o2': ('Shorten the welcome page', 'idle', 8_100)}
 if OC_MODE:
     AGY_CHATS.update(OC_CHATS)
@@ -1412,6 +1418,22 @@ if OC_MODE:
         'o2': [{'k': 'user', 'text': 'Make the welcome page half as long.'},
                {'k': 'tool', 'id': '1', 'verb': 'Edited', 'arg': 'welcome.md'}, {'k': 'result', 'id': '1', 'out': '1 file changed'},
                {'k': 'text', 'text': 'Done. It went from 310 words to 150. I kept the three links and the opening hours.'}]})
+if COP_MODE:
+    AGY_CHATS['p1'] = ('Check the links', 'waiting', 9_300)
+    PREFS['copilot'] = COP_MODE != 'off'
+    AGY_SAID['p1'] = [{'k': 'user', 'text': 'Check that every link in links.md still works.'},
+                      {'k': 'tool', 'id': '1', 'verb': 'Read', 'arg': 'links.md'}, {'k': 'result', 'id': '1', 'out': '18 lines'},
+                      {'k': 'text', 'text': 'There are 18 links. I will open each one and list the ones that fail.'}]
+
+
+def acp_name(sid):
+    return 'opencode' if sid in OC_CHATS else 'copilot' if sid == 'p1' else 'antigravity'
+
+
+def cop_ask():
+    call = {'toolCallId': 'c1', 'title': 'Check the links', 'kind': 'execute', 'rawInput': {'command': 'python3 check_links.py links.md', 'description': 'Check the links'}}
+    opts = [{'id': 'allow_once', 'name': 'Allow once', 'kind': 'allow_once'}, {'id': 'reject_once', 'name': 'Reject', 'kind': 'reject_once'}]
+    return dict(sb.acp_card(call, opts, '/Users/you/code/garden', sb.acp_who('copilot')), id='q3')
 
 
 def oc_ask():
@@ -1523,17 +1545,22 @@ def agy_decorate(d):
             m['opencode_answers'] = m['name'] == 'studio'
             if PREFS.get('opencode'):
                 m['opencode'] = fleet_mod.acp_view(fleet_mod.clean_acp(OC_ON[m['name']], 'opencode'), m.get('os'), 'opencode')
+        if COP_MODE and m['name'] in COP_ON:
+            m['features'] = m['features'] + ['copilot', 'copilot_model']
+            m['copilot_answers'] = m['name'] == 'studio'
+            if PREFS.get('copilot'):
+                m['copilot'] = fleet_mod.acp_view(fleet_mod.clean_acp(COP_ON[m['name']], 'copilot'), m.get('os'), 'copilot')
         if m['name'] == 'studio':
             for i, (sid, (title, status, ctx)) in enumerate(AGY_CHATS.items()):
-                oc = sid in OC_CHATS
-                if not (OC_MODE if oc else AGY):
+                oc, cop = sid in OC_CHATS, sid == 'p1'
+                if not (OC_MODE if oc else COP_MODE if cop else AGY):
                     continue
-                where = 'garden' if oc else 'photos'
+                where = 'garden' if oc or cop else 'photos'
                 m['sessions'].append({
                     'sid': sid, 'title': title, 'cwd': f'/Users/you/code/{where}', 'folder': where, 'mtime': now - 60 * i, 'active': now - 60 * i,
-                    'ctx': ctx, 'limit': 200_000 if oc else 1_000_000, 'model': OC_MODELS[0]['id'] if oc else None, 'kind': 'background', 'status': status,
-                    'agent': 'opencode' if oc else 'antigravity', 'account': 'opencode' if oc else 'antigravity', 'url': None,
-                    'needs': ('Run python3 sort_seeds.py?' if oc else 'Run python3 -m unittest tests.test_export?') if status == 'waiting' else None})
+                    'ctx': ctx, 'limit': 200_000 if oc or cop else 1_000_000, 'model': OC_MODELS[0]['id'] if oc else None, 'kind': 'background', 'status': status,
+                    'agent': acp_name(sid), 'account': acp_name(sid), 'url': None,
+                    'needs': ('Run python3 sort_seeds.py?' if oc else 'Run python3 check_links.py?' if cop else 'Run python3 -m unittest tests.test_export?') if status == 'waiting' else None})
                 if HANDOVER and sid == 'a3':
                     m['sessions'][-1].update(model='gemini-4-neon', flags={'model': 'gemini-4-neon', 'effort': 'medium'})
 
@@ -1541,9 +1568,9 @@ def agy_decorate(d):
 def agy_get(p):
     sid = p.rsplit('/', 1)[-1]
     if p.startswith('/api/asks/'):
-        return {'ok': True, 'asks': [oc_ask() if sid in OC_CHATS else AGY_ASK] if AGY_CHATS[sid][1] == 'waiting' else []}
+        return {'ok': True, 'asks': [oc_ask() if sid in OC_CHATS else cop_ask() if sid == 'p1' else AGY_ASK] if AGY_CHATS[sid][1] == 'waiting' else []}
     items = AGY_SAID[sid]
-    return {'ok': True, 'items': items, 'start': 0, 'end': len(items), 'more': False, 'reset': True, 'agent': 'opencode' if sid in OC_CHATS else 'antigravity',
+    return {'ok': True, 'items': items, 'start': 0, 'end': len(items), 'more': False, 'reset': True, 'agent': acp_name(sid),
             'working': AGY_CHATS[sid][1] == 'busy'}
 
 
@@ -1558,11 +1585,11 @@ def agy_post(p, body):
         AGY_JOBS[job] = {'ok': True, 'state': 'done'}
         return {'ok': True, 'job': job}
     if p == '/api/new':
-        oc, folder = body['agent'] == 'opencode', body.get('folder') or ''
-        if oc and folder and not body.get('trust'):  # (one in the Claude folder brings settings of its own)
-            return {'ok': False, 'error': f'OpenCode has not worked in {folder} yet. {sb.OC_RUNS}', 'need': 'trust',
+        oc, cop, folder = body['agent'] == 'opencode', body['agent'] == 'copilot', body.get('folder') or ''
+        if (oc or cop) and folder and not body.get('trust'):  # (one in the Claude folder brings settings of its own)
+            return {'ok': False, 'error': f'{sb.acp_who(body["agent"]).name} has not worked in {folder} yet. {sb.COP_RUNS if cop else sb.OC_RUNS}', 'need': 'trust',
                     'folder_shown': folder, 'declined': False, **({'own': 'changed' if folder.startswith('~') else 'new'} if not folder.startswith(('~/D', '/')) else {})}
-        AGY_JOBS['n1'] = {'ok': True, 'state': 'done', 'sid': 'o2' if oc else 'a3', 'machine': 'studio'}
+        AGY_JOBS['n1'] = {'ok': True, 'state': 'done', 'sid': 'o2' if oc else 'p1' if cop else 'a3', 'machine': 'studio'}
         if OC_MODE == 'refuse' and oc:
             AGY_JOBS['n1'] = {'ok': True, 'state': 'error', 'error': sb.OC_PROJECT}
         return {'ok': True, 'job': 'n1'}
@@ -1652,6 +1679,8 @@ class H(BaseHTTPRequestHandler):
             acct = (q.get('account') or [''])[0]
             if OC_MODE and (q.get('agent') or [''])[0] == 'opencode':
                 return self._json(models_mod.acp_view([{'opencode': OC_ON['studio']}], 'opencode'))
+            if COP_MODE and (q.get('agent') or [''])[0] == 'copilot':
+                return self._json(models_mod.acp_view([{'copilot': COP_ON['studio']}], 'copilot'))
             if HANDOVER and (q.get('agent') or [''])[0] == 'antigravity':
                 if os.environ.get('SB_FIXTURE_AGY_MODELS') == 'fail':
                     return self._json({'ok': False, 'error': 'No answer'}, 502)
@@ -1746,7 +1775,7 @@ class H(BaseHTTPRequestHandler):
             if START_DONE.setdefault(body['id'], body.get('answers')) != body.get('answers'):
                 return self._json({'ok': False, 'error': 'This was answered already.'}, 409)
             return self._json({'ok': True})
-        if ACP and (p in ('/api/message', '/api/answer', '/api/interrupt') or p == '/api/new' and body.get('agent') in ('antigravity', 'opencode')):
+        if ACP and (p in ('/api/message', '/api/answer', '/api/interrupt') or p == '/api/new' and body.get('agent') in ('antigravity', 'opencode', 'copilot')):
             said = agy_post(p, body)
             return self._json(said, 200 if said['ok'] else 409)
         if ASLEEP and p == '/api/wake':

@@ -629,6 +629,12 @@ usage that will expire unused protects nothing.
   Claude folder (#715). Plugins and MCP servers run at once and nothing can ask about them. The yes is kept with a fingerprint of
   those settings, so a change asks again. When Switchboard can't tell, it asks.
 - 2026-12-26: An agent the helper, the server or the app doesn't know is refused, never started as Claude Code (#715).
+- 2026-12-26: GitHub Copilot asks first over ACP, but it has ways past its questions (#716). Switchboard turns off its modes without
+  questions before every message and only sends the message once Copilot says they're off, because a chat keeps such a mode when
+  it's opened again. Its own commands aren't sent. A chat doesn't start where approvals are saved for the folder: Switchboard has
+  no way to make Copilot ignore them, and the person removes them or uses Copilot in a terminal.
+- 2026-12-26: A question of GitHub Copilot counts only for what it is about (#716). It can ask about a web page and then about the
+  command that opens it, on the same tool call. A yes to the page alone doesn't make the command one that was asked about.
 - 2026-12-25: The server's updater checks that it belongs to the server installed here before it does anything: its state
   folder must be the default one, or the one named in `server.env` or `env`, and the services must run from its own home
   folder. systemd and launchd go by the user and not by `HOME`, so a made-up home alone doesn't keep a test away from the

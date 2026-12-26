@@ -6,7 +6,7 @@ from unittest import mock
 from tests.helpers import fresh_sb, until
 from tests.test_dispatch import CHILD, FROM, Box  # noqa: E402  (which puts server/ on the path)
 from tests.test_server import MACH  # noqa: E402
-import features, fleet, notes, server  # noqa: E402
+import features, fleet, notes, server, subchats  # noqa: E402
 
 APP = 'SwitchboardDesktop/1'
 OTHER = 'bb' * 4 + '-1111-2222-3333-444444444444'
@@ -30,6 +30,7 @@ class Three(Box):
         self.rows, self.n, self.fate, self.features = {'desk': [chat()], 'tower': []}, 0, {}, list(FEATURES)
         self.accounts = [{'id': 'openai', 'name': 'Work', 'agent': 'codex', 'signed_in': True, 'models': [{'id': 'gpt-5.5-codex'}]}]
         self.reports, self.started, self.agy, self.setup = {}, {}, {}, {}
+        self.lifts = ([], '')  # what the person's own Antigravity settings allow (agy_lifts)
         self.rules, self.there, self.outside = [], None, set()  # the parent's rules, those of another place (None: the same), folders outside
 
     def __call__(self, target, req, timeout):
@@ -64,6 +65,10 @@ class Three(Box):
                                                 launch={'flags': r.get('flags') or []}, folder=r.get('folder'), flags=dict(r.get('codex') or {}),
                                                 now=dict(r.get('codex') or {}, perm=next((f[1] for f in r.get('flags') or [] if len(f) > 1), None))))
             return {'ok': True, 'state': 'done', 'sid': sid, 'name': 'x'}
+        if v == 'chat_rules' and req['agent'] == 'antigravity':
+            if self.lifts is None:
+                return {'ok': False, 'error': 'unknown agent'}
+            return {'ok': True, 'unread': False, 'rules': [{'text': x, 'key': x} for x in self.lifts[0]], 'inside': None, 'lifts': self.lifts[1]}
         if v == 'chat_rules':
             rules = self.there if 'folder' in req and self.there is not None else self.rules
             return {'ok': True, 'unread': rules == 'unread', 'rules': [] if rules == 'unread' else [{'text': x, 'key': x} for x in rules],
@@ -192,16 +197,17 @@ class StartTest(Base):
         self.assertEqual(self.listed(FROM)['subs']['total'], 2)
         self.assertIn('antigravity', self.no(400, self.start, agent='gemini'))
 
-    def test_opencode_only_where_the_helper_knows_it(self):
+    def test_the_newer_ones_only_where_the_helper_knows_them(self):
         app = self.make()
-        self.assertIn('turned off', self.no(409, self.start, agent='opencode'))
-        app.post('/api/prefs', {'opencode': True})
-        self.assertIn('Update Switchboard on', self.no(409, self.start, agent='opencode'))
-        self.assertEqual(self.starts(), [])
-        self.f.features = FEATURES + ['opencode']
-        app.fleet.poll()
-        self.child(agent='opencode')
-        self.assertEqual([(r['agent'], r['asks']) for r in self.starts()], [('opencode', True)], 'it only starts where it asks before each step')
+        for n, agent in enumerate(('opencode', 'copilot')):
+            self.assertIn('turned off', self.no(409, self.start, agent=agent))
+            app.post('/api/prefs', {agent: True})
+            self.assertIn('Update Switchboard on', self.no(409, self.start, agent=agent))
+            self.assertEqual(len(self.starts()), n)
+            self.f.features = FEATURES + [agent]
+            app.fleet.poll()
+            self.child(agent=agent)
+            self.assertEqual([(r['agent'], r['asks']) for r in self.starts()][n:], [(agent, True)], 'it only starts where it asks before each step')
 
     def test_antigravity_only_where_it_is_on_and_can_sign_in(self):
         self.make(agy=False)
@@ -424,6 +430,16 @@ class TellTest(Base):
             self.assertEqual(self.until(did, 'done')['report'], 'They pass.')
             self.assertEqual(self.listed(sid)['parent']['sid'], FROM)
 
+    def test_a_message_waits_for_a_yes_to_new_antigravity_settings(self):
+        self.make()
+        did, _ = self.done(agent='antigravity')
+        self.f.lifts = (['Allowed: command(*)'], 'k2')
+        self.assertEqual((self.tell(did)['state'], self.sent()), ('waiting', []))
+        self.answer(0)
+        until(self.sent)
+        r, = self.sent()
+        self.assertEqual((r['verb'], r['lifts']), ('say', 'k2'))
+
     def test_not_while_it_works_or_stands_at_a_prompt(self):
         self.make()
         did, sid = self.child()
@@ -600,6 +616,266 @@ class TellTest(Base):
         self.assertEqual(len(self.starts()), 1)
         self.assertEqual(self.app.feat.dispatch.d[did]['from']['sid'], OTHER)
 
+    TOOK, NEXT = CHILD[:-1] + 'f', CHILD[:-1] + 'e'
+
+    def switch(self, sid, to, new=TOOK, **kw):
+        """The person switches a chat to another agent."""
+        self.f.chat(sid)['status'] = 'stopped'
+        rights = {'opencode': {}, 'copilot': {}, 'antigravity': {}, 'codex': {'account': 'openai', **{k: {'approval': 'on-request', 'sandbox': 'read-only'} for k in ('now', 'flags')}},
+                  'claude': {'launch': {'flags': [['--permission-mode', 'manual']]}, 'now': {'perm': 'manual'}}}[to]
+        self.f.rows['desk'].append(chat(new, **dict({'title': 'Second look', 'status': 'idle', 'agent': to, 'handover_of': sid, 'started': time.time()}, **rights, **kw)))
+        self.f.reports[new] = {'text': f'{to} here.', 'at': 150.0}
+
+    def test_tell_and_check_follow_a_switch(self):
+        for to, word in (('claude', 'Claude Code'), ('codex', 'Codex'), ('antigravity', 'Antigravity'), ('opencode', 'OpenCode'), ('copilot', 'GitHub Copilot')):
+            for first in ('claude', 'antigravity'):
+                self.make()
+                did, sid = self.done(agent=first)
+                self.switch(sid, to)
+                self.app.fleet.poll()
+                r = self.check(did)
+                self.assertEqual((r['state'], r['sid'], r['report']), ('done', self.TOOK, f'{to} here.'), to)
+                self.assertIn(word, r['note'])
+                self.assertIn('The user switched this chat', r['note'])
+                out = self.tell(did)
+                self.assertIn('The user switched this chat', out['note'], to)
+                if to in ('claude', 'codex'):  # they may no more than the parent
+                    self.assertEqual(out['state'], 'working', to)
+                else:
+                    self.assertEqual((out['state'], self.sent()), ('waiting', []), to)
+                    self.assertIn(f'You switched this chat to {word}', self.asks()[0]['questions'][0]['question'])
+                    self.answer(0)
+                self.arrived(did)
+                self.assertEqual({r['sid'] for r in self.sent()}, {self.TOOK}, to)
+
+    @mock.patch.object(subchats, 'SAY_SAME', 0)
+    def test_each_message_to_a_switched_one_is_asked_about(self):
+        self.make()
+        did, sid = self.done(agent='antigravity')
+        self.switch(sid, 'opencode')
+        for n in range(1, 3):  # the same words again are a message of their own
+            self.assertEqual(self.tell(did, 'Go on.')['state'], 'waiting', n)
+            self.assertEqual(len(self.sent()), n - 1)
+            self.answer(0)
+            until(lambda: len(self.sent()) == n)
+            self.arrived(did)
+            self.reports(did, self.TOOK, f'Done {n}.', at=200.0 + n)
+            self.assertEqual(self.until(did, 'done')['report'], f'Done {n}.')
+        self.tell(did, 'More.')
+        self.answer(1)
+        self.assertIn('said no', self.check(did)['error'])
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_a_switch_to_a_wider_one_is_compared(self):
+        full = {'approval': 'never', 'sandbox': 'danger-full-access'}
+        for to, kw in (('codex', {'now': full, 'flags': full}), ('claude', {'launch': {'flags': [['--permission-mode', 'bypassPermissions']]}, 'now': {'perm': 'bypassPermissions'}})):
+            self.make()
+            did, sid = self.done()
+            self.switch(sid, to)
+            self.f.chat(self.TOOK).update(kw)
+            self.assertEqual(self.tell(did)['state'], 'waiting', to)
+            self.assertIn('may do more', self.asks()[0]['questions'][0]['question'])
+            self.assertEqual(self.sent(), [])
+
+    def test_the_person_writes_to_a_switched_one_as_ever(self):
+        self.make()
+        did, sid = self.done()
+        self.switch(sid, 'opencode')
+        self.app.fleet.poll()
+        self.app.post('/api/message', {'machine': 'desk', 'sid': self.TOOK, 'text': 'Hi'}, APP)
+        until(self.sent)
+        self.assertEqual((self.sent()[0]['sid'], self.asks()), (self.TOOK, []))
+
+    def test_several_switches_in_a_row(self):
+        self.make()
+        did, sid = self.done()
+        self.switch(sid, 'codex')
+        self.app.fleet.poll()
+        self.check(did)
+        self.switch(self.TOOK, 'claude', self.NEXT, started=time.time() + 1)
+        self.assertIn('from Codex to Claude Code', self.tell(did)['note'])
+        self.arrived(did)
+        self.assertEqual({r['sid'] for r in self.sent()}, {self.NEXT})
+        self.assertEqual(self.listed(self.NEXT)['parent']['sid'], FROM)
+
+    def test_nothing_is_sent_when_the_new_chat_is_not_clear(self):
+        def gone(sid):
+            self.f.rows['desk'] = [r for r in self.f.rows['desk'] if r['sid'] != self.TOOK]
+        def two(sid):
+            self.switch(sid, 'codex', self.NEXT)
+        def back(sid):  # the person went on in the old one
+            self.f.chat(sid).update(last_ts=time.time() + 600, active=time.time() + 600, mtime=time.time() + 600)
+        def apart(sid):
+            self.app.feat.threads.unlink(f'desk/{self.TOOK}')
+        for words, change in (("isn't on the list", gone), ('more than one chat', two), ('has used the old chat since', back), ("doesn't belong to it", apart)):
+            self.make()
+            did, sid = self.done()
+            self.switch(sid, 'claude')
+            self.app.fleet.poll()
+            self.app.feat.threads.observe(self.app.fleet.snapshot()['machines'])
+            change(sid)
+            self.assertIn(words, self.no(409, self.tell, did))
+            r = self.check(did)
+            self.assertEqual(r['state'], 'failed', words)
+            self.assertIn(words, r['error'])
+            self.assertNotIn('report', r)
+            self.assertEqual((self.sent(), self.asks()), ([], []), words)
+
+    def test_a_switch_on_its_way_or_not_listed_yet(self):
+        self.make()
+        did, sid = self.done()
+        job = {'kind': 'handover', 'machine': 'desk', 'plan': {'req': {'verb': 'start', 'sid': sid}}, 'state': 'running'}
+        self.app.jobs['h1'] = job
+        self.assertIn('Try again in a minute', self.no(409, self.tell, did))
+        self.assertEqual(self.check(did)['state'], 'working')
+        job.update(state='done', sid=self.TOOK, finished=time.time())
+        self.assertEqual(self.check(did)['state'], 'working')  # the list is a moment behind
+        self.assertIn('Try again in a minute', self.no(409, self.tell, did))
+        job.update(finished=time.time() - 90)
+        self.assertIn("can't find the new chat", self.no(409, self.tell, did))
+        job.update(state='error', sid=None, unclear=True)
+        self.assertIn("can't find the new chat", self.no(409, self.tell, did))
+        self.assertEqual(self.sent(), [])
+        job.update(unclear=None)  # it didn't happen
+        self.assertEqual(self.tell(did)['state'], 'working')
+        self.arrived(did)
+        self.assertEqual({r['sid'] for r in self.sent()}, {sid})
+
+    def test_switched_after_it_went_on_on_another_computer(self):
+        self.make()
+        did, sid = self.done()
+        self.f.chat(sid).update(status='stopped', how='continued', by={'machine': 'tower', 'sid': self.NEXT})
+        self.f.rows['tower'].append(chat(self.NEXT, title='Second look', status='stopped', started=time.time() - 5))
+        self.f.rows['tower'].append(chat(self.TOOK, title='Second look', status='idle', agent='codex', handover_of=self.NEXT, started=time.time()))
+        self.f.reports[self.TOOK] = {'text': 'Codex here.', 'at': 150.0}
+        self.app.jobs['h1'] = {'kind': 'handover', 'machine': 'tower', 'plan': {'req': {'verb': 'start', 'sid': self.NEXT}}, 'state': 'done',
+                               'sid': self.TOOK, 'finished': time.time() - 90}
+        self.app.fleet.poll()
+        r = self.check(did)
+        self.assertEqual((r['state'], r['machine'], r['sid'], r['report']), ('done', 'tower', self.TOOK, 'Codex here.'))
+
+    def test_a_pass_after_a_poll_does_not_put_the_old_chat_back(self):
+        self.make()
+        did, sid = self.done()
+        self.switch(sid, 'claude')
+        self.app.fleet.poll()
+        self.check(did)
+        d = self.app.feat.dispatch
+        d.d[did]['state'] = 'working'  # the pass follows it while the person switches it once more, to the same agent
+
+        def meanwhile(rec, now, nudge=True):
+            self.switch(self.TOOK, 'claude', self.NEXT, started=time.time() + 1)
+            self.app.fleet.poll()
+            self.app.feat.subs.follow(did)
+        with mock.patch.object(d, '_follow', meanwhile):
+            d.after_poll()
+        self.assertEqual(d.d[did]['sid'], self.NEXT)
+
+    def woken(self, **kw):
+        """The parent was just woken: it runs under a new id, and its job isn't done."""
+        job = dict({'kind': 'message', 'machine': 'desk', 'plan': {'req': {'verb': 'resume', 'sid': FROM}}, 'state': 'running', 'out': time.time()}, **kw)
+        self.app.jobs['w1'] = job
+        self.f.chat(FROM)['status'] = 'stopped'
+        self.f.rows['desk'].append(chat(OTHER, title='Ship the widget', started=self.f.chat(FROM).get('started')))
+        self.app.fleet.poll()
+        return job
+
+    def test_a_parent_that_was_just_woken_is_waited_for(self):
+        for call in (self.check, self.tell):
+            self.make()
+            did, sid = self.done()
+            job, looks = self.woken(), []
+
+            def sleep(s):
+                looks.append(s)
+                if len(looks) == 3:  # done, and a moment later it is written down
+                    job.update(state='done', sid=OTHER, finished=time.time())
+                if len(looks) == 5:
+                    self.app.feat.job_done(dict(job))
+            with mock.patch.object(self.app, 'sleep', sleep):
+                self.assertIn(call(did, sid=OTHER)['state'], ('done', 'working'))
+            self.assertGreaterEqual(len(looks), 5)
+            if call == self.tell:
+                self.arrived(did)
+                self.assertEqual({r['sid'] for r in self.sent()}, {sid})
+
+    def test_one_that_takes_longer_to_wake_is_told_to_ask_again(self):
+        self.make()
+        did, _ = self.done()
+        self.woken()
+        r = self.check(did, sid=OTHER)
+        self.assertEqual(r['state'], 'unknown')
+        self.assertIn('Call check again', r['note'])
+        self.assertNotIn('report', r)
+        self.assertIn('Nothing was sent', self.no(409, self.tell, did, sid=OTHER))
+        self.assertIn('Try again', self.no(409, self.app.post, f'/api/dispatch/{did}/pass_on', {'from': {'machine': 'desk', 'sid': OTHER}}))
+        self.assertEqual(self.sent(), [])
+
+    def test_the_question_of_a_parent_that_was_just_woken(self):  # a start the person is asked about has no task yet
+        self.make()
+        self.f.rules = ['Read(.env)']
+        did = self.start(agent='codex')['id']
+        job = self.woken()
+        self.assertEqual(self.check(did, sid=OTHER)['state'], 'unknown')
+        job.update(state='done', sid=OTHER, finished=time.time())
+        self.app.feat.job_done(dict(job))
+        self.assertEqual(self.check(did, sid=OTHER)['state'], 'waiting')
+
+    def test_a_chat_that_is_not_the_parent_is_refused_all_the_same(self):
+        third = 'cd' * 4 + '-1111-2222-3333-444444444444'
+        for what, kw in {'another chat is woken': {'plan': {'req': {'sid': third}}}, 'on another computer': {'machine': 'tower'}, 'it waits its turn': {'out': None},
+                         'it failed': {'state': 'error'}, 'it made another chat': {'state': 'done', 'sid': third, 'finished': time.time()},
+                         'it is long over': {'state': 'done', 'sid': OTHER, 'finished': time.time() - 60}}.items():
+            self.make()
+            did, _ = self.done()
+            self.woken(**kw)
+            with mock.patch.object(self.app, 'sleep', lambda s: self.fail(what)):
+                self.assertIn('No sub-chat', self.no(404, self.check, did, sid=OTHER), what)
+                self.assertIn('No sub-chat', self.no(404, self.tell, did, sid=OTHER), what)
+            self.assertEqual(self.sent(), [], what)
+        self.make()  # and one that asked while the parent was woken, once that is over
+        did, _ = self.done()
+        job = self.woken()
+        with mock.patch.object(self.app, 'sleep', lambda s: job.update(state='done', sid=third, finished=time.time())):
+            self.no(404, self.tell, did, sid=OTHER)
+        self.assertEqual(self.sent(), [])
+
+    def test_the_board_shows_the_new_chat_right_after_a_switch(self):
+        for later, shown in ((1.7, True), (600, False)):  # (the person went on in the old one)
+            self.make()
+            did, sid = self.done()
+            now = time.time()
+            self.switch(sid, 'codex', active=now, mtime=now, started=now - 5)
+            self.f.chat(sid).update(active=now + later, mtime=now + later, started=now - 60)
+            self.assertEqual((self.listed(self.TOOK) is not None, self.listed(sid) is not None), (shown, not shown), later)
+
+    def test_switched_while_the_message_waited_its_turn(self):
+        for agent in ('claude', 'antigravity'):
+            self.make()
+            did, sid = self.done(agent=agent)
+            name = '_wait_idle' if agent == 'claude' else '_in_turn'
+            with mock.patch.object(self.app, name, lambda *a, **kw: self.switch(sid, 'codex')):
+                self.tell(did)
+                self.assertIn('switched this chat to another agent meanwhile', self.until(did, 'failed')['error'])
+            self.assertEqual(self.sent(), [], agent)
+            self.assertIn('to Codex', self.tell(did)['note'])  # said again, it goes to the new one
+            self.arrived(did)
+            self.assertEqual({r['sid'] for r in self.sent()}, {self.TOOK})
+
+    def test_a_switched_one_is_not_stopped_when_its_task_is_done(self):
+        now = [time.time()]
+        self.make(clock=lambda: now[0])
+        did, sid = self.done()
+        self.switch(sid, 'claude')
+        self.f.chat(self.TOOK)['bg_id'] = 'abcd1234'
+        self.app.fleet.poll()
+        self.assertEqual(self.check(did)['state'], 'done')
+        now[0] += 3600
+        self.app.fleet.poll()
+        self.app.feat.dispatch.after_poll()
+        self.assertEqual(self.app.feat.dispatch.d[did]['stopped'], 0)
+        self.assertNotIn(self.TOOK, [r.get('sid') for _, r in self.f.verbs('stop')])
+
     def test_a_message_that_failed_is_sent_when_it_is_repeated(self):
         for agent in ('claude', 'codex', 'antigravity'):
             self.make()
@@ -660,6 +936,56 @@ class AskTest(Base):
         self.assertEqual(self.start(agent='codex', sid=OTHER).get('state'), 'waiting')  # nor another chat
         self.f.rules = self.RULES + ['Read(.env)']
         self.assertEqual(self.start(agent='codex', name='Three').get('state'), 'waiting')  # nor other rules
+
+    LIFTS = (['Tool Permission: always-proceed', 'Allowed: command(git *)'], 'k1')
+
+    def test_the_persons_own_antigravity_settings_are_asked_about(self):
+        self.make()
+        self.child(agent='antigravity')
+        self.assertNotIn('lifts', self.f.verbs('start')[0][1])
+        self.make()
+        self.f.lifts = self.LIFTS
+        r = self.start(agent='antigravity')
+        self.assertEqual((r['state'], self.starts()), ('waiting', []))
+        self.assertNotIn('git', json.dumps(r), 'the chat only hears that there is something')
+        q, = self.asks()
+        self.assertEqual(q['about']['why'], [{'text': 'Your own Antigravity settings there may let it act without asking you first:', 'items': self.LIFTS[0]}])
+        self.answer(0)
+        self.until(r['id'], 'working')
+        (_, req), = self.f.verbs('start')
+        self.assertEqual((req['asks'], req['lifts']), (True, 'k1'))
+        self.assertNotEqual(self.start(agent='antigravity', name='Two').get('state'), 'waiting')
+        self.f.lifts = (['Allowed: command(*)'], 'k2')
+        self.assertEqual(self.start(agent='antigravity', name='Three').get('state'), 'waiting')
+        self.assertNotEqual(self.start(agent='codex', name='Four').get('state'), 'waiting')
+
+    def test_a_no_to_them_starts_nothing(self):
+        self.make()
+        self.f.lifts = self.LIFTS
+        did = self.start(agent='antigravity')['id']
+        self.answer(1)
+        self.assertEqual((self.check(did)['state'], self.starts()), ('failed', []))
+        self.assertIn('said no', self.no(409, self.start, agent='antigravity', name='Two'))
+
+    def test_settings_that_cannot_be_opened_end_it_without_a_question(self):
+        self.make()
+        self.f.lifts = (['~/.gemini/config/plugins'], None)
+        self.assertIn('~/.gemini/config/plugins', self.no(409, self.start, agent='antigravity'))
+        self.assertEqual((self.asks(), self.starts()), ([], []))
+        self.f.lifts = self.LIFTS
+        did = self.start(agent='antigravity')['id']
+        self.f.lifts = (['~/.gemini/config/plugins'], None)
+        self.answer(0)
+        self.assertEqual((self.check(did)['state'], self.asks(), self.starts()), ('failed', [], []))
+
+    def test_a_computer_that_cannot_say_is_asked_about_too(self):
+        self.make()
+        self.f.lifts = None
+        did = self.start(agent='antigravity')['id']
+        self.assertIn("couldn't check", self.asks()[0]['questions'][0]['question'])
+        self.answer(0)
+        self.until(did, 'working')
+        self.assertNotIn('lifts', self.f.verbs('start')[0][1])
 
     def test_an_app_can_say_who_what_and_why(self):
         self.asked(model='gpt-5.5')

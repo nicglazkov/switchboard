@@ -1542,7 +1542,7 @@ impl BoardView {
             .filter(|(a, st)| Self::ready(a, st))
             .map(|(a, _)| if a.default { a.agent.name().into() } else { format!("{} ({})", a.name, a.agent.name()) })
             .collect();
-        accounts.extend(Self::acp_here(c.app).iter().filter(|a| a.ready()).map(|a| a.agent.name().into()));
+        accounts.extend(Self::acp_here(c.app).iter().filter(|a| a.counts()).map(|a| a.agent.name().into()));
         let or = |v: Vec<String>, none: &str| if v.is_empty() { none.into() } else { hostsetup::and_list(&v) };
         let mut has = vec![
             col("Your devices", format!("{}. Change it in Settings, Devices.", or(there, "Nothing yet")), None),

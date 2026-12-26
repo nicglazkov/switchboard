@@ -68,8 +68,8 @@ never by a full path:
   a folder it was already let into. For any other folder, `/api/new` and `/api/continue` answer 409 with
   `need: "trust"` and the folder. The app then shows the folder and sends `trust: true` once the user says yes,
   which writes the same answer that accepting Claude's own prompt would. A folder the user once said no to is
-  asked again and never opened silently. For an OpenCode chat the same answer comes in every folder that brings OpenCode settings of
-  its own, with `own`: `new`, `changed` or `unsure`. The computer checks it at each start too.
+  asked again and never opened silently. For an OpenCode or GitHub Copilot chat the same answer comes in every folder that brings
+  settings of its own for that agent, with `own`: `new`, `changed` or `unsure`. The computer checks it at each start too.
 - **macOS privacy.** Desktop, Documents, Downloads and iCloud Drive are behind macOS's Files and Folders switches.
   A folder the helper is not let into comes back as `blocked: "privacy"` with a hint, not as an empty list.
   `privacy_settings` opens that pane on the Mac's own screen.
@@ -90,7 +90,7 @@ Routes:
 - `GET /api/folder_check/<m>?folder=`: answers `yes`, `ask` or `no`.
 - `POST /api/machines {op: "roam"}`: turns "Anywhere in home" on or off.
 - `POST /api/machines {op: "agy_answers"}`: whether the questions of that computer's Antigravity chats may be answered from
-  Switchboard. `opencode_answers` is the same for its OpenCode chats. Off until someone turns it on. Claude's prompts go by the file `answer.on` only.
+  Switchboard. `opencode_answers` is the same for its OpenCode chats and `copilot_answers` for its GitHub Copilot chats. Off until someone turns it on. Claude's prompts go by the file `answer.on` only.
 - `POST /api/privacy_settings {machine}`: opens the Files and Folders pane on that Mac's screen.
 
 ### Optional settings

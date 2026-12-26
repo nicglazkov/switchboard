@@ -744,7 +744,7 @@ class OddBodiesTest(unittest.TestCase):
              '/api/library/update': ['tool', 'auto', 'when'], '/api/live': ['job', 'token'], '/api/job/cancel': ['job'],
              '/api/flags': ['machine', 'sid', 'want'], '/api/devices': ['token', 'name'], '/api/widget-token': ['token', 'name'],
              '/api/privacy_settings': ['machine'],
-             '/api/machines': ['op', 'machine', 'label', 'root', 'names', 'name', 'target', 'roam', 'agy_answers', 'opencode_answers', 'os']}
+             '/api/machines': ['op', 'machine', 'label', 'root', 'names', 'name', 'target', 'roam', 'agy_answers', 'opencode_answers', 'copilot_answers', 'os']}
 
     def test_no_wrong_type_is_a_server_error(self):
         sid = 'aa' * 4 + '-1111-2222-3333-444444444444'
@@ -759,7 +759,7 @@ class OddBodiesTest(unittest.TestCase):
                 'label': 'x', 'names': ['desk', 'tower']}
         bad = [[], {}, 5, 'x', None, True, [1, 'a'], {'a': []}]
         for path, keys in self.PATHS.items():
-            for op in {'/api/machines': ['rename', 'root', 'roam', 'agy_answers', 'opencode_answers', 'order', 'remove'], '/api/groups': ['create', 'update', 'add', 'move']}.get(path, [None]):
+            for op in {'/api/machines': ['rename', 'root', 'roam', 'agy_answers', 'opencode_answers', 'copilot_answers', 'order', 'remove'], '/api/groups': ['create', 'update', 'add', 'move']}.get(path, [None]):
                 for verb in ['resume', 'keep', 'star', 'link', 'rename', 'handoff', 'stop', 'fresh'] if path == '/api/action' else [None]:
                     for event in ['ping', 'held', 'prompt'] if path == '/api/event' else [None]:
                         for k in keys:

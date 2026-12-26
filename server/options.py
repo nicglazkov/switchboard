@@ -69,7 +69,7 @@ LATER = (('stop-check-2026-12', ('ai_stop_check',)),)
 LATER_KEYS = tuple(k for _, keys in LATER for k in keys)
 # Options that start off on every server, new or not: an install only has one once the user turns it on.
 OFF_KEYS = ('setup_shared_context', 'setup_own_codex')
-SENT = KEYS + ('antigravity', 'opencode', 'compact_at', 'summary_model', 'chat_starts')  # what a poll tells the computers
+SENT = KEYS + ('antigravity', 'opencode', 'copilot', 'compact_at', 'summary_model', 'chat_starts')  # what a poll tells the computers
 MIGRATIONS = (MIGRATION,) + tuple(name for name, _ in LATER)
 # In prefs.json: true where whatever is on was chosen, because the settings started off or the person was asked. Installs
 # from before #276 was fixed don't have it, and are asked once whether to keep what that bug turned on (asked).
@@ -226,11 +226,11 @@ def clean(d):
 
 def sent(prefs, wait=()):
     """What every computer's helper hears of them, without the ones in `wait`. One setting of the server, `antigravity`,
-    is two of the helper's: chats with it, and its questions as answer cards. OpenCode's are cards whenever its chats are on, and only a helper that hears
-    `opencode_chats` lists its chats: an app from before it would take them for Claude Code's. `chat_starts` is on until someone turns it off."""
-    on, oc = prefs.get('antigravity') is True, prefs.get('opencode') is True
+    is two of the helper's: chats with it, and its questions as answer cards. OpenCode's and GitHub Copilot's are cards whenever their chats are on, and only a helper that hears
+    `opencode_chats` or `copilot_chats` lists those chats: an app from before it would take them for Claude Code's. `chat_starts` is on until someone turns it off."""
+    on = prefs.get('antigravity') is True
     return dict({k: v for k, v in clean(prefs).items() if k not in wait}, **({} if 'antigravity' in wait else {'acp_chats': on, 'acp_cards': on}),
-                **({} if 'opencode' in wait else {'opencode_chats': oc}),
+                **{f'{k}_chats': prefs.get(k) is True for k in ('opencode', 'copilot') if k not in wait},
                 **({} if 'chat_starts' in wait else {'chat_starts': prefs.get('chat_starts') is not False}))
 
 

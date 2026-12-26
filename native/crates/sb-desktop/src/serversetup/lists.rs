@@ -546,7 +546,7 @@ impl BoardView {
         let t = c.t;
         let all: Vec<_> = SIGN_IN.into_iter().flat_map(|a| Self::accounts_here(c.app, a)).collect();
         let acp = Self::acp_here(c.app);
-        let ready = all.iter().filter(|(a, st)| Self::ready(a, st)).count() + acp.iter().filter(|a| a.ready()).count();
+        let ready = all.iter().filter(|(a, st)| Self::ready(a, st)).count() + acp.iter().filter(|a| a.counts()).count();
         let mut cards: Vec<_> = SIGN_IN.map(|a| self.agent_card(c, s, a)).into();
         cards.extend(acp.iter().map(|a| self.agy_card(c, s, a)));
         // The strip's own edges: setupscene.rs.
@@ -1060,6 +1060,11 @@ impl BoardView {
                     Agent::OpenCode => (
                         "OpenCode is installed".into(),
                         "Take it off with opencode uninstall in a terminal.".into(),
+                        None,
+                    ),
+                    Agent::Copilot => (
+                        "GitHub Copilot CLI is installed".into(),
+                        "Take it off by deleting copilot from the .local/bin folder in your home folder.".into(),
                         None,
                     ),
                     _ => ("Antigravity is signed in".into(), "Sign out in Antigravity itself.".into(), None),

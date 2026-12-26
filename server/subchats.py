@@ -13,6 +13,8 @@ What a chat may do is decided here from the computers' own lists, never from wha
   held, the parent's row gets a question (the same kind as a chat's own, docs/specs/2026-12-24-feature-push/answering.md),
   and the answer comes in by POST /api/answer. Yes and no are kept in subasks.json, for this parent and this agent, until
   the rules, the folder or the permissions are others;
+- a sub-chat that the person switched to another agent is the chat that took over (_now). What its parent writes goes there or
+  nowhere, never to the old one;
 - a parent may answer an ordinary question at the end of a report, since that is what a conversation is. Never a permission
   prompt, nor a question the person was asked."""
 import hashlib, json, os, re, threading
@@ -22,7 +24,7 @@ import durable
 import fleet as fleet_mod
 import flags as flags_mod
 
-CLAUDE, CODEX, ACP = 'claude', 'codex', fleet_mod.ACP
+CLAUDE, CODEX, AGY, ACP = 'claude', 'codex', 'antigravity', fleet_mod.ACP
 AGENTS = (CLAUDE, CODEX, *ACP)
 AGENT_WORD = {CLAUDE: 'Claude Code', CODEX: 'Codex', **{k: a['name'] for k, a in ACP.items()}}
 FEATURE = 'sub_chats'  # the server says it in GET /api/sessions, and each computer's helper in its own list: apps look at both
@@ -31,6 +33,7 @@ LINKS_KEEP = 3000
 HELD_KEEP, SAID_KEEP = 7 * 86400, 3000  # a start or message the person never answered; answers that are remembered
 SHOWN = 12               # rules named in a question; the others are counted
 SAME_FOR = 3600         # the same task asked for again this soon is the chat there is, also when that one is done
+WAKES = ('resume', 'relaunch', 'message', 'fresh', 'compact', 'continue', 'handover')  # jobs after which a chat goes on under a new id
 RUNS = ('idle', 'busy', 'waiting')  # the states of a chat that runs
 SAY_SAME = 120          # and the same message, this soon after it was sent
 TASK_MAX, SAY_MAX = 18_000, 18_000
@@ -42,6 +45,11 @@ NOTE = ('Another chat on {a} started you with the task above. The user did not t
 SAID = 'This message is from the chat that started you. The user did not type it.\n\n{text}'
 UNSURE = ('It may have started. Ask the user to look at the list in Switchboard before you start it again. To start another one '
           'anyway, give it a different name.')
+SWITCH_SLACK = 60       # seconds the old chat of a switch may look used after the new one: it is stopped once that one is there.
+                        # Also how long the new one may take to be on the list
+WAKE_LOOKS, WAKE_EVERY = 20, 0.25  # a chat that asks right after it was woken is looked for this often, this many seconds apart
+WAKE_KEEP = 10          # seconds until what a finished job made is written down for sure
+NOT_YET = "Switchboard doesn't know yet whether this chat started that one, because it was only just woken."
 NO_CHAT = 'No sub-chat of this chat has that id.'
 NEWER = 'To answer, open the newest Switchboard app on a computer.'  # for apps that can't show the question: they show `needs` only
 
@@ -118,6 +126,13 @@ def digest(x):
 def clip(s, n):
     s = ' '.join(str(s or '').split())
     return s if len(s) <= n else s[:n - 1].rstrip() + '\u2026'
+
+
+class Unsure(Exception):
+    """The person switched a sub-chat, and nobody can say for sure which chat it is now. soon: it may be clear in a moment."""
+    def __init__(self, why, soon=False):
+        super().__init__(why)
+        self.soon = soon
 
 
 class SubChats:
@@ -205,6 +220,91 @@ class SubChats:
             up = parents.get(key)
             key = up[0] if up and up[1] in self.dispatch.LINKS else None
         return out
+
+    # ---- a switch to another agent
+    def _now(self, name, sid):
+        """(computer, row) of the chat that took over from this one, or None when the person never switched it. Unsure when that
+        can't be said: the caller then writes to nobody, and never to the old chat."""
+        machines, threads, me = self.app.fleet.snapshot()['machines'], self.dispatch.threads, ck(name, sid)
+        if threads:
+            threads.observe(machines, save=False)
+        parents, chats = self.dispatch._parents(), dict(threads.chats) if threads else {}
+        rows = {ck(m['name'], s['sid']): (m, s) for m in machines for s in m.get('sessions') or [] if isinstance(s.get('sid'), str)}
+        took = {}  # {chat: the one it took over from}, as the computers say it
+        for k, c in [*chats.items(), *((k, dict(s, machine=m['name'])) for k, (m, s) in rows.items())]:
+            if c.get('handover_of'):
+                took[k] = ck(c['machine'], c['handover_of'])
+        after = {}
+        for k, (up, how) in parents.items():
+            if how in self.dispatch.LINKS:
+                after.setdefault(up, []).append(k)
+        line = [me]  # this chat and all that came after it
+        for k in line:
+            line += [x for x in after.get(k, ()) if x not in line]
+        switched = any(k != me and (parents[k][1] == 'handover' or k in took) for k in line)
+        with self.app.jobs_lock:
+            jobs = [{k: j.get(k) for k in ('state', 'machine', 'sid', 'unclear', 'cancel', 'finished')} for j in self.app.jobs.values() if j.get('kind') == 'handover'
+                    and ck(*self.app._chat_of('handover', j.get('machine'), j.get('plan'))) in line]
+        for j in jobs:
+            if j['state'] not in ('done', 'error'):
+                if not j['cancel']:
+                    raise Unsure('The user is switching this chat to another agent right now.', soon=True)
+            elif j['state'] == 'done' and j['sid'] and ck(j['machine'], j['sid']) not in line or not switched and (j['state'] == 'done' or j['unclear']):
+                if j['state'] == 'done' and self.app.clock() - (j['finished'] or 0) < SWITCH_SLACK:
+                    raise Unsure("The user just switched this chat to another agent, and the new chat isn't on the list yet.", soon=True)
+                raise Unsure("The user switched this chat to another agent, and Switchboard can't find the new chat.")
+        if any(up in line and k not in line for k, up in took.items()):  # the person took the two apart, say
+            raise Unsure("The user switched this chat to another agent, and the new chat doesn't belong to it on the board.")
+        if not switched:
+            return None
+        ends = [k for k in line if not after.get(k)]
+        if len(ends) != 1:
+            raise Unsure('The user switched this chat to another agent, and more than one chat goes on from it.')
+        m, s = rows.get(ends[0], (None, None))
+        if s is None:
+            raise Unsure("The user switched this chat to another agent, and the new chat isn't on the list.")
+        if not m.get('online') or m.get('agents_ok') is False:
+            raise Unsure(f"The user switched this chat to another agent, and {self.app._label(m['name'])} can't say how the new chat is right now.", soon=True)
+        used = lambda k: (chats.get(k) or {}).get('ended') or 0
+        if any(used(k) > used(ends[0]) + SWITCH_SLACK for k in line[:-1]):
+            raise Unsure('The user switched this chat to another agent, and has used the old chat since.')
+        return m['name'], s
+
+    def follow(self, did):
+        """The task of a sub-chat that the person switched goes on in the chat that took over. Unsure when that isn't clear."""
+        d = self.dispatch
+        with d.lock:
+            rec = dict(d.d.get(did) or {})
+        if not rec.get('sub') or not rec.get('sid'):  # (a message on its way has none, and still() looks before it goes out)
+            return
+        now = self._now(rec['machine'], rec['sid'])
+        if now is None:
+            return
+        name, row = now
+        agent = row.get('agent') or CLAUDE
+        # a message that failed is still one that failed. Else the task goes by what the new chat does
+        drop = ('bg_id',) if rec['state'] == 'failed' and rec.get('unsent') else d.PER_TURN + ('bg_id',)
+        new = {k: v for k, v in rec.items() if k not in drop}
+        new.update(machine=name, sid=row['sid'], url=row.get('url'), agent=agent, folder=row['folder'] if row.get('folder') is not None else rec.get('folder'),
+                   account=row.get('account') or (agent if agent in ACP else fleet_mod.ACCOUNT_DEFAULT),
+                   switched={'from': rec.get('agent') or CLAUDE, 'to': agent})
+        if drop != ('bg_id',):
+            new.update(state='working', launched=row.get('started') or self.app.clock())
+        with d.lock:
+            cur = d.d.get(did)
+            if cur is not None and (cur.get('sid'), cur.get('job')) == (rec['sid'], rec.get('job')):
+                d.d[did] = new
+                d._save()
+
+    @staticmethod
+    def switch_note(rec):
+        """What the parent is told about a switch, or ''."""
+        sw = rec.get('switched')
+        if not sw:
+            return ''
+        a, b = AGENT_WORD.get(sw['from'], 'another agent'), AGENT_WORD.get(sw['to'], 'another agent')
+        return (f'The user switched this chat from {a} to {b}, so {b} answers now.' if a != b else
+                f'The user switched this chat to a new {b} chat, which answers now.')
 
     # ---- the board
     def mark(self, machines):
@@ -353,6 +453,50 @@ class SubChats:
             raise self.HttpError(404, NO_CHAT)
         return rec
 
+    def _askers(self, did):
+        """The chat that started this task, or whose start or message the person is asked about. Nobody for a task that isn't a sub-chat's."""
+        with self.dispatch.lock:
+            self.dispatch._need()
+            rec = self.dispatch.d.get(did) or {}
+            ups = [rec.get('from') or {}] if rec.get('sub') else []
+        with self.lock:
+            ups += [self.held[did]] if did in self.held else []
+        return {ck(u.get('machine'), u.get('sid')) for u in ups}
+
+    def _waking(self, did, name, sid):
+        """Can't it be said yet whether this caller started that task? A Claude chat goes on under a new id when it is woken, and may ask
+        something before its job says which id that is. Only while the chat that did start the task is being woken on the caller's
+        computer: any other caller gets its no at once. 'made': the job is done, and only the list doesn't have the new chat yet."""
+        ups, me, parents = self._askers(did), ck(name, sid), self.dispatch._parents()
+        if not ups or ups & set(self._line(me, parents)):
+            return False
+        now = self.app.clock()
+        with self.app.jobs_lock:
+            jobs = [(ck(*self.app._chat_of(j.get('kind'), j.get('machine'), j.get('plan'))), j.get('sid')) for j in self.app.jobs.values()
+                    if j.get('machine') == name and j.get('kind') in WAKES and (j.get('out') or j.get('inner')) and
+                    (j.get('state') not in ('done', 'error') or j['state'] == 'done' and now - (j.get('finished') or 0) < WAKE_KEEP)]
+        jobs = [new for old, new in jobs if new in (None, sid) and old != me and ups & set(self._line(old, parents))]
+        return 'made' if sid in jobs else bool(jobs)
+
+    def woken(self, did, src):
+        """Wait a moment for a caller that was only just woken. False: it still can't be said whether the task is its own. Nothing is
+        locked meanwhile, and mine() has the last word all the same."""
+        if not self._askers(did):
+            return True
+        name, sid = self._caller(src)
+        for _ in range(WAKE_LOOKS):
+            waking = self._waking(did, name, sid)
+            if not waking:
+                return True
+            if waking == 'made':  # a link counts once both chats have been listed
+                self.app.fleet.look(name)
+                if self.dispatch.threads:
+                    self.dispatch.threads.observe(self.app.fleet.snapshot()['machines'], save=False)
+                if not self._waking(did, name, sid):
+                    return True
+            self.app.sleep(WAKE_EVERY)
+        return not self._waking(did, name, sid)
+
     def _on(self):
         if not self.app.prefs()['chat_starts']:
             raise self.HttpError(409, 'The user turned off chats that start chats, in Settings. They can still start one under this chat themselves.')
@@ -429,9 +573,33 @@ class SubChats:
                 out.append((f'rules {agent} {digest([sorted(rules), unread])[:24]}', '\n'.join(said)))
             if not (here or inside):
                 out.append((f'folder {agent} {target} {folder}', f"It would work in {folder or 'the Claude folder'} on {self.app._label(target)}, outside this chat's folder."))
+        if agent == AGY:
+            out += self._lifts(target, folder)
         if tell:
             out += self._wider(up, *tell)
         return out
+
+    def _lifts(self, name, folder):
+        """What the person's own Antigravity settings on that computer let a chat there do without a question, as a need of _needs. Its
+        helper goes by the same key (agy_lifts in sb.py), so a yes counts there until one of them changes."""
+        try:
+            r = self.app._call(name, {'verb': 'chat_rules', 'agent': AGY, 'folder': folder or ''}, timeout=20)
+            says, key = [x['text'] for x in r['rules']], r['lifts']
+            more = max(r.get('count') or 0, len(says)) - SHOWN
+            if not isinstance(key, (str, type(None))):
+                raise ValueError
+        except (self.HttpError, KeyError, TypeError, ValueError):
+            return [(f'lifts {name} unread', "Switchboard couldn't check whether your own Antigravity settings there let it act without asking you first.")]
+        if key is None:  # a yes could not be kept to what is there now, so there is nothing to ask
+            raise self.HttpError(409, f"{self.app._label(name)} can't read all of this, so nobody can tell what it lets Antigravity do without asking the user: "
+                                      f"{clip(', '.join(says), 300)}. So nothing was started or sent. The user can start an Antigravity chat themselves.")
+        lines = [f'- {clip(x, 200)}' for x in says[:SHOWN]] + [f'- and {more} more'] * (more > 0)
+        return [(f'lifts {name} {key}', '\n'.join(['Your own Antigravity settings there may let it act without asking you first:'] + lines))] if key else []
+
+    @staticmethod
+    def _agreed(needs):
+        """For the helper: the key of _lifts among needs that the person said yes to."""
+        return next(({'lifts': k.split(' ')[-1]} for k, _ in needs if k.startswith('lifts ') and not k.endswith(' unread')), {})
 
     def _wider(self, up, rec, said):
         """What a sub-chat may do that its parent may not now, as a need of _needs. What a message starts it with counts, and
@@ -440,8 +608,14 @@ class SubChats:
         self.app.fleet.look(name)
         row, limits = self.app._session(name, sid, look=True)[1], []
         ours = self.app._runs_with(up)[0] if up.get('agent') != CODEX else codex_extras(up)
-        if rec.get('agent') in ACP:  # it asks before each step, and has no limits that could be missing unseen (_needs)
-            return []
+        if rec.get('agent') in ACP:
+            if not rec.get('switched'):  # it asks before each step, and has no limits that could be missing unseen (_needs)
+                return []
+            # the person's own chat goes by the person's rules, and nothing there tells who wrote. So every message is asked about, also
+            # the same words again (told)
+            word = AGENT_WORD[rec['agent']]
+            return [(f"wider {digest([name, sid, 'switched', said, rec.get('told') or 0])[:32]}",
+                     f"You switched this chat to {word}. It follows your own {word} settings, also for what another chat writes to it.")]
         if rec.get('agent') == CODEX:
             has = codex_extras(row)
             runs = max(codex_runs(row.get('now')), ALL if (row.get('flags') or {}).get('bypass') else codex_runs(row.get('flags')))
@@ -466,6 +640,13 @@ class SubChats:
         if not any((x.get('by') or {}).get('app') == 'chat' for x in plan.get('said') or [] if isinstance(x, dict)):
             return
         sid = (plan.get('req') or {}).get('sid')
+        self.app.fleet.look(name)
+        try:
+            moved = self._now(name, sid) and 'The user switched this chat to another agent meanwhile.'
+        except Unsure as e:
+            moved = str(e)
+        if moved:
+            raise self.HttpError(409, f'{moved} So the message was kept back.')
         with self.dispatch.lock:
             rec = next((dict(r) for r in self.dispatch.d.values() if r.get('sub') and r['machine'] == name and r.get('state') == 'starting'
                         and (r.get('before') or {}).get('sid') == sid), None)
@@ -473,7 +654,7 @@ class SubChats:
             return
         home, up = self._live(self._goes_on((rec.get('tell') or {}).get('from') or rec['from']))
         needs = self._needs(home, up, rec.get('agent') or CLAUDE, name, rec.get('folder'), rec.get('account'),
-                            (dict(rec, sid=sid), (rec.get('tell') or {}).get('text')))
+                            (dict(rec, sid=sid, told=(rec.get('told') or 1) - 1), (rec.get('tell') or {}).get('text')))
         if self._open_needs(home, up['sid'], needs):
             raise self.HttpError(409, 'That chat may do more than the chat that wrote to it may now, so the message was kept back. Sent again, it is '
                                       'held and the user is asked.')
@@ -501,7 +682,7 @@ class SubChats:
         if said and not said['yes']:
             raise self.HttpError(409, f"The user said no to {'this chat' if start else 'this message'}, so nothing was {'started' if start else 'sent'}. "
                                       "Don't ask for it another way. Do the work here, or tell the user what is left.")
-        title, word = clip(up.get('title') or 'A chat', 80), {CLAUDE: 'a Claude', CODEX: 'a Codex', **{k: f"an {a['name']}" for k, a in ACP.items()}}[agent]
+        title, word = clip(up.get('title') or 'A chat', 80), {CLAUDE: 'a Claude', CODEX: 'a Codex', **{k: f"a{'' if a['name'][0] == 'G' else 'n'} {a['name']}" for k, a in ACP.items()}}[agent]
         lead = (f"“{title}” wants to start {word} chat: “{clip(body['task'], 200)}”" if start else
                 f"“{title}” wants to write to its chat “{clip(more.get('name'), 80)}”: “{clip(body['text'], 200)}”")
         yes, no = ('Start it anyway', "Don't start") if start else ('Send it anyway', "Don't send")
@@ -534,7 +715,8 @@ class SubChats:
             h = self.held[did]
         what = 'before this chat starts' if h['kind'] == 'start' else 'before your message goes out'
         out = {'ok': True, 'id': did, 'state': 'waiting', 'sub': True, 'agent': h.get('agent'), 'name': h.get('name'),
-               'note': f"Waiting for the user {what}. {h['q']['line']} The question is in Needs you, and only the user can answer it."}
+               'note': (h['switched'] + ' ' if h.get('switched') else '') +
+                       f"Waiting for the user {what}. {h['q']['line']} The question is in Needs you, and only the user can answer it."}
         return out if h['kind'] == 'start' else dict(out, note=f"Your message waits for the user. {out['note']}")
 
     def _theirs(self, h, name, sid):
@@ -736,6 +918,7 @@ class SubChats:
             if there_is:
                 return there_is
             self._room(home, up['sid'], did)
+            plan['req'].update(self._agreed(needs))
             needs = self._open_needs(home, up['sid'], needs)
             if needs:
                 return self._hold('start', did, dict(body, id=did), home, up, agent, needs,
@@ -860,18 +1043,28 @@ class SubChats:
         if mid is not None and not (isinstance(mid, str) and MESSAGE_RE.fullmatch(mid)):
             raise self.HttpError(400, 'bad message id')
         said = hashlib.sha256(text.strip().encode()).hexdigest()[:24]
+        self.app.need_jobs()
+        if not self.woken(did, body.get('from')):
+            raise self.HttpError(409, f'{NOT_YET} Nothing was sent. Send it again in a few seconds.')
         with self.going:
             last = self.mine(did, body.get('from')).get('tell') or {}
             self._on()
+            self.app.need_jobs()  # a switch may be on its way
+            self.app.fleet.look(self.mine(did, body.get('from'))['machine'])
+            try:
+                self.follow(did)
+            except Unsure as e:
+                raise self.HttpError(409, f"{e} So nothing was sent. {'Try again in a minute.' if e.soon else 'Ask the user which chat to use.'}")
             d.status(did)  # what it does now
             rec = self.mine(did, body.get('from'))
+            told = {'note': self.switch_note(rec)} if rec.get('switched') else {}
             state, lost = rec['state'], rec['state'] == 'failed' and bool(rec.get('unsent'))
             if lost and rec.get('unsure') and last.get('text') == said and self.app.clock() - last['at'] < SAY_SAME:
                 raise self.HttpError(409, 'Nobody knows whether this message arrived. Ask the user to look at that chat before you send it again.')
             if mid and mid == last.get('id') and (not lost or last.get('text') != said):
                 if last.get('text') != said:
                     raise self.HttpError(409, 'That message id was used for another message.')
-                return {'ok': True, 'id': did, 'state': 'working'}
+                return {'ok': True, 'id': did, 'state': 'working', **told}
             if not lost and last.get('text') == said and (state in ('starting', 'working') or self.app.clock() - last['at'] < SAY_SAME):
                 return {'ok': True, 'id': did, 'state': state if state != 'starting' else 'working', 'again': True,
                         'note': 'You sent this message already, so it was not sent again.'}
@@ -890,11 +1083,13 @@ class SubChats:
             if held and not held.get('over') and held.get('said') != said:
                 raise self.HttpError(409, 'Another message to that chat waits for the user. Wait with check until they answered.')
             self._room(home, up['sid'], did)
-            needs = self._open_needs(home, up['sid'], self._needs(home, up, rec.get('agent') or CLAUDE, rec['machine'], rec.get('folder'),
-                                                                 rec.get('account') if rec.get('agent') not in ACP else None, (rec, said)))
+            needs = self._needs(home, up, rec.get('agent') or CLAUDE, rec['machine'], rec.get('folder'),
+                                rec.get('account') if rec.get('agent') not in ACP else None, (rec, said))
+            agreed, needs = self._agreed(needs), self._open_needs(home, up['sid'], needs)
             if needs:
                 return self._hold('tell', did, dict(body, id=mid or 'm-' + os.urandom(8).hex()), home, up, rec.get('agent') or CLAUDE, needs,
-                                  {'model': None, 'machine': rec['machine'], 'folder': rec.get('folder') or ''}, said=said, name=rec.get('name'))
+                                  {'model': None, 'machine': rec['machine'], 'folder': rec.get('folder') or ''}, said=said, name=rec.get('name'),
+                                  switched=told.get('note'))
             try:  # what it said last, so that this isn't taken for its answer
                 r = self.app._call(rec['machine'], {'verb': 'report', 'sid': rec['sid']}, timeout=20)
                 old = {'text': r.get('text') or '', 'at': r.get('at')}
@@ -905,12 +1100,13 @@ class SubChats:
                 if was is None:
                     raise self.HttpError(404, NO_CHAT)
                 new = {k: v for k, v in was.items() if k not in d.PER_TURN + ('sid', 'url', 'bg_id')}
-                new.update(state='starting', job=None, tell={'id': mid, 'text': said, 'at': self.app.clock(), 'from': {'machine': home, 'sid': up['sid']}}, old=old,
+                new.update(state='starting', job=None, told=(was.get('told') or 0) + 1,
+                           tell={'id': mid, 'text': said, 'at': self.app.clock(), 'from': {'machine': home, 'sid': up['sid']}}, old=old,
                            before={k: was.get(k) for k in ('sid', 'url')})
                 d.d[did], d.arriving[did] = new, threading.Event()  # (arriving: it is not lost for having no job yet)
                 d._save()
             try:
-                r = self._say(rec, SAID.format(text=text.strip()), 'm-' + os.urandom(8).hex() if lost else mid)  # (the job of the old id failed)
+                r = self._say(rec, SAID.format(text=text.strip()), 'm-' + os.urandom(8).hex() if lost else mid, agreed)  # (the job of the old id failed)
                 if r.get('ok') is False:
                     raise self.HttpError(409, r.get('error') or 'It could not take the message.')
                 with d.lock:
@@ -925,12 +1121,12 @@ class SubChats:
                 with d.lock:
                     d.arriving.pop(did).set()
         self._went(did)
-        return {'ok': True, 'id': did, 'state': 'working'}
+        return {'ok': True, 'id': did, 'state': 'working', **told}
 
-    def _say(self, rec, text, mid):
+    def _say(self, rec, text, mid, agreed=None):
         name, sid = rec['machine'], rec['sid']
         if rec.get('agent') != CODEX:
-            return self.app.message({'machine': name, 'sid': sid, 'text': text, 'when': 'idle', 'id': mid}, 'chat', None)
+            return self.app.message({'machine': name, 'sid': sid, 'text': text, 'when': 'idle', 'id': mid}, 'chat', None, agreed)
         _, s = self.app._session(name, sid, look=True)
         if s.get('kind') == 'interactive' and s.get('status') not in (None, 'stopped'):
             raise self.HttpError(409, f'The user has this chat open in a terminal on {self.app._label(name)}, so only they can write to it now.')

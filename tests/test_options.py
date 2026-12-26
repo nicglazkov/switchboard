@@ -96,8 +96,8 @@ class ServerOptionsTest(unittest.TestCase):
 
     def test_every_poll_carries_them(self):
         app = app_at(Path(mkdtemp()))
-        app.post('/api/prefs', dict({k: False for k in KEYS}, antigravity=False, opencode=False))
-        self.assertEqual(app.fleet._list_req(app.fleet.machines['desk'])['options'], {k: False for k in (*KEYS, 'acp_chats', 'acp_cards', 'opencode_chats')})
+        app.post('/api/prefs', dict({k: False for k in KEYS}, antigravity=False, opencode=False, copilot=False))
+        self.assertEqual(app.fleet._list_req(app.fleet.machines['desk'])['options'], {k: False for k in (*KEYS, 'acp_chats', 'acp_cards', 'opencode_chats', 'copilot_chats')})
         app.post('/api/prefs', {'ai_chat_names': True})
         self.assertTrue(app.fleet._list_req(app.fleet.machines['desk'])['options']['ai_chat_names'])
 

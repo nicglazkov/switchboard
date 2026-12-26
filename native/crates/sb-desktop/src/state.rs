@@ -2369,7 +2369,7 @@ impl AppState {
         );
     }
 
-    // ---------- Antigravity (#95) and OpenCode (#715) ----------
+    // ---------- Antigravity (#95), OpenCode (#715) and GitHub Copilot (#716) ----------
 
     /// Stop in such a chat: its answer ends and the chat goes on.
     fn stop_answer(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -3710,13 +3710,14 @@ impl AppState {
         );
     }
 
-    /// This agent's chats (Antigravity, OpenCode), on or off for every computer. None: the prefs aren't read yet, or
+    /// This agent's chats (Agent::ACP), on or off for every computer. None: the prefs aren't read yet, or
     /// the server has no such setting.
     pub fn acp_chats(&self, agent: Agent) -> Option<bool> {
         let p = self.prefs.as_ref()?;
         match agent {
             Agent::Antigravity => p.antigravity,
             Agent::OpenCode => p.opencode,
+            Agent::Copilot => p.copilot,
             _ => None,
         }
     }
@@ -3733,6 +3734,7 @@ impl AppState {
             if let Some(p) = st.prefs.as_mut() {
                 match agent {
                     Agent::OpenCode => p.opencode = v,
+                    Agent::Copilot => p.copilot = v,
                     _ => p.antigravity = v,
                 }
             }

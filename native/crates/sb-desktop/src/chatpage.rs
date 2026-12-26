@@ -834,8 +834,11 @@ impl ChatPage {
         }
         let hint = match &self.rest {
             Some(r) => r.no_message.unwrap_or("Write a message"),
-            None if self.whose(cx) == Agent::OpenCode => "Write to OpenCode",
-            None => "Write to Antigravity",
+            None => match self.whose(cx) {
+                Agent::OpenCode => "Write to OpenCode",
+                Agent::Copilot => "Write to GitHub Copilot",
+                _ => "Write to Antigravity",
+            },
         };
         if self.hint.replace(hint) != Some(hint) {
             input.update(cx, |i, cx| i.set_placeholder(hint, window, cx));

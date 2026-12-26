@@ -269,10 +269,30 @@ class TranscriptTest(RpcBase):
 
     def test_older_messages_come_past_a_stretch_with_none(self):
         noise = [{'type': 'file-history-snapshot', 'data': 'n' * 5000}] * (self.sb.CHAT_WINDOW * 3 // 5000)
-        self.write([assistant('2026-10-01T00:00:01Z', 'first')] + noise + [assistant('2026-10-01T00:00:02Z', 'last')])
+        self.write([assistant('2026-10-01T00:00:01Z', 'first')] + noise + [user('2026-10-01T00:00:02Z', 'last')])
         r = self.read()
         self.assertEqual([i['text'] for i in r['items']], ['last'])
         self.assertEqual([i['text'] for i in self.read(before=r['start'])['items']], ['first'])
+
+    def test_a_first_look_has_what_the_person_asked(self):
+        # one long file read after the only message: what Claude Code writes down with it fills a window by itself
+        say = lambda n: entry('assistant', f'2026-10-01T00:00:0{n}Z', uuid=f't{n}', message={'content': [{'type': 'text', 'text': f'Step {n}'}]})  # noqa: E731
+        fill = lambda size: [{'type': 'attachment', 'data': 'n' * 5000}] * (size // 5000)  # noqa: E731
+        ask = user('2026-10-01T00:00:01Z', 'Which day is it?', uuid='u1')
+        self.write([ask, say(2), *fill(self.sb.CHAT_WINDOW), say(3)])
+        r = self.read()
+        self.assertEqual([i['text'] for i in r['items']], ['Which day is it?', 'Step 2', 'Step 3'])
+        self.assertFalse(r['more'])
+        # not without end: past CHAT_ASKED it comes with the older messages, as before
+        self.write([ask, say(2), *fill(self.sb.CHAT_ASKED + self.sb.CHAT_WINDOW * 2), say(3)])
+        r = self.read()
+        self.assertEqual(([i['text'] for i in r['items']], r['more']), (['Step 3'], True))
+        self.assertGreater(r['start'], 0)
+        seen = []
+        while r['more']:
+            r = self.read(before=r['start'])
+            seen = [i['text'] for i in r['items']] + seen
+        self.assertEqual(seen, ['Which day is it?', 'Step 2'])
 
     def test_long_text_keeps_its_start_and_end(self):
         for ch in ('x', '\\', '"', '\n', '\u00e9', '\U0001f600', 'a\\"\U0001f600'):
@@ -359,7 +379,7 @@ class TranscriptTest(RpcBase):
         rows += [tool('2026-10-01T00:00:03Z', 'Bash', {'command': 'cat log'}, 'tu1'),
                  result('2026-10-01T00:00:04Z', 'tu1', 'a\n' * 20_000 + 'one walrus\n' + 'b\n' * 20_000)]
         self.write(rows)
-        with mock.patch.object(self.sb, 'CHAT_FIND_S', 0):  # a window an answer
+        with mock.patch.object(self.sb, 'CHAT_FIND_S', -1):  # a window an answer (with 0, Windows' clock lets it read more)
             got, n, _ = self.find('waLRus')
         self.assertEqual([k for k, _ in got], ['user', 'result'])
         self.assertEqual(got[0][1], 'The Walrus came first')

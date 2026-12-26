@@ -143,17 +143,20 @@ The apps don't list waiting tasks yet, so you can't cancel one there.
 ## Chats a chat starts next to it
 
 Ask a Claude Code or Codex chat for a second opinion, or for another model, and it can start another chat with Claude
-Code, Codex, Antigravity or OpenCode. For example: "have Codex review this diff". The new chat belongs to the one that started it.
+Code, Codex, Antigravity, OpenCode or GitHub Copilot. For example: "have Codex review this diff". The new chat belongs to the one that started it.
 It isn't hidden like a sent task, and the apps can show it under its parent. Older apps show it as a normal chat.
 
-- **Permissions**: it gets no more than its parent has at that moment. An OpenCode chat always asks, and doesn't start where your
-  own OpenCode settings allow things without a question. An Antigravity chat asks before it changes files or runs commands. From
-  0.9.31 on, Switchboard makes sure of that before each message, even if you picked Auto in Antigravity. What your own Antigravity
-  rules or its **Tool Permission** setting allow still goes without a question. A Codex chat started
+- **Permissions**: it gets no more than its parent has at that moment. An OpenCode or GitHub Copilot chat always asks. An OpenCode chat
+  doesn't start where your own OpenCode settings allow things without a question, nor a GitHub Copilot chat where you have hooks or plugins for it. An Antigravity chat asks before it changes files or runs commands. From
+  0.9.31 on, Switchboard makes sure of that before each message, even if you picked Auto in Antigravity. From 0.9.32 on, you're
+  asked before the chat starts if your own Antigravity settings could let it act without a question: a rule that allows something,
+  **Tool Permission** on anything but Request Review or Strict, a hook or a plugin, or a file Switchboard can't make sense of. Your answer
+  counts until those settings change. Then nothing more is sent to that chat until you say yes again. If a file or folder can't be opened at all, the chat doesn't start and says which one. A chat you start yourself
+  follows your settings, and Switchboard never changes them. A Codex chat started
   from a chat that accepts edits can only read until you allow more, because Codex can't allow edits and still ask about commands.
 - **Reading**: Codex can read any file you can read on that computer without asking. Claude asks before it reads outside its
   folder. A Codex chat started from Claude can do the same, and you get no extra question about it.
-- **Rules**: Codex, Antigravity and OpenCode don't read Claude Code's settings, so they don't follow its deny rules, ask rules or
+- **Rules**: Codex, Antigravity, OpenCode and GitHub Copilot don't follow Claude Code's settings, so they don't keep to its deny rules, ask rules or
   hooks. If the parent has any, or was started with blocked tools, you're asked first. The question in **Needs you** lists
   the rules, and you pick **Start it anyway** or **Don't start**. Your answer counts for that chat and that agent until the
   rules change. You're asked too when Switchboard can't read the rules.
@@ -167,13 +170,17 @@ It isn't hidden like a sent task, and the apps can show it under its parent. Old
   Only you can answer a permission prompt, or a question that was put to you.
 - **Follow-ups**: the parent can send it another message once it has reported. If the parent may do less by then, the
   message waits until you allow it. It can't write to your other chats.
+- **Switched to another agent**: when you switch one of these chats, its parent reads and writes to the chat that took over,
+  and is told which agent answers now. In an Antigravity, OpenCode or GitHub Copilot chat that you switched to, your own
+  settings count, so you're asked about each message from the parent. If Switchboard can't tell for sure which chat took over,
+  nothing is sent and the parent is told why.
 
 If macOS may ask before it opens the program on that Mac, nothing starts. The chat is told what to do there: run the program
 once in Terminal and choose Open.
 
 Ask the same chat for the same thing twice within an hour and it finds the chat that's already there. Antigravity has to be
-turned on in the settings, and on Windows it needs the Switchboard node. OpenCode has to be turned on too, and
-doesn't run on Windows yet. Antigravity and OpenCode chats can't start other chats.
+turned on in the settings, and on Windows it needs the Switchboard node. OpenCode and GitHub Copilot have to be turned on too, and
+don't run on Windows yet. Chats with these three can't start other chats.
 
 You can turn this off with the `chat_starts` setting. Chats then can't start or write to other chats. You can still start one under a chat yourself.
 It stays on that chat's account when the agent is the same, unless you pick another account.

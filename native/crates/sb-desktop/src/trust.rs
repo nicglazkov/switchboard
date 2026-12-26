@@ -33,7 +33,7 @@ pub fn words(shown: &str, declined: bool, on: &str, what: &str) -> Words {
     }
 }
 
-/// The same question for an Antigravity or OpenCode chat.
+/// The same question for a chat over ACP (Antigravity, OpenCode, GitHub Copilot).
 pub fn acp(agent: Agent, shown: &str, on: &str, own: Option<&str>) -> Words {
     let folder = if shown.is_empty() { "this folder" } else { shown };
     Words {
@@ -54,16 +54,42 @@ pub fn acp_says(agent: Agent, on: &str, own: Option<&str>) -> String {
         Some(_) => format!("Switchboard can't tell whether this folder on {on} has {name} settings of its own."),
         None => format!("{name} hasn't worked in this folder on {on} yet."),
     };
-    // (OC_RUNS in agent/sb.py says the same to other apps)
-    let runs = match agent {
-        Agent::OpenCode => {
-            " If this folder has OpenCode plugins or MCP servers of its own, they start right away. They are programs that can do anything you can on this computer, and Switchboard can't ask you first. Say yes only if you trust who made this project."
+    // (OC_RUNS and COP_RUNS in agent/sb.py say the same to other apps)
+    let list: &[&str] = match agent {
+        Agent::OpenCode => &["Plugins and MCP servers in this folder start right away, without asking you."],
+        Agent::Copilot => &[
+            "Hooks in this folder can answer Copilot's questions for you.",
+            "Hooks and tool servers in it can start without asking you.",
+        ],
+        _ => {
+            return format!(
+                "{lead} If you say yes, {name} can read and change the files in this folder. That covers only this folder and the ones inside it."
+            );
         }
-        _ => "",
     };
+    let list: String = list.iter().map(|x| format!("\n{DOT}{x}")).collect();
     format!(
-        "{lead} If you say yes, {name} can read and change the files in this folder.{runs} That covers only this folder and the ones inside it."
+        "{lead} If you say yes:{list}\n{DOT}{name} can read and change the files in this folder and the ones inside it.\nPrograms that start this way can do anything you can on this computer. Say yes only if you trust who made this project."
     )
+}
+
+/// What a line of a list starts with in `Words::body`.
+const DOT: &str = "\u{2022} ";
+
+/// Such a text with its list drawn as one. The caller sets the size and the colour.
+pub fn lines(text: &str) -> Div {
+    div().min_w_0().flex().flex_col().gap(px(5.)).children(text.lines().map(|l| {
+        match l.strip_prefix(DOT) {
+            Some(x) => div()
+                .flex()
+                .items_start()
+                .gap(px(7.))
+                .pl(px(4.))
+                .child(div().flex_none().child(DOT.trim_end()))
+                .child(ui::wrap(x.to_string()).flex_1()),
+            None => ui::wrap(l.to_string()),
+        }
+    }))
 }
 
 /// The card itself, with its two buttons. The caller places it (over the board, or over the New sheet).
@@ -127,7 +153,7 @@ pub fn card(
                 .text_color(t.ink2)
                 .child(ui::wrap(shown.to_string())),
         )
-        .child(ui::wrap(w.body).text_size(px(12.5)).line_height(relative(1.5)).text_color(t.dim))
+        .child(lines(&w.body).text_size(px(12.5)).line_height(relative(1.5)).text_color(t.dim))
         .children(w.declined.map(|d| {
             div()
                 .px(px(10.))
@@ -178,8 +204,16 @@ mod tests {
             let w = super::acp(Agent::OpenCode, "code/site", "Studio", own);
             assert_eq!(w.title, "Let OpenCode work in code/site?");
             assert!(w.body.starts_with(first), "{}", w.body);
-            assert!(w.body.contains("they start right away") && w.body.contains("Say yes only if you trust who made"));
+            assert!(
+                w.body.contains("\n\u{2022} Plugins and MCP servers in this folder start right away")
+                    && w.body.contains("Say yes only if you trust who made")
+            );
         }
+        let cop = super::acp_says(Agent::Copilot, "Studio", Some("new"));
+        assert!(
+            cop.starts_with("This folder on Studio has GitHub Copilot settings of its own.")
+                && cop.contains("\n\u{2022} Hooks in this folder can answer Copilot's questions for you.")
+        );
         let agy = super::acp_says(Agent::Antigravity, "Studio", None);
         assert!(agy.starts_with("Antigravity hasn't worked") && !agy.contains("OpenCode"), "{agy}");
     }

@@ -17,9 +17,10 @@ pub const FEATURE: &str = "handover";
 
 /// The server's and the helper's word for: a chat can start under another one (#627).
 pub const SUB_FEATURE: &str = "sub_chats";
-/// A computer (and its server) that take a model for Antigravity, and for OpenCode.
+/// A computer (and its server) that take a model for Antigravity, for OpenCode, and for GitHub Copilot.
 pub const AGY_MODEL: &str = "agy_model";
 pub const OPENCODE_MODEL: &str = "opencode_model";
+pub const COPILOT_MODEL: &str = "copilot_model";
 /// The most the server takes, in characters.
 pub const SAY_MAX: usize = 18_000;
 pub const NOTE_MAX: usize = 100_000;
@@ -29,11 +30,11 @@ pub const NOTE_MAX: usize = 100_000;
 pub struct HandoverRequest {
     pub machine: String,
     pub sid: String,
-    /// claude | codex | antigravity | opencode
+    /// claude | codex | antigravity | opencode | copilot
     pub agent: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// For Antigravity and OpenCode only where the computer takes one (`takes_model`).
+    /// For Antigravity, OpenCode and GitHub Copilot only where the computer takes one (`takes_model`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// How hard it thinks: one of the model's `efforts`. Left out, the agent picks.
@@ -265,10 +266,10 @@ fn list_groups(
     let known = is_known(m, s);
     let mine = s.account.as_deref().unwrap_or("default");
     let mut out = Vec::new();
-    for agent in [Agent::Antigravity, Agent::Claude, Agent::Codex, Agent::OpenCode, Agent::Silk] {
+    for agent in [Agent::Antigravity, Agent::Claude, Agent::Codex, Agent::Copilot, Agent::OpenCode, Agent::Silk] {
         let own = known && agent == now;
         let state = match agent {
-            Agent::Antigravity | Agent::OpenCode => acp(m, agent),
+            Agent::Antigravity | Agent::OpenCode | Agent::Copilot => acp(m, agent),
             Agent::Codex => codex(m, accts),
             Agent::Claude => claude(m, accts),
             _ => None, // (Silk Compute only for a chat that is on it)
@@ -340,11 +341,12 @@ pub fn too_old(m: &Machine) -> Option<String> {
         .then(|| format!("Update Switchboard on {} to switch between providers.", m.label))
 }
 
-/// Whether a chat of `agent` on `m` can be given a model. Antigravity's and OpenCode's only where the computer says so.
+/// Whether a chat of `agent` on `m` can be given a model. One over ACP only where the computer says so.
 pub fn takes_model(m: &Machine, agent: Agent) -> bool {
     let need = match agent {
         Agent::Antigravity => AGY_MODEL,
         Agent::OpenCode => OPENCODE_MODEL,
+        Agent::Copilot => COPILOT_MODEL,
         _ => return true,
     };
     m.features.iter().any(|f| f == need)
@@ -456,7 +458,9 @@ fn models(agent: Agent, s: &Session, accts: &[Account], list: Option<&ApiModels>
             .flat_map(|a| &a.models)
             .map(|(id, name)| ModelChoice { id: id.clone(), name: name.clone(), ..Default::default() })
             .collect(),
-        Agent::Codex | Agent::Antigravity | Agent::OpenCode => list.map(|l| listed(agent, l)).unwrap_or_default(),
+        Agent::Codex | Agent::Antigravity | Agent::OpenCode | Agent::Copilot => {
+            list.map(|l| listed(agent, l)).unwrap_or_default()
+        }
         _ => Vec::new(),
     };
     if rows.is_empty() { vec![ModelChoice { name: "Default".into(), ..Default::default() }] } else { rows }

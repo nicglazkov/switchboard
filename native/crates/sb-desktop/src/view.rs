@@ -2426,9 +2426,9 @@ impl BoardView {
                     }
                 }
                 "new" => self.open_new(None, window, cx),
-                // An Antigravity or OpenCode chat's page ("chat=<machine>/<sid>"), and the sheet on that agent.
+                // The page of a chat over ACP ("chat=<machine>/<sid>"), and the sheet on that agent.
                 "chat" => self.open_terminal(arg.replacen('/', ":", 1), false, cx),
-                "antigravity" | "opencode" => {
+                "antigravity" | "opencode" | "copilot" => {
                     let agent = sb_core::accounts::Agent::parse(Some(what));
                     if let Overlay::New(s) = &self.overlay {
                         s.update(cx, |s, cx| {

@@ -805,7 +805,7 @@ class App:
             raise HttpError(409, f'{word} is turned off in Switchboard.')
         self.sure_of(name, f'whether {word} can run there')
         if agent not in ((self.fleet.state.get(name) or {}).get('features') or []):
-            raise HttpError(409, 'OpenCode chats run on macOS and Linux for now.' if agent == fleet_mod.OPENCODE and self._os(name) == 'windows' else
+            raise HttpError(409, f'{word} chats run on macOS and Linux for now.' if agent in fleet_mod.NOT_WINDOWS and self._os(name) == 'windows' else
                             f'Update Switchboard on {self._label(name)} to use {word} there.')
 
     def _features(self, name, said):
@@ -814,7 +814,7 @@ class App:
         return [f for f in said or [] if f not in ('agy_pick', *own)] + [a['feature'] for k, a in fleet_mod.ACP.items() if self._acp_model(name, k)]
 
     def _acp_model(self, name, agent):
-        """The feature `agy_model` or `opencode_model`: this computer's helper takes a model for a chat of that agent (its own word for
+        """The feature `agy_model`, `opencode_model` or `copilot_model`: this computer's helper takes a model for a chat of that agent (its own word for
         that is in fleet.ACP), and its list of them is known. Never passed on from the helper, so no app offers what can't be done."""
         st = self.fleet.state.get(name) or {}
         return self.prefs()[agent] and fleet_mod.ACP[agent]['need'] in (st.get('features') or []) and bool((st.get(agent) or {}).get('models'))
@@ -867,11 +867,11 @@ class App:
             raise HttpError(409, f"Antigravity can't start on {self._label(name)} yet. {fleet_mod.AGY_FAR}")
 
     def _new_acp(self, name, body, origin, go=None):
-        """POST /api/new with agent: antigravity or opencode. A mode can't be picked yet, so asking for one is refused.
+        """POST /api/new with agent: antigravity, opencode or copilot. A mode can't be picked yet, so asking for one is refused.
         go: as in _new_codex."""
         agent, word = body['agent'], fleet_mod.ACP[body['agent']]['name']
         if name == 'auto':
-            raise HttpError(400, f'Pick a computer for an {word} chat.')
+            raise HttpError(400, f'Pick a computer for a chat with {word}.')
         for k in ('folder', 'prompt', 'name'):
             if not isinstance(body.get(k), (str, type(None))):
                 raise HttpError(400, f'{k} must be text')
@@ -892,7 +892,7 @@ class App:
         if by not in features_mod.STARTED_BY:
             raise HttpError(400, 'by is "you" or "claude"')
         when = self.feat.later.parse(body.get('when'), name, None)
-        if not req.get('trust') and not self._asks_later(name, when) and fleet_mod.OPENCODE in (self.fleet.state[name].get('features') or []):
+        if not req.get('trust') and not self._asks_later(name, when) and set(fleet_mod.NOT_WINDOWS) & set(self.fleet.state[name].get('features') or []):
             self._call(name, {'verb': 'folder_check', 'folder': folder, 'agent': agent}, timeout=20)  # a 409 while the app can still ask. The start checks it too
         return (go or self._start)(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
                                           'tools': None, 'by': by, **self.feat.subs.person(body)}, when)
@@ -1063,7 +1063,7 @@ class App:
         snap['prefs'] = dict({'chrome_machine': prefs.get('chrome_machine'), 'appearance': prefs['appearance'],
                               'summary_model': prefs['summary_model'], 'auto_stop_h': prefs['auto_stop_h'],
                               'cmd_stop_h': prefs['cmd_stop_h'], 'show_claude_procs': prefs['show_claude_procs'],
-                              'show_all_chats': prefs['show_all_chats'], 'antigravity': prefs['antigravity'], 'opencode': prefs['opencode'], 'compact_at': prefs['compact_at'],
+                              'show_all_chats': prefs['show_all_chats'], 'antigravity': prefs['antigravity'], 'opencode': prefs['opencode'], 'copilot': prefs['copilot'], 'compact_at': prefs['compact_at'],
                               'chat_starts': prefs['chat_starts']},
                              **options_mod.clean(prefs))
         optional = options_mod.pending(self._prefs_raw())
@@ -1169,7 +1169,7 @@ class App:
             raise HttpError(404, 'No such agent.')
         if agent in fleet_mod.ACP:  # what its program listed; none while the switch is off
             if acct not in (None, agent):
-                raise HttpError(404, f"That account is not an {fleet_mod.ACP[agent]['name']} account.")
+                raise HttpError(404, f"That account is not for {fleet_mod.ACP[agent]['name']}.")
             on = query.get('machine', [None])[0]  # only what this computer lists: another one's program can have other models
             there = [m for m in self.fleet.snapshot()['machines'] if on is None or m['name'] == on]
             return models_mod.acp_view(there if self.prefs()[agent] else [], agent)
@@ -1286,7 +1286,7 @@ class App:
         acp = (body.get('model') or body.get('effort')) and fleet_mod.ACP.get(self._session(name, sid, look=True)[1].get('agent'))
         if acp:
             if body.get('flags') or body.get('other') or body.get('computer') is not None:
-                raise HttpError(400, f"Only the model and the effort of an {acp['name']} chat can be changed.")
+                raise HttpError(400, f"Only the model and the effort of a chat with {acp['name']} can be changed.")
             return self._acp_switch(name, sid, body.get('model'), body.get('effort'), when=body.get('when'))
         try:
             f = flags_mod.parse(body.get('flags') or [], body.get('other') or '', *self.reported())
@@ -1390,9 +1390,9 @@ class App:
         finally:
             self._poll_soon(name, 0.3)
 
-    def message(self, body, origin, peer):
+    def message(self, body, origin, peer, agreed=None):
         """POST /api/message {machine, sid, text, when?, id?, device?}: the chat is resumed with the text as its next
-        prompt. The same id sent twice is one message."""
+        prompt. The same id sent twice is one message. agreed: what the person said yes to for it (subchats.py)."""
         name, sid = self._answerable(body, asleep_ok=True)
         text, mid, when = body.get('text'), body.get('id'), body.get('when')
         if isinstance(text, str):  # no control characters, which could work as keys: line breaks and tabs stay
@@ -1414,7 +1414,7 @@ class App:
         if s.get('status') == 'waiting':
             raise HttpError(409, 'This chat is asking something. Answer that first, then send your message.')
         if s.get('agent') in fleet_mod.ACP:  # nothing is resumed there: that computer takes it, and it waits its turn
-            return self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {})},
+            return self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {}), **(agreed or {})},
                                                   # the same message always goes under the same id there, and is taken once
                                                   'in_turn': True, 'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
                                                   'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid))
@@ -1523,7 +1523,7 @@ class App:
         _, s = self._session(name, sid, look=True)
         if s.get('agent') in fleet_mod.ACP:
             if keys - {'model', 'effort'}:
-                raise HttpError(400, f"Only the model and the effort of an {fleet_mod.ACP[s['agent']]['name']} chat can be changed.")
+                raise HttpError(400, f"Only the model and the effort of a chat with {fleet_mod.ACP[s['agent']]['name']} can be changed.")
             return self._acp_switch(name, sid, *((vals.get(k) or [None])[0] for k in ('model', 'effort')), when=body.get('when'))
         flags, *current = self._runs_with(s, keys, remove)
         for k, flag in self.EDIT_FLAGS.items():
@@ -2393,6 +2393,7 @@ class App:
                      'hide_alert_text': d.get('hide_alert_text') is True,
                      'antigravity': d.get('antigravity') is True,  # Antigravity chats on this server (#95)
                      'opencode': d.get('opencode') is True,  # and OpenCode's (#715)
+                     'copilot': d.get('copilot') is True,  # and GitHub Copilot's (#716)
                      'model_notes_updates': d.get('model_notes_updates') is not False,  # the daily look (notesfeed.py)
                      # chats may start chats of their own (#627). Off while the file is lost: someone may have turned it off
                      'chat_starts': d.get('chat_starts') is not False and not durable.broken(self.state_dir / 'prefs.json'),
@@ -3097,6 +3098,8 @@ class App:
                 with self.jobs_lock:
                     j = json.loads(json.dumps(self.jobs[jid]))  # a newer request may have taken its place (_one_job)
             plan, name = j['plan'], j['machine']
+            if plan.get('in_turn'):
+                self._in_turn(jid)
             if plan.get('said'):
                 self.feat.subs.still(name, plan)  # one from a chat: it may have waited since it was allowed
             if j['kind'] == 'continue':
@@ -3104,8 +3107,6 @@ class App:
             elif j['kind'] == 'compact':
                 name, inner = self._compact_steps(jid, plan)
             else:
-                if plan.get('in_turn'):
-                    self._in_turn(jid)
                 req = dict(plan['req'])
                 if plan.get('mkdir') is not None:
                     req['folder'] = self._reach(jid, name, {'verb': 'mkdir', 'folder': plan['mkdir']}).get('folder') or plan['mkdir']

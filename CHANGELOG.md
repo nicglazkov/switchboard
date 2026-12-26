@@ -3,6 +3,29 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.32 (2026-12-26)
+
+### Added
+
+- GitHub Copilot chats on macOS and Linux. They're off until you turn them on in Settings, on a computer's page. Copilot itself was tried with a stand-in model, but never with a GitHub account.
+
+### Changed
+
+- When one of your chats starts another on Antigravity, it waits in Needs you if your Antigravity settings may let things through without asking. The check was tried with one real rule, the wait wasn't.
+- Server: update the home computer first and then your other computers. Copilot chats need this version on both. Most fixes for switching work on each computer you've updated.
+
+### Fixed
+
+- A chat you switch to Antigravity or OpenCode has the earlier record with it, and still answers when it isn't allowed to read something. Tried on Linux with Antigravity, not with OpenCode.
+- What you write into the note when you switch a chat stays with it on every later switch. Tried on Linux with real Claude, Codex and Antigravity chats.
+- When you switch a chat again, its record no longer repeats what the last chat read in it. Not yet tried with real chats.
+- When the first message after a switch can't be sent, the chat shows your own words, not Switchboard's. Not yet tried with real chats.
+- When you switch a chat that another chat started, the starter's messages now go to the new one. In Antigravity, OpenCode and Copilot, each waits for your yes. Not yet tried with real chats.
+- Opening a chat shows your last message more often, for example when the agent read a very long file after it. A switch's note isn't shown as your words, tested with stand-ins only.
+- Right after you switch a chat, the board shows the new chat and not the old one. Not yet tried with real chats.
+- A Claude chat that just woke up finds the chats it started. Before, it could be told for a few seconds that they don't exist. Not yet tried with real chats.
+- iPhone: in app 1.14, a slow stop no longer looks as if it failed, and a new chat's first message isn't lost when the chat can't start. Not yet tried in the app itself.
+
 ## 0.9.31 (2026-12-26)
 
 ### Changed

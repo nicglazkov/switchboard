@@ -1478,29 +1478,33 @@ def clean_accounts(rows):
     return out
 
 
-AGY, OPENCODE = 'antigravity', 'opencode'
+AGY, OPENCODE, COPILOT = 'antigravity', 'opencode', 'copilot'
 # The agents reached over ACP (agent/sb.py ACP_AGENTS). An id is also the name of the setting that turns the agent on, of the feature a
 # helper that can run it says, and of what a poll says about it. feature: what the apps get where its model can be picked. need: the
 # helper's own word for that. answers: the setting that lets its questions be answered, and the feature that needs.
 ACP = {AGY: {'name': 'Antigravity', 'cmd': 'agy', 'page': 'https://antigravity.google/docs/getting-started?tab=cli', 'update': 'agy update',
              'feature': 'agy_model', 'need': 'agy_pick', 'answers': 'agy_answers', 'can_answer': 'agy_answers'},
        OPENCODE: {'name': 'OpenCode', 'cmd': 'opencode', 'page': 'https://opencode.ai/v2/docs', 'update': 'opencode upgrade',
-                  'feature': 'opencode_model', 'need': OPENCODE, 'answers': 'opencode_answers', 'can_answer': OPENCODE}}
+                  'feature': 'opencode_model', 'need': OPENCODE, 'answers': 'opencode_answers', 'can_answer': OPENCODE},
+       COPILOT: {'name': 'GitHub Copilot', 'cmd': 'copilot', 'page': 'https://docs.github.com/copilot/how-tos/copilot-cli', 'update': 'copilot update',
+                 'feature': 'copilot_model', 'need': COPILOT, 'answers': 'copilot_answers', 'can_answer': COPILOT}}
+NOT_WINDOWS = (OPENCODE, COPILOT)  # their chats run on macOS and Linux for now
 ANSWERS = tuple(a['answers'] for a in ACP.values())
-AGENTS_ARE = 'agent is claude, codex, antigravity or opencode'
+AGENTS_ARE = 'agent is claude, codex, antigravity, opencode or copilot'
 OPTIONS_PART = 'options_part'  # a helper that leaves the opt-in settings a poll doesn't name as they are
 AGY_FAR = "Windows doesn't let Antigravity use a sign-in over SSH. Link that computer with the Switchboard node first."  # = talk.rs NO_SIGN_IN
 # The makers' own commands, to show before Install or Update is pressed. The helper has its own copy of what it runs (agent/sb.py
 # setup_argv), so nothing sent to it is ever run.
 ACP_INSTALL_PS = {AGY: 'irm https://antigravity.google/cli/install.ps1 | iex'}
-ACP_INSTALL_SH = {AGY: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', OPENCODE: 'curl -fsSL https://opencode.ai/v2/install | bash'}
+ACP_INSTALL_SH = {AGY: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', OPENCODE: 'curl -fsSL https://opencode.ai/v2/install | bash',
+                  COPILOT: 'curl -fsSL https://gh.io/copilot-install | bash'}
 
 
 AGY_NO_ASK = ("Asking for Antigravity's models could bring up a password prompt on that computer, so Switchboard didn't. "
               "Press Check again beside Antigravity in Accounts while you're at that computer.")
 ACP_MODEL_RE = {AGY: re.compile(r'[a-z0-9][a-z0-9._-]{1,63}'),  # = agent/sb.py AGY_MODEL_LINE's id
-                OPENCODE: re.compile(r'[A-Za-z0-9][A-Za-z0-9_./:@+-]{0,199}')}  # = AcpAgent.model_id
-ACP_MODELS_MAX = {AGY: 100, OPENCODE: 1000}
+                **dict.fromkeys(NOT_WINDOWS, re.compile(r'[A-Za-z0-9][A-Za-z0-9_./:@+-]{0,199}'))}  # = AcpAgent.model_id
+ACP_MODELS_MAX = {AGY: 100, OPENCODE: 1000, COPILOT: 1000}
 
 
 def clean_acp(d, agent):

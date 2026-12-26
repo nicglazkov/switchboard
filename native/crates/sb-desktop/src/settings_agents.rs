@@ -1,4 +1,4 @@
-//! Settings > Computers, one computer: Claude Code, Codex, Antigravity and OpenCode there, with Install, Update and
+//! Settings > Computers, one computer: Claude Code, Codex and those of Agent::ACP there, with Install, Update and
 //! Sign in (#95). Install and Update show the command first; it then runs in a terminal tab, where the person sees it.
 
 use gpui::{
@@ -24,7 +24,7 @@ pub(crate) struct AgentRow {
     pub line: String,
     /// Install or Update, and the command it runs.
     pub run: Option<(Op, String)>,
-    /// The accounts signed out there, by id and name. Antigravity and OpenCode have no name for theirs.
+    /// The accounts signed out there, by id and name. Those of Agent::ACP have no name for theirs.
     pub sign_in: Vec<(String, String)>,
     pub page: Option<String>,
     /// It is there but didn't answer in time.
@@ -101,6 +101,9 @@ fn agy_note(agent: Agent, all: &[sb_core::Machine], m: &sb_core::Machine, on: bo
     if all.iter().any(held) {
         says += " Not on Windows yet.";
     }
+    if agent == Agent::Copilot {
+        says += " Only tried with a local model, not with a GitHub account yet.";
+    }
     if agent == Agent::Antigravity && m.features.iter().any(|f| f == "agy_asks") {
         says += " They ask before changes and commands, even if you picked Auto in Antigravity. Your own Antigravity rules still count.";
     }
@@ -136,15 +139,16 @@ fn agy_off_says(name: &str, all: usize, working: usize, asks: usize, queued: boo
 fn agy_answers_row(agent: Agent, m: &ApiMachineRow, chats: bool) -> Option<(bool, String)> {
     let (on, knows) = match agent {
         Agent::OpenCode => (m.opencode_answers?, m.has("opencode")),
+        Agent::Copilot => (m.copilot_answers?, m.has("copilot")),
         _ => (m.agy_answers?, m.has("agy_answers")),
     };
     if !knows || !(chats || on) || talk::held_back(agent, m.os.as_deref()) {
         return None;
     }
     let what = format!(
-        "When an {} chat on {} asks for permission, you can answer in the desktop app, also from another \
+        "When {} chat on {} asks for permission, you can answer in the desktop app, also from another \
          computer. Anyone who can open this Switchboard can answer too. Phones can't answer yet.",
-        agent.name(),
+        agent.a_name(),
         m.label
     );
     let now = if m.answer_file {
@@ -161,17 +165,9 @@ impl SettingsView {
         let app = self.app.read(cx);
         let m = app.snap.machine(machine)?;
         let row = |a| Some(self.agent_el(t, m, a, agent_row(m, a)?, cx));
-        let rows = [
-            row(Agent::Claude),
-            row(Agent::Codex),
-            self.agy_switch(t, m, Agent::Antigravity, cx),
-            row(Agent::Antigravity),
-            self.agy_answers(t, m, Agent::Antigravity, cx),
-            self.agy_switch(t, m, Agent::OpenCode, cx),
-            row(Agent::OpenCode),
-            self.agy_answers(t, m, Agent::OpenCode, cx),
-        ];
-        let mut rows: Vec<AnyElement> = rows.into_iter().flatten().collect();
+        let own = |a| [self.agy_switch(t, m, a, cx), row(a), self.agy_answers(t, m, a, cx)];
+        let rows = [row(Agent::Claude), row(Agent::Codex)].into_iter().chain(Agent::ACP.into_iter().flat_map(own));
+        let mut rows: Vec<AnyElement> = rows.flatten().collect();
         if !rows.is_empty() && app.snap.machines.len() > 1 {
             let on = machine.to_string();
             let open =
@@ -183,7 +179,7 @@ impl SettingsView {
         (!rows.is_empty()).then(|| Self::group(t, "Agents", None, rows))
     }
 
-    /// Google Antigravity or OpenCode chats, on or off. One setting for every computer, beside the row of the agent it is about.
+    /// Chats of one of Agent::ACP, on or off. One setting for every computer, beside the row of the agent it is about.
     fn agy_switch(&self, t: &Theme, m: &sb_core::Machine, agent: Agent, cx: &Context<Self>) -> Option<AnyElement> {
         let app = self.app.read(cx);
         let on = app.acp_chats(agent)?;
@@ -197,7 +193,7 @@ impl SettingsView {
         }));
         let row = Self::crow(
             t,
-            if agent == Agent::Antigravity { "Google Antigravity chats" } else { "OpenCode chats" },
+            format!("{}{} chats", if agent == Agent::Antigravity { "Google " } else { "" }, agent.name()),
             Some(agy_note(agent, &app.snap.machines, m, on)),
             Some(sw.into_any_element()),
         );
@@ -250,7 +246,7 @@ impl SettingsView {
         let row = self.row_of(&m.name)?;
         let (on, says) = agy_answers_row(agent, &row, self.app.read(cx).acp_chats(agent) == Some(true))?;
         let name = m.name.clone();
-        let key = if agent == Agent::OpenCode { "opencode_answers" } else { "agy_answers" };
+        let key = agent.answers();
         let ctl = if row.answer_file {
             div().text_size(px(13.)).text_color(t.dim).child("On").into_any_element()
         } else {
@@ -260,12 +256,7 @@ impl SettingsView {
                 }))
                 .into_any_element()
         };
-        let row = Self::crow(
-            t,
-            if agent == Agent::OpenCode { "Answer OpenCode's questions" } else { "Answer Antigravity's questions" },
-            Some(says),
-            Some(ctl),
-        );
+        let row = Self::crow(t, format!("Answer {}'s questions", agent.name()), Some(says), Some(ctl));
         // The chat's "Open Settings" leads to this row: it is brought into sight once it has been laid out.
         let place = (self.answers_reveal == Some(agent)).then(|| {
             let (me, scroll) = (cx.entity().downgrade(), self.scroll.clone());
@@ -358,10 +349,16 @@ impl SettingsView {
                 },
             )));
         }
-        // (it works without one: more models come with a provider of the person's own)
-        if online && agent == Agent::OpenCode && m.opencode.as_ref().is_some_and(|a| a.state() == AgyState::Ready) {
+        // (it works without one: more models come with a provider of the person's own. Copilot doesn't say if it's signed in)
+        let more = match agent {
+            Agent::OpenCode => Some("Add a provider"),
+            Agent::Copilot => Some("Sign in"),
+            _ => None,
+        };
+        let ready = online && m.acp(agent).is_some_and(|a| a.state() == AgyState::Ready);
+        if let Some(more) = more.filter(|_| ready) {
             let (waits, name) = (opening || tab, m.name.clone());
-            let b = ui::ghost(t, id("provider"), Some(if waits { "In a tab" } else { "Add a provider" }), None);
+            let b = ui::ghost(t, id("provider"), Some(if waits { "In a tab" } else { more }), None);
             acts = acts
                 .child(b.when(waits, |b| b.opacity(ui::OFF)).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.agent_sign_in(&name, agent, "", cx)),
@@ -468,11 +465,7 @@ mod tests {
     #[test]
     fn a_server_that_says_nothing_of_agents_adds_no_rows() {
         let m = machine(serde_json::json!({}));
-        assert!(
-            [Agent::Claude, Agent::Codex, Agent::Antigravity, Agent::OpenCode]
-                .iter()
-                .all(|a| agent_row(&m, *a).is_none())
-        );
+        assert!([Agent::Claude, Agent::Codex].iter().chain(&Agent::ACP).all(|a| agent_row(&m, *a).is_none()));
     }
 
     #[test]
@@ -719,6 +712,21 @@ mod tests {
         assert!(!is && says.starts_with("When an OpenCode chat on Studio asks"), "one switch each: {says}");
         let old = of(serde_json::json!({"name": "studio", "features": ["agy_answers"], "opencode_answers": false}));
         assert!(agy_answers_row(oc, &old, true).is_none());
+    }
+
+    #[test]
+    fn copilot_has_rows_of_its_own() {
+        let cop = Agent::Copilot;
+        let m = machine(serde_json::json!({"copilot": {"state": "ok", "version": "1.0.129", "signed_in": null}}));
+        assert_eq!(agent_row(&m, cop).unwrap().line, "Version 1.0.129.");
+        assert!(
+            agy_note(cop, &[], &m, true).ends_with("Only tried with a local model, not with a GitHub account yet.")
+        );
+        let of = |v: serde_json::Value| serde_json::from_value::<ApiMachineRow>(v).unwrap();
+        let on =
+            serde_json::json!({"name": "studio", "label": "Studio", "features": ["copilot"], "copilot_answers": true});
+        let (is, says) = agy_answers_row(cop, &of(on), true).unwrap();
+        assert!(is && says.starts_with("When a GitHub Copilot chat on Studio asks"), "{says}");
     }
 
     #[gpui::test]

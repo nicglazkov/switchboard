@@ -93,6 +93,8 @@ OpenCode chats have one more question, also inside the Claude folder. A project 
 (`opencode.json`, `opencode.jsonc` or a `.opencode` folder), and OpenCode starts the plugins and MCP servers in them right away. They
 can do anything you can on that computer, and Switchboard can't ask you first. So say yes only if you trust who made the
 project. Switchboard remembers the yes for that folder and asks again when those settings change.
+GitHub Copilot chats ask the same way about Copilot's hooks and tool servers in a project, such as `.github/hooks`, `.mcp.json` and the helpers in `.claude/agents`. Such a hook
+can also answer Copilot's questions for you.
 
 Files shows where each folder stands before you start anything: **Claude can work here**, **Claude hasn't worked
 here yet** or **You said no to Claude here before**.

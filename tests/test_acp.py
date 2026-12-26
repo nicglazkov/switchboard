@@ -59,6 +59,19 @@ class ChatTest(AcpBase):
         self.assertTrue(all(d['jsonrpc'] == '2.0' for d in self.got()))
         self.assertNotIn('authenticate', [d.get('method') for d in self.got()])
 
+    def test_a_change_right_after_the_answer_counts(self):
+        (self.dir / 'mode-bounce').touch()
+        with self.client() as c:
+            s, wait = c.new_session(self.dir), c._wait_for
+
+            def slow(*a):  # the thread that asked goes on only after the change came in
+                r = wait(*a)
+                until(lambda: any(u['sessionUpdate'] == 'current_mode_update' for _, u, _ in self.seen), 'it came')
+                return r
+            with mock.patch.object(c, '_wait_for', slow):
+                c.set_option(s, 'mode', 'default')
+            self.assertEqual((c.choices(s, 'mode')[0], c.sets), ('auto', {}))
+
     def test_a_chat_goes_on_in_another_start_with_its_past_or_without(self):
         with self.client() as c:
             s = c.new_session(self.dir)

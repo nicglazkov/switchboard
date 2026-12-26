@@ -484,7 +484,7 @@ impl Reaped {
 }
 
 impl Session {
-    /// Who answers in it, for a sentence: "Claude", "Codex", "Antigravity" or "OpenCode".
+    /// Who answers in it, for a sentence: "Claude", "Codex", "Antigravity", "OpenCode" or "GitHub Copilot".
     pub fn who(&self) -> &'static str {
         if self.is_codex() {
             "Codex"
@@ -495,7 +495,7 @@ impl Session {
         }
     }
 
-    /// An Antigravity or OpenCode chat: no terminal, so opening it shows its messages (talk.rs). Of the actions it has
+    /// A chat over ACP (Antigravity and others): no terminal, so opening it shows its messages (talk.rs). Of the actions it has
     /// only Stop (its answer), Rename and Dismiss, and nobody sees it start or stop.
     pub fn is_acp(&self) -> bool {
         self.acp().is_some()
@@ -1197,6 +1197,9 @@ pub struct Machine {
     /// OpenCode there, the same way.
     #[serde(default)]
     pub opencode: Option<crate::talk::ApiAcp>,
+    /// GitHub Copilot there, the same way.
+    #[serde(default)]
+    pub copilot: Option<crate::talk::ApiAcp>,
     /// Whether Claude Code and Codex can be installed or updated there from here.
     #[serde(default)]
     pub agent_setup: Option<crate::setup::ApiSetups>,
@@ -1247,6 +1250,7 @@ impl Machine {
         match agent {
             crate::accounts::Agent::Antigravity => self.antigravity.as_ref(),
             crate::accounts::Agent::OpenCode => self.opencode.as_ref(),
+            crate::accounts::Agent::Copilot => self.copilot.as_ref(),
             _ => None,
         }
     }
@@ -1859,6 +1863,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
                 computer_use: m.computer_use.clone(),
                 antigravity: m.antigravity.clone().filter(|_| !crate::talk::agy_held_back(m.os.as_deref())),
                 opencode: m.opencode.clone(),
+                copilot: m.copilot.clone(),
                 agent_setup: m.agent_setup.clone(),
                 chrome_pref: m.chrome_pref == Some(true),
                 setup: m.setup.clone(),

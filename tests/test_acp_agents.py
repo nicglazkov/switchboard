@@ -198,8 +198,8 @@ class AntigravityTest(chats.ChatBase):
         self.assertEqual([agy.words(x) for x in texts], texts)
         self.assertEqual((agy.name, agy.maker, agy.cli, agy.need, agy.key, agy.answers), ('Antigravity', 'Google', 'Antigravity CLI', '1.5.28', 'acp_chats', 'agy_answers'))
         self.assertEqual((agy.code(sb.ACP_SIGN_IN), agy.code(sb.ACP_GATE_OFF), agy.code('x')), ('sign_in', 'agy_answers', None))
-        self.assertEqual((sb.AGENT_WORDS, sb.AGENT_MAKERS), ({'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity', 'opencode': 'OpenCode'},
-                                                            {'claude': 'Anthropic', 'codex': 'OpenAI', 'antigravity': 'Google', 'opencode': "the model's provider"}))
+        self.assertEqual((sb.AGENT_WORDS, sb.AGENT_MAKERS), ({'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity', 'opencode': 'OpenCode', 'copilot': 'GitHub Copilot'},
+                                                            {'claude': 'Anthropic', 'codex': 'OpenAI', 'antigravity': 'Google', 'opencode': "the model's provider", 'copilot': "GitHub or the model's provider"}))
         self.assertEqual(agy.own_words('x'), {'antigravity': {'systemPrompt': {'append': 'x'}}})
         self.assertEqual(sb.SETUP_NAMES['antigravity'], agy.cli)
 

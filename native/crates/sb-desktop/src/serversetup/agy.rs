@@ -1,4 +1,4 @@
-//! Antigravity (#95) and OpenCode (#715) on setup's page of agents: no accounts of their own. Each card is there only
+//! Antigravity (#95), OpenCode (#715) and GitHub Copilot (#716) on setup's page of agents: no accounts of their own. Each card is there only
 //! while the server's setting for it is on.
 
 use sb_core::talk::{AgyRun, AgyState, ApiAcp, NO_SIGN_IN};
@@ -24,9 +24,15 @@ pub(super) struct AgyHere {
 }
 
 impl AgyHere {
-    /// Signed in for sure. "ok" alone also means that nobody has looked yet. (OpenCode needs no sign-in.)
+    /// Signed in for sure. "ok" alone also means that nobody has looked yet. (OpenCode needs no
+    /// sign-in, and GitHub Copilot doesn't say.)
     pub(super) fn ready(&self) -> bool {
-        self.is.state() == AgyState::Ready && (self.agent == Agent::OpenCode || self.is.signed_in == Some(true))
+        self.is.state() == AgyState::Ready && (self.agent != Agent::Antigravity || self.is.signed_in == Some(true))
+    }
+
+    /// Counts as an account that's ready. GitHub Copilot needs a sign-in or a model of its own, and doesn't say if it has one.
+    pub(super) fn counts(&self) -> bool {
+        self.ready() && self.agent != Agent::Copilot
     }
 }
 
@@ -43,7 +49,7 @@ impl BoardView {
 
     /// Their houses in the picture.
     pub(super) fn acp_houses(app: &AppState) -> Vec<(Agent, sb_scene::Account)> {
-        let house = |a: AgyHere| (a.agent, if a.ready() { sb_scene::Account::On } else { sb_scene::Account::Off });
+        let house = |a: AgyHere| (a.agent, if a.counts() { sb_scene::Account::On } else { sb_scene::Account::Off });
         Self::acp_here(app).into_iter().map(house).collect()
     }
 
@@ -54,6 +60,7 @@ impl BoardView {
         let (opening, checking) = (c.app.setup_opening(&a.machine, agent), c.app.setup_checking(&a.machine, agent));
         let said = match a.is.state() {
             _ if a.ready() && agent == Agent::OpenCode => "Ready. It has free models, so it needs no sign-in.",
+            _ if a.ready() && agent == Agent::Copilot => "Installed. You can sign in to GitHub in Settings.",
             _ if a.ready() => "Signed in",
             AgyState::Ready => "It's on this computer. Check if it's signed in.",
             AgyState::SignedOut if !a.is.may_sign_in() => NO_SIGN_IN,
@@ -105,7 +112,7 @@ impl BoardView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .when(a.ready(), |d| d.child(badge(t.warm, "check")))
+            .when(a.counts(), |d| d.child(badge(t.warm, "check")))
             .child(small(said.into()).flex_1().min_w_0())
             .children(check);
         self.agent_box(&t, agent, fix)
@@ -140,6 +147,14 @@ mod tests {
         assert_eq!([1, 2, 3, 4, 5, 6].map(wide), [1, 2, 3, 2, 3, 3]);
         assert_eq!([2, 3, 4].map(|n| across(n, 700.)), [2, 2, 2]);
         assert_eq!([1, 3, 4].map(|n| across(n, 400.)), [1, 1, 1]);
+    }
+
+    #[test]
+    fn github_copilot_is_no_account_that_is_ready() {
+        let is: ApiAcp = serde_json::from_value(serde_json::json!({"state": "ok"})).unwrap();
+        let of = |agent| AgyHere { agent, machine: "studio".into(), is: is.clone() };
+        assert!(of(Agent::OpenCode).counts());
+        assert!(of(Agent::Copilot).ready() && !of(Agent::Copilot).counts());
     }
 
     #[gpui::test]

@@ -1224,6 +1224,7 @@ LEGACY_FRESH_RE = re.compile(r'(?:\s+fresh)+$', re.I)
 FRESH_TAG_RE = re.compile(r'(?:\((?:fresh(?: \d{1,3})?|part \d{1,3})\)|\sfresh)$', re.I)  # the tag Start fresh gives the new chat
 STOP = {'a', 'an', 'the', 'and', 'or', 'of', 'for', 'to', 'in', 'on', 'with', 'my', 'i', 'is', 'it', 'at', 'by', 'from'}
 SAME_TOPIC = 0.6
+SWITCH_SLACK = subchats_mod.SWITCH_SLACK
 OVERLAP = 120          # the older chat may have been used up to this long after the newer one started
 CHATS_KEEP = 2000      # chats remembered for history (they leave the machines' lists after three weeks)
 CHATS_DAYS = 120
@@ -1679,7 +1680,8 @@ class Threads:
         for c in keys:  # how each chat ended: the link its first successor came by
             if c in parents:
                 follow.setdefault(parents[c][0], parents[c][1])
-        newest = max(keys, key=lambda x: (chats[x].get('ended') or 0, chats[x].get('started') or 0))  # the one used last (two fresh starts from one chat are two branches)
+        used = self.used(chats, parents)
+        newest = max(keys, key=lambda x: (used[x], chats[x].get('started') or 0))  # the one used last (two fresh starts from one chat are two branches)
         out = []
         for c in keys:
             r = chats[c]
@@ -1703,11 +1705,22 @@ class Threads:
             self._graph, self._sig = (chats, parents, roots, members), sig
         return self._graph
 
+    @staticmethod
+    def used(chats, parents):
+        """{chat: when it was last used}, to tell which one of a thread is shown. A switch stops the old chat after the new one is there,
+        which looks like a use of it: so close together, the old one counts as no later than the one that took over."""
+        out = {k: c.get('ended') or 0 for k, c in chats.items()}
+        for k, (p, how) in sorted(parents.items(), key=lambda kv: -(chats[kv[0]].get('started') or 0)):
+            if how == 'handover' and out[k] < out[p] <= out[k] + SWITCH_SLACK:
+                out[p] = out[k]
+        return out
+
     def decorate(self, snap):
         self.observe(snap['machines'], save=False)
         chats, parents, roots, members = self.graph()
         order = lambda x: (chats[x].get('started') or 0, chats[x].get('ended') or 0)
-        last = lambda x: (chats[x].get('ended') or 0, chats[x].get('started') or 0)  # the chat of a thread used last is shown
+        used = self.used(chats, parents)
+        last = lambda x: (used[x], chats[x].get('started') or 0)  # the chat of a thread used last is shown
         newest = {}  # per thread, the newest chat a machine lists now (one that is gone from disk cannot hide the others)
         for m in snap['machines']:
             for s in (m.get('sessions') or []) + (m.get('replaced') or []):
@@ -2866,6 +2879,9 @@ class Dispatch:
 
     def pass_on(self, did, src=None):
         """The chat that sent the task can't answer its question: it goes to the person."""
+        self.app.need_jobs()
+        if self.subs and not self.subs.woken(did, src):
+            raise self.HttpError(409, f'{subchats_mod.NOT_YET} Try again in a few seconds.')
         self._reader(did, src)
         with self.lock:
             self._need()
@@ -2931,7 +2947,7 @@ class Dispatch:
                     log('following a sent task failed: ' + traceback.format_exc(limit=2))
                 with self.lock:
                     cur = self.d.get(did)
-                    if cur is None or cur.get('job') != was.get('job'):  # (gone, or a message to it started a new turn)
+                    if cur is None or cur.get('job') != was.get('job') or was.get('sid') and cur.get('sid') != was['sid']:  # (gone, a message to it started a new turn, or switched)
                         continue
                     if self._read_elsewhere(rec, was, cur):
                         continue
@@ -2971,7 +2987,7 @@ class Dispatch:
         (0: there was nothing to stop, or it is left alone for good)."""
         name, sid = rec['machine'], rec['sid']
         m = next((m for m in self.app.fleet.snapshot()['machines'] if m['name'] == name), None)
-        if m is None:
+        if m is None or rec.get('switched'):  # (the person uses that one)
             rec['stopped'] = 0
             return
         if not m.get('online') or m.get('agents_ok') is False:
@@ -3033,6 +3049,8 @@ class Dispatch:
             rec, arriving = dict(self.d.get(did) or {}), did in self.arriving
         if arriving:  # Auto may take a while to pick a computer. A 404 here would have it sent again
             return {'ok': True, 'id': did, 'state': 'starting', 'note': 'It is still being sent.'}
+        if self.subs and src is not None and not self.subs.woken(did, src):
+            return {'ok': True, 'id': did, 'state': 'unknown', 'note': f'{subchats_mod.NOT_YET} Call check again in a few seconds.'}
         held = self.subs.waits(did, src) if self.subs and src is not None else None  # the person is asked about it first
         if held:
             return held
@@ -3040,6 +3058,14 @@ class Dispatch:
             raise self.HttpError(404, 'No task with that id. Ids are kept for a week.')
         if src is not None:
             self._reader(did, src)
+        if rec.get('sub') and self.subs:
+            try:
+                self.subs.follow(did)  # the person may have switched it to another agent
+            except subchats_mod.Unsure as e:  # what the old chat says is not the answer any more
+                out = {'ok': True, 'id': did, 'machine': rec['machine'], 'label': app._label(rec['machine']), 'name': rec.get('name'), 'sub': True}
+                return dict(out, state='working', note=str(e)) if e.soon else dict(out, state='failed', error=f'{e} Ask the user which chat to use.')
+            with self.lock:
+                rec = dict(self.d.get(did) or rec)
         now, was = app.clock(), dict(rec)
         if rec.get('later') and (rec['state'] == 'queued' or self._launching(rec)) and self.later.settle(rec['later']):
             with self.lock:
@@ -3066,7 +3092,8 @@ class Dispatch:
             with self.lock:
                 if did in self.d and self._read_elsewhere(rec, was, self.d[did]):
                     rec = dict(self.d[did])
-                elif did in self.d and self.d[did].get('job') == rec['job']:  # (else it went back to the queue meanwhile)
+                elif did in self.d and self.d[did].get('job') == rec['job'] and (not was.get('sid') or self.d[did].get('sid') == was['sid']):
+                    # (else it went back to the queue meanwhile, or was switched)
                     for k in ('stopped', 'stop_tries', 'stop_after', 'followed'):  # what the pass after a poll wrote meanwhile
                         if k in self.d[did]:
                             rec[k] = self.d[did][k]
@@ -3102,6 +3129,8 @@ class Dispatch:
                             'Answer it with tell_chat, or ask the user, who sees it in Needs you too.' if rec.get('sub') else
                             'The user sees the question in Needs you.' if rec.get('passed_on') else
                             "If you can't settle it, call check with pass_on and the user sees it in Needs you."))
+        if rec.get('switched'):
+            out['note'] = ' '.join(x for x in (self.subs.switch_note(rec), out.get('note')) if x)
         return out
 
     def _reader(self, did, src):

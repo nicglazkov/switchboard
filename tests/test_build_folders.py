@@ -126,6 +126,51 @@ class BuildFolderTest(unittest.TestCase):
             (self.home / 'src/t/old.txt').write_text('from the run before')
         self.assertEqual((self.home / 'Documents/thesis.txt').read_text(), 'mine')
 
+    @unittest.skipUnless((ROOT / 'ios/scripts/build-device.sh').exists(), 'the iPhone app is not in the public copy')
+    def test_what_the_iphone_script_installs_and_opens(self):
+        repo = self.tmp / 'repo'
+        for f in ('ios/scripts/build-device.sh', 'ios/scripts/env.sh', 'native/scripts/artifact_paths.py'):
+            (repo / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / f, repo / f)
+        for f, text in (('sync.sh', 'mkdir -p "$FAKE_HOME/$SB_IOS_DIR"'), ('launch-on-phone.sh', 'echo opened')):
+            (repo / 'ios/scripts' / f).write_text(f'#!/bin/sh\n{text}\n')
+            (repo / 'ios/scripts' / f).chmod(0o755)
+        self.tool('xcodebuild', '''#!/bin/sh
+printf '%s\\n' "$@" > "$FAKE_LOG.build"
+while [ "$1" != -configuration ]; do shift; done
+mkdir -p "build/ddev/Build/Products/$2-iphoneos/Switchboard.app"
+printf "$FAKE_APP" > "build/ddev/Build/Products/$2-iphoneos/Switchboard.app/Switchboard"
+''')
+        self.tool('codesign', '#!/bin/sh\n')
+        self.tool('xcrun', '#!/bin/sh\neval "$FAKE_INSTALL"\n')
+        dirty, clean = r'x\0/Users/somebody/src/a.swift\0', r'x\0SwiftTerm/a.swift\0'  # leakscan: allow
+
+        def build(**env):
+            return self.run_it('sh', repo / 'ios/scripts/build-device.sh', **{
+                'SB_IOS_DIR': 'src/sb-ios', 'SB_PHONE': 'phone', 'SB_SIGN_IDENTITY': 'Apple Development: you', 'FAKE_APP': clean,
+                'FAKE_INSTALL': 'echo "App installed: $*"', **env})
+        for release, app, installs in (('1', dirty, False), ('1', clean, True), ('', dirty, True)):
+            with self.subTest(release=release, app=app):
+                code, out = build(SB_RELEASE=release, FAKE_APP=app)
+                self.assertEqual(code == 0, installs, out)
+                self.assertEqual('App installed' in out, installs, out)
+                self.assertNotIn('somebody', out)
+                args = Path(f'{self.log}.build').read_text().splitlines()
+                self.assertEqual(args[args.index('-configuration') + 1], 'Release' if release else 'Debug')
+                self.assertEqual('OTHER_SWIFT_FLAGS=$(inherited) -enable-upcoming-feature ConciseMagicFile' in args, bool(release))
+        # The app is opened only when that is asked for, and never after an install that failed.
+        for install in ('echo "ERROR: The device is locked."; exit 1', 'echo "ERROR: The device was not found."', 'exit 1', ''):
+            with self.subTest(install=install):
+                code, out = build(FAKE_INSTALL=install, SB_LAUNCH='1')
+                self.assertNotEqual(code, 0, out)
+                self.assertIn('The install did not finish.', out)
+                self.assertEqual('ERROR: The device' in out, 'ERROR' in install, out)  # it says why
+                self.assertNotIn('opened', out)
+        self.assertNotIn('opened', build()[1])
+        code, out = build(SB_LAUNCH='1')
+        self.assertEqual(code, 0, out)
+        self.assertIn('opened', out)
+
     @unittest.skipUnless(shutil.which('rsync') and shutil.which('git'), 'needs rsync and git')
     def test_deploy_server_says_what_it_copies_and_refuses_unsaved_changes(self):
         repo = self.tmp / 'repo'

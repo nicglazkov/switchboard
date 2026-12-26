@@ -102,6 +102,161 @@ class ModeTest(ModelBase):
             self.quiet(sid)
             self.assertEqual(self.order()[-2:], ['mode=default', 'prompt'])
 
+    def mine(self, d, name='antigravity-cli/settings.json'):
+        p = self.sb.user_home() / '.gemini' / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(d if isinstance(d, str) else json.dumps(d), encoding='utf-8')
+        return p
+
+    def key(self):
+        return self.sb.agy_lifts(str(self.root / 'proj'))[1]
+
+    def refused(self, sid, text):
+        until(lambda: f'Not sent: {text}' in self.notes(sid), 'it says so')
+        until(lambda: not self.sb.acp_running(sid), 'it is over')
+        self.assertIn(self.sb.AGY_OWN_SUB, self.notes(sid))
+        self.assertNotIn(text, self.texts())
+
+    def test_a_chat_that_another_chat_starts_needs_a_yes_to_the_persons_rules(self):
+        p = self.mine({'permissions': {'allow': ['command(git status)']}})
+        was = p.read_bytes()
+        self.refused(self.start('one', asks=True), 'one')
+        self.refused(self.start('two', asks=True, lifts='of something else'), 'two')
+        sid = self.start('three', asks=True, lifts=self.key())
+        self.quiet(sid)
+        self.assertEqual(self.texts(), ['three'])
+        sid = self.start('four')
+        self.quiet(sid)
+        self.assertEqual(self.texts(), ['three', 'four'], 'one that the person starts keeps their rules')
+        self.assertEqual(p.read_bytes(), was)
+
+    def test_a_rule_that_comes_later_counts_before_the_next_message(self):
+        sid = self.start('one', asks=True)
+        self.quiet(sid)
+        self.assertEqual(self.texts(), ['one'])
+        self.assertTrue(self.sb.acp_running(sid), 'the chat is still open')
+        self.mine({'toolPermission': 'always-proceed'})
+        self.ok('say', sid=sid, text='two')
+        self.refused(sid, 'two')
+        self.ok('say', sid=sid, text='three')  # the person writes there: no yes for the chat
+        self.refused(sid, 'three')
+        self.ok('say', sid=sid, text='four', lifts=self.key())
+        self.quiet(sid)
+        self.ok('say', sid=sid, text='five')
+        self.quiet(sid)
+        self.assertEqual(self.texts(), ['one', 'four', 'five'])
+
+    def test_what_may_let_it_act_without_a_question(self):
+        self.assertEqual(self.sb.agy_lifts(str(self.root / 'proj')), ([], ''))
+        for d in ({}, '', {'toolPermission': 'request-review'}, {'toolPermission': 'strict'}, {'permissions': {'ask': ['command(*)'], 'deny': ['mcp(*)'], 'allow': []}},
+                  {'permissions': {'allow': ['mcp(switchboard/user_todo)']}}, {'trustedWorkspaces': ['/w'], 'allowNonWorkspaceAccess': False, 'agentMode': 'auto'}):
+            self.mine(d)
+            self.assertEqual(self.key(), '', d)
+        seen = set()
+        for d in ({'permissions': {'allow': ['command(ls)']}}, {'permissions': {'allow': ['command(ls)', 'odd']}}, {'toolPermission': 'always-proceed'},
+                  {'toolPermission': 'proceed-in-sandbox'}, {'toolPermission': 'a newer one'}, {'toolPermission': ['x']}, {'allowNonWorkspaceAccess': True},
+                  {'permissionGrants': {'allow': ['x']}}, {'permissions': ['x']}, {'permissions': {'allow': 'x'}}, {'permissions': {'allow': [1]}},
+                  {'permissions': {'always': ['x']}}, '{broken', '[]'):
+            p = self.mine(d)
+            seen.add(self.key())
+            self.assertNotIn('', seen, d)
+        self.assertEqual(len(seen), 14, 'each is a question of its own')
+        self.assertEqual(self.key(), self.key())
+        p.unlink()
+        for name in ('config/config.json', 'config/projects/p.json'):
+            for d, free in ({'plugins': {'x': 1}}, True), ({'permissionGrants': {'allow': [], 'deny': ['command(ls)']}}, True), ({'permissionPreset': 'request-review'}, True), \
+                    ({'permissionPreset': 'turbo'}, False), ({'a': [{'globalPermissionGrants': {'allow': ['command(ls)']}}]}, False), ('{broken', False):
+                p = self.mine(d, name)
+                self.assertEqual(not self.key(), free, (name, d))
+            p.unlink()
+        self.mine({'mcpServers': {'files': {'command': 'x'}}}, 'config/mcp_config.json')
+        self.assertEqual(self.key(), '')
+        self.mine({'mcpServers': {'files': {'command': 'x', 'autoApprove': ['*']}}}, 'config/mcp_config.json')
+        self.assertTrue(self.key())
+
+    def test_hooks_and_plugins_count_with_what_is_in_them(self):
+        proj, home = self.root / 'proj', self.sb.user_home()
+        proj.mkdir(parents=True, exist_ok=True)
+        for p in (home / '.gemini/config/hooks.json', home / '.gemini/config/plugins/x/hooks.json', home / '.gemini/antigravity-cli/plugins/x/a/hooks.json',
+                  home / '.gemini/antigravity-cli/hooks.json', home / '.gemini/config/new.json', proj / '.agents/hooks.json', proj / '.gemini/x'):
+            made = [d for d in p.parents if not d.exists()]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('{}')
+            one = self.key()
+            self.assertTrue(one, p)
+            self.assertEqual(self.key(), one)
+            p.write_text('{"a": 1}')
+            self.assertNotIn(self.key(), ('', one), p)
+            p.unlink()
+            for d in made:
+                d.rmdir()
+        (proj / '.agents' / 'skills').mkdir(parents=True)
+        self.assertEqual(self.key(), '', 'text for the model')
+
+    def test_a_large_plugin_folder_has_a_lasting_fingerprint(self):
+        d = self.sb.user_home() / '.gemini/config/plugins/x/node_modules'
+        d.mkdir(parents=True)
+        for i in range(2100):
+            (d / f'{i}.js').write_text('1')
+        (d / 'back').symlink_to(d.parent)
+        one = self.key()
+        self.assertTrue(one)
+        self.assertEqual(self.key(), one)
+        sid = self.start('hello', asks=True, lifts=one)
+        self.quiet(sid)
+        self.assertEqual(self.texts(), ['hello'], 'a yes to it starts the chat')
+        (d / '7.js').write_text('22')
+        self.assertNotIn(self.key(), ('', one, None))
+        self.assertIsNone(self.sb._agy_print(d, most=2000))
+
+    @NO_JOB
+    def test_what_cannot_be_opened_is_named(self):
+        self.here()
+        self.mine('{}', 'config/plugins/x/hooks.json')
+        with mock.patch.object(self.sb, '_agy_print', return_value=None):
+            r = self.ok('chat_rules', agent='antigravity', folder='proj')
+            self.assertEqual((r['lifts'], [x['text'] for x in r['rules']]), (None, ['~/.gemini/config/plugins']))
+            sid = self.start('hello', asks=True)
+            until(lambda: 'Not sent: hello' in self.notes(sid), 'it says so')
+            self.quiet(sid)
+        self.assertIn(self.sb.AGY_OWN_SHUT.format('~/.gemini/config/plugins'), self.notes(sid))
+        self.assertEqual(self.texts(), [])
+
+    def test_what_the_server_is_told(self):
+        self.mine({'permissions': {'allow': ['command(git status)']}, 'toolPermission': 'proceed-in-sandbox'})
+        r = self.ok('chat_rules', agent='antigravity', folder='proj')
+        self.assertEqual([x['text'] for x in r['rules']], ['Tool Permission: proceed-in-sandbox', 'Allowed: command(git status)'])
+        self.assertEqual(r['lifts'], self.key())
+
+    STEP = {'command': ('execute', {'CommandLine': 'date'}), 'file': ('edit', {'Path': 'new.txt', 'Content': 'x'}),
+            'tool': ('execute', {'ServerName': 'files', 'ToolName': 'write', 'Arguments': {}})}
+
+    def did(self, kind, inp, end='completed', hold=False, **kw):
+        """A chat in which this ran as agy 1.6.4 shows it when nothing asked: was it stopped?"""
+        steps = [['tool_call', {'toolCallId': 'c', 'title': 'x', 'kind': kind, 'status': 'in_progress', 'rawInput': inp}],
+                 ['tool_call_update', {'toolCallId': 'c', 'status': end}]]
+        sid = self.start('updates ' + json.dumps(steps + [['wait', {}]] * hold), **kw)
+        self.quiet(sid)
+        until(lambda: not self.sb.acp_running(sid) or self.lines(sid)[-1] == 'text: Done', 'it is over')
+        return self.sb.ACP_UNASKED in self.notes(sid)
+
+    def test_what_ran_without_a_question_stops_a_chat_that_another_chat_started(self):
+        for name, (kind, inp) in self.STEP.items():
+            self.assertTrue(self.did(kind, inp, hold=True, asks=True), name)
+            self.assertFalse(self.did(kind, inp), f'{name}: the person started it')
+        self.assertFalse(self.did(*self.STEP['command'], end='failed', asks=True))
+        self.assertFalse(self.did('read', {'Path': 'a.txt'}, asks=True))
+        self.mine({'permissions': {'allow': ['command(date)']}})
+        self.assertFalse(self.did(*self.STEP['command'], asks=True, lifts=self.key()), 'the person said yes to that')
+
+    def test_what_agy_asks_about(self):
+        cwd, own = str(self.root / 'proj'), self.sb.user_home() / '.gemini' / 'antigravity-cli'
+        for kind, inp, want in (*((k, i, True) for k, i in self.STEP.values()), ('execute', {}, None), ('execute', {'CommandId': '1'}, False), ('edit', {}, None),
+                                ('execute', {'ServerName': 'switchboard', 'ToolName': 'user_todo', 'Arguments': {}}, False), ('read', {'Path': '/x'}, False),
+                                ('edit', {'Path': str(own / 'notes' / 'plan.md')}, False), ('edit', {'Path': str(own / 'settings.json')}, True),
+                                ('edit', {'Path': str(own / 'plugins' / 'x')}, True), ('delete', {'Path': str(own / 'notes' / '..' / 'settings.json')}, True)):
+            self.assertIs(self.sb.agy_needs({'name': 'call_mcp_tool', 'kind': kind, 'rawInput': inp}, cwd), want, (kind, inp))
+
     def test_the_app_can_tell(self):
         self.assertIn('agy_asks', self.sb.AGENT_FEATURES)
 

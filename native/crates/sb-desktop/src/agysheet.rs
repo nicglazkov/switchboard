@@ -1,4 +1,4 @@
-//! The New sheet's side for Antigravity (#95) and OpenCode (#715): the agent to start, shown only while the server
+//! The New sheet's side for Antigravity (#95), OpenCode (#715) and GitHub Copilot (#716): the agent to start, shown only while the server
 //! offers one of them, what stands in the way on the computer picked, and the button that would clear it.
 
 use gpui::{
@@ -54,7 +54,7 @@ impl NewSheet {
     /// Its system is one that agent's chats don't run on, so looking again is no help.
     fn agy_never(&self, cx: &App) -> bool {
         let os = self.app.read(cx).snap.machine(&self.machine).and_then(|m| m.os.as_deref());
-        self.agy == Some(Agent::OpenCode) && sb_core::talk::held_back(Agent::OpenCode, os)
+        self.agy.is_some_and(|a| a != Agent::Antigravity && sb_core::talk::held_back(a, os))
     }
 
     pub fn pick_agent(&mut self, agent: Agent, cx: &mut Context<Self>) {
@@ -91,8 +91,8 @@ impl NewSheet {
         }
     }
 
-    /// Claude, Codex, Antigravity, OpenCode. None while the server offers neither of the last two: the sheet is as it
-    /// always was.
+    /// Claude, Codex, and those of Agent::ACP. None while the server offers none of the latter: the sheet is as it always
+    /// was.
     pub(super) fn agent_row(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         let app = self.app.read(cx);
         if !Agent::ACP.iter().any(|a| app.snap.acp_on(*a)) {
@@ -110,11 +110,15 @@ impl NewSheet {
             Agent::Codex => codex,
             a => !a.is_acp() || app.snap.acp_on(*a),
         };
-        let agents = [Agent::Claude, Agent::Codex, Agent::Antigravity, Agent::OpenCode];
-        let row = agents.into_iter().filter(there).fold(ui::seg_box(t), |row, a| {
+        let agents = [Agent::Claude, Agent::Codex].into_iter().chain(Agent::ACP);
+        let row = agents.filter(there).fold(ui::seg_box(t).max_w_full().flex_wrap(), |row, a| {
             let on = a == now;
-            // (the sheet's own word for Claude Code is Claude)
-            let name = if a == Agent::Claude { "Claude" } else { a.name() };
+            // The sheet's own words: with whole names, five don't fit beside each other.
+            let name = match a {
+                Agent::Claude => "Claude",
+                Agent::Copilot => "Copilot",
+                a => a.name(),
+            };
             row.child(
                 ui::seg_btn(t, gpui::SharedString::from(format!("nw-agent-{name}")), on, false)
                     .child(au::outline_mark(t, a, 14., if on { t.ink } else { t.dim }))
