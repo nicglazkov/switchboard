@@ -12,6 +12,7 @@ FAKE_SSH = '''#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -q) shift ;; -o|-l) shift 2 ;; *) break ;; esac; done
 shift
 echo "$*" >> "$FAKE_LOG"
+[ ! -e "$FAKE_LOG.off" ] || exit 255
 cd "$FAKE_HOME" && HOME=$FAKE_HOME exec sh -c "$*"
 '''
 
@@ -219,6 +220,97 @@ class BuildFolderTest(unittest.TestCase):
         for _ in range(2):  # new, and then over the one it made
             code, out = self.run_it('bash', ROOT / 'native/scripts/server-kit.sh', ROOT, self.tmp / 'kit')
             self.assertEqual(code, 0, out)
+
+    def sign(self, exit_code=0, start=0):
+        """build-dmg.sh's signing, with launchd and mac-dmg.sh stood in for. What it prints, and what launchctl was asked."""
+        there = self.home / 'src' / 'sbt-dmg'
+        scripts = there / 'native' / 'scripts' / 'remote'
+        (there / 'native' / 'dist').mkdir(parents=True, exist_ok=True)
+        scripts.mkdir(parents=True, exist_ok=True)
+        (there / MARK).write_text('')
+        version = next(x.split('"')[1] for x in (ROOT / 'native' / 'Cargo.toml').read_text().splitlines() if x.startswith('version = '))
+        (scripts / 'mac-dmg.sh').write_text(
+            'cd "$(dirname "$0")/../.."; echo "signing as $SB_SIGN_IDENTITY, step $SB_SIGN_STEP"; ls ../sign* | tr "\\n" " "\n'
+            f'for f in Switchboard-{version}.dmg switchboard-node-mac switchboard-hub-mac; do echo signed > dist/$f; done; exit {exit_code}\n')
+        self.tool('launchctl', f"""#!{sys.executable}
+import os, plistlib, signal, subprocess, sys
+have = os.environ['FAKE_LOG'] + '.job'  # as the real one, it keeps a job whose process has ended, until bootout
+open(os.environ['FAKE_LOG'] + '.launchd', 'a').write(' '.join(sys.argv[1:]) + '\\n')
+label, pid = open(have).read().split() if os.path.exists(have) else ('', 0)
+def runs():
+    r = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    return r and r[0] != 'Z'
+if sys.argv[1] in ('print', 'bootout') and sys.argv[2].split('/')[-1] != label: sys.exit(113)
+if sys.argv[1] == 'print': print('state =', f'running\\n\\tpid = {{pid}}' if runs() else 'not running')
+if sys.argv[1] == 'bootout':
+    os.remove(have)
+    if runs(): os.killpg(int(pid), signal.SIGKILL)
+if sys.argv[1] == 'bootstrap':
+    if {start}: sys.exit({start})
+    job = plistlib.load(open(sys.argv[3], 'rb'))
+    assert job['RunAtLoad'] and 'KeepAlive' not in job
+    assert oct(os.stat(sys.argv[3]).st_mode & 0o777) == '0o600'
+    p = subprocess.Popen(job['ProgramArguments'], cwd='/', start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={{'HOME': os.environ['HOME'], 'PATH': os.environ['PATH'], 'FAKE_LOG': os.environ['FAKE_LOG']}})
+    open(have, 'w').write(job['Label'] + ' ' + str(p.pid))
+""")
+        self.tool('sleep', '#!/bin/sh\nexec /bin/sleep 0.2\n')
+        self.tool('open', '#!/bin/sh\necho "open $*" >> "$FAKE_LOG.launchd"\n')
+        self.tool('codesign', '#!/bin/sh\necho "TeamIdentifier=EXAMPLE" >&2\n')
+        self.tool('scp', """#!/bin/sh
+shift; for last; do :; done
+case "$last" in *:*) last="$FAKE_HOME/${last#*:}" ;; esac
+while [ $# -gt 1 ]; do case "$1" in *:*) cp "$FAKE_HOME/${1#*:}" "$last" ;; *) cp "$1" "$last" ;; esac; shift; done
+""")
+        copy = self.here / 'repo'  # (it writes into native/dist/)
+        for f in ('scripts/build-dmg.sh', 'scripts/hosts.sh', 'scripts/remote-dir.sh', 'Cargo.toml'):
+            (copy / 'native' / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / 'native' / f, copy / 'native' / f)
+        (copy / 'native' / 'dist').mkdir(exist_ok=True)
+        (copy / 'native' / 'dist' / 'unsigned-mac.sha256').write_text('aa  app\n')
+        code, out = self.run_it('bash', copy / 'native' / 'scripts' / 'build-dmg.sh', SB_REMOTE='src/sbt-dmg', SB_SIGN_STEP='sign',
+                                SB_SIGN_IDENTITY="Example's (KEY)")
+        asked = Path(f'{self.log}.launchd')
+        said = [x for x in asked.read_text().splitlines() if not x.startswith('print ')]
+        asked.unlink()
+        self.assertFalse(Path(f'{self.log}.job').exists() and not Path(f'{self.log}.off').exists(), 'the job is still in launchd')
+        return code, out, said, [p.name for p in there.glob('sign*')], copy / 'native' / 'dist' / 'switchboard-node-mac'
+
+    def test_the_mac_signs_without_a_window_and_nothing_stays_there(self):
+        code, out, asked, left, node = self.sign()
+        self.assertEqual(code, 0, out)
+        self.assertIn("signing as Example's (KEY), step sign", out)
+        self.assertIn('../sign.log', out)
+        self.assertNotIn('../sign.sh', out, 'the script with the settings is gone before the signing starts')
+        self.assertEqual(node.read_text(), 'signed\n')
+        label = asked[1].split('/')[-1]
+        self.assertRegex(label, r'^com\.switchboard\.build-sign\.\d+$')
+        # (the job takes itself out, and build-dmg.sh does it again however it ends)
+        self.assertEqual(asked, [f'bootstrap gui/{os.getuid()} src/sbt-dmg/sign.plist'] + 2 * [f'bootout gui/{os.getuid()}/{label}'])
+        self.assertEqual(left, ['sign.log'])
+
+    def test_a_signing_that_fails_or_cannot_start_stops_the_build(self):
+        code, out, asked, left, _ = self.sign(exit_code=3)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('the signed build failed', out)
+        self.assertEqual((len(asked), left), (3, ['sign.log']))
+        code, out, asked, left, _ = self.sign(exit_code='$(kill -9 $PPID)')  # it is killed, and never says how it ended
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('the signed build failed', out)
+        self.assertEqual((len(asked), left), (2, ['sign.log']))  # taken out by build-dmg.sh alone
+        # build-dmg.sh is stopped while it waits (its process id is the end of the job's name)
+        code, out, asked, left, _ = self.sign(exit_code='$(kill -TERM $(sed "s/ .*//; s/.*[.]//" "$FAKE_LOG.job"); /bin/sleep 30)')
+        self.assertEqual(code, 130, out)
+        self.assertEqual((len(asked), left), (2, ['sign.log']))
+        code, out, asked, left, _ = self.sign(start=5)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('Is somebody logged in there?', out)
+        self.assertEqual((len(asked), left), (2, []))
+
+    def test_a_build_mac_that_goes_away_does_not_keep_the_release_waiting(self):
+        code, out, _, _, _ = self.sign(exit_code='$(touch "$FAKE_LOG.off"; /bin/sleep 25)')
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('the build Mac stopped answering', out)
+        self.assertIn('launchctl bootout', out)
 
 
 if __name__ == '__main__':

@@ -7,10 +7,11 @@ use crate::math::{M4, V3, v3};
 
 pub type P2 = [f32; 2];
 
-/// Triangles with a normal at every corner.
+/// Triangles with a normal at every corner, and what it's made of there: a number in the model's list of stuff, or 0 for
+/// whatever the part is painted with.
 #[derive(Debug, Clone, Default)]
 pub struct Mesh {
-    pub verts: Vec<(V3, V3)>,
+    pub verts: Vec<(V3, V3, u8)>,
     pub index: Vec<u32>,
 }
 
@@ -74,6 +75,11 @@ pub fn circle(x: f32, y: f32, r: f32) -> Vec<P2> {
 
 /// A closed outline with each corner rounded by its own radius: [x, y, r].
 pub fn outline(pts: &[[f32; 3]]) -> Shape {
+    rounded(pts, 8)
+}
+
+/// The same with `steps` steps in each corner.
+pub fn rounded(pts: &[[f32; 3]], steps: usize) -> Shape {
     let n = pts.len();
     let mut out = vec![];
     for i in 0..n {
@@ -86,7 +92,7 @@ pub fn outline(pts: &[[f32; 3]]) -> Shape {
         out.push(at(u, t));
         if t > 1e-4 {
             let k = t * (1. - 0.5523);
-            curve(&mut out, at(u, t), at(u, k), at(w, k), at(w, t), 8);
+            curve(&mut out, at(u, t), at(u, k), at(w, k), at(w, t), steps);
         }
     }
     Shape::new(out)
@@ -96,6 +102,12 @@ pub fn outline(pts: &[[f32; 3]]) -> Shape {
 pub fn rect(w: f32, h: f32, r: f32, x: f32, y: f32) -> Shape {
     let (a, b) = (w / 2., h / 2.);
     outline(&[[x - a, y - b, r], [x + a, y - b, r], [x + a, y + b, r], [x - a, y + b, r]])
+}
+
+/// A rounded rectangle around the middle, with `steps` steps in each corner.
+pub fn plate(w: f32, h: f32, r: f32, steps: usize) -> Shape {
+    let (a, b) = (w / 2., h / 2.);
+    rounded(&[[-a, -b, r], [a, -b, r], [a, b, r], [-a, b, r]], steps)
 }
 
 /// The outline moved `d` toward its inside. Corners stay corners.
@@ -165,7 +177,7 @@ pub fn triangles(s: &Shape) -> Vec<[usize; 3]> {
 
 /// Joins loose triangles into a mesh. Faces that meet at less than `deg` share a normal, so curves look smooth and
 /// edges stay crisp.
-fn crease(soup: &[[V3; 3]], deg: f32) -> Mesh {
+pub fn crease(soup: &[[V3; 3]], deg: f32) -> Mesh {
     let lim = deg.to_radians().cos();
     let key = |p: V3| [p.x, p.y, p.z].map(|v| (v * 2e4).round() as i32);
     let mut faces = vec![];
@@ -192,7 +204,7 @@ fn crease(soup: &[[V3; 3]], deg: f32) -> Mesh {
             }
             let n = if n.len() < 1e-12 { *f } else { n.unit() };
             let i = *seen.entry((key(*p), key(n))).or_insert_with(|| {
-                m.verts.push((*p, n));
+                m.verts.push((*p, n, 0));
                 m.verts.len() as u32 - 1
             });
             m.index.push(i);
@@ -234,69 +246,81 @@ pub fn slab(shape: &Shape, d: f32, bevel: f32, seg: usize) -> Mesh {
     crease(&soup, 32.)
 }
 
-/// A box around the middle, with rounded edges.
-pub fn block(w: f32, h: f32, d: f32, r: f32, bevel: f32) -> Mesh {
-    slab(&rect(w, h, r, 0., 0.), d, bevel, 3).moved(M4::move_to(v3(0., 0., -d / 2.)))
-}
-
-/// Turns a profile of [radius, height] around Y.
-pub fn lathe(pts: &[P2], seg: usize) -> Mesh {
+/// The same; parts of the profile that meet at less than `deg` share a normal, and so do the sides when there are enough.
+pub fn turned(pts: &[P2], seg: usize, deg: f32) -> Mesh {
     let mut p = pts.to_vec();
     // Which way round the profile runs decides which side is out.
     if p.windows(2).map(|w| (w[0][0] + w[1][0]) * (w[1][1] - w[0][1])).sum::<f32>() < 0. {
         p.reverse();
     }
-    let at = |q: P2, j: usize| {
-        let (s, c) = ((j % seg) as f32 / seg as f32 * TAU).sin_cos();
-        v3(q[0] * s, q[1], q[0] * c)
-    };
-    let mut soup = vec![];
-    for w in p.windows(2) {
+    p.dedup_by(|a, b| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 1e-6);
+    let lim = deg.to_radians().cos();
+    // Which way each stretch faces, and how much it counts.
+    let faces: Vec<(P2, f32)> = p
+        .windows(2)
+        .map(|w| {
+            let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+            let l = d[0].hypot(d[1]).max(1e-9);
+            ([d[1] / l, -d[0] / l], l * (w[0][0] + w[1][0]))
+        })
+        .collect();
+    let round = 360. / seg as f32 <= deg;
+    let mut m = Mesh::default();
+    // A ring of corners: with one normal for both sides of a corner, or one for each.
+    let mut ring = |r: f32, y: f32, n: P2| {
+        let first = m.verts.len() as u32;
         for j in 0..seg {
-            let (a, b, c, d) = (at(w[0], j), at(w[0], j + 1), at(w[1], j + 1), at(w[1], j));
-            soup.push([a, b, c]);
-            soup.push([a, c, d]);
+            let at = |k: f32| (k / seg as f32 * TAU).sin_cos();
+            let sides = if round { &[0.][..] } else { &[-0.5, 0.5] };
+            for side in sides {
+                let ((s, c), (ns, nc)) = (at(j as f32), at(j as f32 + side));
+                m.verts.push((v3(r * s, y, r * c), v3(n[0] * ns, n[1], n[0] * nc).unit(), 0));
+            }
+        }
+        first
+    };
+    let mut last: Option<(u32, P2)> = None;
+    let mut quads = vec![];
+    for (i, (f, size)) in faces.iter().enumerate() {
+        let near = |o: Option<&(P2, f32)>| match o {
+            Some((n, l)) if n[0] * f[0] + n[1] * f[1] > lim => {
+                let v = [f[0] * size + n[0] * l, f[1] * size + n[1] * l];
+                let k = v[0].hypot(v[1]).max(1e-9);
+                [v[0] / k, v[1] / k]
+            }
+            _ => *f,
+        };
+        let (na, nb) = (near(i.checked_sub(1).and_then(|i| faces.get(i))), near(faces.get(i + 1)));
+        let a = match last {
+            Some((at, n)) if n == na => at,
+            _ => ring(p[i][0], p[i][1], na),
+        };
+        let b = ring(p[i + 1][0], p[i + 1][1], nb);
+        last = Some((b, nb));
+        quads.push((a, b, p[i][0] > 1e-6, p[i + 1][0] > 1e-6));
+    }
+    let n = seg as u32;
+    for (a, b, lo, hi) in quads {
+        for j in 0..n {
+            let k = (j + 1) % n;
+            // The corners of this side: its left ones face its own way too when the sides are flat.
+            let (l, r) = if round { (j, k) } else { (j * 2 + 1, k * 2) };
+            if lo {
+                m.index.extend([a + l, a + r, b + r]);
+            }
+            if hi {
+                m.index.extend([a + l, b + r, b + l]);
+            }
         }
     }
-    crease(&soup, 40.)
+    m
 }
 
 /// A flat shape that faces +Z.
 pub fn flat(shape: &Shape) -> Mesh {
     let n = v3(0., 0., 1.);
-    let verts = shape.outer.iter().chain(shape.holes.iter().flatten()).map(|p| (v3(p[0], p[1], 0.), n)).collect();
+    let verts = shape.outer.iter().chain(shape.holes.iter().flatten()).map(|p| (v3(p[0], p[1], 0.), n, 0)).collect();
     Mesh { verts, index: triangles(shape).iter().flatten().map(|i| *i as u32).collect() }
-}
-
-pub fn ball(r: f32) -> Mesh {
-    let n = 14;
-    let p: Vec<P2> = (0..=n)
-        .map(|i| {
-            let a = -FRAC_PI_2 + i as f32 / n as f32 * FRAC_PI_2 * 2.;
-            [if i == 0 || i == n { 0. } else { a.cos() * r }, a.sin() * r]
-        })
-        .collect();
-    lathe(&p, 24)
-}
-
-/// Round, from the bottom to the top around Y, `h` long, with its ends closed.
-pub fn tube(top: f32, bottom: f32, h: f32, seg: usize) -> Mesh {
-    lathe(&[[0., -h / 2.], [bottom, -h / 2.], [top, h / 2.], [0., h / 2.]], seg)
-}
-
-/// A flat piece of cloth along +X. The shader puts the wave in it.
-pub fn cloth(w: f32, h: f32) -> Mesh {
-    let n = 36;
-    let mut m = Mesh::default();
-    for i in 0..=n {
-        let x = i as f32 / n as f32 * w;
-        m.verts.extend([-h / 2., h / 2.].map(|y| (v3(x, y, 0.), v3(0., 0., 1.))));
-    }
-    for i in 0..n {
-        let a = i * 2;
-        m.index.extend([a, a + 2, a + 3, a, a + 3, a + 1]);
-    }
-    m
 }
 
 /// A cone of light along +X, open at both ends, wide at the far one.
@@ -306,7 +330,7 @@ pub fn beam(near: f32, far: f32, from: f32, len: f32) -> Mesh {
     for i in 0..n {
         let (s, c) = (i as f32 / n as f32 * TAU).sin_cos();
         for (x, r) in [(from, near), (from + len, far)] {
-            m.verts.push((v3(x, s * r, c * r), v3((near - far) / len, s, c).unit()));
+            m.verts.push((v3(x, s * r, c * r), v3((near - far) / len, s, c).unit(), 0));
         }
         let (a, b) = (i * 2, (i + 1) % n * 2);
         m.index.extend([a, a + 1, b, b, a + 1, b + 1]);
@@ -314,30 +338,304 @@ pub fn beam(near: f32, far: f32, from: f32, len: f32) -> Mesh {
     m
 }
 
-/// Several meshes as one, so they're drawn together.
-pub fn merge(all: impl IntoIterator<Item = Mesh>) -> Mesh {
-    let mut out = Mesh::default();
-    for m in all {
-        let base = out.verts.len() as u32;
-        out.verts.extend(m.verts);
-        out.index.extend(m.index.iter().map(|i| i + base));
-    }
-    out
-}
-
 impl Mesh {
     pub fn at(self, x: f32, y: f32, z: f32) -> Mesh {
         self.moved(M4::move_to(v3(x, y, z)))
     }
 
-    /// The same mesh somewhere else. For moves and turns only, not for scales.
+    /// The same mesh moved, turned, stretched or mirrored.
     pub fn moved(mut self, m: M4) -> Mesh {
-        let zero = m.point(V3::ZERO);
-        for (p, n) in &mut self.verts {
-            (*p, *n) = (m.point(*p), m.point(*n) - zero);
+        let c = |i: usize| v3(m.0[i][0], m.0[i][1], m.0[i][2]);
+        let (x, y, z) = (c(0), c(1), c(2));
+        // A normal goes with the faces, not with the points.
+        let (a, b, d) = (y.cross(z), z.cross(x), x.cross(y));
+        let mirrored = x.dot(a) < 0.;
+        for (p, n, _) in &mut self.verts {
+            let to = (a * n.x + b * n.y + d * n.z).unit();
+            (*p, *n) = (m.point(*p), if mirrored { -to } else { to });
+        }
+        if mirrored {
+            self.index.as_chunks_mut::<3>().0.iter_mut().for_each(|t| t.swap(1, 2));
         }
         self
     }
+
+    pub fn turn_x(self, a: f32) -> Mesh {
+        self.moved(M4::turn_x(a))
+    }
+
+    pub fn turn_y(self, a: f32) -> Mesh {
+        self.moved(M4::turn_y(a))
+    }
+
+    pub fn turn_z(self, a: f32) -> Mesh {
+        self.moved(M4::turn_z(a))
+    }
+
+    pub fn sized(self, x: f32, y: f32, z: f32) -> Mesh {
+        self.moved(M4::scale(v3(x, y, z)))
+    }
+
+    /// All of it made of one stuff.
+    pub fn of(mut self, stuff: u8) -> Mesh {
+        self.verts.iter_mut().for_each(|v| v.2 = stuff);
+        self
+    }
+
+    /// Adds another one.
+    pub fn join(&mut self, m: Mesh) {
+        let base = self.verts.len() as u32;
+        self.verts.extend(m.verts);
+        self.index.extend(m.index.iter().map(|i| i + base));
+    }
+}
+
+/// A round bar around Y with its middle at zero, from `r` at the foot to `top`.
+pub fn rod(r: f32, h: f32, n: usize, top: f32) -> Mesh {
+    turned(&[[0., -h / 2.], [r, -h / 2.], [top, h / 2.], [0., h / 2.]], n, 75.)
+}
+
+/// The part of a ball from its top down to the angle `to`, with `n` sides and `rows` rows.
+pub fn dome(n: usize, rows: usize, to: f32) -> Mesh {
+    let at = |i: usize| {
+        let (s, c) = (i as f32 / rows as f32 * to).sin_cos();
+        [if i == 0 || s < 1e-6 { 0. } else { s }, c]
+    };
+    turned(&(0..=rows).rev().map(at).collect::<Vec<_>>(), n, 180.)
+}
+
+/// A ring that lies flat, `t` thick.
+pub fn hoop(r: f32, t: f32, n: usize, sides: usize) -> Mesh {
+    let mut m = Mesh::default();
+    for i in 0..n {
+        let (s, c) = (i as f32 / n as f32 * TAU).sin_cos();
+        for j in 0..sides {
+            let (u, v) = (j as f32 / sides as f32 * TAU).sin_cos();
+            m.verts.push((v3(s * (r + v * t), u * t, c * (r + v * t)), v3(s * v, u, c * v), 0));
+        }
+    }
+    mesh_rows(&mut m, n, sides, true);
+    m
+}
+
+/// Joins `n` rounds of `sides` corners each.
+fn mesh_rows(m: &mut Mesh, n: usize, sides: usize, closed: bool) {
+    let at = |i: usize, j: usize| (i % n * sides + j % sides) as u32;
+    for i in 0..if closed { n } else { n - 1 } {
+        for j in 0..sides {
+            let (a, b, c, d) = (at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i + 1, j));
+            m.index.extend([a, d, c, a, c, b]);
+        }
+    }
+}
+
+/// A round skin over a line of points, open at its ends.
+pub fn pipe(line: &[V3], r: f32, sides: usize) -> Mesh {
+    let n = line.len();
+    let mut m = Mesh::default();
+    let mut side = v3(0.3, 0.2, 1.);
+    for (i, p) in line.iter().enumerate() {
+        let along = (line[(i + 1).min(n - 1)] - line[i.saturating_sub(1)]).unit();
+        side = side - along * side.dot(along);
+        if side.len() < 1e-3 {
+            side = v3(along.y, along.z, along.x);
+            side = side - along * side.dot(along);
+        }
+        side = side.unit();
+        let other = along.cross(side);
+        for j in 0..sides {
+            let (s, c) = (j as f32 / sides as f32 * TAU).sin_cos();
+            let out = side * c + other * s;
+            m.verts.push((*p + out * r, out, 0));
+        }
+    }
+    let first = m.index.len();
+    mesh_rows(&mut m, n, sides, false);
+    // `side`, `other` and the way along turn the other way round than a hoop's.
+    m.index[first..].as_chunks_mut::<3>().0.iter_mut().for_each(|t| t.swap(1, 2));
+    m
+}
+
+/// A round bar from one place to another.
+pub fn strut(a: V3, b: V3, r: f32, sides: usize) -> Mesh {
+    let along = b - a;
+    let y = along.unit();
+    let side = if y.y.abs() < 0.9 { v3(0., 1., 0.) } else { v3(1., 0., 0.) };
+    let x = side.cross(y).unit();
+    rod(r, along.len(), sides, r).moved(M4::cols(x, y, x.cross(y), (a + b) * 0.5))
+}
+
+/// A path through corners [x, y, z, r], each rounded by its radius, as points about `step` apart.
+pub fn bend(pts: &[[f32; 4]], step: f32) -> Vec<V3> {
+    let at = |i: usize| v3(pts[i][0], pts[i][1], pts[i][2]);
+    let n = pts.len();
+    let mut out = vec![at(0)];
+    for (i, corner) in pts.iter().enumerate().take(n - 1).skip(1) {
+        let (a, b) = (at(i - 1) - at(i), at(i + 1) - at(i));
+        let (la, lb) = (a.len(), b.len());
+        let (a, b) = (a.unit(), b.unit());
+        let half = a.dot(b).clamp(-1., 1.).acos() / 2.;
+        let t = (corner[3] / half.tan()).min(la * 0.49).min(lb * 0.49);
+        if half > 1.56 || t < 1e-3 {
+            out.push(at(i));
+            continue;
+        }
+        let k = t * (1. - 0.5523);
+        let c = [at(i) + a * t, at(i) + a * k, at(i) + b * k, at(i) + b * t];
+        for j in 0..=10 {
+            let t = j as f32 / 10.;
+            let u = 1. - t;
+            out.push(c[0] * (u * u * u) + c[1] * (3. * u * u * t) + c[2] * (3. * u * t * t) + c[3] * (t * t * t));
+        }
+    }
+    out.push(at(n - 1));
+    let len: f32 = out.windows(2).map(|w| (w[1] - w[0]).len()).sum();
+    let many = ((len / step).round() as usize + 1).max(2);
+    spread(&out, many)
+}
+
+/// The same line as `n` points an equal distance apart.
+pub fn spread(p: &[V3], n: usize) -> Vec<V3> {
+    let mut d = vec![0.];
+    for w in p.windows(2) {
+        d.push(d[d.len() - 1] + (w[1] - w[0]).len());
+    }
+    let len = d[d.len() - 1];
+    let mut j = 0;
+    let at = |i: usize| {
+        let s = len * i as f32 / (n - 1) as f32;
+        while j + 2 < d.len() && d[j + 1] < s {
+            j += 1;
+        }
+        let w = d[j + 1] - d[j];
+        p[j] + (p[j + 1] - p[j]) * if w > 0. { ((s - d[j]) / w).min(1.) } else { 0. }
+    };
+    (0..n).map(at).collect()
+}
+
+/// A smooth line through points, as `n` points.
+pub fn through(p: &[V3], n: usize) -> Vec<V3> {
+    let last = p.len() - 1;
+    let fine: Vec<V3> = (0..=n * 2)
+        .map(|i| {
+            let t = i as f32 / (n * 2) as f32 * last as f32;
+            let k = (t as usize).min(last - 1);
+            let t = t - k as f32;
+            let (b, c) = (p[k], p[k + 1]);
+            let a = if k > 0 { p[k - 1] } else { b * 2. - c };
+            let d = if k + 2 <= last { p[k + 2] } else { c * 2. - b };
+            let (u, v) = ((c - a) * 0.5, (d - b) * 0.5);
+            let (t2, t3) = (t * t, t * t * t);
+            b * (2. * t3 - 3. * t2 + 1.) + u * (t3 - 2. * t2 + t) + c * (3. * t2 - 2. * t3) + v * (t3 - t2)
+        })
+        .collect();
+    spread(&fine, n)
+}
+
+/// A bar with round ends along Y.
+pub fn capsule(r: f32, len: f32, rows: usize, sides: usize) -> Mesh {
+    let end = |i: usize| (i as f32 / rows as f32 * FRAC_PI_2).sin_cos();
+    let low = (0..=rows).map(end).map(|(s, c)| [s * r, -len / 2. - c * r]);
+    let high = (0..=rows).rev().map(end).map(|(s, c)| [s * r, len / 2. + c * r]);
+    turned(&low.chain(high).map(|p| [if p[0] < 1e-6 { 0. } else { p[0] }, p[1]]).collect::<Vec<_>>(), sides, 180.)
+}
+
+/// Small repeatable noise, the same as the preview's.
+pub fn noise(x: f32, y: f32) -> f32 {
+    let hash = |x: f64, y: f64| {
+        let low = |v: f64| v as i64 as i32;
+        let h = low(x * 374_761_393. + y * 668_265_263.);
+        let h = low((h ^ (h as u32 >> 13) as i32) as f64 * 1_274_126_177.);
+        ((h ^ (h as u32 >> 16) as i32) as u32) as f32 / u32::MAX as f32
+    };
+    let (xi, yi) = (x.floor(), y.floor());
+    let (f, g) = (x - xi, y - yi);
+    let (u, v) = (f * f * (3. - 2. * f), g * g * (3. - 2. * g));
+    let at = |i: f32, j: f32| hash((xi + i) as f64, (yi + j) as f64);
+    let (a, b, c, d) = (at(0., 0.), at(1., 0.), at(0., 1.), at(1., 1.));
+    a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v
+}
+
+/// A boulder: a ball pushed in and out, with flat faces where it broke.
+pub fn rock(seed: f32) -> Mesh {
+    let t = (1. + 5f32.sqrt()) / 2.;
+    let p = [
+        [-1., t, 0.],
+        [1., t, 0.],
+        [-1., -t, 0.],
+        [1., -t, 0.],
+        [0., -1., t],
+        [0., 1., t],
+        [0., -1., -t],
+        [0., 1., -t],
+        [t, 0., -1.],
+        [t, 0., 1.],
+        [-t, 0., -1.],
+        [-t, 0., 1.],
+    ];
+    #[rustfmt::skip]
+    let faces = [
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ];
+    let push = |v: V3| {
+        let v = v.unit();
+        let n = noise(v.x * 1.6 + seed * 7.1 + 20., v.y * 1.6 + v.z * 1.3 + 30. + seed) * 0.55
+            + noise(v.x * 4. + seed + 40., v.z * 4. + v.y * 3. + 50.) * 0.16;
+        let v = v * (0.72 + n);
+        v3(v.x, v.y * 0.72, v.z)
+    };
+    let mut soup = vec![];
+    const N: usize = 3;
+    for f in faces {
+        let [a, b, c] = f.map(|i: usize| v3(p[i][0], p[i][1], p[i][2]));
+        let at = |i: usize, j: usize| push(a + (b - a) * (i as f32 / N as f32) + (c - a) * (j as f32 / N as f32));
+        for i in 0..N {
+            for j in 0..N - i {
+                soup.push([at(i, j), at(i + 1, j), at(i, j + 1)]);
+                if i + j + 1 < N {
+                    soup.push([at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+                }
+            }
+        }
+    }
+    crease(&soup, 24.)
+}
+
+/// Cuts a flat shape into strips along X (and Y, with `both`), `step` wide, so that it can bend.
+pub fn strips(shape: &Shape, step: f32, both: bool) -> Vec<[P2; 3]> {
+    let all: Vec<P2> = shape.outer.iter().chain(shape.holes.iter().flatten()).copied().collect();
+    let mut polys: Vec<Vec<P2>> = triangles(shape).iter().map(|t| t.map(|i| all[i]).to_vec()).collect();
+    let cut = |poly: &[P2], ax: usize, v: f32, keep: f32| {
+        let mut out = vec![];
+        for (i, a) in poly.iter().enumerate() {
+            let b = poly[(i + 1) % poly.len()];
+            let (ia, ib) = (keep * (a[ax] - v) >= 0., keep * (b[ax] - v) >= 0.);
+            if ia {
+                out.push(*a);
+            }
+            if ia != ib {
+                let t = (v - a[ax]) / (b[ax] - a[ax]);
+                out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+            }
+        }
+        out
+    };
+    for ax in 0..if both { 2 } else { 1 } {
+        let mut next = vec![];
+        for poly in &polys {
+            let (lo, hi) = poly.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p[ax]), h.max(p[ax])));
+            let (lo, hi) = ((lo / step + 1e-4).floor() as i32, (hi / step - 1e-4).ceil() as i32);
+            for k in lo..hi {
+                let q = cut(&cut(poly, ax, k as f32 * step, 1.), ax, (k + 1) as f32 * step, -1.);
+                if q.len() > 2 {
+                    next.push(q);
+                }
+            }
+        }
+        polys = next;
+    }
+    polys.iter().flat_map(|q| (1..q.len() - 1).map(|i| [q[0], q[i], q[i + 1]]).collect::<Vec<_>>()).collect()
 }
 
 #[cfg(test)]
@@ -367,13 +665,12 @@ mod tests {
 
     #[test]
     fn solids_are_closed_and_face_out() {
-        assert!((volume(&block(1., 2., 0.5, 0.01, 0.004)) - 1.).abs() < 0.03);
-        assert!((volume(&ball(1.)) - 4.19).abs() < 0.15);
+        assert!((volume(&slab(&rect(1., 2., 0.01, 0., 0.), 0.5, 0.004, 1)) - 1.).abs() < 0.03);
         // The same tube, whichever way round its profile was written.
         let up = [[0., 0.], [1., 0.], [1., 2.], [0., 2.]];
         let down: Vec<P2> = up.iter().rev().copied().collect();
         for p in [&up[..], &down[..]] {
-            assert!((volume(&lathe(p, 48)) - std::f32::consts::TAU).abs() < 0.1);
+            assert!((volume(&turned(p, 48, 40.)) - std::f32::consts::TAU).abs() < 0.1);
         }
         let ring = Shape::new(circle(0., 0., 0.5)).hole(circle(0., 0., 0.3));
         assert!(volume(&slab(&ring, 0.1, 0.01, 2)) > 0.03);

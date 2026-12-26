@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'agent'))
 
 _ours = {}
+PORTS = range(30000, 32000)
 _held = collections.deque()
 atexit.register(lambda: [s.close() for s in _held])
 
@@ -19,8 +20,9 @@ atexit.register(lambda: [s.close() for s in _held])
 def free_port():
     """A port for a server that is started later. Not one from the system's own range (32768 and up on Linux): any
     connection or other test may be given that one before the server is up. Its UDP twin stays bound here for a while,
-    so that the test files running beside this one do not pick it too."""
-    for port in random.SystemRandom().sample(range(20000, 32000), 200):
+    so that the test files running beside this one do not pick it too. The Rust tests (keys_tests.rs) take theirs from
+    20000 to 29999 and keep them in another way, which can't be seen here, so these come from above that."""
+    for port in random.SystemRandom().sample(PORTS, 200):
         twin = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             twin.bind(('127.0.0.1', port))

@@ -221,7 +221,8 @@ class Library:
             d = {}
         d['tools'] = d.get('tools') if isinstance(d.get('tools'), dict) else {}
         d['defaults'] = [t for t in d.get('defaults') or [] if t in d['tools']] if isinstance(d.get('defaults'), list) else []
-        for k in ('machines', 'chats', 'modes'):  # modes: {machine/sid: 'auto'} for chats whose tools are picked at launch
+        # modes: {machine/sid: 'auto'} for chats whose tools are picked at launch. drops: {machine: tools to take off it}
+        for k in ('machines', 'chats', 'modes', 'drops'):
             d[k] = d.get(k) if isinstance(d.get(k), dict) else {}
         self.d = d
         if self.mem.loaded and self._waiting:
@@ -412,16 +413,20 @@ class Library:
         return rec
 
     def reconcile(self, name):
-        """A machine that was away catches up: tools it should have get their latest version, tools it should not
-        (disconnected or deleted while it was offline) are dropped."""
+        """A machine that was away catches up: tools it should have get their latest version, and those disconnected or
+        deleted here meanwhile are dropped. Any other tool it has stays: a server whose data folder is new knows none of
+        them, and it would empty every computer the hub still has (#591)."""
         st = self.refresh(name)
         with self.lock:
             want = [t for t in self.d['machines'].get(name) or [] if t in self.d['tools']]
             latest = {t: self.d['tools'][t].get('latest') for t in want}
-        for tool in list(st.get('tools') or {}):  # a copy: _drop takes each one out of this dict
+            drops = list(self.d['drops'].get(name) or [])
+        for tool in drops:
             if self.broken:  # the list of tools was lost (_load): what a machine has stays where it is
                 break
-            if valid_tool(tool) and tool not in want:
+            if tool in want or tool not in (st.get('tools') or {}):
+                self._dropped(name, tool)
+            elif valid_tool(tool):
                 self._try(self._drop, name, tool)
         for tool in want:
             if ((st.get('tools') or {}).get(tool) or {}).get('installed') != latest[tool]:
@@ -431,6 +436,17 @@ class Library:
         self.app._call(name, {'verb': 'library_drop', 'tool': tool}, timeout=60)
         with self.lock:
             ((self.states.get(name) or {}).get('tools') or {}).pop(tool, None)
+        self._dropped(name, tool)
+
+    def _to_drop(self, name, tool):  # caller holds lock, inside _change
+        if tool not in self.d['drops'].setdefault(name, []):
+            self.d['drops'][name].append(tool)
+
+    def _dropped(self, name, tool):
+        with self.lock:
+            if self.mem.open() and tool in (self.d['drops'].get(name) or []):
+                self.d['drops'][name].remove(tool)
+                self._save()
 
     def after_poll(self):
         """Every online machine with the library is asked what it has at most every STATE_EVERY seconds."""
@@ -546,9 +562,13 @@ class Library:
     def _connect_record(self, name, tool):
         with self.lock:
             self.mem.need()
-            if tool not in self.d['machines'].get(name, []):
+            drop = tool in (self.d['drops'].get(name) or [])
+            if drop or tool not in self.d['machines'].get(name, []):
                 with self._change():
-                    self.d['machines'].setdefault(name, []).append(tool)
+                    if tool not in self.d['machines'].setdefault(name, []):
+                        self.d['machines'][name].append(tool)
+                    if drop:
+                        self.d['drops'][name].remove(tool)
 
     def job_done(self, job):
         """A finished start, resume, fresh, relaunch, compact or continue: the new chat keeps the list it started with."""
@@ -715,9 +735,10 @@ class Library:
             self.app.bump()
             return {'ok': True, 'tool': tool, 'machine': name, 'connected': True, 'installed': v}
         with self.lock:
-            if tool in (self.d['machines'].get(name) or []):
-                with self._change():
+            with self._change():
+                if tool in (self.d['machines'].get(name) or []):
                     self.d['machines'][name].remove(tool)
+                self._to_drop(name, tool)
             self.errors.pop((name, tool), None)
         st = self.app.fleet.state.get(name) or {}
         if st.get('online') and self.has_feature(name):  # offline: dropped when it is back (reconcile)
@@ -787,6 +808,8 @@ class Library:
             had = self._connected(tool)
             with self._change():
                 del self.d['tools'][tool]
+                for m in had:
+                    self._to_drop(m, tool)
                 if tool in self.d['defaults']:
                     self.d['defaults'].remove(tool)
                 for ts in list(self.d['machines'].values()) + list(self.d['chats'].values()):

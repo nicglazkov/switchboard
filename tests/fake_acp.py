@@ -1,7 +1,9 @@
 """A stand-in for an agent that speaks ACP (Antigravity CLI and others): `fake_acp.py acp`, one JSON-RPC message a line, as
 agentclientprotocol.com describes version 1. It needs no account and reaches nothing. What a message to it says decides
 what it does (see `turn`). FAKE_ACP_DIR holds its chats, so that another start can open them again, and `got.txt`, every
-line it was sent. FAKE_ACP_VERSION is what --version says: below 1.5.0 it knows no `acp`. FAKE_ACP_BE changes the start."""
+line it was sent. FAKE_ACP_VERSION is what --version says: below 1.5.0 it knows no `acp`. FAKE_ACP_BE changes the start.
+`login`, `login --status` and `logout` go by the file signed_in there; cli.txt is every such call. With
+AGY_CLI_FORCE_FILE_TOKEN_STORAGE it is the file in_file instead, and a file named locked makes every chat need the right one."""
 import json
 import os
 import subprocess
@@ -12,6 +14,7 @@ from pathlib import Path
 
 DIR, BE = Path(os.environ['FAKE_ACP_DIR']), os.environ.get('FAKE_ACP_BE', '')
 VERSION = os.environ.get('FAKE_ACP_VERSION', '1.5.30')
+IN_FILE = os.environ.get('AGY_CLI_FORCE_FILE_TOKEN_STORAGE') == 'true'
 lock = threading.Lock()
 answers, stopped, ready, active = {}, {}, False, set()
 
@@ -135,7 +138,8 @@ def turn(rid, sid, text):
         if stop.is_set() or o.get('outcome') == 'cancelled' and text == 'ask':
             end = 'cancelled'
         else:
-            update(sid, 'tool_call_update', toolCallId='call_1', status='completed')
+            no = o.get('optionId') == 'o-reject_once'  # (agy names the call again)
+            update(sid, 'tool_call_update', toolCallId='call_1', title='Run a command', kind='execute', status='failed' if no else 'completed')
             say(sid, f'You said {o.get("optionId") or o.get("outcome")}')
     elif text in ('ask 60 times', 'ask at great length'):
         for i in range(60 if text == 'ask 60 times' else 5):
@@ -200,6 +204,8 @@ def handle(d):
     elif m == 'session/cancel':
         if sid in stopped:
             stopped[sid].set()
+    elif m in ('session/new', 'session/load', 'session/resume') and (DIR / 'locked').exists() and not signed_in():
+        send(id=rid, error={'code': -32000, 'message': 'Authentication required'})
     elif m == 'session/new':
         if BE == 'mute':
             return
@@ -231,9 +237,23 @@ def handle(d):
         send(id=rid, error={'code': -32601, 'message': 'Method not found'})
 
 
+def signed_in():
+    return (DIR / ('in_file' if IN_FILE else 'signed_in')).exists()
+
+
 def main():
     if sys.argv[1:] == ['--version']:
         return print(VERSION)
+    signed = DIR / ('in_file' if IN_FILE else 'signed_in')
+    if sys.argv[1:2] in (['login'], ['logout']):
+        with open(DIR / 'cli.txt', 'a', encoding='utf-8') as f:
+            f.write(' '.join(sys.argv[1:]) + (' (file)' if IN_FILE else '') + '\n')
+        print('a code nobody may keep: 12345')
+        if sys.argv[2:3] == ['--status']:
+            sys.exit(0 if signed_in() else 1)
+        if sys.argv[1] == 'login':
+            return signed.write_text('')
+        return signed.unlink(missing_ok=True)
     if sys.argv[1:2] != ['acp'] or tuple(int(x) for x in VERSION.split('.')) < (1, 5, 0):
         sys.exit('unknown command')
     if BE == 'stuck':  # it does not even go when its input ends

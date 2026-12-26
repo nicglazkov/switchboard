@@ -134,7 +134,31 @@ class Scripts(unittest.TestCase):
         with open(out, 'w') as f:
             p = subprocess.run(['bash', str(script), *args], stdin=subprocess.DEVNULL, stdout=f,
                                stderr=subprocess.STDOUT, env=dict(self.env, **env), cwd=str(self.tmp), timeout=180)
-        return p.returncode, out.read_text(errors='replace')
+        said = out.read_text(errors='replace')
+        if p.returncode and 'did not start' in said and env.get('SWITCHBOARD_INSTALL_WAIT') == '20':
+            try:
+                said += self.why()
+            except Exception as e:  # what the installer said is never lost to this
+                said += f'(why: {e!r})'
+        return p.returncode, said
+
+    def why(self):
+        """A good server that didn't start: it failed twice in whole runs and never alone, so it says what it can."""
+        def ask(*cmd):
+            try:
+                return subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return f'{e}\n'
+        try:
+            now = self.answer(within=3)
+        except Exception as e:  # another program has the port, and it doesn't speak HTTP
+            now = repr(e)
+        sockets = ask('ss', '-Htanp') if sys.platform.startswith('linux') else ask('lsof', '-nP', f'-iTCP:{self.port}')
+        logs = {f.name: f.read_text(errors='replace')[-700:] for f in self.home.rglob('server.log')}
+        pids = {f.name: f.read_text().strip() for f in self.share.glob('run/*.pid')}
+        return (f'\n--- port {self.port}, load {os.getloadavg()}, answers now: {now}, pids: {pids}\n'
+                + ''.join(' '.join(x.split()) + '\n' for x in sorted((x for x in sockets.splitlines() if f':{self.port} ' in x), key=lambda x: 'LISTEN' not in x)[:6])
+                + ''.join(ask('ps', '-o', 'pid,ppid,etime,stat,args', '-p', p) for p in pids.values() if p) + f'--- logs: {logs}\n')
 
     def answer(self, within=10.0):
         """What the stand-in server says (its version), or None when nothing answers in time."""
@@ -1249,6 +1273,33 @@ class Checksums(Scripts):
         self.assertIn('No SHA-256 to check it against', out)
         self.assertIn('the kit did not unpack', out)
         self.assertFalse(self.share.exists())
+
+
+class Why(Scripts):
+    def test_a_failure_says_what_it_can_and_keeps_what_the_installer_said(self):
+        s = socket.create_server(('127.0.0.1', self.port))  # another program has the port, and it doesn't speak HTTP
+        self.addCleanup(s.close)
+
+        def talk():
+            while True:
+                try:
+                    c = s.accept()[0]
+                    c.recv(100)
+                    c.sendall(b'hello\r\n')
+                    c.close()
+                except OSError:
+                    return
+        threading.Thread(target=talk, daemon=True).start()
+        script = self.tmp / 'fails.sh'
+        script.write_text('echo "the server did not start. See: switchboard logs"\nexit 1\n')
+        for wrong in (None, 'raises'):
+            if wrong:
+                self.why = lambda: Path(self.tmp / 'gone.pid').read_text()
+            code, out = self.run_script(script, SWITCHBOARD_INSTALL_WAIT='20')
+            self.assertEqual(code, 1)
+            self.assertIn('the server did not start. See: switchboard logs', out)
+            self.assertIn('(why: FileNotFoundError' if wrong else f'--- port {self.port}', out)
+            self.assertEqual('answers now: BadStatusLine' in out, not wrong)
 
 
 if __name__ == '__main__':

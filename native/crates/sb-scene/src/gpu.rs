@@ -8,12 +8,14 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use bytemuck::{Pod, Zeroable};
 
 use crate::camera::Camera;
-use crate::islands::{ISLES, Islands, Sea, TOWERS};
+use crate::harbor::Map;
 use crate::look;
-use crate::math::{M4, V3, hex, v3};
+use crate::math::{M4, V3, v3};
 use crate::model::{Drawn, Kind};
+use crate::parts::{STUFF, Stuff, stuff};
+use crate::scene::{Air, ISLES, LAMPS, Optics, POSTS, Scene};
 use crate::stage::{Draw, Frame, Pass, SOFT, Why};
-use crate::state::{Spot, View};
+use crate::state::{Names, View};
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -39,12 +41,25 @@ struct World {
     sun_color: [f32; 4],
     sky_dir: [f32; 4],
     sky_color: [f32; 4],
-    haze: [f32; 4],
+    rays: [f32; 4],
     around: [[f32; 4]; 9],
-    isles: [[f32; 4]; 3],
-    towers: [[f32; 4]; 3],
-    tops: [[f32; 4]; 3],
+    top: [f32; 4],
+    low: [f32; 4],
+    horizon: [f32; 4],
+    glow: [f32; 4],
+    deep: [f32; 4],
+    mid: [f32; 4],
+    pale: [f32; 4],
+    foam: [f32; 4],
+    ray_at: [f32; 4],
+    ray_to: [f32; 4],
     sea: [f32; 4],
+    isles: [[f32; 4]; ISLES],
+    posts: [[f32; 4]; POSTS],
+    paints: [[f32; 4]; POSTS],
+    lamps: [[f32; 4]; LAMPS],
+    stuff: [[f32; 4]; STUFF],
+    skins: [[f32; 4]; STUFF],
 }
 
 #[repr(C)]
@@ -61,7 +76,8 @@ struct Show {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Vert {
     pos: [f32; 3],
-    nor: [f32; 3],
+    /// Which way it faces, and what it's made of.
+    nor: [i8; 4],
 }
 
 #[repr(C)]
@@ -83,10 +99,16 @@ enum Class {
 }
 
 struct Run {
-    class: Class,
-    mesh: usize,
+    key: Key,
     many: Range<u32>,
 }
+
+/// What's drawn together: the same shape, in the same passes.
+type Key = (Class, usize, Seen);
+
+/// Which of the pictures a part can be seen in: the camera's, and those of the two lights.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Seen([bool; 3]);
 
 /// A picture to draw into, with its depth.
 struct Target {
@@ -108,12 +130,14 @@ struct Out {
 /// A picture on its way back, in `Gpu::outs[slot]`.
 struct Sent {
     slot: usize,
-    spots: [[f32; 2]; 7],
+    told: (Names, Map),
     index: wgpu::SubmissionIndex,
     ok: Arc<AtomicBool>,
 }
 
 struct Pipes {
+    /// For the moving picture and then for the soft samples, like the parts.
+    sky: [wgpu::RenderPipeline; 2],
     shadow: wgpu::RenderPipeline,
     /// Solid, glass and light, for the moving picture and then for the soft samples.
     parts: [[wgpu::RenderPipeline; 3]; 2],
@@ -141,9 +165,11 @@ pub struct Gpu {
     index: wgpu::Buffer,
     /// Where each mesh is in those two: its indices and its first corner.
     meshes: Vec<(Range<u32>, i32)>,
+    /// The middle of each and how far it reaches.
+    balls: Vec<(V3, f32)>,
     insts: Option<wgpu::Buffer>,
     runs: Vec<Run>,
-    sea: Sea,
+    air: Option<Air>,
     world: wgpu::Buffer,
     world_bind: wgpu::BindGroup,
     lamps: [Lamp; 2],
@@ -217,10 +243,19 @@ fn half(v: f32) -> u16 {
 
 impl Gpu {
     /// `software` uses the processor instead of a graphics chip. For tests only.
-    pub fn new(scene: &Islands, software: bool) -> Result<Gpu, Why> {
+    pub fn new(scene: &dyn Scene, software: bool) -> Result<Gpu, Why> {
+        Self::start(scene, software, &|| false)
+    }
+
+    /// The same, but between its steps it asks if it's still wanted. All of it can take 2 s, and the program may be
+    /// ending: it waits for this.
+    pub fn start(scene: &dyn Scene, software: bool, closed: &dyn Fn() -> bool) -> Result<Gpu, Why> {
+        let wanted = || if closed() { Err(Why::Failed("it was closed".into())) } else { Ok(()) };
+        wanted()?;
         let from = std::time::Instant::now();
         let adapter = if software { adapter(true) } else { chip() }?;
         let found = from.elapsed();
+        wanted()?;
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("setup scene"),
@@ -253,11 +288,17 @@ impl Gpu {
             })
         };
         // All the shapes in two buffers.
-        let (mut vs, mut is, mut meshes) = (vec![], vec![], vec![]);
+        let (mut vs, mut is, mut meshes, mut balls) = (vec![], vec![], vec![], vec![]);
         for m in scene.meshes() {
             let first = is.len() as u32;
             meshes.push((first..first + m.index.len() as u32, vs.len() as i32));
-            vs.extend(m.verts.iter().map(|(p, n)| Vert { pos: p.arr(), nor: n.arr() }));
+            let small = |v: f32| (v * 127.).round() as i8;
+            vs.extend(
+                m.verts
+                    .iter()
+                    .map(|(p, n, s)| Vert { pos: p.arr(), nor: [small(n.x), small(n.y), small(n.z), *s as i8] }),
+            );
+            balls.push(ball(&m.verts));
             is.extend_from_slice(&m.index);
         }
         let verts = buffer(size_of_val(&vs[..]) as u64, wgpu::BufferUsages::VERTEX);
@@ -297,9 +338,11 @@ impl Gpu {
         let show_layout =
             layout(&[entry(0, uniform), entry(1, picture(color)), entry(2, picture(color)), entry(3, filter)]);
         let got = from.elapsed();
+        wanted()?;
         let pipes = pipes(&device, &world_layout, &light_layout, &show_layout);
         log::info!("setup scene: chip after {found:?}, device after {got:?}, shaders after {:?}", from.elapsed());
         let took = [found, got, from.elapsed()];
+        wanted()?;
 
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -367,9 +410,10 @@ impl Gpu {
             verts,
             index,
             meshes,
+            balls,
             insts: None,
             runs: vec![],
-            sea: Sea::default(),
+            air: None,
             world,
             world_bind,
             lamps,
@@ -387,37 +431,49 @@ impl Gpu {
         })
     }
 
-    /// Sends the parts to the chip, sorted so that equal shapes are drawn together.
-    fn load(&mut self, scene: &Islands) {
-        let mut parts: Vec<(Class, Drawn)> = scene
+    /// Sends the parts to the chip, sorted so that equal shapes are drawn together, and leaves out what can't be seen.
+    fn load(&mut self, scene: &dyn Scene, cam: &Camera) {
+        let air = scene.air();
+        let shot = cam.shot([0.; 2], [0.; 2]);
+        let views = lights(&air).map(|(l, _)| light(&l, air.optics.reach, 0., 0.).0);
+        let mut parts: Vec<(Key, Drawn)> = scene
             .drawn()
             .into_iter()
-            .map(|d| {
+            .filter_map(|d| {
                 let class = match d.paint.kind {
-                    Kind::Glass => Class::Glass,
-                    Kind::Beam | Kind::Halo => Class::Light,
+                    Kind::Glass | Kind::Flake | Kind::Wake => Class::Glass,
+                    Kind::Beam | Kind::Halo | Kind::Pool => Class::Light,
                     _ if d.casts => Class::Casts,
                     _ => Class::Solid,
                 };
-                (class, d)
+                let (mid, r) = self.balls[d.mesh];
+                let mid = d.at.point(mid);
+                let r = r * d.at.most() + if d.paint.kind == Kind::Cloth { 0.4 } else { 0.05 };
+                let always = matches!(d.paint.kind, Kind::Flake | Kind::Water);
+                let shade = |v: &M4| {
+                    let p = v.point(mid);
+                    class == Class::Casts && p.x.abs().max(p.y.abs()) < 1. + r / air.optics.reach
+                };
+                let seen = Seen([always || shot.sees(mid, r), shade(&views[0]), shade(&views[1])]);
+                (seen.0 != [false; 3]).then_some(((class, d.mesh, seen), d))
             })
             .collect();
-        parts.sort_by_key(|(c, d)| (*c, d.mesh));
-        self.sea = scene.sea();
+        parts.sort_by_key(|(k, _)| *k);
+        self.air = Some(air);
         self.runs.clear();
         let mut data = Vec::with_capacity(parts.len());
-        for (class, d) in parts {
+        for (key, d) in parts {
             let i = data.len() as u32;
             match self.runs.last_mut() {
-                Some(r) if r.class == class && r.mesh == d.mesh => r.many.end = i + 1,
-                _ => self.runs.push(Run { class, mesh: d.mesh, many: i..i + 1 }),
+                Some(r) if r.key == key => r.many.end = i + 1,
+                _ => self.runs.push(Run { key, many: i..i + 1 }),
             }
             let (m, p) = (&d.at.0, &d.paint);
             data.push(Inst {
                 rows: [0, 1, 2].map(|r| [m[0][r], m[1][r], m[2][r], m[3][r]]),
                 color: [p.color[0], p.color[1], p.color[2], p.alpha],
                 skin: [p.rough, p.coat, p.coat_rough, p.kind as u8 as f32],
-                glow: [p.glow[0], p.glow[1], p.glow[2], 0.],
+                glow: [p.glow[0], p.glow[1], p.glow[2], p.metal],
             });
         }
         let size = size_of_val(&data[..]) as u64;
@@ -448,35 +504,52 @@ impl Gpu {
             ],
             None => [0., 0.],
         };
-        let shot = cam.shot([c * r * look::LENS, s * r * look::LENS], shift);
-        let (sun_view, sun_dir) = light(&look::SUN, r, turn);
-        let (sky_view, sky_dir) = light(&look::SKY, r, turn + 1.3);
+        let Some(air) = &self.air else { return };
+        let Optics { haze, lens, reach, cone, .. } = air.optics;
+        let shot = cam.shot([c * r * lens, s * r * lens], shift);
+        let l = &air.look;
+        let [(sun, sun_color), (sky, sky_color)] = lights(air);
+        let (sun_view, sun_dir) = light(&sun, reach, r, turn);
+        let (sky_view, sky_dir) = light(&sky, reach, r, turn + 1.3);
         let four = |v: V3, w: f32| [v.x, v.y, v.z, w];
-        let bright = |l: &look::Light| {
-            let [r, g, b] = hex(l.color).map(|c| c * l.power);
-            [r, g, b, 0.]
-        };
-        let [r, g, b] = hex(look::BACK);
+        let mut stuffs = [([0.; 3], [0.; 4]); STUFF];
+        stuffs.iter_mut().enumerate().for_each(|(i, s)| *s = stuff(i));
+        for (s, c) in [(Stuff::Sand, l.sand), (Stuff::Hill, l.hill), (Stuff::Far, l.far)] {
+            stuffs[s as usize].0 = c.arr();
+        }
         let world = World {
             proj_view: shot.proj_view.0,
             sun_view: sun_view.0,
             sky_view: sky_view.0,
-            eye: four(shot.eye, look::ROOM),
-            right: four(shot.right, shot.far + look::HAZE[0]),
-            up: four(shot.up, shot.far + look::HAZE[1]),
-            sun_dir: four(sun_dir, look::EDGE[0] / look::SUN.map as f32),
-            sun_color: bright(&look::SUN),
-            sky_dir: four(sky_dir, look::EDGE[1] / look::SKY.map as f32),
-            sky_color: bright(&look::SKY),
-            haze: [r, g, b, 1.],
+            eye: four(shot.eye, l.room),
+            right: four(shot.right, shot.far + haze[0]),
+            up: four(shot.up, shot.far + haze[1]),
+            sun_dir: four(sun_dir, look::EDGE[0] / sun.map as f32),
+            sun_color: four(sun_color, 0.),
+            sky_dir: four(sky_dir, look::EDGE[1] / sky.map as f32),
+            sky_color: four(sky_color, 0.),
+            rays: shot.rays,
             around: self.around,
-            isles: ISLES,
-            towers: TOWERS,
-            tops: [0, 1, 2].map(|i| [self.sea.top[i], self.sea.lamp[i], 0., 0.]),
-            sea: [self.sea.turn * std::f32::consts::TAU, self.sea.pan, 0., 0.],
+            top: four(l.top, l.stars),
+            low: four(l.low, l.snow),
+            horizon: four(l.horizon, l.fall),
+            glow: four(l.glow, l.glowing),
+            deep: four(l.deep, air.isles.len().min(ISLES) as f32),
+            mid: four(l.mid, air.posts.len().min(POSTS) as f32),
+            pale: four(l.pale, air.lamps.len().min(LAMPS) as f32),
+            foam: four(l.foam, 0.),
+            ray_at: four(air.ray.from, air.ray.power),
+            ray_to: four(air.ray.to, cone[0]),
+            sea: [air.turn * std::f32::consts::TAU, air.pan, air.ice, cone[1]],
+            isles: fill(air.isles.iter().copied()),
+            posts: fill(air.posts.iter().map(|p| [p.at[0], p.tall, p.at[1], p.half])),
+            paints: fill(air.posts.iter().map(|p| [p.color[0], p.color[1], p.color[2], 0.])),
+            lamps: fill(air.lamps.iter().copied()),
+            stuff: stuffs.map(|(c, s)| [c[0], c[1], c[2], s[3]]),
+            skins: stuffs.map(|(_, s)| [s[0], s[1], s[2], 0.]),
         };
         self.queue.write_buffer(&self.world, 0, bytemuck::bytes_of(&world));
-        for (lamp, view) in self.lamps.iter().zip([sun_view, sky_view]) {
+        for (i, (lamp, view)) in self.lamps.iter().zip([sun_view, sky_view]).enumerate() {
             let w = World { proj_view: view.0, ..world };
             self.queue.write_buffer(&lamp.buf, 0, bytemuck::bytes_of(&w));
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -485,15 +558,14 @@ impl Gpu {
             });
             pass.set_pipeline(&self.pipes.shadow);
             pass.set_bind_group(0, &lamp.bind, &[]);
-            self.draw_runs(&mut pass, |c| c == Class::Casts);
+            self.draw_runs(&mut pass, |(_, _, s)| s.0[i + 1]);
         }
-        let back = wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1. };
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target.many.as_ref().unwrap_or(&target.view),
                 resolve_target: target.many.as_ref().map(|_| &target.view),
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(back),
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: if target.many.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                 },
                 depth_slice: None,
@@ -503,22 +575,25 @@ impl Gpu {
         });
         pass.set_bind_group(0, &self.world_bind, &[]);
         pass.set_bind_group(1, &self.sky_bind, &[]);
-        let [solid, glass, light] = &self.pipes.parts[usize::from(target.many.is_none())];
+        let which = usize::from(target.many.is_none());
+        pass.set_pipeline(&self.pipes.sky[which]);
+        pass.draw(0..3, 0..1);
+        let [solid, glass, light] = &self.pipes.parts[which];
         pass.set_pipeline(solid);
-        self.draw_runs(&mut pass, |c| c <= Class::Solid);
+        self.draw_runs(&mut pass, |(c, _, s)| *c <= Class::Solid && s.0[0]);
         pass.set_pipeline(glass);
-        self.draw_runs(&mut pass, |c| c == Class::Glass);
+        self.draw_runs(&mut pass, |(c, _, s)| *c == Class::Glass && s.0[0]);
         pass.set_pipeline(light);
-        self.draw_runs(&mut pass, |c| c == Class::Light);
+        self.draw_runs(&mut pass, |(c, _, s)| *c == Class::Light && s.0[0]);
     }
 
-    fn draw_runs(&self, pass: &mut wgpu::RenderPass<'_>, which: impl Fn(Class) -> bool) {
+    fn draw_runs(&self, pass: &mut wgpu::RenderPass<'_>, which: impl Fn(&Key) -> bool) {
         let Some(insts) = &self.insts else { return };
         pass.set_vertex_buffer(0, self.verts.slice(..));
         pass.set_vertex_buffer(1, insts.slice(..));
         pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
-        for r in self.runs.iter().filter(|r| which(r.class)) {
-            let (index, base) = &self.meshes[r.mesh];
+        for r in self.runs.iter().filter(|r| which(&r.key)) {
+            let (index, base) = &self.meshes[r.key.1];
             pass.draw_indexed(index.clone(), *base, r.many.clone());
         }
     }
@@ -556,7 +631,7 @@ impl Gpu {
 
     /// Finishes the picture and starts bringing it back. Returns the one sent before it, which had the time since then to
     /// get ready: a chip saves power between pictures, and then it needs most of that time.
-    fn send(&mut self, size: [u32; 2], mixed: f32, mid: [f32; 2], spots: [[f32; 2]; 7]) -> Result<Option<Frame>, Why> {
+    fn send(&mut self, size: [u32; 2], mixed: f32, mid: [f32; 2], told: (Names, Map)) -> Result<Option<Frame>, Why> {
         let slot = self.sent.as_ref().map_or(0, |s| 1 - s.slot);
         if self.outs[slot].as_ref().is_none_or(|o| o.size != size) {
             let row = (size[0] * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -592,7 +667,7 @@ impl Gpu {
         let ok = Arc::new(AtomicBool::new(false));
         let done = ok.clone();
         out.buf.map_async(wgpu::MapMode::Read, .., move |r| done.store(r.is_ok(), Ordering::Release));
-        let before = self.sent.replace(Sent { slot, spots, index, ok });
+        let before = self.sent.replace(Sent { slot, told, index, ok });
         before.map(|s| self.bring(s)).transpose()
     }
 
@@ -618,7 +693,8 @@ impl Gpu {
         }
         out.buf.unmap();
         self.spent = [waited, from.elapsed() - waited];
-        Ok(Frame { w: out.size[0], h: out.size[1], bgra, spots: sent.spots })
+        let (names, map) = sent.told;
+        Ok(Frame { w: out.size[0], h: out.size[1], bgra, names, map })
     }
 
     fn target(&self, size: [u32; 2], edges: u32) -> Target {
@@ -648,16 +724,17 @@ struct Whole<'a> {
 }
 
 impl Draw for Gpu {
-    fn draw(&mut self, scene: &Islands, cam: &Camera, view: &View, pass: Pass) -> Result<Option<Frame>, Why> {
+    fn draw(&mut self, scene: &dyn Scene, cam: &Camera, view: &View, pass: Pass) -> Result<Option<Frame>, Why> {
         let size = self.size(view, MOVING * self.quality);
         if self.fast.as_ref().is_none_or(|t| t.size != size) {
             self.fast = Some(self.target(size, EDGES));
         }
         let first = !matches!(pass, Pass::Soft { from: 1.., .. });
         let shot = cam.shot([0.; 2], [0.; 2]);
-        let spots = Spot::ALL.map(|s| shot.see(scene.place(s)));
+        let names = scene.names().into_iter().map(|(s, at)| (s, shot.see(at))).collect();
+        let told = (names, Map::new(scene.marks(&shot)));
         if first {
-            self.load(scene);
+            self.load(scene, cam);
             if let Some(fast) = &self.fast {
                 let mut enc = self.encoder();
                 self.scene(&mut enc, cam, fast, None);
@@ -665,7 +742,7 @@ impl Draw for Gpu {
             }
         }
         let Pass::Soft { from, many, mixed } = pass else {
-            return self.send(size, 0., shot.mid, spots);
+            return self.send(size, 0., shot.mid, told);
         };
         let size = self.size(view, 2.);
         if self.fine.as_ref().is_none_or(|t| t.size != size) {
@@ -686,7 +763,7 @@ impl Draw for Gpu {
                 self.queue.submit([enc.finish()]);
             }
         }
-        self.send(size, mixed, shot.mid, spots)
+        self.send(size, mixed, shot.mid, told)
     }
 
     fn last(&mut self) -> Result<Option<Frame>, Why> {
@@ -715,15 +792,38 @@ impl Draw for Gpu {
     }
 }
 
+/// The middle of a shape and how far it reaches from there.
+fn ball(verts: &[(V3, V3, u8)]) -> (V3, f32) {
+    let ends = |f: fn(f32, f32) -> f32, from: f32| {
+        verts.iter().fold(v3(from, from, from), |a, (p, _, _)| v3(f(a.x, p.x), f(a.y, p.y), f(a.z, p.z)))
+    };
+    let mid = (ends(f32::min, f32::MAX) + ends(f32::max, f32::MIN)) * 0.5;
+    (mid, verts.iter().map(|(p, _, _)| (*p - mid).len()).fold(0., f32::max))
+}
+
+/// As many as there's room for, and nothing in the rest.
+fn fill<const N: usize>(mut from: impl Iterator<Item = [f32; 4]>) -> [[f32; 4]; N] {
+    std::array::from_fn(|_| from.next().unwrap_or_default())
+}
+
+/// The two lights at this hour, with their colors.
+fn lights(air: &Air) -> [(look::Light, V3); 2] {
+    let l = &air.look;
+    [
+        (look::Light { dir: l.from, wide: air.optics.soft, ..look::SUN }, l.sun * l.power),
+        (look::SKY, l.sky * l.sky_power),
+    ]
+}
+
 /// The light's own view, and the way to it, with the light moved `r` of its width at the angle `turn`.
-fn light(l: &look::Light, r: f32, turn: f32) -> (M4, V3) {
+fn light(l: &look::Light, reach: f32, r: f32, turn: f32) -> (M4, V3) {
     let base = l.dir.unit() * l.far;
     let ahead = -base.unit();
     let a = v3(0., 1., 0.).cross(ahead).unit();
     let b = ahead.cross(a);
     let (s, c) = turn.sin_cos();
     let off = base + a * (c * r * l.wide) + b * (s * r * l.wide);
-    let view = M4::ortho(look::REACH, 1., 34.) * M4::look(look::LIT_AT + off, look::LIT_AT);
+    let view = M4::ortho(reach, 1., 34.) * M4::look(look::LIT_AT + off, look::LIT_AT);
     (view, off.unit())
 }
 
@@ -776,7 +876,7 @@ fn pipes(
         })
     };
     let (alone, lit, flat) = (layout(&[Some(world)]), layout(&[Some(world), Some(light)]), layout(&[Some(show)]));
-    let corner = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+    let corner = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4];
     let part = wgpu::vertex_attr_array![
         2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4
     ];
@@ -800,6 +900,8 @@ fn pipes(
         blend: Option<wgpu::BlendState>,
         /// Whether it writes depth; None has no depth at all.
         depth: Option<bool>,
+        /// Whether it draws parts; if not, it fills the picture.
+        parts: bool,
         edges: u32,
     }
     let make = &|s: Spec<'_>| {
@@ -811,7 +913,7 @@ fn pipes(
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some(s.vs),
-                buffers: if s.depth.is_some() { &buffers } else { &[] },
+                buffers: if s.parts { &buffers } else { &[] },
                 compilation_options: Default::default(),
             },
             fragment: s.fs.map(|f| wgpu::FragmentState {
@@ -824,7 +926,11 @@ fn pipes(
             depth_stencil: s.depth.map(|write| wgpu::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: Some(write),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                depth_compare: Some(if s.parts {
+                    wgpu::CompareFunction::LessEqual
+                } else {
+                    wgpu::CompareFunction::Always
+                }),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -839,22 +945,60 @@ fn pipes(
     };
     use wgpu::BlendFactor::{Constant, One, OneMinusConstant, OneMinusSrcAlpha, SrcAlpha};
     let part = &|edges, (blend, write)| {
-        make(Spec { layout: &lit, vs: "part", fs: Some("paint"), format: HDR, blend, depth: Some(write), edges })
+        make(Spec {
+            layout: &lit,
+            vs: "part",
+            fs: Some("paint"),
+            format: HDR,
+            blend,
+            depth: Some(write),
+            parts: true,
+            edges,
+        })
     };
     let whole = |fs, format, blend| {
-        make(Spec { layout: &flat, vs: "whole", fs: Some(fs), format, blend, depth: None, edges: 1 })
+        make(Spec { layout: &flat, vs: "whole", fs: Some(fs), format, blend, depth: None, parts: false, edges: 1 })
     };
-    let shadow = Spec { layout: &alone, vs: "shadow", fs: None, format: HDR, blend: None, depth: Some(true), edges: 1 };
+    let shadow = Spec {
+        layout: &alone,
+        vs: "shadow",
+        fs: None,
+        format: HDR,
+        blend: None,
+        depth: Some(true),
+        parts: true,
+        edges: 1,
+    };
     // All at once: Windows takes over 0.1 s to compile each one.
     std::thread::scope(|on| {
         let parts = [EDGES, 1].map(|edges| {
             [(None, true), (mix(SrcAlpha, OneMinusSrcAlpha), false), (mix(SrcAlpha, One), false)]
                 .map(|how| on.spawn(move || part(edges, how)))
         });
+        let alone = &alone;
+        let sky = [EDGES, 1].map(|edges| {
+            let sky = Spec {
+                layout: alone,
+                vs: "whole",
+                fs: Some("sky"),
+                format: HDR,
+                blend: None,
+                depth: Some(false),
+                parts: false,
+                edges,
+            };
+            on.spawn(move || make(sky))
+        });
         let stack = on.spawn(|| whole("stack", HDR, mix(Constant, OneMinusConstant)));
         let finish = on.spawn(|| whole("finish", OUT, None));
         let shadow = make(shadow);
-        Pipes { shadow, parts: parts.map(|p| p.map(done)), stack: done(stack), finish: done(finish) }
+        Pipes {
+            sky: sky.map(done),
+            shadow,
+            parts: parts.map(|p| p.map(done)),
+            stack: done(stack),
+            finish: done(finish),
+        }
     })
 }
 

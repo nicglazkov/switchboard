@@ -26,6 +26,7 @@ ACCOUNT_FRESH = 60        # and Refresh takes one no older than this
 ACCOUNT_FEATURE = 'account_usage'
 ENDPOINTS_FEATURE = 'endpoints'  # an agent that makes preset accounts such as Silk Compute (agent/sb.py endpoint_settings)
 ACCOUNTS_FEATURE = 'accounts'  # an agent that knows more than one Claude Code account (agent/sb.py Accounts)
+SETUP_FEATURE = 'agent_setup'  # Install and Update of an agent
 ACCOUNT_DEFAULT = 'default'   # the account Claude Code uses with nothing set: every machine has it
 ACCOUNT_ID_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
 GAP = 3 * 3600            # samples further apart than this, with usage growing between them, leave a day unknown
@@ -115,8 +116,8 @@ def clean_machine(m):
         out['form'] = m['form']
     if isinstance(m.get('root'), str) and 0 < len(m['root']) <= 400 and '\x00' not in m['root']:
         out['root'] = m['root']
-    if m.get('roam') is False:  # chats stay in the Claude folder; otherwise they may start anywhere in home
-        out['roam'] = False
+    if isinstance(m.get('roam'), bool):  # may chats start anywhere in home, or only in the Claude folder. Missing: nobody chose it on this server
+        out['roam'] = m['roam']
     return out
 
 
@@ -205,7 +206,9 @@ class FleetConfig:
         """The machines. Seeds the file the first time (ssh machines only: linked ones come back from the hub).
 
         A file that is there and cannot be read is not a first time (durable.load). Its last good copy is used, with
-        every machine kept to its Claude folder: the copy may be from before "Anywhere in home" was turned off.
+        every machine kept to its Claude folder that has a choice in it: the copy may be from before "Anywhere in home" was
+        turned off. One without is told nothing, and keeps the limit it has. So does every one while there is no copy
+        and the file only won't open: what was chosen is still in it.
         With no copy, the machines still come from the hub's file so they keep working, but that file knows nothing
         of folders or of "Anywhere in home", so they are kept to their Claude folders too, and the list is not
         written down until someone changes it in Settings."""
@@ -214,19 +217,22 @@ class FleetConfig:
         if status == durable.OK:
             return self._clean(self._rows(d))
         if status == durable.RECOVERED:
-            rows = [dict(m, roam=False) for m in self._clean(self._rows(d))]
+            rows = [dict(m, roam=False) if 'roam' in m else m for m in self._clean(self._rows(d))]
             if durable.unopened(self.path):
                 log('fleet.json could not be opened: its last good copy is in use, and the file is left as it is. '
-                    'Each computer is kept to its Claude folder ("Anywhere in home" off) until the file opens again.')
+                    'Computers with "Anywhere in home" set here are kept to their Claude folder until the file opens again.')
                 return rows
             log('fleet.json could not be read: its last good copy is in use, and the damaged file is kept beside it. '
-                'Each computer is kept to its Claude folder ("Anywhere in home" off) until you turn it on again in Settings.')
+                'Computers with "Anywhere in home" set here are kept to their Claude folder until you turn it on again in Settings. '
+                'Changes made to the file by hand since that copy are not in use: set them again in Settings.')
             try:
                 self.save(rows)  # written down, so a restart does not turn it back on
             except OSError:
                 pass
             return rows
         seeded = [m for m in (self._read(self.seed) or []) if not m['target'].startswith('node:')] if self.seed else []
+        if status == durable.BROKEN and durable.shut(self.path):
+            return seeded
         if status == durable.BROKEN:
             log('fleet.json could not be read and has no good copy. The computers the hub knows are kept, each in its own '
                 'Claude folder ("Anywhere in home" off) until you set them again in Settings.')
@@ -395,11 +401,13 @@ class Fleet:
         self.port = 8130   # the server's own port, for that address
         self.budget_view = None  # set by the server: the usage budget's status, sent with every poll (budget.py)
         self.options = None  # set by the server: the opt-in settings, sent with every poll (options.py)
+        self.options_wait = ()  # ... and the ones nobody chose there yet, which aren't in it
         self.asked = None  # set by the server: marks the chats that stopped with a question still open (features.Reaper)
         self.hider = None  # set by the server: makes hide(key, row), true for a chat the lists leave out (features.Started)
         self.compact_at = None  # ... and the compact window that goes with setup_compact_window
         self._digest = {}
         self._late = {}  # machine: polls in a row that reached it and got no answer in time (_slow)
+        self._looks, self._looked = {}, {}  # look: a lock for each machine, and when its last one began
         # What each chat used this week ("Most used this week"): the week's start as the last poll knew it, each
         # machine's last answer (kept for the week, so a machine that is offline still counts), and what was asked.
         self._since, self.spend, self._spend_asked, self.spend_mem = None, {}, {}, None
@@ -513,9 +521,7 @@ class Fleet:
             old = self.machines.get(name)
             if old is None:
                 return False
-            new = {k: v for k, v in old.items() if k != 'roam'}
-            if not on:
-                new['roam'] = False
+            new = dict(old, roam=on)
             if new == old:
                 return False
             self.machines = dict(self.machines, **{name: new})
@@ -574,14 +580,21 @@ class Fleet:
         req = {'verb': 'list', 'as': m['name']}
         if m.get('root'):
             req['root'] = m['root']
-        req['roam'] = m.get('roam') is not False
+        if isinstance(m.get('roam'), bool):  # nobody chose it here: the computer keeps the limit it has (#597)
+            req['roam'] = m['roam']
         servers = helper_servers(self.servers, getattr(self, 'keys', 'off'), getattr(self, 'port', 8130))
         if servers:
             req['servers'] = servers
         if getattr(self, 'summary_model', None):
             req['summary_model'] = self.summary_model
-        if isinstance(getattr(self, 'options', None), dict):  # the opt-in settings (options.py), each true or false
+        wait = getattr(self, 'options_wait', ())
+        part = bool(wait) and OPTIONS_PART in ((self.state.get(m['name']) or {}).get('features') or [])
+        # The opt-in settings (options.py), each true or false. A helper that knows `options_part` leaves what isn't named as
+        # it is. An older one turns that off, so it hears nothing until all of them are chosen.
+        if isinstance(getattr(self, 'options', None), dict) and (part or not any(k in wait for k in options_mod.KEYS)):
             req['options'] = dict(self.options)
+            if part:
+                req['options_part'] = True
             if getattr(self, 'compact_at', None):  # where long chats compact; an older helper knows only 300k
                 req['compact_at'] = self.compact_at
         view = getattr(self, 'budget_view', None)  # the usage budget's status, cached by the agent for its hooks
@@ -688,7 +701,7 @@ class Fleet:
             return {'since': week, 'reports': reports, 'able': len(set(can) | set(reports)), 'machines': len(self.order),
                     'pending': len(pending)}
 
-    def _poll_one(self, name, timeout):
+    def _poll_one(self, name, timeout, count=True):
         m = self.machines.get(name)
         if m is None:  # unpaired while the round ran
             return
@@ -717,15 +730,17 @@ class Fleet:
                    'setup': [i for i in r.get('setup') or [] if isinstance(i, dict) and i.get('id')][:12],
                    'compact': options_mod.compact_seen(r.get('compact')),
                    'root_set': r.get('root_set') if isinstance(r.get('root_set'), bool) else None,
+                   'roam': r.get('roam') if isinstance(r.get('roam'), bool) else None,
                    'root_suggest': r.get('root_suggest') if isinstance(r.get('root_suggest'), str) else None,
                    # False: Claude Code there could not be asked what runs, so no row's kind or status says
                    # anything (a chat with neither is not a stopped one). An agent that never says is believed.
                    'agents_ok': r.get('agents_ok') is not False,
                    'accounts': clean_accounts(r.get('accounts')),
+                   'antigravity': clean_agy(r.get('antigravity')), 'agent_setup': clean_setup(r.get('agent_setup')),
                    'boot': self._boot(name, got, r.get('up'))}
         except Exception as e:
             r = None
-            if self._slow(name, e):
+            if self._slow(name, e, count):
                 return  # it is there and did not answer in time: what it last said stands for now
             upd = {'online': False, 'error': _short(e), 'asked': asked}
         else:
@@ -738,13 +753,14 @@ class Fleet:
         if r is not None:
             self._keep_known(name, upd)
 
-    def _slow(self, name, e):
+    def _slow(self, name, e, count=True):
         """True when a failed poll says the machine is slow, not gone: the request reached it and no answer came
         back in time (MaybeDelivered), it was online at its last answer, and this has not happened SLOW_POLLS times
         in a row. A busy machine can take longer than the wait to list its chats; calling it offline for that
         closed its chats in the apps and opened them again a few seconds later. A machine that is not linked, or
         cannot be reached at all, is offline at once as before. One that says it is busy has answered, so it is
-        never called offline for that and the count starts over."""
+        never called offline for that and the count starts over. count=False is a look (Fleet.look): its wait is
+        shorter, so one that is late says nothing about the machine."""
         if not isinstance(e, (MaybeDelivered, subprocess.TimeoutExpired)):
             self._late.pop(name, None)
             if not isinstance(e, Busy):
@@ -752,7 +768,7 @@ class Fleet:
         with self.lock:
             if not (self.state.get(name) or {}).get('online'):
                 return False
-            if isinstance(e, Busy):
+            if isinstance(e, Busy) or not count:
                 return True
             n = self._late[name] = self._late.get(name, 0) + 1
         return n < SLOW_POLLS
@@ -872,6 +888,15 @@ class Fleet:
     def poll_one(self, name, timeout=15):
         if name in self.machines:
             self._poll_one(name, timeout)
+
+    def look(self, name, timeout=8):
+        """One more list from a machine, for a chat somebody asked for that isn't on the last one. Those who ask while
+        one is on its way share the next: that one may have been made before their chat started."""
+        came = time.perf_counter()
+        with self._looks.setdefault(name, threading.Lock()):
+            if self._looked.get(name, 0) < came and name in self.machines:
+                self._looked[name] = time.perf_counter()
+                self._poll_one(name, timeout, count=False)
 
     def _live(self, n, s, now):
         """A session as the apps get it: a stop just sent, its live state (derive) and its age."""
@@ -1366,6 +1391,65 @@ def clean_accounts(rows):
             if 'limits' in row:  # the apps read this row themselves, and an old helper's may be from before a reset
                 row['limits'] = settle_row(row['limits'], u)
         out.append(row)
+    return out
+
+
+AGY = 'antigravity'
+OPTIONS_PART = 'options_part'  # a helper that leaves the opt-in settings a poll doesn't name as they are
+AGY_PAGE = 'https://antigravity.google/docs/getting-started?tab=cli'
+# Google's own commands, to show before Install or Update is pressed. The helper has its own copy of what it runs (agent/sb.py
+# setup_argv), so nothing sent to it is ever run.
+AGY_INSTALL = {'windows': 'irm https://antigravity.google/cli/install.ps1 | iex'}
+AGY_INSTALL_SH = 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+
+
+def clean_agy(d):
+    """What a computer said of Antigravity on it (agent/sb.py agy_wire), checked. None: nothing, or nothing usable."""
+    if not isinstance(d, dict) or d.get('state') not in ('ok', 'signed_out', 'missing', 'old', 'unknown'):
+        return None
+    ver = lambda v: v if isinstance(v, str) and re.fullmatch(r'\d{1,6}(\.\d{1,6}){1,3}', v) else None
+    return {'state': d['state'], 'signed_in': d['signed_in'] if isinstance(d.get('signed_in'), bool) else None, 'checked': _num(d.get('checked')),
+            'version': ver(d.get('version')), 'need': ver(d.get('need')),
+            'brew': d['brew'] if isinstance(d.get('brew'), str) and re.fullmatch(r'brew upgrade --(cask|formula) [a-z0-9][a-z0-9@._+-]{0,80}', d['brew']) else None,
+            'can_sign_in': d.get('can_sign_in') is not False}
+
+
+SETUP_PAGES = {'claude': 'https://code.claude.com/docs/en/setup', 'codex': 'https://learn.chatgpt.com/docs/codex/cli'}
+SETUP_SH = {'claude': 'curl -fsSL https://claude.ai/install.sh | bash', 'codex': 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'}
+SETUP_PS = {'claude': 'irm https://claude.ai/install.ps1 | iex'}
+SETUP_UPDATE_RE = re.compile(r'(claude|codex) update|brew upgrade --(cask|formula) [a-z0-9][a-z0-9@._+-]{0,80}|winget upgrade --exact --id Anthropic\.ClaudeCode')
+
+
+def clean_setup(d):
+    """What a computer said of Claude Code and Codex on it (agent/sb.py setup_or_nothing), checked."""
+    out = {}
+    for agent in SETUP_PAGES:
+        x = d.get(agent) if isinstance(d, dict) else None
+        if isinstance(x, dict) and isinstance(x.get('here'), bool):
+            out[agent] = {'here': x['here'], 'slow': x.get('slow') is True, 'version': x['version'] if isinstance(x.get('version'), str) and re.fullmatch(r'[0-9][0-9A-Za-z.+-]{0,31}', x['version']) else None,
+                          'update': x['update'] if isinstance(x.get('update'), str) and SETUP_UPDATE_RE.fullmatch(x['update']) else None}
+    return out
+
+
+def setup_view(d, os):
+    """clean_setup's answer for the apps. action: what can be done there, with the command it runs. None: only what `page` says.
+    state 'unknown': it's there and was too slow to say its version. 'unsupported': Switchboard doesn't install it there
+    or run its chats yet, and the helper doesn't look for it (Codex on Windows, #178)."""
+    out = {'codex': {'version': None, 'action': None, 'command': None, 'page': SETUP_PAGES['codex'], 'state': 'unsupported'}} if d and os == 'windows' else {}
+    for agent, x in (d or {}).items():
+        there = x['here'] and x['version']  # (one that doesn't run can be installed again)
+        command = x['update'] if there else (SETUP_PS if os == 'windows' else SETUP_SH).get(agent)
+        out[agent] = {'version': x['version'], 'action': ('update' if there else 'install') if command else None, 'command': command, 'page': SETUP_PAGES[agent],
+                      **({'state': 'unknown'} if x['here'] and not x['version'] and x.get('slow') else {})}
+    return out
+
+
+def agy_view(d, os):
+    """clean_agy's answer for the apps, with the command that Install or Update would run there."""
+    out = {k: v for k, v in (d or {}).items() if k != 'brew'}
+    if out.get('state') in ('missing', 'old', 'unknown'):
+        out['install'] = {'page': AGY_PAGE, 'command': AGY_INSTALL.get(os, AGY_INSTALL_SH) if out['state'] != 'old' else
+                          d['brew'] or 'agy update'}
     return out
 
 

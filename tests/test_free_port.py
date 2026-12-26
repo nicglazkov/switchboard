@@ -1,5 +1,5 @@
 """The ports tests give to servers they start later (helpers.free_port)."""
-import socket, subprocess, sys, unittest
+import re, socket, subprocess, sys, unittest
 from pathlib import Path
 from tests import helpers
 from tests.helpers import free_port
@@ -27,6 +27,12 @@ class FreePortTest(unittest.TestCase):
             self.assertEqual(r.stdout.strip(), str(after), r.stderr)
         with socket.socket() as s:  # and the server itself can have it
             s.bind(('127.0.0.1', port))
+
+    def test_the_rust_tests_take_theirs_from_elsewhere(self):
+        rust = (ROOT / 'native/crates/sb-node/src/keys_tests.rs').read_text(encoding='utf-8')
+        first, blocks, size = (int(re.search(rf'const {n}: u32 = ([\d_]+);', rust)[1]) for n in ('FIRST', 'BLOCKS', 'SIZE'))
+        theirs = range(first, first + blocks * size)
+        self.assertEqual([p for p in (free_port() for _ in range(30)) if p in theirs], [])
 
 
 if __name__ == '__main__':

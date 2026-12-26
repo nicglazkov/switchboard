@@ -19,6 +19,9 @@ cargo test --workspace --locked                 # Rust tests
 cargo run -p sb-desktop                         # the app, against the server in SWITCHBOARD_URL or Settings
 ```
 
+If you start a server by hand to try something, set `SWITCHBOARD_HUB_URL=http://127.0.0.1:1` (or your own test hub's
+address) as well as its folders. Without it the server uses the hub on this computer and changes the machines linked there.
+
 The app's release build is `cargo build --release --locked -p sb-desktop`. The Mac app needs a universal build to be
 shipped; see below.
 
@@ -100,6 +103,10 @@ What the installer does on a PC:
   else is under `HKCU` or in the user's own folders.
 - A Start menu shortcut is always added. A desktop shortcut and "Open at login" (an `HKCU\...\Run` value) are
   choices that start off and are applied once, on the first install for that account.
+- Without a Desktop folder (deleted, or moved to a drive that isn't there) it says so and installs without the shortcut.
+- An error or a crash before its window opens is shown in a message box and noted in
+  `%LOCALAPPDATA%\Switchboard\logs\installer.log`, or in the temp folder when that one can't be written. With `--quiet`
+  it is text and an exit code.
 - It adds an entry to Settings > Apps (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\<desktop_id>`)
   with the name, version, publisher, icon, folder, size and the uninstall commands, and no Modify or Repair.
 - Updates follow the Mac rules: no downgrades (exit code 3 with `--quiet`), "Update Switchboard, from X to Y", the
@@ -135,7 +142,7 @@ build match its crashes.
 |---|---|---|
 | macOS | `Switchboard-aarch64-apple-darwin.dSYM`, `Switchboard-x86_64-apple-darwin.dSYM` (and the same for `switchboard-node`) | rustc (`split-debuginfo = "packed"` in `native/Cargo.toml`) |
 | Windows | `Switchboard.pdb` and the `Switchboard.exe` it belongs to (and the same for `switchboard-node`) | the MSVC linker |
-| Linux | `Switchboard.debug`, `switchboard-node.debug` | `objcopy --only-keep-debug` in `build-linux.sh` |
+| Linux | `Switchboard.debug`, `switchboard-node.debug` | `objcopy --only-keep-debug` in `remote/linux-build.sh` |
 
 When the app panics it writes `crash-<time>.txt` to its log folder (About > Show log). The file has the message, the
 file and line of the panic, a `Load address:` line and a backtrace of raw addresses. Each frame's offset into the
@@ -162,6 +169,31 @@ Linux:
 ```sh
 addr2line -f -C -i -e Switchboard.debug $(printf '0x%x' $(( <address> - <load address> )))
 ```
+
+The build writes neutral folder names into the programs (next section), so the files in a crash report start with
+`/cargo/` (a crate from crates.io), `/switchboard/` (Switchboard's own sources, the `native/` folder) or `/rust/`
+(Rust itself). The function, file and line are the same as before.
+
+## Paths and names in the builds
+
+Compilers write the full path of every source file into a program, and on most computers that path starts with a home
+folder and somebody's username. Release builds keep that out in two steps.
+
+1. **The build renames the folders.** `native/scripts/clean-paths.sh` (on Windows `remote/clean-paths.ps1`) writes
+   `target/clean-paths.toml`, a cargo config file with the compiler's `--remap-path-prefix` for the home folder, cargo's
+   folder, the Rust toolchain and the working copy. Every release script passes it with `--config`. Don't use
+   `RUSTFLAGS` for this: it switches off the flags in `native/.cargo/config.toml`, and the Windows apps would then need
+   the Visual C++ runtime. Apple's shader compiler has no such option, so on a Mac cargo is also given `target/` under a
+   neutral name, a link in `/Users/Shared/switchboard-build/`. The Go gateway is built with `-trimpath`.
+2. **The finished files are checked.** `native/scripts/artifact_paths.py FILE...` looks for home folder paths in a file
+   and in everything packed in it: ZIP, tar, the DMG and the files inside the Windows installer. It also looks for
+   account names saved as file owners in a tar. The build scripts run it before they sign, `pack-server-kit.sh` runs it
+   on the kit, and `publish.sh` runs it on everything before it signs the update list or uploads a file. When it finds
+   something the script stops.
+
+The check says which file has how many, and never prints the path, since a build log can end up anywhere. To see them on
+your own screen, add `--show`. If a dependency has a path that isn't anyone's, such as an example in its docs, add it
+to `OK_NAMES` or `OK_TEXTS` in that script.
 
 ## License notices
 
@@ -195,11 +227,14 @@ where the PE header says the signature starts.
 
 ## Versions and releases
 
-- The version is in `native/Cargo.toml` (`[workspace.package] version`) and in `Cargo.lock` for the five crates.
+- The version is in `native/Cargo.toml` (`[workspace.package] version`) and in `Cargo.lock` for the seven crates.
   Each release adds an entry at the top of `RELEASES` in `native/crates/sb-desktop/src/about.rs`, which is the
   change list shown in About.
 - A release is two commits: `Switchboard X.Y.Z` with the code, then `Packaging for X.Y.Z` with the installers'
   changes. Installers are written to `dist/`.
+- `native/scripts/release.py` makes a release with one command: it checks the versions and settings, builds from a
+  clean copy of the commit and checks every file. Without `--real` it is a practice and signs and publishes nothing.
+  Run it with `--help` for the rest. The points below are what it takes care of.
 - Build the disk image after `build-mac.sh` and before packing the server kit and publishing. With
   `SB_SIGN_IDENTITY` set, `build-dmg.sh` replaces the ad hoc `switchboard-node-mac` and `switchboard-hub-mac` in
   `dist/` with copies signed by the Developer ID as `com.switchboard.node` and `com.switchboard.hub`. A Mac keeps

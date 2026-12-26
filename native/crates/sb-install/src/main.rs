@@ -20,6 +20,7 @@ mod pack;
 mod platform;
 mod quiet;
 mod record;
+mod startup;
 mod swap;
 mod ui;
 mod uninstall;
@@ -116,10 +117,12 @@ fn main() {
         }
         return;
     }
+    startup::begin(raw.iter().any(|a| a == "--quiet" || a == "-q"));
     let mut args = match parse(raw.into_iter()) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("switchboard-install: {e}\n{HELP}");
+            startup::cannot_start(&e);
+            eprintln!("{HELP}");
             std::process::exit(2);
         }
     };

@@ -46,6 +46,32 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.25",
+        &[
+            Added(&[
+                "The board has a second look, a harbor. Each chat is a ship and each computer is a lighthouse. Click Harbor above the board to see it.",
+                "You can install, update and sign in to Claude Code and Codex on a computer from its page in Settings. You see the command before it runs. Codex isn't offered on Windows.",
+                "You can start Google Antigravity chats from the desktop app. They're off until you turn them on in Settings, on any computer's page, for all of them at once. They aren't ready on Windows yet.",
+                "While Antigravity is on, setup has a card for it next to Claude Code and Codex.",
+                "Setup can add several Claude Code and Codex accounts and name them and your computers. You can go back a page, and a list shows what setup did and how to undo it.",
+                "You can turn and zoom the picture in setup.",
+            ]),
+            Changed(&[
+                "Server: if you're coming from 0.9.23 or older, read the notes for 0.9.24 first. Some home computers need the install line or a settings change before they can update.",
+                "Server: update the home computer first and then your other computers. A computer with an older version doesn't show Install and Update for Claude Code and Codex.",
+                "Setup has a new picture, a harbor where your computers are lighthouses and your phone is a sailboat. From December to February it snows.",
+            ]),
+            Fixed(&[
+                "Server: if your home computer loses Switchboard's data, your other computers keep their Library tools and optional settings.",
+                "Server: a computer you limited to its Claude folder stays limited if the home computer loses its data.",
+                "If setup fails, it says whether the server didn't start or setup didn't finish, and you can copy the installer's last lines.",
+                "If you cancel signing in to an account, its tab no longer says it's done.",
+                "Accounts no longer says you're signed in on a computer that hasn't said so yet.",
+                "Windows: the installer opens when there's no Desktop folder, and says what's wrong when it can't start.",
+            ]),
+        ],
+    ),
+    (
         "0.9.24",
         &[
             Added(&[

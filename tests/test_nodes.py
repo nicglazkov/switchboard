@@ -1,6 +1,6 @@
 """Linked machines on the server side (nodes.py): RPCs through the hub, the fleet following the hub's paired list,
 and POST /api/pair. A small fake hub stands in for sb-hub's /internal routes."""
-import json, sys, threading, unittest, urllib.error
+import json, os, subprocess, sys, threading, unittest, urllib.error
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -537,6 +537,21 @@ class ControlProxyTest(unittest.TestCase):
             with self.assertRaises(OSError) as e:
                 nodes.control_call('GET', '/devices', control=elsewhere)
             self.assertIn('not on this computer', str(e.exception), elsewhere)
+
+
+class RealHubTest(unittest.TestCase):
+    def test_a_server_that_a_test_starts_has_no_hub_to_talk_to(self):
+        # also when the shell names the real one, and for every program that a test starts
+        code = ('import sys, tests\nsys.path.insert(0, "server")\nimport nodes, serverctl\nprint(nodes.HUB, serverctl.HUB_URL)\n'
+                'try:\n    nodes.hub_call("GET", "/internal/nodes")\nexcept OSError as e:\n    print(e)')
+        for real in (None, 'http://127.0.0.1:8132'):
+            env = {k: v for k, v in os.environ.items() if not k.startswith('SWITCHBOARD_HUB')}
+            r = subprocess.run([sys.executable, '-c', code], env=dict(env, **({'SWITCHBOARD_HUB_URL': real} if real else {})),
+                               cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+            where, said = (r.stdout.splitlines() + ['', ''])[:2]
+            self.assertEqual(where, 'http://127.0.0.1:1 http://127.0.0.1:1', r.stderr)
+            self.assertIn('the hub is not reachable', said)
+        self.assertEqual(os.environ['SWITCHBOARD_HUB_URL'], 'http://127.0.0.1:1')
 
 
 if __name__ == '__main__':

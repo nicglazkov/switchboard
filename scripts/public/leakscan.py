@@ -2,7 +2,8 @@
 """Look for things that must not be published: personal names, home paths, private addresses,
 secrets, em dashes, and stock filler phrases in prose.
 
-    leakscan.py [--deny FILE] [--history] [--strict] PATH...
+    leakscan.py [--deny FILE] [--history] [--strict] [--known FILE] PATH...
+    leakscan.py --history --write-known FILE PATH     list what is in the history now as known
 
 PATH is a folder or a file. The names of files and folders are checked like what is in them. With
 --history, PATH must be a git checkout and every commit message, author, committer, file name and
@@ -14,6 +15,11 @@ but .git is passed over, and anything that still wasn't checked counts as a prob
 --deny FILE adds your own patterns, one regular expression per line (case-insensitive,
 # starts a comment). Keep that file outside the repository: it is the list of what is private
 to you. SWITCHBOARD_DENYLIST names a default one.
+
+--known FILE lists what is in the history already and stays there, since a published history is not rewritten: the
+place and the kind of each one, never what it is. Those are counted and don't fail the scan, so a new one stands out.
+Only history can be known; a file as it is now is always checked. The default is known-history.txt next to this
+script, when there is one.
 
 A line that contains "leakscan: allow" is skipped. Exit status is 1 when anything is found, or with --strict when anything was skipped.
 """
@@ -221,11 +227,27 @@ def scan_history(root, deny, found, skipped):
                    not is_text, os.path.basename(path) in THIRD_PARTY)
 
 
+def place(line):
+    """Where a finding is and its kind, without what was found. In the history that names it for good: a commit or a
+    blob never changes. None for a file as it is now, which can't be known."""
+    m = re.match(r'(?:commit|history) .*?:\d+: [^:]+(?=: )', line)
+    return m and m[0]
+
+
+def load_known(path):
+    if not os.path.isfile(path):
+        return set()
+    with open(path, encoding='utf-8') as f:
+        return {line.rstrip('\n') for line in f if line.strip() and not line.startswith('#')}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('paths', nargs='+')
     ap.add_argument('--deny', default=os.environ.get('SWITCHBOARD_DENYLIST'))
     ap.add_argument('--history', action='store_true')
+    ap.add_argument('--known', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'known-history.txt'))
+    ap.add_argument('--write-known', metavar='FILE')
     ap.add_argument('--strict', action='store_true')
     a = ap.parse_args()
     deny = load_deny(a.deny)
@@ -234,6 +256,19 @@ def main():
         scan_tree(p, deny, found, skipped, a.strict)
         if a.history:
             scan_history(p, deny, found, skipped)
+    if a.write_known:
+        known = sorted({place(line) for line in found} - {None})
+        with open(a.write_known, 'w', encoding='utf-8') as f:
+            f.write('# Private details that are in the published history already, which the owner decided to leave there.\n'
+                    '# leakscan.py --write-known makes this list. It says where each one is and never what it is.\n')
+            f.writelines(k + '\n' for k in known)
+        print(f'leakscan: listed {len(known)} place(s) as known in {a.write_known}', file=sys.stderr)
+        return 0
+    known = load_known(a.known)
+    new = [line for line in found if place(line) not in known]
+    if len(new) < len(found):
+        print(f'leakscan: {len(found) - len(new)} in the history are listed as known', file=sys.stderr)
+    found = new
     for line in found:
         print(line)
     for line in skipped:

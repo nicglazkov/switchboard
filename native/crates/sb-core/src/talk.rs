@@ -1,0 +1,836 @@
+//! A chat without a terminal (Antigravity, #95): its messages as the server gives them, what it asks, and what is on
+//! its way to it. No drawing and no network here, only what the chat page of every window shows and may do.
+//!
+//! What may be said about a message is kept strict: it is "sent" only when the server says so, a new try of one that
+//! may have arrived carries the same id (the server takes an id once), and nothing here ever picks an answer.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
+
+use serde::{Deserialize, Serialize};
+
+use crate::CoreError;
+use crate::api::{lenient_opt, lenient_vec};
+
+/// The agent's name in rows and requests.
+pub const ANTIGRAVITY: &str = "antigravity";
+/// The longest message the server takes.
+pub const SAY_MAX: usize = 20_000;
+
+/// 32 hex digits nobody else has: a message's id, or a request's (X-Request-Id).
+pub fn new_id() -> String {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let half = |salt: u64| {
+        let mut h = std::hash::RandomState::new().build_hasher();
+        h.write_u64(at ^ salt);
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(1), half(2))
+}
+
+// ---------- a computer's Antigravity ----------
+
+/// `machines[].antigravity`. Missing while the setting is off, and from a helper that can't do it yet.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiAntigravity {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub state: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub version: Option<String>,
+    /// None: nobody has looked yet.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub signed_in: Option<bool>,
+    /// The oldest version that works.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub need: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub install: Option<ApiInstall>,
+    /// False: a Windows computer reached over SSH, where Windows can't save a sign-in. A missing field is true.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub can_sign_in: Option<bool>,
+}
+
+/// Whether Windows computers are offered for Antigravity. Off until the real one has been tried on Windows (#95): set
+/// this to true then, and the apps' words follow.
+pub const AGY_ON_WINDOWS: bool = false;
+
+/// Antigravity isn't offered on a computer with this system yet.
+pub fn agy_held_back(os: Option<&str>) -> bool {
+    os == Some("windows") && !AGY_ON_WINDOWS
+}
+
+/// Said when nobody can tell whether a start arrived.
+pub const MAYBE_STARTED: &str = "It may have started. Look on the board first.";
+
+/// Why a job that starts an Antigravity chat failed: the server's reason, and what to do when it may have worked.
+pub fn start_failed(why: &str, maybe: bool) -> String {
+    if maybe { format!("{} {MAYBE_STARTED}", why.trim()).trim().to_string() } else { why.to_string() }
+}
+
+/// Said in place of Sign in where that can't work (`can_sign_in`).
+pub const NO_SIGN_IN: &str =
+    "Windows can't save a sign-in over SSH. Sign in on that computer, or link it with the Switchboard node.";
+
+/// What runs in a terminal tab for Antigravity on one computer, only ever after a press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgyRun {
+    SignIn,
+    Install,
+    Update,
+}
+
+/// Google's own way to install it, for the person to run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiInstall {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub command: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub page: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyState {
+    Ready,
+    SignedOut,
+    Missing,
+    Old,
+    /// A word this version doesn't know: nothing starts there.
+    Unknown,
+}
+
+impl ApiAntigravity {
+    pub fn state(&self) -> AgyState {
+        match self.state.as_deref() {
+            Some("ok") => AgyState::Ready,
+            Some("signed_out") => AgyState::SignedOut,
+            Some("missing") => AgyState::Missing,
+            Some("old") => AgyState::Old,
+            _ => AgyState::Unknown,
+        }
+    }
+
+    pub fn may_sign_in(&self) -> bool {
+        self.can_sign_in != Some(false)
+    }
+
+    /// The button that would make it work there, and what it runs when that is Google's installer. None: there is
+    /// nothing to press.
+    pub fn fix(&self) -> Option<(AgyRun, &'static str, Option<&str>)> {
+        let cmd = self.install.as_ref().and_then(|i| i.command.as_deref()).filter(|c| !c.trim().is_empty());
+        match self.state() {
+            AgyState::SignedOut if self.may_sign_in() => Some((AgyRun::SignIn, "Sign in", None)),
+            AgyState::Missing => cmd.map(|c| (AgyRun::Install, "Install", Some(c))),
+            AgyState::Old => cmd.map(|c| (AgyRun::Update, "Update", Some(c))),
+            // (one that is there and never answers)
+            AgyState::Unknown if self.state.as_deref() == Some("unknown") => {
+                cmd.map(|c| (AgyRun::Install, "Install", Some(c)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Why no chat can start on `label`, in a sentence. None when one can.
+    pub fn why_not(&self, label: &str) -> Option<String> {
+        Some(match self.state() {
+            AgyState::Ready => return None,
+            AgyState::SignedOut => format!("Antigravity is signed out on {label}."),
+            AgyState::Missing => format!("Antigravity isn't installed on {label}."),
+            AgyState::Old => match (&self.version, &self.need) {
+                (Some(v), Some(n)) => format!("Antigravity {v} on {label} is too old. It needs {n} or newer."),
+                _ => format!("Antigravity on {label} is too old."),
+            },
+            AgyState::Unknown => format!("Switchboard doesn't know yet if Antigravity works on {label}."),
+        })
+    }
+}
+
+// ---------- what the server sends ----------
+
+/// GET /api/transcript/<machine>/<sid>
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ApiTranscript {
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub items: Vec<ApiItem>,
+    #[serde(default)]
+    pub start: u64,
+    #[serde(default)]
+    pub end: u64,
+    #[serde(default)]
+    pub more: bool,
+    #[serde(default)]
+    pub reset: bool,
+    /// There is more after `end`: read on right away.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub newer: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub working: Option<bool>,
+}
+
+/// One message, tool call, result or note. `k` says which.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ApiItem {
+    pub k: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub id: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub text: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub verb: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub arg: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub path: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub cmd: Option<String>,
+    /// A result: what the tool printed.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub out: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub err: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub stopped: Option<bool>,
+    /// A note: what happened ("stopped", "error").
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub what: Option<String>,
+    /// A note the app can help with: "sign_in".
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub code: Option<String>,
+}
+
+/// GET /api/asks/<machine>/<sid>
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ApiRequests {
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub asks: Vec<ApiRequest>,
+    /// Why it can't be answered from here, when it can't.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub why: Option<String>,
+}
+
+/// One thing an agent asked, in full (docs/specs/2026-12-24-feature-push/answering.md).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ApiRequest {
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub line: Option<String>,
+    /// None when the server left it out: then there is nothing to say yes to.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub detail: Option<Vec<ApiDetail>>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub choices: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub cut: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub hidden: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ApiDetail {
+    pub name: String,
+    pub value: String,
+}
+
+// ---------- answering ----------
+
+/// An answer the app can put on a button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Choice {
+    Allow,
+    Deny,
+}
+
+impl Choice {
+    pub fn key(self) -> &'static str {
+        match self {
+            Choice::Allow => "allow",
+            Choice::Deny => "deny",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Choice::Allow => "Allow once",
+            Choice::Deny => "Don't allow",
+        }
+    }
+}
+
+impl ApiRequest {
+    /// The buttons, exactly what was offered and in that order. A yes needs its whole text on the card, so one
+    /// without it, cut short or with characters that don't show loses the yes here too, whatever `choices` says.
+    /// A choice this version doesn't know gets no button.
+    pub fn buttons(&self) -> Vec<Choice> {
+        let whole =
+            self.detail.as_ref().is_some_and(|d| !d.is_empty()) && self.cut != Some(true) && self.hidden != Some(true);
+        let mut out = Vec::new();
+        for c in &self.choices {
+            let c = match c.as_str() {
+                "allow" if whole => Choice::Allow,
+                "deny" => Choice::Deny,
+                _ => continue,
+            };
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+}
+
+/// What became of a call that must not happen twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    /// The server said no, in its words: nothing happened.
+    Refused(String),
+    /// Nobody knows. Only the same id may go again.
+    Unsure,
+}
+
+pub fn outcome<T>(res: &Result<T, CoreError>) -> Outcome {
+    match res {
+        Ok(_) => Outcome::Done,
+        Err(CoreError::Unreachable | CoreError::Timeout | CoreError::Bad(_)) => Outcome::Unsure,
+        // (a server that broke in the middle may have done it)
+        Err(CoreError::Server { status: 500.., .. }) => Outcome::Unsure,
+        Err(e) => Outcome::Refused(e.to_string()),
+    }
+}
+
+/// How a message's job stands. None: it is still on its way.
+pub fn job_outcome(j: &crate::api::ApiJob) -> Option<Outcome> {
+    match j.state.as_deref() {
+        Some("done") => Some(Outcome::Done),
+        Some("error") if j.maybe_sent == Some(true) => Some(Outcome::Unsure),
+        Some("error") => Some(Outcome::Refused(j.error.clone().unwrap_or_else(|| "It wasn't sent.".into()))),
+        _ => None,
+    }
+}
+
+// ---------- the page ----------
+
+/// A message on its way from this window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sending {
+    pub id: String,
+    pub text: String,
+    pub state: SendState,
+    /// The chat shows the same text since it went out, so it isn't drawn twice. Only its own job settles it.
+    pub seen: bool,
+}
+
+/// How long a message in doubt may go again under its id. A chat's computer knows an id for a day.
+pub const SAME_MESSAGE: f64 = 23. * 3600.;
+
+/// Said when that time is over.
+pub const TOO_OLD: &str = "It may have arrived. Look at the chat before you send it again.";
+
+/// A message nobody can call sent or refused yet, kept with its id outside the page: a closed tab or app must not
+/// turn it into a new message.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Unsent {
+    /// "<machine>:<sid>"
+    pub chat: String,
+    pub id: String,
+    pub text: String,
+    /// When it first went out.
+    pub at: f64,
+    /// It was refused while no page was open to say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// A start nobody knows the end of: what was asked, and the id it went out under.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UnsureStart {
+    pub body: String,
+    pub id: String,
+    pub at: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendState {
+    /// On its way to the chat's computer.
+    Going,
+    /// The computer has it. It shows here until the chat itself does.
+    Taken,
+    /// Nobody knows if it arrived.
+    Unsure,
+}
+
+/// One chat's messages as far as they are read, and what is on its way.
+#[derive(Debug, Clone, Default)]
+pub struct Page {
+    items: Vec<ApiItem>,
+    start: u64,
+    end: u64,
+    more: bool,
+    pub working: bool,
+    /// It was read at least once.
+    pub loaded: bool,
+    out: Vec<Sending>,
+}
+
+/// A row of the page.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row<'a> {
+    You(&'a str),
+    Said(&'a str),
+    Thought(&'a str),
+    Tool {
+        id: Option<&'a str>,
+        verb: &'a str,
+        what: &'a str,
+        cmd: Option<&'a str>,
+        out: Option<&'a str>,
+        state: ToolState,
+    },
+    Note {
+        text: &'a str,
+        sign_in: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolState {
+    Going,
+    Done,
+    /// The chat went on without saying what came of it (one that was turned down, for example).
+    NoResult,
+    Failed,
+    Stopped,
+}
+
+impl Page {
+    /// Where to read on from: what was written after what is here. None: read the newest.
+    pub fn after(&self) -> Option<u64> {
+        self.loaded.then_some(self.end)
+    }
+
+    /// Where older messages end, when there are any.
+    pub fn before(&self) -> Option<u64> {
+        (self.loaded && self.more).then_some(self.start)
+    }
+
+    /// What came for `after` (None: the newest). An answer for another place than the page is at now is old: dropped.
+    pub fn take(&mut self, asked: Option<u64>, t: ApiTranscript) {
+        if asked != self.after() {
+            return;
+        }
+        let fresh = asked.is_none() || t.reset;
+        let new = if fresh {
+            self.start = t.start;
+            self.more = t.more;
+            self.loaded = true;
+            self.items = t.items;
+            0
+        } else {
+            let at = self.items.len();
+            self.join(t.items);
+            at
+        };
+        self.end = t.end;
+        if let Some(w) = t.working {
+            self.working = w;
+        }
+        // Its own copy is here, or the chat says it was not sent: the one on its way has done its job. Read from the
+        // start, the same words may be an old message's, so that settles nothing.
+        let came = if fresh { &[] } else { &self.items[new..] };
+        for i in came {
+            let text = i.text.as_deref().unwrap_or("").trim();
+            let at = match i.k.as_str() {
+                "user" => self.out.iter().position(|s| !s.seen && s.text == text),
+                "note" => self.out.iter().position(|s| !s.seen && text.ends_with(&format!("Not sent: {}", s.text))),
+                _ => None,
+            };
+            match at {
+                Some(at) if self.out[at].state == SendState::Going => self.out[at].seen = true,
+                Some(at) => {
+                    self.out.remove(at);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Older messages, read back from `asked`.
+    pub fn take_older(&mut self, asked: u64, t: ApiTranscript) {
+        if self.before() != Some(asked) {
+            return;
+        }
+        let mut items = t.items;
+        items.append(&mut self.items);
+        self.items = items;
+        self.start = t.start;
+        self.more = t.more;
+    }
+
+    fn join(&mut self, new: Vec<ApiItem>) {
+        let seen: HashSet<(String, String)> =
+            self.items.iter().rev().take(400).filter_map(|i| Some((i.k.clone(), i.id.clone()?))).collect();
+        self.items.extend(
+            new.into_iter().filter(|i| i.id.as_ref().is_none_or(|id| !seen.contains(&(i.k.clone(), id.clone())))),
+        );
+    }
+
+    /// What is on its way, oldest first.
+    pub fn out(&self) -> &[Sending] {
+        &self.out
+    }
+
+    /// A message can go now: none is on its way, and none is in doubt.
+    pub fn can_send(&self) -> bool {
+        self.out.iter().all(|s| s.state == SendState::Taken)
+    }
+
+    /// Start sending `text`. None while another is on its way or in doubt, or with nothing to send.
+    pub fn send(&mut self, text: &str) -> Option<Sending> {
+        let text = text.trim();
+        if !self.can_send() || text.is_empty() {
+            return None;
+        }
+        let s = Sending { id: new_id(), text: text.to_string(), state: SendState::Going, seen: false };
+        self.out.push(s.clone());
+        Some(s)
+    }
+
+    /// One that was in doubt when its page closed is back, still in doubt.
+    pub fn hold(&mut self, id: &str, text: &str) {
+        if self.out.iter().all(|s| s.id != id) {
+            self.out.push(Sending { id: id.into(), text: text.into(), state: SendState::Unsure, seen: false });
+        }
+    }
+
+    /// Try the one again that may not have arrived: the same id, so the server takes it once.
+    pub fn send_again(&mut self) -> Option<Sending> {
+        let s = self.out.iter_mut().find(|s| s.state == SendState::Unsure)?;
+        s.state = SendState::Going;
+        Some(s.clone())
+    }
+
+    /// How sending `id` went. Refused: the text comes back for the box, and why.
+    pub fn sent(&mut self, id: &str, how: Outcome) -> Option<(String, String)> {
+        let at = self.out.iter().position(|s| s.id == id)?;
+        match how {
+            Outcome::Refused(why) => return Some((self.out.remove(at).text, why)),
+            _ if self.out[at].seen => {
+                self.out.remove(at);
+            }
+            Outcome::Done => self.out[at].state = SendState::Taken,
+            Outcome::Unsure => self.out[at].state = SendState::Unsure,
+        }
+        None
+    }
+
+    /// Another window settled `id`, one way or the other: it leaves this page, which says neither.
+    pub fn settled_elsewhere(&mut self, id: &str) {
+        self.out.retain(|s| s.id != id);
+    }
+
+    /// The person gives up on the one that may not have arrived. Its text, for the box.
+    pub fn forget(&mut self) -> Option<String> {
+        let at = self.out.iter().position(|s| s.state == SendState::Unsure)?;
+        Some(self.out.remove(at).text)
+    }
+
+    /// Nothing waits on the computer and nothing runs: what it took is in the chat, however the chat wrote it down.
+    pub fn quiet(&mut self) {
+        self.out.retain(|s| s.state != SendState::Taken);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.out.is_empty()
+    }
+
+    /// What the page draws: a tool and its result are one row.
+    pub fn rows(&self) -> Vec<Row<'_>> {
+        let results: HashMap<&str, &ApiItem> =
+            self.items.iter().filter(|i| i.k == "result").filter_map(|i| Some((i.id.as_deref()?, i))).collect();
+        let mut out = Vec::new();
+        for i in &self.items {
+            let text = i.text.as_deref().filter(|t| !t.trim().is_empty());
+            match (i.k.as_str(), text) {
+                ("user", Some(t)) => out.push(Row::You(t)),
+                ("text", Some(t)) => out.push(Row::Said(t)),
+                ("think", Some(t)) => out.push(Row::Thought(t)),
+                ("note", Some(text)) => out.push(Row::Note { text, sign_in: i.code.as_deref() == Some("sign_in") }),
+                // (this one comes with no words of its own)
+                ("note", None) if i.what.as_deref() == Some("stopped") => {
+                    out.push(Row::Note { text: "Stopped.", sign_in: false })
+                }
+                ("tool", _) => {
+                    let res = i.id.as_deref().and_then(|id| results.get(id));
+                    let state = match res {
+                        Some(r) if r.stopped == Some(true) => ToolState::Stopped,
+                        Some(r) if r.err == Some(true) => ToolState::Failed,
+                        None if self.working => ToolState::Going,
+                        None => ToolState::NoResult,
+                        Some(_) => ToolState::Done,
+                    };
+                    let what = [&i.arg, &i.path, &i.name].into_iter().flatten().find(|s| !s.trim().is_empty());
+                    out.push(Row::Tool {
+                        id: i.id.as_deref(),
+                        verb: i.verb.as_deref().unwrap_or("Used"),
+                        what: what.map_or("a tool", |s| s.as_str()),
+                        cmd: i.cmd.as_deref().filter(|c| !c.trim().is_empty()),
+                        out: res.and_then(|r| r.out.as_deref()).filter(|o| !o.trim().is_empty()),
+                        state,
+                    });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Said when nothing can be read or sent because the home computer is out of reach.
+pub const AWAY: &str = "Switchboard can't reach your home computer, so nothing can be sent right now.";
+
+/// Said when the chat's own computer is out of reach.
+pub fn computer_away(label: &str) -> String {
+    format!("{label} is offline. You can write again when it's back.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slice(v: serde_json::Value) -> ApiTranscript {
+        serde_json::from_value(v).unwrap()
+    }
+    fn said(k: &str, id: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({"k": k, "id": id, "o": 1, "text": text})
+    }
+    fn page() -> Page {
+        let mut p = Page::default();
+        p.take(None, slice(serde_json::json!({"items": [said("user", "0.0", "hello")], "start": 0, "end": 40})));
+        p
+    }
+
+    #[test]
+    fn ids_are_32_hex_digits_and_never_the_same() {
+        let ids: HashSet<String> = (0..500).map(|_| new_id()).collect();
+        assert_eq!(ids.len(), 500);
+        assert!(ids.iter().all(|i| i.len() == 32 && i.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))));
+    }
+
+    #[test]
+    fn only_the_offered_answers_get_a_button() {
+        let r = |choices: &[&str], extra: serde_json::Value| {
+            let mut v = serde_json::json!({"id": "q-1", "choices": choices,
+                "detail": [{"name": "command", "value": "rm notes.txt"}]});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ApiRequest>(v).unwrap().buttons()
+        };
+        let none = serde_json::json!({});
+        assert_eq!(r(&["allow", "deny"], none.clone()), [Choice::Allow, Choice::Deny]);
+        assert_eq!(r(&["deny"], none.clone()), [Choice::Deny]);
+        assert_eq!(r(&["deny", "always", "deny"], none.clone()), [Choice::Deny], "an unknown answer is not guessed");
+        assert!(r(&[], none).is_empty());
+        // without the whole text there is no yes, whatever the server lists
+        for e in [
+            serde_json::json!({"cut": true}),
+            serde_json::json!({"hidden": true}),
+            serde_json::json!({"detail": null}),
+            serde_json::json!({"detail": []}),
+        ] {
+            assert_eq!(r(&["allow", "deny"], e.clone()), [Choice::Deny], "{e}");
+        }
+    }
+
+    #[test]
+    fn a_message_goes_once_and_a_new_try_keeps_its_id() {
+        let mut p = page();
+        assert!(p.send("  ").is_none());
+        let a = p.send(" and now? ").unwrap();
+        assert_eq!(a.text, "and now?");
+        assert!(p.send("and now?").is_none(), "a second press while it goes sends nothing");
+        assert!(p.send_again().is_none());
+        assert_eq!(p.sent(&a.id, Outcome::Unsure), None);
+        assert!(p.send("something else").is_none(), "nothing else goes until it is known or given up");
+        assert_eq!(p.send_again().unwrap().id, a.id);
+        assert!(p.send_again().is_none());
+        p.sent(&a.id, Outcome::Done);
+        // it waits on the computer, and another one can go
+        let b = p.send("and now?").unwrap();
+        assert_ne!(b.id, a.id, "a new message has a new id");
+        p.sent(&b.id, Outcome::Done);
+        assert_eq!(p.out().len(), 2);
+        // the chat has the first now: it is there once, and the other still waits
+        p.take(Some(40), slice(serde_json::json!({"items": [said("user", "40.0", "and now?")], "end": 80})));
+        assert_eq!(p.out().iter().map(|s| &s.id).collect::<Vec<_>>(), [&b.id]);
+        assert_eq!(p.rows(), [Row::You("hello"), Row::You("and now?")]);
+        p.quiet();
+        assert!(p.out().is_empty());
+    }
+
+    #[test]
+    fn a_refused_message_comes_back_to_the_box() {
+        let mut p = page();
+        let a = p.send("go on").unwrap();
+        let back = p.sent(&a.id, Outcome::Refused("Answer its question first.".into()));
+        assert_eq!(back, Some(("go on".into(), "Answer its question first.".into())));
+        let b = p.send("go on").unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(p.sent(&a.id, Outcome::Done), None, "a late answer about the old one changes nothing");
+        assert_eq!(p.out()[0].state, SendState::Going);
+        p.quiet();
+        assert_eq!(p.out().len(), 1, "one on its way stays");
+        p.sent(&b.id, Outcome::Unsure);
+        assert_eq!(p.forget().as_deref(), Some("go on"));
+    }
+
+    #[test]
+    fn an_older_message_with_the_same_words_is_not_the_new_one() {
+        let old = |end: u64, reset: bool| {
+            let items = [said("user", "0.0", "go on"), said("text", "20.0", "Done")];
+            slice(serde_json::json!({"items": items, "start": 0, "end": end, "reset": reset}))
+        };
+        let no = || Outcome::Refused("No.".into());
+        // sent before the chat was read, and while its file was replaced
+        for (mut p, asked) in [(Page::default(), None), (page(), Some(40))] {
+            let a = p.send("go on").unwrap();
+            p.take(asked, old(40, asked.is_some()));
+            assert_eq!(p.out().len(), 1);
+            assert_eq!(p.sent(&a.id, no()), Some(("go on".into(), "No.".into())));
+            // in doubt, or taken: the same
+            for how in [Outcome::Unsure, Outcome::Done] {
+                let b = p.send("go on").unwrap();
+                p.sent(&b.id, how);
+                p.take(Some(40), old(40, true));
+                assert_eq!(p.out().len(), 1);
+                p.forget();
+            }
+        }
+        // the same words arrive while it is on its way: drawn once, and still its job's to settle
+        let mut p = page();
+        let a = p.send("go on").unwrap();
+        let came = serde_json::json!({"items": [said("user", "40.0", "go on")], "end": 80});
+        p.take(Some(40), slice(came));
+        assert!(p.out()[0].seen);
+        assert_eq!(p.clone().sent(&a.id, no()), Some(("go on".into(), "No.".into())));
+        p.sent(&a.id, Outcome::Done);
+        assert!(p.out().is_empty());
+    }
+
+    #[test]
+    fn the_chat_saying_it_was_not_sent_ends_the_wait() {
+        let mut p = page();
+        let a = p.send("go on").unwrap();
+        p.sent(&a.id, Outcome::Done);
+        let note = serde_json::json!({"k": "note", "id": "40.0", "what": "error", "code": "sign_in",
+            "text": "Antigravity is signed out on this computer. Not sent: go on"});
+        p.take(Some(40), slice(serde_json::json!({"items": [note], "end": 80})));
+        assert!(p.out().is_empty());
+        assert!(matches!(p.rows()[1], Row::Note { sign_in: true, .. }));
+    }
+
+    #[test]
+    fn slices_join_without_doubles_and_an_old_answer_is_dropped() {
+        let mut p = page();
+        let next = serde_json::json!({"items": [said("text", "40.0", "Hi")], "start": 40, "end": 70, "working": true});
+        p.take(Some(40), slice(next.clone()));
+        p.take(Some(40), slice(next)); // the same look twice (the second was on its way already)
+        assert_eq!(p.rows(), [Row::You("hello"), Row::Said("Hi")]);
+        assert!(p.working);
+        // what does not say leaves it, what says it is over ends it
+        p.take(Some(70), slice(serde_json::json!({"items": [], "end": 70})));
+        assert!(p.working);
+        p.take(Some(70), slice(serde_json::json!({"items": [], "end": 70, "working": false})));
+        assert!(!p.working);
+        let reset = serde_json::json!({"items": [said("text", "9.0", "New file")], "end": 30, "reset": true});
+        p.take(Some(70), slice(reset));
+        assert_eq!(p.rows(), [Row::Said("New file")]);
+        assert_eq!(p.after(), Some(30));
+    }
+
+    #[test]
+    fn older_messages_go_in_front() {
+        let mut p = Page::default();
+        let newest = serde_json::json!({"items": [said("text", "90.0", "b")], "start": 90, "end": 99, "more": true});
+        p.take(None, slice(newest));
+        assert_eq!(p.before(), Some(90));
+        let older = slice(serde_json::json!({"items": [said("user", "0.0", "a")], "start": 0, "end": 90}));
+        p.take_older(90, older.clone());
+        p.take_older(90, older);
+        assert_eq!(p.rows(), [Row::You("a"), Row::Said("b")]);
+        assert_eq!((p.before(), p.after()), (None, Some(99)));
+    }
+
+    #[test]
+    fn a_tool_and_its_result_are_one_row() {
+        let mut p = Page::default();
+        let all = serde_json::json!({"end": 9, "working": true, "items": [
+            {"k": "tool", "id": "1", "verb": "Ran", "arg": "List files", "cmd": "ls"},
+            {"k": "result", "id": "1", "out": "notes.txt"},
+            {"k": "tool", "id": "2", "verb": "Ran", "arg": "make"},
+            {"k": "result", "id": "2", "err": true},
+            {"k": "tool", "id": "3", "verb": "Read", "path": "notes.txt"},
+            {"k": "note", "what": "stopped"},
+            {"k": "note", "what": "turn"},
+            {"k": "later", "text": "a kind from a newer server"}]});
+        p.take(None, slice(all));
+        let rows = p.rows();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3], Row::Note { text: "Stopped.", sign_in: false });
+        let (verb, what, state) = ("Ran", "List files", ToolState::Done);
+        let Row::Tool { id: rows_id, .. } = rows[0] else { panic!() };
+        assert!(rows_id.is_some());
+        assert_eq!(rows[0], Row::Tool { id: rows_id, verb, what, cmd: Some("ls"), out: Some("notes.txt"), state });
+        assert!(matches!(rows[1], Row::Tool { state: ToolState::Failed, .. }));
+        assert!(matches!(rows[2], Row::Tool { state: ToolState::Going, what: "notes.txt", .. }));
+        p.working = false;
+        assert!(matches!(p.rows()[2], Row::Tool { state: ToolState::NoResult, .. }), "never as if it had run");
+    }
+
+    #[test]
+    fn what_may_have_happened_is_never_called_refused() {
+        let e = |e| outcome::<()>(&Err(e));
+        assert_eq!(e(CoreError::Timeout), Outcome::Unsure);
+        assert_eq!(e(CoreError::Unreachable), Outcome::Unsure);
+        assert_eq!(e(CoreError::Server { status: 502, message: "x".into() }), Outcome::Unsure);
+        assert_eq!(e(CoreError::Server { status: 409, message: "No.".into() }), Outcome::Refused("No.".into()));
+    }
+
+    #[test]
+    fn only_what_can_work_is_offered() {
+        let a = |v: serde_json::Value| serde_json::from_value::<ApiAntigravity>(v).unwrap();
+        let out = a(serde_json::json!({"state": "signed_out"}));
+        assert_eq!(out.fix(), Some((AgyRun::SignIn, "Sign in", None)));
+        assert_eq!(a(serde_json::json!({"state": "signed_out", "can_sign_in": false})).fix(), None);
+        let gone = a(serde_json::json!({"state": "missing", "can_sign_in": false, "install": {"command": "get it"}}));
+        assert_eq!(gone.fix(), Some((AgyRun::Install, "Install", Some("get it"))));
+        // without the command nobody could see what runs
+        assert_eq!(a(serde_json::json!({"state": "old"})).fix(), None);
+        assert_eq!(a(serde_json::json!({"state": "ok"})).fix(), None);
+    }
+
+    #[test]
+    fn a_failed_job_says_if_the_message_may_be_there() {
+        let j = |v: serde_json::Value| job_outcome(&serde_json::from_value(v).unwrap());
+        assert_eq!(j(serde_json::json!({"state": "running"})), None);
+        assert_eq!(j(serde_json::json!({"state": "done"})), Some(Outcome::Done));
+        let failed = |maybe: bool| j(serde_json::json!({"state": "error", "error": "Away.", "maybe_sent": maybe}));
+        assert_eq!(failed(true), Some(Outcome::Unsure));
+        assert_eq!(failed(false), Some(Outcome::Refused("Away.".into())));
+    }
+
+    #[test]
+    fn a_computer_says_why_nothing_can_start_there() {
+        let a = |v: serde_json::Value| serde_json::from_value::<ApiAntigravity>(v).unwrap().why_not("Studio");
+        assert_eq!(a(serde_json::json!({"state": "ok", "signed_in": null})), None);
+        assert_eq!(a(serde_json::json!({"state": "signed_out"})).unwrap(), "Antigravity is signed out on Studio.");
+        assert_eq!(a(serde_json::json!({"state": "missing"})).unwrap(), "Antigravity isn't installed on Studio.");
+        assert_eq!(
+            a(serde_json::json!({"state": "old", "version": "1.5.0", "need": "1.5.28"})).unwrap(),
+            "Antigravity 1.5.0 on Studio is too old. It needs 1.5.28 or newer."
+        );
+        assert!(a(serde_json::json!({"state": "later"})).is_some() && a(serde_json::json!({})).is_some());
+    }
+}

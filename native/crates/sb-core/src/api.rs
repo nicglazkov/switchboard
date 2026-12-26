@@ -353,6 +353,12 @@ pub struct ApiMachine {
     /// Whether its chats can have computer use (built in on a Mac, Windows-MCP on a PC); None from an older agent.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub computer_use: Option<ApiComputerUse>,
+    /// Antigravity there. Missing while the setting is off, and from a helper that can't do it yet.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub antigravity: Option<crate::talk::ApiAntigravity>,
+    /// Claude Code and Codex there: whether they can be installed or updated from here. Missing from an older server.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub agent_setup: Option<crate::setup::ApiSetups>,
     /// Problems with its Claude Code setup that would bite a chat later (agent setup_issues).
     #[serde(default, deserialize_with = "lenient_vec")]
     pub setup: Vec<ApiSetupIssue>,
@@ -524,6 +530,9 @@ pub struct ApiPrefs {
     /// that does not hide them.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub show_all_chats: Option<bool>,
+    /// Google Antigravity chats, on every computer (#95). None from a server that does not know them.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub antigravity: Option<bool>,
     /// The opt-in switches (server/options.py): features that send chat text to Claude, and changes to each
     /// machine's own Claude setup. All off for a new server. Shown as the server words them.
     #[serde(default, deserialize_with = "lenient_vec")]
@@ -798,6 +807,9 @@ pub struct ApiBrowse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ApiBrowseRow {
     pub machine: String,
+    /// The agent it runs, as on a chat of the board. Only Antigravity's rows are marked by it.
+    #[serde(default, deserialize_with = "lenient_opt", skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     pub sid: String,
@@ -1233,6 +1245,9 @@ pub struct ApiSession {
     /// older servers.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub needs: Option<String>,
+    /// Antigravity: messages that wait on the chat's computer until its answer is done.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub queued: Option<u32>,
     /// The answer the job suggests (up to 200 characters): the details sheet's "Reply: ..." button types it.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub suggested_reply: Option<String>,
@@ -1892,6 +1907,9 @@ pub struct ApiJob {
     pub note: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// On an error: the computer may have got it all the same (a message, a start), and nobody can tell.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub maybe_sent: Option<bool>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -2794,6 +2812,11 @@ mod options_tests {
         let odd: ApiPrefs = serde_json::from_str(r#"{"cmd_stop_h": "soon", "show_claude_procs": 3}"#).unwrap();
         assert_eq!((odd.cmd_stop_h, odd.show_claude_procs), (None, None), "an odd value hides the row, nothing more");
         assert_eq!((old.show_all_chats, odd.show_all_chats), (None, None), "nor Show all chats");
+        assert_eq!((old.antigravity, odd.antigravity), (None, None), "nor Antigravity: no switch");
+        for (sent, want) in [("true", Some(true)), ("false", Some(false)), ("\"yes\"", None)] {
+            let p: ApiPrefs = serde_json::from_str(&format!(r#"{{"antigravity": {sent}}}"#)).unwrap();
+            assert_eq!(p.antigravity, want);
+        }
         let all: ApiPrefs = serde_json::from_str(r#"{"show_all_chats": true}"#).unwrap();
         assert_eq!(all.show_all_chats, Some(true));
         let odd: ApiPrefs = serde_json::from_str(r#"{"show_all_chats": "yes"}"#).unwrap();

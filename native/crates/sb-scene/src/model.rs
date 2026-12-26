@@ -7,8 +7,8 @@ use crate::shapes::Mesh;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Solid,
-    /// The phone's screen. `glow` is how awake it is.
-    Screen,
+    /// Made of what its corners say (`parts::Stuff`). Snow lies on it.
+    Stuff,
     /// See-through, over what is behind it.
     Glass,
     /// Light in the air: added to what is behind it, fading along the part's own X.
@@ -17,8 +17,15 @@ pub enum Kind {
     Halo,
     /// The sea.
     Water,
-    /// Cloth in the wind. `glow` is how far it swings, where in the swing it is, and how much it sags.
+    /// A flag, still flat: x and y on the cloth, how far off it something is sewn on, and for a normal the root of its
+    /// color. Its paint's color is how open it is, how fast it's moving and which flag it is, and `glow` how much it's lit.
     Cloth,
+    /// Light that a lamp throws on the ground.
+    Pool,
+    /// Falling snow. Its shape is all the flakes, and the renderer moves them.
+    Flake,
+    /// The foam behind a ship. Its shape is a flat plate.
+    Wake,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,13 +36,14 @@ pub struct Paint {
     /// A clear coat on top: how much, and how rough.
     pub coat: f32,
     pub coat_rough: f32,
+    pub metal: f32,
     pub glow: [f32; 3],
     pub kind: Kind,
 }
 
 impl Paint {
     pub fn new(color: u32, rough: f32, coat: f32, coat_rough: f32) -> Paint {
-        Paint { color: hex(color), alpha: 1., rough, coat, coat_rough, glow: [0.; 3], kind: Kind::Solid }
+        Paint { color: hex(color), alpha: 1., rough, coat, coat_rough, metal: 0., glow: [0.; 3], kind: Kind::Solid }
     }
 
     pub fn kind(self, kind: Kind, alpha: f32) -> Paint {
@@ -81,6 +89,11 @@ pub struct Model {
 impl Model {
     pub fn new() -> Model {
         Model { joints: vec![Joint { parent: 0, at: M4::ONE, shown: true }], ..Default::default() }
+    }
+
+    /// Takes all parts away, but keeps the shapes.
+    pub fn clear(&mut self) {
+        *self = Model { meshes: std::mem::take(&mut self.meshes), ..Model::new() };
     }
 
     pub fn mesh(&mut self, m: Mesh) -> usize {
@@ -145,7 +158,7 @@ impl Model {
             .iter()
             .filter_map(|p| {
                 let paint = self.paints[p.paint];
-                let lit = matches!(paint.kind, Kind::Beam | Kind::Halo);
+                let lit = matches!(paint.kind, Kind::Beam | Kind::Halo | Kind::Pool);
                 (!lit || paint.alpha > 0.002).then_some(())?;
                 Some(Drawn { mesh: p.mesh, at: world[p.node]?, paint, casts: p.casts })
             })

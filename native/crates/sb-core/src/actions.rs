@@ -99,7 +99,38 @@ fn a(id: ActionId, title: &str, note: &str, icon: &str) -> Action {
     }
 }
 
+/// An Antigravity chat has no terminal, cache or saved notes, and nobody sees it start or stop: it opens as a page
+/// with its messages (`Terminal` is the one way in, whether it runs or not), and Stop ends only its answer.
+fn for_antigravity(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
+    let mut open = a(ActionId::Terminal, "Open chat", "Read it and write to it here", "reply");
+    open.primary = true;
+    open.key = Some("Enter".into());
+    let mut items = vec![open];
+    if matches!(s.lamp(now), Lamp::Run | Lamp::Stall | Lamp::Wait) {
+        let mut stop = a(ActionId::Stop, "Stop", "Ends its answer. You can write to it again right away.", "stop");
+        stop.danger = true;
+        items.push(stop);
+    }
+    let can_rename = snap.can_rename(&s.machine);
+    let mut rename = a(
+        ActionId::Rename,
+        "Rename chat",
+        if can_rename { "Shows on every device" } else { "Update Switchboard on that computer to rename its chats" },
+        "pencil",
+    );
+    rename.disabled = !can_rename;
+    items.push(rename);
+    items.push(a(ActionId::Dismiss, "Dismiss", "Hides it until it's used again", "dismiss"));
+    if snap.away.is_some() {
+        away(&mut items);
+    }
+    items
+}
+
 pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
+    if s.is_antigravity() {
+        return for_antigravity(s, snap, now);
+    }
     let l = s.lamp(now);
     let bg = s.background();
     let alive = s.alive;

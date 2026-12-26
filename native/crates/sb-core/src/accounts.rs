@@ -211,9 +211,25 @@ pub struct ApiAccountReply {
     pub removed: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub error: Option<String>,
+    /// install / update: "running", nothing was started because the agent's chats run there.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub need: Option<String>,
+    /// status of one agent: what its computer found just now.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub agent_setup: Option<crate::setup::ApiSetups>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub antigravity: Option<crate::talk::ApiAntigravity>,
 }
 
 impl ApiAccountReply {
+    /// The version a status of this agent found.
+    pub fn setup_version(&self, agent: Agent) -> Option<String> {
+        if agent == Agent::Antigravity {
+            return self.antigravity.as_ref()?.version.clone();
+        }
+        self.agent_setup.as_ref()?.get(agent.key())?.version.clone()
+    }
+
     /// The row `add` and `set` answer with (`account` is the id in other answers).
     pub fn row(&self) -> Option<ApiAccountRow> {
         self.account.as_ref().filter(|v| v.is_object()).and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -228,6 +244,9 @@ pub enum Agent {
     Codex,
     Gemini,
     Silk,
+    /// Google's Antigravity, over ACP: its chats show as a page (talk.rs) and it has no account of its own in the
+    /// Accounts window.
+    Antigravity,
 }
 
 /// How an agent's mark is drawn: the shape is the agent, the letter inside says it again.
@@ -241,7 +260,7 @@ pub enum Shape {
 }
 
 impl Agent {
-    pub const ALL: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Silk];
+    pub const ALL: [Agent; 5] = [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Silk, Agent::Antigravity];
     /// The agents the apps show: groups, the Add account choices and the switcher. Gemini CLI is left out while its
     /// support is on hold; its accounts are not listed.
     pub const SHOWN: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Silk];
@@ -255,6 +274,7 @@ impl Agent {
             "codex" => Agent::Codex,
             "gemini" => Agent::Gemini,
             "silk" => Agent::Silk,
+            crate::talk::ANTIGRAVITY => Agent::Antigravity,
             _ => Agent::Claude,
         }
     }
@@ -264,6 +284,7 @@ impl Agent {
             Agent::Codex => "codex",
             Agent::Gemini => "gemini",
             Agent::Silk => "silk",
+            Agent::Antigravity => crate::talk::ANTIGRAVITY,
         }
     }
     pub fn name(self) -> &'static str {
@@ -272,6 +293,7 @@ impl Agent {
             Agent::Codex => "Codex CLI",
             Agent::Gemini => "Gemini CLI",
             Agent::Silk => "Silk Compute",
+            Agent::Antigravity => "Antigravity",
         }
     }
     pub fn letter(self) -> &'static str {
@@ -280,13 +302,14 @@ impl Agent {
             Agent::Codex => "X",
             Agent::Gemini => "G",
             Agent::Silk => "S",
+            Agent::Antigravity => "A",
         }
     }
     pub fn shape(self) -> Shape {
         match self {
             Agent::Claude => Shape::Circle,
             Agent::Codex => Shape::Hexagon,
-            Agent::Gemini => Shape::Gem,
+            Agent::Gemini | Agent::Antigravity => Shape::Gem,
             Agent::Silk => Shape::Square,
         }
     }
@@ -301,6 +324,7 @@ impl Agent {
             Agent::Codex => "https://github.com/openai/codex",
             Agent::Gemini => "https://github.com/google-gemini/gemini-cli",
             Agent::Silk => "https://silkcompute.com/docs/claude-code",
+            Agent::Antigravity => "https://antigravity.google",
         }
     }
 }
@@ -472,10 +496,11 @@ pub enum State {
 }
 
 impl State {
-    /// The Accounts table's pill.
+    /// In a word or two. `Account::word` knows about API keys too.
     pub fn word(&self) -> &str {
         match self {
-            State::SignedIn | State::Unknown => "Signed in",
+            State::SignedIn => "Signed in",
+            State::Unknown => "Not known yet",
             State::SignedOut => "Signed out",
             State::NoKey => "No key",
             State::KeyRejected => "Key rejected",
@@ -545,10 +570,25 @@ fn state_across(ms: &[OnMachine], api_key: bool) -> State {
         State::NoKey => 3,
         State::SignedOut => 4,
         State::Error(_) => 5,
-        State::Unknown => 6,
-        State::NotInstalled => 7,
+        State::NotInstalled => 6,
+        State::Unknown => 7, // (only when nothing is known on any of them)
     };
     ms.iter().map(|m| &m.state).min_by_key(|s| rank(s)).cloned().unwrap_or(State::Unknown)
+}
+
+/// Fills in how the default account is on the computers in `said` (machine, label, state), as each said itself. The
+/// list leaves that account out on a computer where it's the only one, so nothing else says how it is there.
+/// `Unknown`: it's there, but the computer hasn't said. A state the list does give stays.
+pub fn fill_told(accts: &mut [Account], said: Vec<(String, String, State)>) {
+    let Some(a) = accts.iter_mut().find(|a| a.id == DEFAULT_ID) else { return };
+    for (machine, label, state) in said {
+        match a.machines.iter_mut().find(|m| m.machine == machine) {
+            Some(m) if m.state == State::Unknown => m.state = state,
+            Some(_) => {}
+            None => a.machines.push(OnMachine { machine, label, state, folders: Vec::new() }),
+        }
+    }
+    a.state = state_across(&a.machines, a.api_key);
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -628,9 +668,33 @@ impl Account {
     pub fn attention(&self) -> Vec<Attention> {
         self.machines.iter().filter_map(OnMachine::attention).collect()
     }
-    /// The computers a sign-out can go to: where it is signed in (or may be). With more than one, the person picks.
+    /// The computers a sign-out can go to: where it is known to be signed in.
     pub fn sign_out_on(&self) -> Vec<&OnMachine> {
-        self.machines.iter().filter(|m| m.state.ok()).collect()
+        self.machines.iter().filter(|m| m.state == State::SignedIn).collect()
+    }
+    /// The computer a sign-in goes to: the first that is on and known to be signed out.
+    pub fn sign_in_on(&self, on: impl Fn(&str) -> bool) -> Option<String> {
+        self.machines.iter().find(|m| m.state == State::SignedOut && on(&m.machine)).map(|m| m.machine.clone())
+    }
+    /// The button in its details, and the computer it goes to: "Sign out" where it's signed in, else "Sign in" where
+    /// it's signed out. None when no computer that is on is known to be either.
+    pub fn sign_button(&self, on: impl Fn(&str) -> bool) -> Option<(&'static str, String)> {
+        let out = self.sign_out_on().into_iter().find(|m| !self.api_key && on(&m.machine));
+        out.map(|m| ("Sign out", m.machine.clone())).or_else(|| Some(("Sign in", self.sign_in_on(on)?)))
+    }
+    /// How it is on one of its computers, in a word or two.
+    pub fn word_on(&self, m: &OnMachine) -> String {
+        self.word_for(&m.state)
+    }
+    /// How it is over all its computers, in the same words: the Accounts table's pill.
+    pub fn word(&self) -> String {
+        self.word_for(&self.state)
+    }
+    fn word_for(&self, s: &State) -> String {
+        match s {
+            State::Unknown if self.api_key => "Uses an API key".into(),
+            _ => s.word().into(),
+        }
     }
     /// The folders tied to it on one machine.
     pub fn folders_on(&self, machine: &str) -> Vec<String> {
@@ -754,7 +818,7 @@ fn week_pace(reset: Option<f64>, now: f64) -> Option<f32> {
     reset.filter(|r| *r > now).map(|r| (1.0 - (r - now) / (7.0 * 86400.0)).clamp(0.0, 1.0) as f32)
 }
 
-fn state_of(r: &ApiAccountRow) -> State {
+pub fn state_of(r: &ApiAccountRow) -> State {
     if r.installed == Some(false) {
         return State::NotInstalled;
     }
@@ -1212,6 +1276,9 @@ impl Chip {
     }
     /// What a screen reader says for it.
     pub fn label(&self) -> String {
+        if self.who.agent == Agent::Antigravity {
+            return "This chat runs on Antigravity. Open usage".into();
+        }
         if self.body == ChipBody::Unlisted {
             return format!("This chat runs on {}, an account not in the list. Open usage", self.who.name);
         }
@@ -1223,6 +1290,12 @@ pub fn chip(accts: &[Account], focus: Option<&str>, now: f64) -> Option<Chip> {
     let (who, listed) = match focused(accts, focus) {
         Some(a) => (a.clone(), true),
         None => (unlisted(focus.map(str::trim).filter(|f| !f.is_empty())?), false),
+    };
+    // (Antigravity has one sign-in on each computer and is never in the list)
+    let who = if !listed && who.id == crate::talk::ANTIGRAVITY {
+        Account { name: Agent::Antigravity.name().into(), agent: Agent::Antigravity, ..who }
+    } else {
+        who
     };
     let body = match &who.state {
         _ if !listed => ChipBody::Unlisted,
@@ -1317,6 +1390,8 @@ mod tests {
             features: vec![],
             chrome: None,
             computer_use: None,
+            antigravity: None,
+            agent_setup: Default::default(),
             chrome_pref: false,
             setup: vec![],
             accounts: serde_json::from_value(accounts).unwrap(),
@@ -1377,6 +1452,95 @@ mod tests {
         assert_eq!(w.color, Color::Named(1));
         assert_eq!(a[0].name, "Personal", "the default comes first");
         assert!(a[0].default_tag());
+    }
+
+    #[test]
+    fn signed_in_is_said_only_when_a_computer_said_so() {
+        let a = build_from(
+            &[machine(
+                "studio",
+                json!([{"id":"work","name":"Work"}, {"id":"key","name":"Key","auth":"api_key","has_key":true}]),
+            )],
+            None,
+        );
+        let word = |id: &str| {
+            let a = a.iter().find(|x| x.id == id).unwrap();
+            assert!(a.state.ok(), "it isn't said to be broken");
+            assert_eq!(a.word(), a.word_on(&a.machines[0]), "one page doesn't say both");
+            a.word_on(&a.machines[0])
+        };
+        assert_eq!((word("work"), word("key")), ("Not known yet".into(), "Uses an API key".into()));
+    }
+
+    #[test]
+    fn a_computer_with_only_the_default_account_says_how_it_is() {
+        use State::{SignedIn, SignedOut, Unknown};
+        // studio's list and what each computer said, to the whole account and its computers
+        let all = |studio: serde_json::Value, said: &[(&str, State)]| {
+            let mut a = build_from(&[machine("studio", studio), machine("laptop", json!([]))], None);
+            fill_told(&mut a, said.iter().map(|(m, s)| (m.to_string(), m.to_string(), s.clone())).collect());
+            let a = a.into_iter().find(|a| a.id == DEFAULT_ID).unwrap();
+            (a.state, a.machines.into_iter().map(|m| (m.machine, m.state)).collect::<Vec<_>>())
+        };
+        let on = |s: State, l: State| vec![("studio".to_string(), s), ("laptop".to_string(), l)];
+        // only the default account everywhere
+        for (s, l, whole) in [
+            (Unknown, Unknown, Unknown),
+            (SignedIn, Unknown, SignedIn),
+            (SignedOut, Unknown, SignedOut),
+            (SignedOut, SignedOut, SignedOut),
+            (SignedOut, SignedIn, SignedIn),
+        ] {
+            let said = [("studio", s.clone()), ("laptop", l.clone())];
+            assert_eq!(all(json!([]), &said), (whole, on(s, l)));
+        }
+        // studio lists it beside another account, the laptop has only that one
+        let two = json!([{"id":"default","name":"Default","default":true,"signed_in":false},
+                         {"id":"work","name":"Work","signed_in":true}]);
+        assert_eq!(all(two.clone(), &[("laptop", SignedIn)]), (SignedIn, on(SignedOut, SignedIn)));
+        assert_eq!(all(two.clone(), &[("laptop", SignedOut)]), (SignedOut, on(SignedOut, SignedOut)));
+        assert_eq!(all(two.clone(), &[("laptop", Unknown)]), (SignedOut, on(SignedOut, Unknown)));
+        assert_eq!(all(two, &[("studio", SignedIn)]).1, [("studio".to_string(), SignedOut)], "the list wins");
+    }
+
+    #[test]
+    fn sign_in_and_sign_out_go_where_they_can_work() {
+        use State::{SignedIn, SignedOut, Unknown};
+        let (out, sign_in) = ("Sign out", "Sign in");
+        // studio, laptop (None: off, and never asked), the whole account, the button and where it goes
+        for (studio, laptop, whole, button) in [
+            (Some(SignedIn), Some(SignedIn), SignedIn, Some((out, "studio"))),
+            (Some(SignedIn), Some(SignedOut), SignedIn, Some((out, "studio"))),
+            (Some(SignedIn), Some(Unknown), SignedIn, Some((out, "studio"))),
+            (Some(SignedIn), None, SignedIn, Some((out, "studio"))),
+            (Some(SignedOut), Some(SignedIn), SignedIn, Some((out, "laptop"))),
+            (Some(SignedOut), Some(SignedOut), SignedOut, Some((sign_in, "studio"))),
+            (Some(SignedOut), Some(Unknown), SignedOut, Some((sign_in, "studio"))),
+            (Some(SignedOut), None, SignedOut, Some((sign_in, "studio"))),
+            (Some(Unknown), Some(SignedIn), SignedIn, Some((out, "laptop"))),
+            (Some(Unknown), Some(SignedOut), SignedOut, Some((sign_in, "laptop"))),
+            (Some(Unknown), Some(Unknown), Unknown, None),
+            (Some(Unknown), None, Unknown, None),
+            (None, Some(SignedIn), SignedIn, Some((out, "laptop"))),
+            (None, Some(SignedOut), SignedOut, Some((sign_in, "laptop"))),
+            (None, Some(Unknown), Unknown, None),
+            (None, None, Unknown, None),
+        ] {
+            let mut a = build_from(&[machine("studio", json!([])), machine("laptop", json!([]))], None);
+            let said = [("studio", &studio), ("laptop", &laptop)];
+            let state = |s: &Option<State>| s.clone().unwrap_or(Unknown);
+            fill_told(&mut a, said.map(|(m, s)| (m.into(), m.into(), state(s))).to_vec());
+            let on = |m: &str| said.iter().any(|(n, s)| *n == m && s.is_some());
+            let got = a[0].sign_button(on);
+            let got = got.as_ref().map(|(b, m)| (*b, m.as_str()));
+            assert_eq!((a[0].state.clone(), got), (whole, button), "{studio:?} {laptop:?}");
+        }
+        // It was signed in on the laptop when that went off: nothing can be signed out there now.
+        let mut a = build_from(&[machine("studio", json!([])), machine("laptop", json!([]))], None);
+        let said = [("studio", SignedOut), ("laptop", SignedIn)];
+        fill_told(&mut a, said.map(|(m, s)| (m.into(), m.into(), s)).to_vec());
+        assert_eq!(a[0].sign_button(|m| m == "studio"), Some((sign_in, "studio".into())));
+        assert_eq!(a[0].sign_button(|_| false), None);
     }
 
     #[test]
@@ -1624,6 +1788,9 @@ mod tests {
         let c = chip(&a, Some("gone"), NOW).unwrap();
         assert_eq!((c.who.id.as_str(), c.who.default), ("gone", false));
         assert_eq!(c.body, ChipBody::Unlisted);
+        let c = chip(&a, Some("antigravity"), NOW).unwrap();
+        assert_eq!((c.who.agent, c.who.name.as_str()), (Agent::Antigravity, "Antigravity"));
+        assert_eq!(c.label(), "This chat runs on Antigravity. Open usage");
         assert!(!c.alarm());
         assert!(c.others.is_empty());
         // The panel still lists the default first, but not as "This chat".

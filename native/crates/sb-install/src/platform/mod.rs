@@ -175,11 +175,11 @@ pub fn mac_choice_text(c: Choice) -> (String, String) {
 }
 
 /// The app's own files in its log folder (sb-desktop/src/logs.rs and panics.rs): the log and its rotations, the
-/// crash files and panic.log. The server writes its logs to the same folder on macOS and Windows, and those stay.
+/// crash files and panic.log, and the installer's (startup.rs). The server writes its logs to the same folder on macOS and Windows, and those stay.
 #[cfg(any(target_os = "macos", windows))]
 pub fn app_log_files(logs: &Path) -> Vec<PathBuf> {
     let name = crate::brand::NAME;
-    let mut out = vec![logs.join("panic.log"), logs.join(format!("{name}.log"))];
+    let mut out = vec![logs.join("panic.log"), logs.join(crate::startup::LOG), logs.join(format!("{name}.log"))];
     out.extend((1..=5).map(|n| logs.join(format!("{name}.log.{n}"))));
     if let Ok(rd) = std::fs::read_dir(logs) {
         let mut crashes: Vec<PathBuf> = rd
@@ -201,7 +201,7 @@ pub fn native() -> Box<dyn Platform> {
     return Box::new(mac::Mac);
     #[cfg(windows)]
     return Box::new(windows::Windows::new(windows::Places::from_env().unwrap_or_else(|e| {
-        eprintln!("switchboard-install: {e}");
+        crate::startup::cannot_start(&e);
         std::process::exit(2)
     })));
     #[cfg(not(any(target_os = "macos", windows)))]

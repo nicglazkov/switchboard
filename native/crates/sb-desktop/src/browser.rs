@@ -254,6 +254,11 @@ pub struct BrowserView {
     _subs: Vec<Subscription>,
 }
 
+/// It has a page in place of a terminal, and nothing to resume or start fresh.
+fn is_antigravity(r: &ApiBrowseRow) -> bool {
+    r.agent.as_deref() == Some(sb_core::talk::ANTIGRAVITY)
+}
+
 impl BrowserView {
     /// History, inside the main window.
     pub fn embedded(window: &mut Window, cx: &mut Context<Self>) -> BrowserView {
@@ -601,6 +606,16 @@ impl BrowserView {
         let k = key(&r.machine, &r.sid);
         let app = self.app.clone();
         let on_board = app.read(cx).snap.session(&k).map(|s| s.alive);
+        if is_antigravity(r) {
+            // its page: nothing is brought back, whether the board has it or not
+            let label = r.label.clone().unwrap_or_else(|| r.machine.clone());
+            let title = r.title.clone().unwrap_or_else(|| "Untitled".into());
+            let ev = match on_board {
+                Some(_) => AppEvent::OpenTerm { key: k, resume: false },
+                None => AppEvent::OpenTalk { machine: r.machine.clone(), sid: r.sid.clone(), label, title },
+            };
+            return app.update(cx, |_, cx| cx.emit(ev));
+        }
         match on_board {
             Some(alive) => app.update(cx, |_, cx| cx.emit(AppEvent::OpenTerm { key: k, resume: !alive })),
             None => {
@@ -784,6 +799,9 @@ impl BrowserView {
                             )
                             // a sent task's mark stands in for its "for Studio" name tag
                             .when_some(tag.filter(|_| r.sent.is_none()), |d, tg| d.child(ui::tag(t, &tg)))
+                            .when(is_antigravity(r), |d| {
+                                d.child(crate::acct_ui::outline_mark(sb_core::accounts::Agent::Antigravity, 15., t.dim))
+                            })
                             .when(r.sent.is_some(), |d| d.child(ui::sent_mark(t))),
                     )
                     .child(
@@ -1146,6 +1164,7 @@ impl BrowserView {
         };
 
         let state = Self::state_word(&r).unwrap_or("");
+        let agy = is_antigravity(&r);
         let mut facts = vec![Self::fact(
             t,
             "Where",
@@ -1154,6 +1173,9 @@ impl BrowserView {
                 r.folder.as_ref().filter(|f| !f.is_empty()).map(|f| format!(", {f}")).unwrap_or_default()
             ),
         )];
+        if agy {
+            facts.push(Self::fact(t, "Agent", "Antigravity".into()));
+        }
         facts.push(Self::fact(
             t,
             "State",
@@ -1217,13 +1239,17 @@ impl BrowserView {
         let mut acts = div().flex().flex_wrap().gap(px(8.));
         acts = acts.child(
             // Opening is the one step: a chat that is not running is brought back on the way (as in the inspector).
-            big("br-term", "term", "Open terminal", if alive { "It's running".into() } else { ctx_note }, true)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let r = r_term.clone();
-                    this.terminal(&r, cx)
-                })),
+            if agy {
+                big("br-term", "reply", "Open chat", "Its messages, and a box to write".into(), true)
+            } else {
+                big("br-term", "term", "Open terminal", if alive { "It's running".into() } else { ctx_note }, true)
+            }
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let r = r_term.clone();
+                this.terminal(&r, cx)
+            })),
         );
-        acts = acts.child(
+        acts = acts.children((!agy).then(|| {
             big(
                 "br-fresh",
                 "fresh",
@@ -1236,8 +1262,8 @@ impl BrowserView {
                 let r = r_fresh.clone();
                 let (m, sid, title) = (r.machine.clone(), r.sid.clone(), r.title.clone());
                 this.app.update(cx, |s, cx| s.fresh_chat(&m, &sid, title, cx));
-            })),
-        );
+            }))
+        }));
         let mut more = div().flex().items_center().gap(px(6.));
         more = more.child(match url {
             Some(u) => ui::ghost(t, "br-open", None, None)
@@ -1294,7 +1320,8 @@ impl BrowserView {
                     ));
                 }
                 if let Some(a) = sum.answer.clone().filter(|x| !x.trim().is_empty()) {
-                    body = body.child(Self::said(t, "Claude's last answer", &a, None));
+                    let head = if agy { "Antigravity's last answer" } else { "Claude's last answer" };
+                    body = body.child(Self::said(t, head, &a, None));
                 }
             }
             Some(Err(e)) => {
@@ -1313,6 +1340,7 @@ impl BrowserView {
                     (_, Some(l)) if !l.is_empty() => {
                         div().text_size(px(12.5)).text_color(t.faint).child(format!("Lately: {l}"))
                     }
+                    _ if agy => div(),
                     _ => ui::loading(t, "br-read", format!("Reading it on {label}")).text_size(px(12.5)),
                 })
             }

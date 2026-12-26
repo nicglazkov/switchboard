@@ -29,7 +29,8 @@ if [ -z "$n" ] && [ -n "$STOP_AT" ]; then
   n=$(($(cat "$FAKE_RUN/step" 2>/dev/null) + 1)); echo "$n" > "$FAKE_RUN/step"
   if [ "$n" = "$STOP_AT" ] || [ "$n" = "$((STOP_AT + STOP_MORE))" ]; then
     echo "$(basename "$0") $*" >> "$FAKE_RUN/stopped"
-    if [ "$STOP_BY" != HUP ]; then kill -"$STOP_BY" 0; /bin/sleep 5
+    if [ "$STOP_BY" = ONE ]; then kill -TERM "$(cat "$FAKE_RUN/pid")"  # the installer alone, as the app's Stop does
+    elif [ "$STOP_BY" != HUP ]; then kill -"$STOP_BY" 0; /bin/sleep 5
     elif [ "$n" = "$STOP_AT" ]; then : > "$FAKE_RUN/close"; /bin/sleep 5
     else kill -HUP 0; /bin/sleep 5; fi
   fi
@@ -188,6 +189,78 @@ class StoppedInstallTest(scripts.Installs):
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
+
+    def first(self, mode, at, after):
+        """A first install of 2.0.0, stopped at step `at` as the app stops it: only the installer hears it, and there is no
+        terminal. Then `after`: 'uninstall' or 'again'. Returns (steps, what is wrong afterwards)."""
+        _, system, units, ext, names = self.MODES[mode]
+        home = self.tmp / f'first-{mode}-{at}-{after}'
+        share, run, units, bin = home / '.local/share/switchboard', home / 'run', home / units, home / '.local/bin'
+        for d in (run, units, home / '.config/switchboard'):
+            d.mkdir(parents=True)
+        (home / '.config/switchboard/node.json').write_text('{}')  # linked already
+        for n in names:
+            (run / n).write_text('down\n')
+        ports = {f'SWITCHBOARD_{p}': str(self.port) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
+        env = dict(self.env, HOME=str(home), FAKE_OS=system, FAKE_MODE=mode, FAKE_RUN=str(run), FAKE_UNITS=str(units),
+                   STOP_BY='ONE', STOP_MORE='100000', SWITCHBOARD_INSTALL_CHECK_URL=(self.tmp / 'answer').as_uri(),
+                   SWITCHBOARD_INSTALL_WAIT='2', SWITCHBOARD_SETTLE='12', SWITCHBOARD_RETRY_SLEEP='0', **ports)
+
+        def runs(*cmd, **more):
+            # (to a file: a part that's left running must not hold a pipe open)
+            with open(run / 'out', 'w+') as f:
+                p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, env=dict(env, **more), cwd=str(self.tmp),
+                                   timeout=120, start_new_session=True)
+                f.seek(0)
+                return p.returncode, f.read()
+
+        def up():
+            if mode == 'plain':
+                time.sleep(0.3)
+            return [line for _, line in self.parts(home).values()] + [n for n in names if (run / n).read_text().startswith('up')]
+        install = ('bash', '-c', 'echo $$ > "$FAKE_RUN/pid"; exec bash "$@"', 'x', str(self.kits[NEW] / 'scripts/install/install-server.sh'),
+                   '--yes', '--no-setup', '--plain', '--hub-binary', str(self.fake / f'hub-{NEW}'))
+        try:
+            code, out = runs(*install, STOP_AT=str(at))
+            steps = int((run / 'step').read_text())
+            if not at:
+                return steps, [] if code == 0 else [out]
+            wrong = [] if code == 143 else [f'exit code {code}: {out[-300:]}']
+            self.command.append((bin / 'switchboard').exists())
+            if after == 'again':
+                code, out = runs(*install, STOP_AT='')
+                if code or (share / 'app/VERSION').read_text().split()[0] != NEW or len(up()) < 3:
+                    wrong.append(f'again: {code}, {up()}, {out[-300:]}')
+            elif not (bin / 'switchboard').exists():  # what the docs say of that
+                if up() or list(units.iterdir()) or bin.exists() and list(bin.glob('switchboard-hub*')):
+                    wrong.append(f'no command, and there is more than a folder: {up()}')
+            else:
+                code, out = runs(str(bin / 'switchboard'), 'uninstall', '--yes', STOP_AT='')
+                left = [str(p) for p in (share / 'app', share / 'app.new', share / 'run', *units.glob('*switchboard*'), *bin.iterdir()) if p.exists()]
+                if code or left or up() or 'Switchboard is removed' not in out or 'could be checked' in out:
+                    wrong.append(f'uninstall: {code}, {left} left, {up()} run, {out[-600:]}')
+            return steps, wrong
+        finally:
+            for pid in self.parts(home):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_a_first_install_stopped_by_the_app(self):
+        """Parts of it stay. `switchboard uninstall` takes them all away, and another install finishes the job."""
+        shutil.copy(scripts.ROOT / 'server/leftovers.py', self.kits[NEW] / 'server/leftovers.py')
+        for mode in self.MODES:
+            with self.subTest(mode):
+                self.command = []
+                steps, wrong = self.first(mode, 0, '')
+                self.assertEqual(wrong, [])
+                cases = [(n, 'uninstall') for n in range(1, steps + 1)] + [(n, 'again') for n in range(1, steps + 1, 4)]
+                with concurrent.futures.ThreadPoolExecutor(6) as pool:
+                    done = list(zip(cases, pool.map(lambda c: self.first(mode, *c)[1], cases)))
+                self.assertEqual([d for d in done if d[1]], [])
+                # stops before and after the command was there
+                self.assertGreater(min(self.command.count(True), self.command.count(False)), 1, (mode, steps, self.command))
 
     def cases(self, steps):
         """Each step with one of the signals in turn, or with all of them (it takes ten minutes)."""

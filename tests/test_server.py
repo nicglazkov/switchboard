@@ -411,7 +411,7 @@ class HttpTest(unittest.TestCase):
         self.assertIs(self.app.fleet._list_req(self.app.fleet.machines['desk'])['roam'], False)
         self.assertFalse([m for m in json.loads(self.req('/api/machines')[1])['machines'] if m['name'] == 'desk'][0]['roam'])
         self.req('/api/machines', {'op': 'roam', 'machine': 'desk', 'roam': True})
-        self.assertNotIn('roam', self.app.fleet.machines['desk'])
+        self.assertIs(self.app.fleet._list_req(self.app.fleet.machines['desk'])['roam'], True)
         self.assertEqual(self.req('/api/machines', {'op': 'roam', 'machine': 'desk', 'roam': 'yes'})[0], 400)
 
     def test_server_page_routes(self):

@@ -215,6 +215,13 @@ impl Theme {
         }]
     }
 
+    /// The same, small, for what lies on a picture: `drop` smudges it.
+    pub fn lift(&self) -> Vec<BoxShadow> {
+        let mut s = self.drop();
+        (s[0].offset.y, s[0].blur_radius) = (px(2.), px(10.));
+        s
+    }
+
     /// A 1px ring drawn inside the box (no layout shift).
     pub fn ring(color: Hsla) -> BoxShadow {
         BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: true }

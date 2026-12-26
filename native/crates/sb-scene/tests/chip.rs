@@ -6,8 +6,9 @@
 use std::io::Write;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use sb_scene::harbor::{Agent, Chat, Computer, Doing, Harbor, Kind, Picture, Stage as HarborStage};
 use sb_scene::{Flag, Frame, Link, News, Setup, Sign, Stage, Step, View, Why};
 
 fn open() -> (Stage, Receiver<News>) {
@@ -146,4 +147,84 @@ fn opening_and_closing_many_times_keeps_no_memory() {
         }
     }
     panic!("MB more after each 16 opens: {grown:?}");
+}
+
+/// Two computers and three chats.
+fn harbor(needs: bool) -> Harbor {
+    let computer = |id: &str, kind| Computer { id: id.into(), name: id.into(), kind, online: true };
+    let chat = |id: &str, on: &str, doing| Chat {
+        id: id.into(),
+        title: id.into(),
+        agent: Agent::Claude,
+        computer: on.into(),
+        doing,
+    };
+    Harbor {
+        computers: vec![computer("a", Kind::Home), computer("b", Kind::Laptop)],
+        chats: vec![
+            chat("1", "a", Doing::Working),
+            chat("2", "a", if needs { Doing::NeedsYou } else { Doing::Idle }),
+            chat("3", "b", Doing::Idle),
+        ],
+        ..Default::default()
+    }
+}
+
+/// The harbor's next picture. None without a chip that can do it.
+fn next(stage: &HarborStage, rx: &Receiver<News>) -> Option<Picture> {
+    loop {
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(News::Frame) => match stage.take() {
+                Some(p) => return Some(p),
+                None => continue,
+            },
+            Ok(News::Still(why)) if excused(&why) => return None,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_harbor_is_drawn_says_where_things_are_and_rests_when_nobody_sees_it() {
+    let _alone = alone();
+    let (tx, rx) = channel();
+    let stage = HarborStage::open(move |n| drop(tx.send(n)));
+    stage.view(View::full(480., 300., 1.));
+    stage.set(harbor(false));
+    let Some(p) = next(&stage, &rx) else { return };
+    assert_eq!((p.w, p.h, p.bgra.len()), (480, 300, 480 * 300 * 4));
+    let mut marks: Vec<String> = p.map.marks.iter().map(|m| format!("{:?}", m.what)).collect();
+    marks.sort();
+    assert_eq!(marks, [r#"Chat("1")"#, r#"Chat("2")"#, r#"Chat("3")"#, r#"Computer("a")"#, r#"Computer("b")"#]);
+    // It moves by itself while someone can see it, and stops when nobody can.
+    assert!(next(&stage, &rx).is_some_and(|n| n.bgra != p.bgra));
+    stage.seen(false);
+    std::thread::sleep(Duration::from_millis(500));
+    let n = stage.count().0;
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(stage.count().0, n, "drawn while nobody sees it");
+    // Closed in the middle of its work: all of it comes back, so quitting needn't wait longer.
+    stage.seen(true);
+    stage.set(harbor(true));
+    drop(stage);
+    assert!(sb_scene::wait_closed(Duration::from_secs(10)), "it didn't end");
+}
+
+#[test]
+fn closed_while_the_chip_starts_it_ends_soon() {
+    let _alone = alone();
+    let mut longest = Duration::ZERO;
+    for ms in (0..2000).step_by(100) {
+        let (stage, rx) = open();
+        stage.set(setup(Step::Open));
+        std::thread::sleep(Duration::from_millis(ms));
+        if let Ok(News::Still(why)) = rx.try_recv() {
+            assert!(excused(&why), "{why:?}");
+            return;
+        }
+        let from = Instant::now();
+        assert!(stage.close(), "closed after {ms} ms, it didn't end");
+        longest = longest.max(from.elapsed());
+    }
+    say(format!("3D: closed at any moment, it ends within {} ms", longest.as_millis()));
 }

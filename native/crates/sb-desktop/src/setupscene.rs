@@ -1,4 +1,4 @@
-//! The picture setup shows (the islands of the `sb-scene` crate) and the strip of words and buttons under it.
+//! The picture setup shows (the harbor of the `sb-scene` crate) and the strip of words and buttons under it.
 //!
 //! `Picture` owns the scene: a thread draws it while something moves, and each finished picture becomes a GPUI image.
 //! The one before is dropped at once. Without a graphics chip, or when drawing fails or is too slow, it shows the
@@ -11,16 +11,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, Context, Corners, FocusHandle, FontWeight, IntoElement, ParentElement,
-    Pixels, RenderImage, Role, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, canvas, div, prelude::*, px, relative,
+    Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, Corners, CursorStyle, DispatchPhase, FocusHandle,
+    FontWeight, HitboxBehavior, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, PinchEvent, Pixels, Point, RenderImage, Role, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, prelude::*,
+    px, relative,
 };
 use sb_core::hostsetup::{Choices, HERE};
-use sb_scene::{Flag, Link, News, Setup, Sign, Spot, Stage, Step, Still, View};
+use sb_scene::harbor::{Hand, Press};
+use sb_scene::{Account, Device, Flag, Kind, Link, Names, News, Setup, Sign, Spot, Stage, Step, Still, View};
 
+use crate::serversetup::Page;
 use crate::theme::Theme;
 use crate::ui;
-use crate::view::{BoardView, Ctx};
+use crate::view::{BoardView, Ctx, Left, Next, Prev, Right};
 
 /// The settings that have a flag, in the scene's order: the key, its sign, and which page (stretch of pier) it's on.
 const FLAGS: [(&str, Sign, u8); 10] = [
@@ -59,17 +63,54 @@ pub fn option_pages(c: &Choices) -> Vec<(u8, Vec<usize>)> {
     (0..3).map(|p| (p, rows(p))).filter(|(_, r)| !r.is_empty()).collect()
 }
 
+/// A setting's flag, when it has one.
+pub fn sign(key: &str) -> Option<Sign> {
+    FLAGS.iter().find(|f| f.0 == key).map(|f| f.1)
+}
+
 /// If a setting has a flag.
 pub fn has_flag(key: &str) -> bool {
-    FLAGS.iter().any(|f| f.0 == key)
+    sign(key).is_some()
 }
 
 /// The names for what's in the picture. None: that computer or chat isn't there, or isn't known by name.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Who {
+    pub here: Option<String>,
     pub host: Option<String>,
-    pub added: Option<String>,
     pub chat: Option<String>,
+    /// In the order of `Setup::devices`.
+    pub devices: Vec<String>,
+    /// In the order of `Setup::accounts`.
+    pub accounts: Vec<String>,
+}
+
+/// How many computers, and how many phones, there's room for.
+const ROOM: usize = 4;
+
+/// Puts what's connected in the picture: an id that stays the same, a name and what it is, in the order it came. When
+/// there are too many it's the newest ones.
+pub fn connect(now: &mut Setup, who: &mut Who, all: Vec<(String, String, Kind)>) {
+    let number = |id: &str| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        id.hash(&mut h);
+        h.finish()
+    };
+    let of = |boat: bool| all.iter().filter(move |d| d.2.boat() == boat);
+    for boat in [false, true] {
+        for (id, name, kind) in of(boat).skip(of(boat).count().saturating_sub(ROOM)) {
+            now.devices.push(Device { id: number(id), kind: *kind });
+            who.devices.push(name.clone());
+        }
+    }
+    // The beam goes to the last one of what the step is about.
+    let last = |boat| now.devices.iter().rev().find(|d| d.kind.boat() == boat).map(|d| d.id);
+    now.newest = match now.step {
+        Step::Phone => last(true),
+        Step::Computers => last(false),
+        _ => None,
+    };
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,34 +125,32 @@ fn names(s: &Setup, who: &Who, small: bool) -> Vec<Name> {
     let mut v = vec![];
     let mut say = |spot, text: &str, on| v.push(Name { spot, text: text.into(), on });
     match s.step {
-        Step::Install | Step::Options(_) => return v,
+        Step::Disk | Step::Install | Step::Options(_) => return v,
+        // Nothing runs, and the picture is close to the ground.
+        _ if s.failed() => return v,
         Step::Account => {
-            say(Spot::Claude, "Claude", s.claude == sb_scene::Account::On);
-            say(Spot::Codex, "Codex", s.codex == sb_scene::Account::On);
+            let all = s.accounts.iter().zip(&who.accounts).zip(0..);
+            for ((a, name), i) in all.take(if small { 2 } else { 6 }) {
+                say(Spot::Account(i), name, *a == Account::On);
+            }
             return v;
         }
         _ => {}
     }
-    say(Spot::Here, "This computer", s.here == Link::On);
-    let hosted = s.code.is_some() || s.host != Link::Off;
-    if hosted {
+    say(Spot::Here, who.here.as_deref().unwrap_or("This computer"), s.here == Link::On);
+    if s.joining() {
         let name = who.host.as_ref().map(|h| format!("{h}, home"));
         say(Spot::Host, name.as_deref().unwrap_or("Your home computer"), s.host == Link::On);
     }
-    if s.step == Step::Phone || (s.phone && s.step == Step::Done && !small) || (s.step == Step::Open && !small) {
-        say(Spot::Phone, "Phone", s.phone);
+    for (d, name) in s.devices.iter().zip(&who.devices) {
+        if !small || s.step == Step::Done || s.newest == Some(d.id) {
+            say(Spot::Device(d.id), name, true);
+        }
     }
-    let added = s.added == Link::On;
-    let room = match s.step {
-        Step::Chat => false,
-        Step::Home => !small,
-        Step::Done => added,
-        _ => true,
-    };
-    if room && !hosted {
-        say(Spot::Added, who.added.as_deref().unwrap_or("Another computer"), added);
+    if s.step == Step::Phone && !s.devices.iter().any(|d| d.kind.boat()) {
+        say(Spot::Waiting, "Your phone", false);
     }
-    if s.step == Step::Chat && s.chat {
+    if s.chat && matches!(s.step, Step::Chat | Step::Done) {
         say(Spot::Chat, who.chat.as_deref().unwrap_or("Your first chat"), true);
     }
     v
@@ -156,18 +195,26 @@ fn outer((x, y, w, h): Place, (iw, ih): (f32, f32)) -> Place {
 }
 
 /// A small file that's there while the graphics chip is being started. A driver that crashes takes the app with it, and
-/// then the file is still there the next time: that version of the app shows the still pictures from then on.
-struct Mark(PathBuf);
+/// then the file is still there the next time: that version of the app shows the still pictures from then on. A force
+/// quit in that moment looks the same, so the harbor, which people leave on, gives up only at the second in a row.
+pub struct Mark(PathBuf);
 
 impl Mark {
-    /// None: it's there from last time, so don't start the chip.
-    fn start(dir: &Path, version: &str) -> Option<Mark> {
-        let at = dir.join("setup-picture-starting");
-        if std::fs::read_to_string(&at).is_ok_and(|v| v == version) {
+    /// None: the last `tries` starts all left it there, so don't start the chip. With more than one try, asking again
+    /// after that gets one more.
+    fn start(dir: &Path, name: &str, version: &str, tries: usize) -> Option<Mark> {
+        let at = dir.join(name);
+        // A line for each start that didn't get to a picture.
+        let write = |n: usize| std::fs::write(&at, vec![version; n].join("\n"));
+        let failed = std::fs::read_to_string(&at).map_or(0, |s| s.lines().filter(|v| *v == version).count());
+        if failed >= tries {
+            if tries > 1 {
+                let _ = write(tries - 1);
+            }
             return None;
         }
         let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(&at, version);
+        let _ = write(failed + 1);
         Some(Mark(at))
     }
 }
@@ -178,8 +225,15 @@ impl Drop for Mark {
     }
 }
 
+/// The harbor's own mark. None: the app ended before a picture, twice in a row.
+pub fn harbor_mark(dir: &Path) -> Option<Mark> {
+    Mark::start(dir, "harbor-starting", sb_core::version(), 2)
+}
+
+const MARK: &str = "setup-picture-starting";
+
 /// The folder of the app's settings.
-fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     match std::env::var_os("SB_SETTINGS") {
         Some(p) => PathBuf::from(p).parent().map(Path::to_owned),
         None => sb_core::cache::settings_dir(),
@@ -194,13 +248,15 @@ fn early() -> std::sync::MutexGuard<'static, Option<Mark>> {
 }
 
 /// SB_SCENE=off shows the still pictures, for checking them and for a computer whose driver misbehaves.
-fn off() -> bool {
+pub fn off() -> bool {
     cfg!(test) || std::env::var("SB_SCENE").is_ok_and(|v| v == "off")
 }
 
 /// Setup is about to be shown: looks for the graphics chip while the window opens. Windows needs half a second for that.
 pub fn get_ready(cx: &gpui::App) {
-    let Some(mark) = folder().filter(|_| !off()).and_then(|d| Mark::start(&d, sb_core::version())) else { return };
+    let Some(mark) = folder().filter(|_| !off()).and_then(|d| Mark::start(&d, MARK, sb_core::version(), 1)) else {
+        return;
+    };
     *early() = Some(mark);
     // The `Picture` has taken the mark by the end, or there is none.
     let done = || drop(early().take());
@@ -216,7 +272,7 @@ pub fn get_ready(cx: &gpui::App) {
 }
 
 /// The app is ending: closes the scene, and only then waits for it.
-fn leave<S>(stage: &mut Option<S>, wait: impl FnOnce()) {
+pub fn leave<S>(stage: &mut Option<S>, wait: impl FnOnce()) {
     *stage = None;
     wait();
 }
@@ -237,6 +293,9 @@ const COME: f32 = 0.4;
 const FILL: f32 = 0.15;
 /// How long it takes from a still to the scene. They line up, so the scene comes in over the still.
 const TURN: f32 = 0.35;
+
+/// The picture's name for a screen reader.
+const LABEL: &str = "The harbor. The arrow keys turn it, plus and minus zoom, and Home puts it back.";
 
 /// Where a picture is painted in its space: x, y, width, height.
 type Place = (f32, f32, f32, f32);
@@ -271,12 +330,19 @@ pub struct Picture {
     mark: Option<Mark>,
     /// The first picture takes too long.
     late: bool,
-    spots: [[f32; 2]; 7],
+    spots: Names,
     setup: Setup,
     who: Who,
     calm: bool,
+    /// The page of setup it's for. None: it's the one over the empty board.
+    page: Option<Page>,
     at: Bounds<Pixels>,
     view: Option<View>,
+    press: Option<Press>,
+    /// It was moved by hand, and isn't where the step puts it.
+    turned: bool,
+    /// The arrow keys are the picture's while it has the keyboard: after a click on it, or with Tab.
+    pub focus: FocusHandle,
     _tasks: [Task<()>; 2],
     _subs: Vec<Subscription>,
 }
@@ -288,7 +354,7 @@ impl Picture {
         let found = early().take();
         let mark = match found {
             Some(m) => Some(Some(m)),
-            None => folder().filter(|_| !off).map(|d| Mark::start(&d, sb_core::version())),
+            None => folder().filter(|_| !off).map(|d| Mark::start(&d, MARK, sb_core::version(), 1)),
         };
         let crashed = matches!(mark, Some(None));
         if crashed {
@@ -349,20 +415,26 @@ impl Picture {
             since: Instant::now(),
             mark: mark.flatten(),
             late: false,
-            spots: [[-9.; 2]; 7],
+            spots: vec![],
             setup: Setup::default(),
             who: Who::default(),
             calm: false,
+            page: None,
             at: Bounds::default(),
             view: None,
+            press: None,
+            turned: false,
+            focus: cx.focus_handle(),
             _tasks: [news, late],
             _subs: vec![seen, end, quit],
         }
     }
 
     /// What is true now. The scene moves there.
-    fn show(&mut self, setup: Setup, who: Who, calm: bool) {
+    fn show(&mut self, setup: Setup, who: Who, calm: bool, page: Option<Page>) {
         self.who = who;
+        // The next page is seen from where it should be. Some pages have the same step.
+        let next = (setup.step, page) != (self.setup.step, self.page);
         if let Some(s) = &self.stage {
             if calm != self.calm {
                 s.calm(calm);
@@ -370,14 +442,133 @@ impl Picture {
             if setup != self.setup || self.img.is_none() {
                 s.set(setup.clone());
             }
+            // (a button that's still down has hold of the camera)
+            if next && (self.turned || self.press.is_some()) {
+                s.hand(Hand::Reset);
+            }
         }
-        (self.calm, self.setup) = (calm, setup);
+        if next {
+            (self.turned, self.press) = (false, None);
+        }
+        (self.calm, self.setup, self.page) = (calm, setup, page);
     }
 
     /// Where the flags of a page are, from and to, 0 to 1 across, also before the scene has drawn them. None when there's
-    /// only a still picture, which isn't cut the same way: the switches are the real controls.
+    /// only a still picture, which isn't cut the same way, or it was moved by hand: the switches are the real controls.
     pub fn flags_at(&self) -> Option<[[f32; 2]; 4]> {
-        self.stage.is_some().then_some(self.view.as_ref()).flatten().map(sb_scene::islands::flags_at)
+        (self.stage.is_some() && !self.turned)
+            .then_some(self.view.as_ref())
+            .flatten()
+            .map(|v| sb_scene::islands::flags_at(&self.setup, v))
+    }
+
+    fn local(&self, p: Point<Pixels>) -> [f32; 2] {
+        [f32::from(p.x - self.at.origin.x), f32::from(p.y - self.at.origin.y)]
+    }
+
+    /// A still can't be moved.
+    fn hand(&mut self, h: Hand, cx: &mut Context<Self>) {
+        let Some(s) = self.stage.as_ref().filter(|_| self.img.is_some() && self.still.is_none()) else { return };
+        s.hand(h);
+        let turned = match h {
+            Hand::Hold | Hand::LetGo => self.turned,
+            Hand::Reset => false,
+            _ => true,
+        };
+        if turned != self.turned {
+            self.turned = turned;
+            cx.notify();
+        }
+    }
+
+    fn down(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.press = Some(Press::new(self.local(e.position), e.button == MouseButton::Right || e.modifiers.shift));
+        self.hand(Hand::Hold, cx);
+    }
+
+    fn moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if e.pressed_button.is_none() {
+            // It was let go where this window didn't hear it.
+            self.let_go(cx);
+        }
+        let at = self.local(e.position);
+        if let Some(h) = self.press.as_mut().and_then(|p| p.moved(at)) {
+            self.hand(h, cx);
+        }
+    }
+
+    /// Ends a press. True if it was a click.
+    fn let_go(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.press.take() else { return false };
+        self.hand(Hand::LetGo, cx);
+        cx.notify();
+        !p.dragged()
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        if k.modifiers.secondary() || k.modifiers.alt || k.modifiers.control {
+            return;
+        }
+        let Some(v) = self.view else { return };
+        let zoom = |by| Hand::Zoom { by, at: [v.w / 2., v.free[3] / 2.] };
+        let h = match k.key.as_str() {
+            "=" | "+" => zoom(NEARER),
+            "-" | "_" => zoom(1. / NEARER),
+            "home" | "0" => Hand::Reset,
+            _ => return,
+        };
+        self.hand(h, cx);
+        cx.stop_propagation();
+    }
+
+    /// What the mouse does over the picture. The flags and the strip lie on top of it.
+    fn water(&self, cx: &mut Context<Self>) -> AnyElement {
+        let me = cx.entity();
+        let held = self.press.as_ref().is_some_and(Press::dragged);
+        let cursor = if held { CursorStyle::ClosedHand } else { CursorStyle::OpenHand };
+        let moves = self.stage.is_some() && self.still.is_none();
+        canvas(
+            |b, window, _| window.insert_hitbox(b, HitboxBehavior::Normal),
+            move |_, hit, window, _| {
+                if !moves {
+                    return;
+                }
+                window.set_cursor_style(cursor, &hit);
+                let bubble = |p: DispatchPhase| p == DispatchPhase::Bubble;
+                let (h, over) = (me.clone(), hit.clone());
+                window.on_mouse_event(move |e: &MouseDownEvent, p, window, cx| {
+                    if bubble(p) && e.button != MouseButton::Middle && over.is_hovered(window) {
+                        h.update(cx, |h, cx| h.down(e, cx));
+                    }
+                });
+                let h = me.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, p, _, cx| {
+                    if bubble(p) {
+                        h.update(cx, |h, cx| h.moved(e, cx));
+                    }
+                });
+                let h = me.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, p, _, cx| {
+                    if bubble(p) {
+                        h.update(cx, |h, cx| {
+                            if h.let_go(cx) && e.button == MouseButton::Left && e.click_count == 2 {
+                                h.hand(Hand::Reset, cx);
+                            }
+                        });
+                    }
+                });
+                let h = me.clone();
+                window.on_mouse_event(move |e: &ScrollWheelEvent, p, window, cx| {
+                    if bubble(p) && hit.should_handle_scroll(window) {
+                        h.update(cx, |h, cx| h.hand(wheel(e, h.local(e.position)), cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
     }
 
     /// The strip's top edge, once it's laid out: what's above it is free for the picture.
@@ -402,7 +593,7 @@ impl Picture {
     /// Shows another picture. Between a still and the scene the new one comes in over the one before.
     fn swap(&mut self, img: Arc<RenderImage>, still: Option<Still>, window: &mut Window) {
         let (at, o) = (self.place(), self.shows());
-        let around = still.and_then(|_| {
+        let around = still.as_ref().and_then(|_| {
             let size = img.size(0);
             around(img.as_bytes(0)?, size.width.0 as usize, size.height.0 as usize)
         });
@@ -429,7 +620,7 @@ impl Picture {
 
     /// How much of the picture shows.
     fn shows(&self) -> f32 {
-        let len = match (&self.was, self.still) {
+        let len = match (&self.was, &self.still) {
             _ if self.calm => return 1.,
             (Some(_), _) => TURN,
             (None, Some(_)) => FILL,
@@ -441,7 +632,7 @@ impl Picture {
     /// Takes the newest picture, or reads the still for this step when there's no scene.
     fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(stage) = &self.stage {
-            let new = stage.take().and_then(|f| Some((f.spots, image::RgbaImage::from_raw(f.w, f.h, f.bgra)?)));
+            let new = stage.take().and_then(|f| Some((f.names, image::RgbaImage::from_raw(f.w, f.h, f.bgra)?)));
             if let Some((spots, buf)) = new {
                 (self.spots, self.mark) = (spots, None);
                 self.swap(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])), None, window);
@@ -460,10 +651,10 @@ impl Picture {
         let s = sb_scene::still(&self.setup);
         // While the scene is on its way the names are already where it will have them, so they stay where they are.
         self.spots = match (&self.stage, &self.view) {
-            (Some(_), Some(v)) => sb_scene::islands::spots_at(&self.setup, v),
-            _ => s.spots,
+            (Some(_), Some(v)) => sb_scene::islands::names_at(&self.setup, v),
+            _ => sb_scene::islands::names_in(&self.setup, &s),
         };
-        if self.still.is_some_and(|o| std::ptr::eq(o.jpeg, s.jpeg)) {
+        if self.still.as_ref().is_some_and(|o| o.name == s.name) {
             return;
         }
         let img = gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, s.jpeg.to_vec());
@@ -523,24 +714,71 @@ impl Render for Picture {
         // The strip covers the rest of the picture.
         let end = self.view.map_or(f32::from(self.at.size.height), |v| v.free[1] + v.free[3]);
         let tags = names(&self.setup, &self.who, small).into_iter().filter_map(|n| {
-            let i = Spot::ALL.iter().position(|s| *s == n.spot)?;
-            let [fx, fy] = self.spots[i];
+            let [fx, fy] = self.spots.iter().find(|s| s.0 == n.spot)?.1;
             if !shown || !(0. ..=1.).contains(&fx) || !(0. ..=1.).contains(&fy) {
                 return None;
             }
-            let id = SharedString::from(format!("name-{i}-{}", n.text));
-            Some(tag(n, x + fx * w, whole(y + fy * h, end)?, id, calm))
+            Some((n, x + fx * w, whole(y + fy * h, end)?))
         });
+        let tags: Vec<_> = tags.collect();
+        let at: Vec<_> = tags.iter().filter(|t| t.0.spot != Spot::Chat).map(|t| (t.1, t.2)).collect();
+        let tags = tags.into_iter().map(|(n, x, y)| {
+            let id = SharedString::from(format!("name-{:?}-{}", n.spot, n.text));
+            let most = room((x, y), &at);
+            tag(n, (x, y), most, id, calm)
+        });
+        let t = Theme::get(cx);
+        let front = self.turned.then(|| {
+            div().absolute().left(px(12.)).top(px(12.)).child(
+                side_btn(&t, "picture-front", "Normal view")
+                    .bg(t.panel2)
+                    .occlude()
+                    .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.hand(Hand::Reset, cx))),
+            )
+        });
+        let moves = shown && self.stage.is_some() && self.still.is_none();
+        let key = |by: [f32; 2]| move |p: &mut Self, cx: &mut Context<Self>| p.hand(Hand::Turn(by), cx);
+        let (left, right, up, down) =
+            (key([STEER[0], 0.]), key([-STEER[0], 0.]), key([0., STEER[1]]), key([0., -STEER[1]]));
         div()
+            .id("picture")
             .absolute()
             .inset_0()
             .overflow_hidden()
             .bg(gpui::rgb(sb_scene::BACK))
+            .track_focus(&self.focus)
+            .when(moves, |d| {
+                d.tab_index(0)
+                    .role(Role::Image)
+                    .aria_label(LABEL)
+                    .on_action(cx.listener(move |p, _: &Left, _, cx| left(p, cx)))
+                    .on_action(cx.listener(move |p, _: &Right, _, cx| right(p, cx)))
+                    .on_action(cx.listener(move |p, _: &Prev, _, cx| up(p, cx)))
+                    .on_action(cx.listener(move |p, _: &Next, _, cx| down(p, cx)))
+                    .on_key_down(cx.listener(|p, e: &KeyDownEvent, _, cx| p.key(e, cx)))
+                    .on_pinch(cx.listener(|p, e: &PinchEvent, _, cx| p.hand(pinch(e, p.local(e.position)), cx)))
+            })
             .child(space)
             .children(under)
             .children(over)
             .child(sky)
+            .child(self.water(cx))
             .children(tags)
+            // A ring as a shadow would color all of the picture, and the strip would cover its lower edge.
+            .when(moves && self.focus.is_focused(window) && window.last_input_was_keyboard(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(3.))
+                        .left(px(3.))
+                        .right(px(3.))
+                        .h(px(end - 6.))
+                        .rounded(px(6.))
+                        .border_2()
+                        .border_color(t.accent),
+                )
+            })
+            .children(front)
     }
 }
 
@@ -576,18 +814,24 @@ fn whole(y: f32, end: f32) -> Option<f32> {
     (y < end).then(|| y.min(end - NAME - 4.).max(4.))
 }
 
-/// How tall a name is.
+/// How tall a name is, and how wide at most.
 const NAME: f32 = 25.;
+const WIDE: f32 = 240.;
 
-/// One name, centered under its spot; the chat's stands to the right of its kite. The same in light and dark: it's on
-/// the picture, which is always day.
-fn tag(n: Name, x: f32, y: f32, id: SharedString, calm: bool) -> AnyElement {
-    const W: f32 = 240.;
+/// How wide the name at `me` can be beside the ones at `all`, itself among them, so that none covers another.
+fn room(me: (f32, f32), all: &[(f32, f32)]) -> f32 {
+    let beside = all.iter().filter(|a| **a != me && (a.1 - me.1).abs() < NAME + 2.);
+    beside.map(|a| (a.0 - me.0).abs() - 6.).fold(WIDE, f32::min).max(56.)
+}
+
+/// One name, centered under its spot; the chat's stands to the right of its mast. The same in light and dark: it's on
+/// the picture, which has a light of its own.
+fn tag(n: Name, (x, y): (f32, f32), most: f32, id: SharedString, calm: bool) -> AnyElement {
     let side = n.spot == Spot::Chat;
     let dot = div().flex_none().size(px(8.)).rounded_full();
     let dot = if n.on { dot.bg(gpui::rgb(0xe07b00)) } else { dot.border_1().border_color(gpui::rgb(0x6f7d95)) };
     let pill = div()
-        .max_w(px(W))
+        .max_w(px(most))
         .h(px(NAME))
         .px(px(10.))
         .flex()
@@ -602,9 +846,9 @@ fn tag(n: Name, x: f32, y: f32, id: SharedString, calm: bool) -> AnyElement {
         .child(ui::line(n.text));
     let row = div()
         .absolute()
-        .left(px(if side { x + 8. } else { x - W / 2. }))
+        .left(px(if side { x + 8. } else { x - WIDE / 2. }))
         .top(px(y))
-        .w(px(W))
+        .w(px(WIDE))
         .flex()
         .when(!side, |d| d.justify_center())
         .child(pill);
@@ -649,24 +893,53 @@ pub fn side_btn(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> 
     named(ui::line_btn(t, id, 36.).px(px(16.)).text_size(px(13.)), label)
 }
 
+/// The months with snow in the picture.
+fn winter(month: u32) -> bool {
+    matches!(month, 12 | 1 | 2)
+}
+
+/// How far an arrow key turns setup's picture and the harbor, around and up, as if they were dragged by that many pixels.
+/// With `NEARER`, the step of + and -, it's what the design's preview does: 0.16 and 0.096 radians.
+pub const STEER: [f32; 2] = [31., 23.];
+pub const NEARER: f32 = 1.17;
+
+/// What scrolling does to either picture. A wheel zooms. Two fingers on a trackpad move the picture, as they do in maps;
+/// with Cmd or Ctrl they zoom too.
+pub fn wheel(e: &ScrollWheelEvent, at: [f32; 2]) -> Hand {
+    // (as fast as in the design's preview; a line is 33 pixels there)
+    let zoom = |y: f32| Hand::Zoom { by: (y * 0.0016).exp().clamp(0.5, 2.), at };
+    match e.delta {
+        ScrollDelta::Pixels(d) if !e.modifiers.secondary() => Hand::Pan([f32::from(d.x), f32::from(d.y)]),
+        ScrollDelta::Pixels(d) => zoom(f32::from(d.y) * 6.),
+        ScrollDelta::Lines(d) => zoom((d.y * 33.).clamp(-160., 160.)),
+    }
+}
+
+/// What a pinch does to either picture.
+pub fn pinch(e: &PinchEvent, at: [f32; 2]) -> Hand {
+    Hand::Zoom { by: (1. + e.delta).clamp(0.5, 2.), at }
+}
+
 /// Whether the system or the app asks for less motion.
-fn calm(cx: &gpui::App) -> bool {
+pub fn calm(cx: &gpui::App) -> bool {
     crate::acct_ui::reduce_motion() || cx.reduce_motion()
 }
 
 impl BoardView {
     /// Opens, feeds or ends the picture, by what's on the screen. From render, before anything is drawn.
     pub fn picture_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((setup, who)) = self.scene_now(cx) else {
+        let Some((mut setup, who)) = self.scene_now(cx) else {
             self.picture = None;
             return;
         };
+        setup.winter = winter(chrono::Datelike::month(&chrono::Local::now()));
         if self.picture.is_none() && !cfg!(test) {
             crate::acct_ui::ask_desktop(cx);
         }
         let p = self.picture.get_or_insert_with(|| cx.new(|cx| Picture::new(window, cx))).clone();
         let calm = calm(cx);
-        p.update(cx, |p, _| p.show(setup, who, calm));
+        let page = self.setup_page_shown();
+        p.update(cx, |p, _| p.show(setup, who, calm, page));
     }
 
     /// The setup screen, or the empty board's: the picture with the strip under it.
@@ -777,13 +1050,35 @@ mod tests {
     fn a_crash_while_the_chip_starts_means_still_pictures_next_time() {
         let dir = crate::testdir::path("sb-mark");
         // It went well: nothing is left behind.
-        drop(Mark::start(&dir, "1").expect("nothing is known yet"));
+        drop(Mark::start(&dir, MARK, "1", 1).expect("nothing is known yet"));
         // It crashed, so nobody took the file away.
-        std::mem::forget(Mark::start(&dir, "1").expect("it went well the last time"));
-        assert!(Mark::start(&dir, "1").is_none());
-        assert!(Mark::start(&dir, "1").is_none(), "and it stays that way");
+        std::mem::forget(Mark::start(&dir, MARK, "1", 1).expect("it went well the last time"));
+        assert!(Mark::start(&dir, MARK, "1", 1).is_none());
+        assert!(Mark::start(&dir, MARK, "1", 1).is_none(), "and it stays that way");
         // A new version may try again.
-        assert!(Mark::start(&dir, "2").is_some());
+        assert!(Mark::start(&dir, MARK, "2", 1).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_force_quit_does_not_take_the_harbor_away() {
+        let dir = crate::testdir::path("sb-harbor-mark");
+        let start = |v: &str| Mark::start(&dir, MARK, v, 2);
+        let killed = |v: &str| std::mem::forget(start(v).expect("it may start"));
+        killed("1");
+        // The next start gets to a picture, so the first one is forgotten.
+        drop(start("1").expect("once is no pattern"));
+        killed("1");
+        killed("1");
+        assert!(start("1").is_none(), "twice in a row");
+        // "Try again" gets one more start, and after a picture all is well.
+        killed("1");
+        assert!(start("1").is_none());
+        drop(start("1").expect("asked for again"));
+        killed("1");
+        killed("1");
+        killed("2"); // (a new version begins anew)
+        assert!(start("2").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -837,23 +1132,46 @@ mod tests {
 
     #[test]
     fn names_say_what_is_there() {
-        let texts = |s: &Setup, small| {
-            let who = Who { host: Some("Studio".into()), added: Some("Tower".into()), chat: None };
-            names(s, &who, small).into_iter().map(|n| (n.text, n.on)).collect::<Vec<_>>()
+        let add = |mut s: Setup, all: &[(&str, Kind)]| {
+            let mut who =
+                Who { host: Some("Studio".into()), accounts: vec!["Claude".into(), "Codex".into()], ..Who::default() };
+            connect(&mut s, &mut who, all.iter().map(|(n, k)| (format!("id {n}"), n.to_string(), *k)).collect());
+            (s, who)
+        };
+        let texts = |s: &Setup, all: &[(&str, Kind)], small| {
+            let (s, who) = add(s.clone(), all);
+            names(&s, &who, small).into_iter().map(|n| (n.text, n.on)).collect::<Vec<_>>()
         };
         let say = |v: &[(&str, bool)]| v.iter().map(|(t, on)| (t.to_string(), *on)).collect::<Vec<_>>();
         let on = Setup { here: Link::On, ..Default::default() };
-        assert!(texts(&Setup { step: Step::Options(1), ..on.clone() }, false).is_empty());
-        let account = Setup { step: Step::Account, claude: sb_scene::Account::On, ..on.clone() };
-        assert_eq!(texts(&account, false), say(&[("Claude", true), ("Codex", false)]));
+        assert!(texts(&Setup { step: Step::Options(1), ..on.clone() }, &[], false).is_empty());
+        let account = Setup { step: Step::Account, accounts: vec![Account::On, Account::Off], ..on.clone() };
+        assert_eq!(texts(&account, &[], false), say(&[("Claude", true), ("Codex", false)]));
         let joined = Setup { step: Step::Home, host: Link::On, ..on.clone() };
-        assert_eq!(texts(&joined, false), say(&[("This computer", true), ("Studio, home", true)]));
-        let two = Setup { step: Step::Computers, added: Link::On, ..on.clone() };
-        assert_eq!(texts(&two, false), say(&[("This computer", true), ("Tower", true)]));
-        // The last screen names only what was really added.
-        assert_eq!(texts(&Setup { step: Step::Done, ..on.clone() }, false), say(&[("This computer", true)]));
-        let home = Setup { step: Step::Home, ..Default::default() };
-        assert_eq!(texts(&home, true), say(&[("This computer", false)]), "a small picture names less");
+        assert_eq!(texts(&joined, &[], false), say(&[("This computer", true), ("Studio, home", true)]));
+        let some = [("Tower", Kind::Desktop), ("Phone", Kind::Phone), ("Laptop", Kind::Desktop)];
+        let two = Setup { step: Step::Computers, ..on.clone() };
+        let all = [("This computer", true), ("Tower", true), ("Laptop", true), ("Phone", true)];
+        assert_eq!(texts(&two, &some, false), say(&all));
+        assert_eq!(texts(&two, &some, true), say(&[all[0], all[2]]), "a small picture names the newest");
+        let phone = Setup { step: Step::Phone, ..on.clone() };
+        assert_eq!(texts(&phone, &[], false), say(&[("This computer", true), ("Your phone", false)]));
+        assert_eq!(texts(&phone, &some[1..2], false), say(&[("This computer", true), ("Phone", true)]));
+        assert!(texts(&Setup { step: Step::Home, here: Link::Failed, ..on.clone() }, &[], false).is_empty());
+        // Five phones: the oldest has no place.
+        let five: Vec<_> = ["A", "B", "C", "D", "E"].map(|n| (n, Kind::Phone)).into();
+        let (s, who) = add(phone, &five);
+        assert_eq!(who.devices, ["B", "C", "D", "E"]);
+        assert_eq!(s.newest, Some(s.devices[3].id));
+    }
+
+    #[test]
+    fn a_long_name_leaves_its_neighbor_room() {
+        let all = [(100., 50.), (190., 60.), (600., 50.), (120., 200.)];
+        let wide = |i: usize| room(all[i], &all);
+        assert_eq!((wide(0), wide(1)), (84., 84.));
+        assert!((wide(0) + wide(1)) / 2. <= all[1].0 - all[0].0);
+        assert_eq!((wide(2), wide(3)), (WIDE, WIDE), "nobody beside it");
     }
 
     #[test]

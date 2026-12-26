@@ -991,7 +991,12 @@ class ServerLibraryTest(unittest.TestCase):
         self.lib.states['lap']['at'] = 0
         self.lib.after_poll()
         self.assertEqual(self.install_of('lap', 'alpha'), 2)
-        self.lib.d['machines']['lap'] = []  # disconnected while away
+        self.f.off.add('lap')
+        self.app.fleet.poll()
+        self.app.post('/api/library/connect', {'tool': 'alpha', 'machine': 'lap', 'on': False})
+        self.assertEqual(self.install_of('lap', 'alpha'), 2)
+        self.f.off.discard('lap')
+        self.app.fleet.poll()
         self.lib.states['lap']['at'] = 0
         self.lib.after_poll()
         self.assertIsNone(self.install_of('lap', 'alpha'))
@@ -1001,10 +1006,48 @@ class ServerLibraryTest(unittest.TestCase):
             self.publish(make_plugin(self.tmp / t, t), t)
             self.app.post('/api/library/connect', {'tool': t, 'machine': 'lap', 'on': True})
         self.assertEqual([self.install_of('lap', t) for t in ('alpha', 'beta', 'gamma')], [1, 1, 1])
-        self.lib.d['machines']['lap'] = []  # all three disconnected while away
-        self.lib.states['lap']['at'] = 0
-        self.lib.after_poll()
+        self.f.off.add('lap')
+        self.app.fleet.poll()
+        self.app.post('/api/library/connect', {'tool': 'alpha', 'machine': 'lap', 'on': False})
+        for t in ('beta', 'gamma'):
+            self.app.post('/api/library/delete', {'tool': t})
+        self.f.off.discard('lap')
+        self.app.fleet.poll()
+        again = library.Library(self.app, server.HttpError)  # also after a restart
+        again.reconcile('lap')
         self.assertEqual([self.install_of('lap', t) for t in ('alpha', 'beta', 'gamma')], [None, None, None])
+        self.assertEqual(library.Library(self.app, server.HttpError).d['drops'], {'lap': []})
+
+    def test_a_server_that_lost_its_data_leaves_every_tool_where_it_is(self):
+        for t in ('alpha', 'beta'):
+            self.publish(make_plugin(self.tmp / t, t), t)
+            self.app.post('/api/library/connect', {'tool': t, 'machine': 'lap', 'on': True})
+        app = server.App(fleet.Fleet(MACH, self.f), state_dir=self.tmp / 'new', web_dir=self.tmp, poll_every=0)
+        app.fleet.poll()
+        new = app.feat.library
+        new.background = lambda fn: fn()
+        self.f.calls.clear()
+        new.after_poll()
+        self.assertTrue(self.f.verbs('lap', 'library_state'))
+        self.assertEqual(self.f.verbs('lap', 'library_drop'), [])
+        self.app, self.lib = app, new
+        self.publish(make_plugin(self.tmp / 'c', 'gamma'), 'gamma')  # nor once it has tools of its own
+        app.post('/api/library/connect', {'tool': 'gamma', 'machine': 'lap', 'on': True})
+        new.reconcile('lap')
+        self.assertEqual([self.install_of('lap', t) for t in ('alpha', 'beta', 'gamma')], [1, 1, 1])
+
+    def test_one_connected_again_before_it_was_back_stays(self):
+        self.publish(make_plugin(self.tmp / 'a', 'alpha'), 'alpha')
+        on = lambda v: self.app.post('/api/library/connect', {'tool': 'alpha', 'machine': 'lap', 'on': v})
+        on(True)
+        self.f.off.add('lap')
+        self.app.fleet.poll()
+        on(False)
+        self.f.off.discard('lap')
+        self.app.fleet.poll()
+        on(True)
+        self.lib.reconcile('lap')
+        self.assertEqual((self.install_of('lap', 'alpha'), self.lib.d['drops']), (1, {'lap': []}))
 
     def test_the_store_survives_a_restart(self):
         self.publish(make_plugin(self.tmp / 'a', 'alpha'), 'alpha')

@@ -229,13 +229,14 @@ pub fn host_port(url: &str) -> Option<(String, u16)> {
 }
 
 /// Opens the terminal at `url` (a ticket URL with cols and rows) on a new thread.
-pub fn connect(url: String, user_agent: String) -> Conn {
+/// `private`: a tab opened to sign in, sign out, install or update, which is never recorded.
+pub fn connect(url: String, user_agent: String, private: bool) -> Conn {
     let (to_tx, to_rx) = unbounded::<ToHub>();
     let (from_tx, from_rx) = bounded::<FromHub>(UI_BACKLOG);
     let spawned = thread::Builder::new().name("sb-term-ws".into()).spawn({
         let from_tx = from_tx.clone();
         move || {
-            let mut rec = super::rec::Recorder::from_env("term");
+            let mut rec = super::rec::Recorder::from_env("term", private);
             if let Some(r) = rec.as_mut() {
                 // the size the hub was asked for, not the ticket
                 let q = url.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -734,6 +735,10 @@ fn room(from_tx: &Sender<FromHub>, held: &mut VecDeque<FromHub>) {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    fn connect(url: String, user_agent: String) -> Conn {
+        super::connect(url, user_agent, false)
+    }
 
     #[test]
     fn controls() {

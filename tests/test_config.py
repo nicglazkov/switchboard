@@ -51,7 +51,57 @@ class FleetConfigTest(unittest.TestCase):
         f = fleet.Fleet([{'name': 'studio', 'label': 'Studio', 'target': 'me@x', 'os': 'mac', 'root': '~/code'}])
         f.servers = ['http://10.0.0.5:8130']
         self.assertEqual(f._list_req(f.machines['studio']),
-                         {'verb': 'list', 'as': 'studio', 'root': '~/code', 'roam': True, 'servers': ['http://10.0.0.5:8130']})
+                         {'verb': 'list', 'as': 'studio', 'root': '~/code', 'servers': ['http://10.0.0.5:8130']})
+
+    def test_an_update_keeps_what_each_computer_has(self):
+        """A list from before #597 with no choice saved for anyone: three computers that may roam, and one that was limited
+        and off since it was linked."""
+        from tests.helpers import fresh_sb
+        names = ('studio', 'laptop', 'tower', 'off')
+        path = write(self.dir / 'cfg' / 'fleet.json', {'machines': [{'name': n, 'label': n.title(), 'target': f'node:{n}', 'os': 'linux'} for n in names]})
+        sb, homes = fresh_sb(tempfile.mkdtemp()), {n: Path(mkdtemp()) for n in names}
+
+        def at(n, fn, *args, **kw):  # (one helper's code, with each computer's own folder)
+            with mock.patch.object(sb, 'SB_HOME', homes[n]):
+                return fn(*args, **kw)
+        for n in names:
+            at(n, sb.remember_identity, {'as': n, 'roam': n != 'off'})
+        for _ in range(2):
+            f = fleet.Fleet(fleet.FleetConfig(path).load(), None)
+            f.on_save = fleet.FleetConfig(path).save
+            f.transport = lambda target, req, timeout: at(target[5:], sb.rpc, req, 1_760_000_000, agents=[])
+            for n in names:  # one after the other
+                f.poll_one(n)
+            f.rename('studio', 'Mine')  # the list is saved anew
+            self.assertEqual({n: at(n, sb.roam_on) for n in names}, {'studio': True, 'laptop': True, 'tower': True, 'off': False})
+            self.assertEqual({m['name']: m['roam'] for m in f.snapshot()['machines']}, {'studio': True, 'laptop': True, 'tower': True, 'off': False})
+
+    def test_a_new_server_leaves_a_computers_folder_limit_alone(self):
+        from tests.helpers import fresh_sb
+        import nodes
+        path = self.dir / 'cfg' / 'fleet.json'
+        for limited in (True, False):
+            with self.subTest(limited=limited):
+                path.unlink(missing_ok=True)
+                sb = fresh_sb(tempfile.mkdtemp())
+                sb.remember_identity({'as': 'lab', 'roam': not limited})  # the server there was before
+
+                def start():
+                    f = fleet.Fleet(fleet.FleetConfig(path).load(), lambda target, req, timeout: sb.rpc(req, 1_760_000_000, agents=[]))
+                    f.on_save = fleet.FleetConfig(path).save
+                    with mock.patch.object(nodes, 'hub_call', lambda *a, **k: {'nodes': [{'name': 'lab', 'label': 'Lab', 'os': 'linux', 'online': True}]}):
+                        nodes.sync(f)
+                    f.poll()
+                    return f
+                for f in (start(), start()):  # and after a restart
+                    self.assertIs(sb.roam_on(), not limited)
+                    self.assertIs(f.snapshot()['machines'][0]['roam'], not limited, 'Settings shows what the computer has')
+                for on in (True, False, True):
+                    f.set_roam('lab', on)
+                    f.poll()
+                    self.assertIs(sb.roam_on(), on)
+                    f = start()
+                    self.assertIs(sb.roam_on(), on)
 
     def test_what_a_machine_says_about_itself_is_kept(self):
         saved = []

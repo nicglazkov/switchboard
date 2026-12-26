@@ -45,6 +45,7 @@ pub fn menus() -> Vec<Menu> {
         Menu::new("View").items([
             MenuItem::action("Command Palette", view::TogglePalette),
             MenuItem::action("History", view::Browse),
+            MenuItem::action("Board or Harbor", view::ToggleHarbor),
             MenuItem::action("Switch Light and Dark", view::ToggleTheme),
             MenuItem::separator(),
             MenuItem::action("Toggle Full Screen", FullScreen),

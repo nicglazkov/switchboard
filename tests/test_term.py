@@ -1,4 +1,4 @@
-import base64, hashlib, hmac, json, os, stat, sys, threading, unittest, urllib.request, urllib.error
+import base64, hashlib, hmac, json, os, stat, sys, threading, time, unittest, urllib.request, urllib.error
 from pathlib import Path
 from tempfile import mkdtemp
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
@@ -129,6 +129,53 @@ class TicketTest(unittest.TestCase):
                 self.ticket(body)
         with self.assertRaises(term.NotFound):
             self.ticket({'machine': 'desk', 'sid': SID['f']})
+
+    def test_a_chat_that_started_since_the_last_list_opens(self):
+        new, asks = SID['f'].replace('4', '5'), []
+        call = self.t.__call__
+        self.fleet.transport = lambda target, req, timeout: asks.append(target) or call(target, req, timeout)
+        self.t.sessions['desk'] = self.t.sessions['desk'] + [sess(new, kind='background', status='idle', bg_id='abababab')]
+        self.assertEqual(self.ticket({'machine': 'desk', 'sid': new})['bg'], 'abababab')
+        self.ticket({'machine': 'desk', 'sid': new})
+        self.assertEqual(asks, ['me@x'], 'asked once')
+
+    def test_a_slow_look_does_not_count_against_the_computer(self):
+        call, waits = self.t.__call__, []
+
+        def slow(target, req, timeout):  # its list takes 10 s
+            waits.append(timeout)
+            if timeout < 10:
+                raise fleet.MaybeDelivered('no answer in time')
+            return call(target, req, timeout)
+        self.fleet.transport = slow
+        for _ in range(fleet.SLOW_POLLS + 1):
+            with self.assertRaises(term.NotFound):
+                self.ticket({'machine': 'desk', 'sid': SID['f']})
+        self.assertEqual(len(waits), fleet.SLOW_POLLS + 1)
+        self.assertEqual(self.ticket({'machine': 'desk', 'sid': SID['a']})['bg'], 'aaaaaaaa', 'still online')
+        for left in reversed(range(fleet.SLOW_POLLS)):  # an ordinary poll counts as before, from none
+            self.fleet.poll_one('desk', 5)
+            self.assertEqual(self.fleet.state['desk']['online'], left > 0)
+
+    def test_looks_at_the_same_moment_are_shared(self):
+        call, asks, go = self.t.__call__, [], threading.Event()
+
+        def held(target, req, timeout):
+            asks.append(target)
+            go.wait(10)
+            return call(target, req, timeout)
+        self.fleet.transport = held
+        ts = [threading.Thread(target=self.fleet.look, args=('desk',)) for _ in range(6)]
+        ts[0].start()
+        while not asks:
+            time.sleep(0.01)
+        [t.start() for t in ts[1:]]
+        time.sleep(0.3)  # (they wait for the one on its way)
+        go.set()
+        [t.join(10) for t in ts]
+        self.assertEqual(asks, ['me@x'] * 2, 'the one on its way, and one for all who came after it began')
+        self.fleet.look('desk')
+        self.assertEqual(len(asks), 3, 'a later one asks again')
 
     def test_ws_host_is_the_one_the_client_used(self):
         for host, want in (('100.64.0.5:8130', 'ws://100.64.0.5:8132/'), ('server', 'ws://server:8132/'),

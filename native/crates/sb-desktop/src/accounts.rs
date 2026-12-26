@@ -116,6 +116,8 @@ struct AddFlow {
     key: Option<Entity<InputState>>,
     /// Replace key on a row: the Key step on its own.
     replace: bool,
+    /// The SignIn step's own sign-in: (machine, account id).
+    signing: Option<(String, String)>,
 }
 
 pub struct AccountsView {
@@ -179,7 +181,7 @@ impl AccountsView {
         }
         match show {
             Some(Show::Key(id)) => {
-                if let Some(a) = self.app.read(cx).accounts().into_iter().find(|a| a.id == id) {
+                if let Some(a) = self.app.read(cx).accounts_told().into_iter().find(|a| a.id == id) {
                     self.ask_key(&a, window, cx);
                 }
             }
@@ -262,14 +264,9 @@ impl AccountsView {
             key_for: None,
             key: None,
             replace: false,
+            signing: None,
         });
-        self.app.update(cx, |s, _| {
-            // An earlier account's sign-in left with Finish later keeps waiting for its tab.
-            if s.sign_in.as_ref().is_some_and(|si| si.state != SignInState::Waiting) {
-                s.sign_in = None;
-            }
-            s.acct_err = None;
-        });
+        self.app.update(cx, |s, _| s.acct_err = None);
         cx.notify();
     }
 
@@ -335,10 +332,12 @@ impl AccountsView {
                     });
                     return;
                 }
-                let _ = app.update(cx, |st, cx| st.start_sign_in(machine, &a, method, cx));
+                let on = machine.clone();
+                let _ = app.update(cx, |st, cx| st.start_sign_in(on, &a, method, cx));
                 let _ = me.update(cx, |v, cx| {
                     if let Some(f) = v.add.as_mut() {
                         f.step = Step::SignIn;
+                        f.signing = Some((machine, id.clone()));
                     }
                     v.select(Some(id), cx);
                 });
@@ -367,6 +366,7 @@ impl AccountsView {
             key_for: Some((if on.is_empty() { vec![(m, String::new())] } else { on }, a.id.clone(), a.name.clone())),
             key: Some(key_field(window, cx)),
             replace: true,
+            signing: None,
         });
         cx.notify();
     }
@@ -473,7 +473,7 @@ impl Render for AccountsView {
         let now = AppState::now();
         let app = self.app.read(cx);
         app.accounts_shown.set(now);
-        let accts = app.accounts();
+        let accts = app.accounts_told();
         let err = app.acct_err.clone().or_else(|| app.accounts_err.clone().filter(|_| app.accounts_list.is_none()));
         let machines: std::collections::BTreeSet<&str> =
             accts.iter().flat_map(|a| a.machines.iter().map(|m| m.machine.as_str())).collect();
@@ -718,7 +718,7 @@ impl AccountsView {
         // An account that can't show limits: one line and its one action across the cells.
         if let Some(line) = a.state_line() {
             let action = match a.state {
-                State::SignedOut => Some("Sign in"),
+                State::SignedOut => a.sign_in_on(|m| self.is_on(m, cx)).map(|_| "Sign in"),
                 State::NoKey | State::KeyRejected => Some("Replace key"),
                 State::NotInstalled => Some("Get it"),
                 _ => None,
@@ -824,14 +824,21 @@ impl AccountsView {
             State::NoKey | State::KeyRejected => self.ask_key(a, window, cx),
             // (start_sign_in leaves a try that is still waiting alone: no second tab)
             State::SignedOut => {
-                if let Some(m) = self.machine_for(a, cx) {
-                    let a = a.clone();
-                    let method = (a.agent == Agent::Codex).then_some("chatgpt");
-                    self.app.update(cx, |s, cx| s.start_sign_in(m, &a, method, cx));
+                if let Some(m) = a.sign_in_on(|m| self.is_on(m, cx)) {
+                    self.sign_in(a, m, cx);
                 }
             }
             _ => self.select(Some(a.id.clone()), cx),
         }
+    }
+
+    fn sign_in(&self, a: &Account, machine: String, cx: &mut Context<Self>) {
+        let method = (a.agent == Agent::Codex).then_some("chatgpt");
+        self.app.update(cx, |s, cx| s.start_sign_in(machine, a, method, cx));
+    }
+
+    fn is_on(&self, machine: &str, cx: &App) -> bool {
+        self.app.read(cx).snap.machine(machine).is_some_and(|m| !m.is_offline())
     }
 
     fn empty_card(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
@@ -1129,10 +1136,7 @@ impl AccountsView {
                     .child(ui::icon("desktop", 13., t.dim))
                     .child(ui::line(m.label.clone()).flex_1().text_color(t.ink2))
                     .child(
-                        div()
-                            .flex_none()
-                            .text_color(if m.state.alarm() { t.bad } else { t.dim })
-                            .child(m.state.word().to_string()),
+                        div().flex_none().text_color(if m.state.alarm() { t.bad } else { t.dim }).child(a.word_on(m)),
                     ),
             );
         }
@@ -1149,22 +1153,16 @@ impl AccountsView {
             .flex()
             .items_center()
             .gap(px(8.));
-        if !a.api_key && matches!(a.state, State::SignedIn | State::Unknown) {
-            foot = foot.child(ui::line_btn(t, "ins-signout", 30.).px(px(12.)).child("Sign out").on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    if let Some(m) = this.machine_for(&acct, cx) {
-                        let a = acct.clone();
-                        this.app.update(cx, |s, cx| s.sign_out(m, &a, cx));
-                    }
-                },
-            )));
-        } else if a.state == State::SignedOut {
-            foot = foot.child(
-                ui::line_btn(t, "ins-signin", 30.)
-                    .px(px(12.))
-                    .child("Sign in")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.row_action(&acct, window, cx))),
-            );
+        if let Some((word, on)) = a.sign_button(|m| self.is_on(m, cx)) {
+            let out = word == "Sign out";
+            let b = ui::line_btn(t, if out { "ins-signout" } else { "ins-signin" }, 30.).px(px(12.)).child(word);
+            foot = foot.child(b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if out {
+                    this.app.update(cx, |s, cx| s.sign_out(on.clone(), &acct, cx));
+                } else {
+                    this.sign_in(&acct, on.clone(), cx);
+                }
+            })));
         }
         foot = foot.child(ui::spacer());
         if !a.default {
@@ -1732,7 +1730,8 @@ impl AccountsView {
                 );
             }
             Step::SignIn => {
-                let si = self.app.read(cx).sign_in.clone();
+                let of = f.signing.as_ref();
+                let si = of.and_then(|(m, a)| self.app.read(cx).sign_in_of(m, a)).cloned();
                 let name = si.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Work".into());
                 let agent = si.as_ref().map(|s| s.agent).unwrap_or(f.agent);
                 match si.map(|s| s.state).unwrap_or(SignInState::Waiting) {
@@ -1823,7 +1822,9 @@ impl AccountsView {
                         foot = foot.child(ui::spacer()).child(cancel_btn(t, cx)).child(
                             ui::primary_btn(t, "signin-again", 30.).child("Try again").on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| {
-                                    let Some(si) = this.app.read(cx).sign_in.clone() else { return };
+                                    let of = this.add.as_ref().and_then(|f| f.signing.as_ref());
+                                    let si = of.and_then(|(m, a)| this.app.read(cx).sign_in_of(m, a)).cloned();
+                                    let Some(si) = si else { return };
                                     let a = this
                                         .app
                                         .read(cx)

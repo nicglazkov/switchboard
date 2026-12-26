@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::brand::{DESKTOP_ID, HOMEPAGE, NAME, PUBLISHER};
+use crate::record::Choice;
 
 /// A throwaway folder that stands in for every folder the installer writes to. Tests only.
 pub const TEST_ROOT: &str = "SB_INSTALL_TEST_ROOT";
@@ -39,7 +40,8 @@ pub struct Places {
     pub programs: PathBuf,
     /// The user's Start menu programs folder.
     pub start_menu: PathBuf,
-    pub desktop: PathBuf,
+    /// None when Windows has no Desktop folder: it was deleted, or moved to a drive that isn't there now.
+    pub desktop: Option<PathBuf>,
     /// The app's settings folder (settings.json, first-run.json): %APPDATA%\Switchboard.
     pub settings: PathBuf,
     /// %LOCALAPPDATA%\Switchboard\cache, and \logs (sb-desktop's logs.rs), which the server shares on Windows.
@@ -69,16 +71,20 @@ impl Places {
     }
 
     pub fn real() -> Result<Places, String> {
-        let env = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
+        Places::found(&|v| std::env::var_os(v), dirs::desktop_dir())
+    }
+
+    /// The real places, from the environment and the desktop Windows names, if it names one.
+    fn found(var: &dyn Fn(&str) -> Option<std::ffi::OsString>, desktop: Option<PathBuf>) -> Result<Places, String> {
+        let env = |v: &str| var(v).map(PathBuf::from).filter(|p| p.is_absolute());
         let local = env("LOCALAPPDATA").ok_or("LOCALAPPDATA isn't set")?;
         let roaming = env("APPDATA").ok_or("APPDATA isn't set")?;
-        let desktop = dirs::desktop_dir().ok_or("Windows didn't say where the desktop is")?;
         let settings = sb_core::cache::settings_dir().unwrap_or_else(|| roaming.join(NAME));
         let cache = sb_core::cache::default_dir().unwrap_or_else(|| local.join(NAME).join("cache"));
         Ok(Places {
             programs: local.join("Programs"),
             start_menu: roaming.join(r"Microsoft\Windows\Start Menu\Programs"),
-            desktop,
+            desktop: desktop.filter(|d| d.is_dir()),
             settings,
             cache,
             logs: local.join(NAME).join("logs"),
@@ -104,7 +110,7 @@ impl Places {
         Ok(Places {
             programs: root.join("Programs"),
             start_menu: root.join(r"Start Menu\Programs"),
-            desktop: root.join("Desktop"),
+            desktop: Some(root.join("Desktop")),
             settings: root.join("Roaming").join(NAME),
             cache: root.join("Local").join(NAME).join("cache"),
             logs: root.join("Local").join(NAME).join("logs"),
@@ -120,14 +126,27 @@ impl Places {
         self.start_menu.join(format!("{NAME}.lnk"))
     }
 
-    pub fn desktop_shortcut(&self) -> PathBuf {
-        self.desktop.join(format!("{NAME}.lnk"))
+    pub fn desktop_shortcut(&self) -> Option<PathBuf> {
+        Some(self.desktop.as_ref()?.join(format!("{NAME}.lnk")))
+    }
+
+    /// The choices Windows offers. No desktop shortcut without a desktop.
+    pub fn choices(&self) -> &'static [Choice] {
+        if self.desktop.is_some() { &[Choice::OpenAtLogin, Choice::DesktopShortcut] } else { &[Choice::OpenAtLogin] }
+    }
+
+    /// Said before installing when there is no desktop to put a shortcut on.
+    pub fn no_desktop(&self) -> Option<String> {
+        self.desktop.is_none().then(|| {
+            format!(
+                "Windows can't find your Desktop folder, so there's no desktop shortcut. {NAME} goes in the Start menu."
+            )
+        })
     }
 }
 
 /// The options screen's words for a choice on Windows.
-pub fn choice_text(c: crate::record::Choice) -> (String, String) {
-    use crate::record::Choice;
+pub fn choice_text(c: Choice) -> (String, String) {
     match c {
         Choice::OpenAtLogin => (
             format!("Open {NAME} when you sign in"),
@@ -326,7 +345,7 @@ mod real {
         }
 
         fn choices(&self) -> &'static [Choice] {
-            &[Choice::OpenAtLogin, Choice::DesktopShortcut]
+            self.places.choices()
         }
 
         fn also_adds(&self) -> Option<String> {
@@ -342,7 +361,7 @@ mod real {
         }
 
         fn warnings(&self) -> Vec<String> {
-            sys::graphics().warning().into_iter().collect()
+            sys::graphics().warning().into_iter().chain(self.places.no_desktop()).collect()
         }
 
         fn bundle_version(&self, app: &Path) -> Option<String> {
@@ -407,9 +426,11 @@ mod real {
         }
 
         fn set_desktop_shortcut(&self, app: &Path, on: bool) -> io::Result<Applied> {
-            let lnk = self.places.desktop_shortcut();
+            let Some(lnk) = self.places.desktop_shortcut() else {
+                return Ok(Applied::Skipped("Windows can't find your Desktop folder".into()));
+            };
             if on {
-                std::fs::create_dir_all(&self.places.desktop)?;
+                std::fs::create_dir_all(lnk.parent().unwrap_or(Path::new("")))?;
                 sys::shortcut(&lnk, &app.join(exe_name()), app)?;
             } else {
                 crate::swap::remove_tree(&lnk)?;
@@ -521,7 +542,7 @@ mod real {
             }
             Layout {
                 app: app.to_path_buf(),
-                shortcuts: vec![p.start_shortcut(), p.desktop_shortcut()],
+                shortcuts: std::iter::once(p.start_shortcut()).chain(p.desktop_shortcut()).collect(),
                 entries,
                 caches: std::iter::once(p.cache.clone()).chain(super::super::app_log_files(&p.logs)).collect(),
                 data: vec![p.settings.clone()],
@@ -785,7 +806,7 @@ mod tests {
     fn sandbox_puts_everything_under_its_root() {
         let root = if cfg!(windows) { PathBuf::from(r"C:\t\sb") } else { PathBuf::from("/t/sb") };
         let p = Places::sandbox(&root, r"Software\SwitchboardTest-ab12").unwrap();
-        for dir in [&p.programs, &p.start_menu, &p.desktop, &p.settings, &p.cache, &p.logs] {
+        for dir in [&p.programs, &p.start_menu, p.desktop.as_ref().unwrap(), &p.settings, &p.cache, &p.logs] {
             assert!(dir.starts_with(&root), "{}", dir.display());
         }
         for key in [&p.uninstall_key, &p.run_key, &p.aumid_key] {
@@ -796,6 +817,44 @@ mod tests {
         assert!(Places::sandbox(&root, r"Software\SwitchboardTest-").is_err());
         assert!(Places::sandbox(&root, r"Software\SwitchboardTest-a\..\..\Microsoft").is_err());
         assert!(Places::sandbox(Path::new("relative"), r"Software\SwitchboardTest-x").is_err());
+    }
+
+    /// (#599) Setup ended without a word when Windows named no desktop.
+    #[test]
+    fn works_without_a_desktop_folder() {
+        let home = crate::testdir::path("sb-install-desktop");
+        let moved = home.join("OneDrive").join("Desktop");
+        std::fs::create_dir_all(&moved).unwrap();
+        let var = |v: &str| Some(home.join(v).into_os_string());
+        let found = |desktop: Option<PathBuf>| Places::found(&var, desktop).unwrap();
+
+        let there = found(Some(moved.clone()));
+        assert_eq!(there.desktop_shortcut(), Some(moved.join(format!("{NAME}.lnk"))));
+        assert_eq!(there.choices(), [Choice::OpenAtLogin, Choice::DesktopShortcut]);
+        assert_eq!(there.no_desktop(), None);
+
+        // no Desktop folder, and one moved to a drive that isn't there now
+        for gone in [None, Some(home.join("unplugged drive").join("Desktop"))] {
+            let p = found(gone);
+            assert_eq!((p.desktop.clone(), p.desktop_shortcut()), (None, None));
+            assert_eq!(p.choices(), [Choice::OpenAtLogin]);
+            assert!(p.no_desktop().unwrap().contains("Start menu"));
+            assert!(p.start_shortcut().starts_with(home.join("APPDATA")));
+        }
+        assert!(Places::found(&|_| None, None).unwrap_err().contains("LOCALAPPDATA"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shortcut_that_was_asked_for_is_skipped_without_a_desktop() {
+        use super::super::{Applied, Platform};
+        let mut p = Places::sandbox(Path::new(r"C:\t\sb"), r"Software\SwitchboardTest-nodesk").unwrap();
+        p.desktop = None;
+        let w = Windows::new(p.clone());
+        let app = Path::new(r"C:\t\sb\Programs\Switchboard");
+        assert!(matches!(w.set_desktop_shortcut(app, true).unwrap(), Applied::Skipped(why) if why.contains("Desktop")));
+        assert_eq!(w.layout(app).shortcuts, [p.start_shortcut()]);
     }
 
     #[test]

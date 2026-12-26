@@ -45,8 +45,9 @@ for t in "${TARGETS[@]}"; do
 done
 
 start=$(date +%s)
+. scripts/clean-paths.sh; clean_paths  # no local folders in the library
 for t in "${TARGETS[@]}"; do
-  cargo build --locked --profile "$PROFILE" -p sb-mobile --lib --target "$t"
+  cargo build --config target/clean-paths.toml --locked --profile "$PROFILE" -p sb-mobile --lib --target "$t"
 done
 
 # The Swift file and the C header come from the library itself: a build for this Mac is read for what it exports.
@@ -74,6 +75,7 @@ xcodebuild -create-xcframework \
   -library "$SIM" -headers "$TMP/headers" \
   -output "$OUT/$NAME.xcframework" >/dev/null
 cp "$TMP/gen/sb_mobile.swift" "$OUT/Generated/"
+[ "$PROFILE" = dev ] || python3 scripts/artifact_paths.py "$OUT/$NAME.xcframework"
 
 {
   echo "sb-mobile $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1), profile $PROFILE, $(rustc --version)"

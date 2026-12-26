@@ -31,7 +31,9 @@ if [ "${SB_KIT_PYTHON:-0}" = 1 ]; then
 else
   ssh -q $H "rm -rf $REMOTE/kit/python"
 fi
-ssh -q $H "SHADERS=${SHADERS:-auto} SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY' SB_UPDATE_FEED='$SB_UPDATE_FEED' SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT' bash $REMOTE/scripts/remote/mac-build.sh"
+sb_host_opt SB_MAC_EASY || true  # (remote/easy.sh: on unless this is 0)
+EASY=1; [ "${SB_MAC_EASY:-1}" != 0 ] || EASY=0
+ssh -q $H "SB_MAC_EASY=$EASY SB_MAC_EASY_UNTIL='${SB_MAC_EASY_UNTIL:-}' SHADERS=${SHADERS:-auto} SB_BUILD='${SB_BUILD:-}' SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY' SB_UPDATE_FEED='$SB_UPDATE_FEED' SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT' bash $REMOTE/scripts/remote/mac-build.sh"
 mkdir -p dist
 scp -q $H:$REMOTE/dist/Switchboard-mac.zip $H:$REMOTE/dist/Switchboard-mac.zip.build dist/
 scp -q $H:$REMOTE/dist/switchboard-node-mac dist/switchboard-node-mac

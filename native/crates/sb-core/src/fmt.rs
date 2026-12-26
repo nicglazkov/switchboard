@@ -362,6 +362,11 @@ pub fn md_at_offset(epoch: f64, offset_secs: i32) -> String {
     format!("{} {}", MONTHS[t.month0() as usize], t.day())
 }
 
+/// The month here, 0 for January.
+pub fn month(epoch: f64) -> u32 {
+    at(epoch, &Local).month0()
+}
+
 /// Megabytes as the machine header says them: 3120 -> "3.1 GB", 410 -> "410 MB".
 pub fn mem(mb: f64) -> String {
     if mb >= 1000.0 { format!("{:.1} GB", mb / 1000.0) } else { format!("{} MB", mb.round().max(0.0) as u64) }

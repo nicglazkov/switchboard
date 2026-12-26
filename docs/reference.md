@@ -148,8 +148,9 @@ When there is no good copy either, the server falls back to the safest choice:
 | File | Until you fix it |
 |---|---|
 | `server.json` | The server answers its own computer only. Put a good file back, or delete the file and its `.bad` copies to start from the defaults, then restart. |
-| `fleet.json` | Each of your computers is kept to its Claude folder, and **Anywhere in home** is off. |
+| `fleet.json` | Each of your computers is kept to its Claude folder, and **Anywhere in home** is off. If the file is only locked, each keeps the setting it has. |
 | `prefs.json` | Settings are at their defaults, the ones you turn on yourself are off, and Switchboard doesn't put chats to sleep. |
+| `library.json` | The Library is empty, and the tools on your computers stay there. |
 | `keep.json`, `tabs.json` | Switchboard doesn't put chats to sleep. |
 | `term.key` | The server makes a new key. Restart the home computer's software if terminals don't open. |
 

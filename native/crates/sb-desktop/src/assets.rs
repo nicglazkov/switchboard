@@ -73,6 +73,7 @@ static ICONS: &[(&str, &[u8])] = icons![
     "resume",
     "rows",
     "search",
+    "ship",
     "send",
     "sidebar",
     "spark",

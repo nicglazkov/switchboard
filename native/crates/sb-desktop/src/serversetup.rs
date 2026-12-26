@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FocusHandle, FontWeight, Hsla, IntoElement, ParentElement, Role,
-    ScrollHandle, StatefulInteractiveElement, Styled, Toggled, Window, div, prelude::*, px, relative,
+    AnyElement, App, Bounds, ClickEvent, Context, FocusHandle, FontWeight, Hsla, IntoElement, ParentElement, Role,
+    ScrollHandle, Stateful, StatefulInteractiveElement, Styled, Toggled, Window, canvas, div, prelude::*, px, relative,
 };
 use sb_core::accounts::{Account, Agent, State};
 use sb_core::hostsetup::{
@@ -32,6 +32,9 @@ use crate::theme::{NUM, Theme};
 use crate::ui;
 use crate::view::{BoardView, Ctx, Go, Leave};
 
+mod agy;
+mod lists;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     /// The first page when setup is opened again.
@@ -41,6 +44,8 @@ pub enum Page {
     Confirm,
     Running,
     Failed,
+    /// The server has just been set up: this computer's name.
+    Home,
     /// The optional settings, once the server runs. Three pages of them (`Setup::opt`).
     Options,
     Account,
@@ -48,9 +53,14 @@ pub enum Page {
     Computers,
     Chat,
     Done,
+    /// What setup has done so far, and how to undo it. Reached from any page after the server runs (`Setup::from`).
+    SoFar,
 }
 
-/// The installer said nothing for this long: the bridge stops building and the page says it's still working.
+/// The agents this app can sign in to on the accounts page.
+const SIGN_IN: [Agent; 2] = [Agent::Claude, Agent::Codex];
+
+/// The installer said nothing for this long: the picture stops moving on and the page says it's still working.
 const QUIET: Duration = Duration::from_secs(45);
 /// How often the phone page asks whether a phone has been added.
 const PHONE_EVERY: Duration = Duration::from_secs(5);
@@ -63,6 +73,84 @@ impl Ticket {
     /// True for the first one to ask.
     fn take(&self) -> bool {
         !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// The installer that runs: its process, while it can still be told something, and whether it was told to stop.
+#[derive(Clone, Default)]
+struct Installer(Arc<std::sync::Mutex<(Option<u32>, bool)>>);
+
+impl Installer {
+    /// It has started, or (None) it's about to be waited for: from then on its number may be another program's.
+    fn runs(&self, pid: Option<u32>) {
+        let mut me = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        me.0 = pid;
+        if me.1 {
+            Self::tell(pid);
+        }
+    }
+
+    /// Asks it to stop. It ends the command it's at, puts back the server that was here before, and ends.
+    fn stop(&self) {
+        let mut me = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        me.1 = true;
+        Self::tell(me.0);
+    }
+
+    #[cfg(unix)]
+    fn tell(pid: Option<u32>) {
+        if let Some(pid) = pid {
+            // SAFETY: a plain signal to our own child, which nobody has waited for yet.
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn tell(_: Option<u32>) {}
+}
+
+/// Whether the installer can be stopped halfway. Windows has no way to ask it to.
+const CAN_STOP: bool = cfg!(unix);
+
+/// What quitting finds while the installer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installing {
+    /// `before`: a server was here already. `command`: the one that removes it all is in place.
+    Going { before: bool, command: bool },
+    /// The app leaves once it's done.
+    Leaving,
+}
+
+/// Asked before leaving while the installer runs. `busy`: what else quitting ends.
+pub fn installing_confirm(is: Installing, restart: bool, busy: Option<String>) -> sb_core::actions::Confirm {
+    let verb = if restart { "restart" } else { "quit" };
+    let what = match is {
+        Installing::Leaving => {
+            "Switchboard closes by itself once the installer is done. If you don't wait, setup may end halfway. Run it \
+             again to finish it."
+        }
+        _ if !CAN_STOP => "It can't be stopped halfway, so Switchboard waits until it's done.",
+        Installing::Going { before: true, .. } => {
+            "If you stop now, the server that was here before is put back, or the new one stays if it already runs."
+        }
+        Installing::Going { command: true, .. } => {
+            "If you stop now, parts of the server may stay and run. Run setup again to finish it, or remove it all with \
+             this in a terminal: ~/.local/bin/switchboard uninstall"
+        }
+        Installing::Going { .. } => {
+            "If you stop now, parts of the server may stay and run. Run setup again to finish it."
+        }
+    };
+    let (ok, cancel) = match is {
+        Installing::Leaving => ("Keep waiting", format!("{} anyway", capital(verb))),
+        _ if CAN_STOP => ("Keep going", format!("Stop and {verb}")),
+        _ => ("Keep going", format!("{} when it's done", capital(verb))),
+    };
+    sb_core::actions::Confirm {
+        title: "Setup is still running".into(),
+        body: busy.map_or(what.to_string(), |b| format!("{what} {b}")),
+        ok: ok.into(),
+        cancel,
     }
 }
 
@@ -84,8 +172,39 @@ pub struct Setup {
     /// When the installer last said something, and whether that was too long ago.
     heard: Instant,
     slow: bool,
-    /// The newest phone in the server's list of devices.
-    phone: Option<String>,
+    installer: Installer,
+    /// A server was here when the installer started.
+    before: bool,
+    /// The app quits, or restarts (true), once the installer has ended.
+    leaving: Option<bool>,
+    /// The phones in the server's list of devices, in the order they were added.
+    phones: Vec<keys::Device>,
+    /// The phones and computers that were there before setup, once that's known.
+    old_phones: Option<Vec<String>>,
+    old_computers: Option<Vec<String>>,
+    /// The accounts setup made, the ones it opened a sign-in for, and the optional settings it turned on.
+    made: Vec<String>,
+    tried: Vec<String>,
+    turned: Vec<String>,
+    /// The names that can be changed on the page that shows.
+    fields: Vec<lists::Field>,
+    /// The names that weren't saved, and the ones that were changed.
+    wrong: Vec<lists::Wrong>,
+    renamed: Vec<lists::Renamed>,
+    /// What on the page takes the keyboard, and where it is.
+    sight: std::cell::RefCell<Vec<lists::Sight>>,
+    /// Which of those has the keyboard.
+    has: Option<String>,
+    /// Why a device wasn't removed.
+    err: Option<String>,
+    /// The device Remove was pressed for once, and the one that's being removed.
+    sure: Option<String>,
+    dropping: Option<String>,
+    /// The setting the pointer is on, and the one that has the keyboard: its switch and its flag light up together.
+    over: Option<String>,
+    at: Option<String>,
+    /// The page `Page::SoFar` goes back to.
+    from: Page,
     os: Os,
     power: Option<Power>,
     python: Option<Python>,
@@ -130,6 +249,11 @@ pub fn shown_os() -> Os {
 }
 
 impl Setup {
+    /// The page whose picture shows. The page over another one leaves its picture.
+    fn behind(&self) -> Page {
+        if self.page == Page::SoFar { self.from } else { self.page }
+    }
+
     fn new(cx: &mut App) -> Setup {
         Setup {
             page: Page::Intro,
@@ -141,7 +265,26 @@ impl Setup {
             fresh: true,
             heard: Instant::now(),
             slow: false,
-            phone: None,
+            installer: Installer::default(),
+            before: false,
+            leaving: None,
+            phones: vec![],
+            old_phones: None,
+            old_computers: None,
+            made: vec![],
+            tried: vec![],
+            turned: vec![],
+            fields: vec![],
+            wrong: vec![],
+            renamed: vec![],
+            sight: Default::default(),
+            has: None,
+            err: None,
+            sure: None,
+            dropping: None,
+            over: None,
+            at: None,
+            from: Page::Options,
             os: shown_os(),
             power: None,
             python: None,
@@ -177,6 +320,8 @@ impl Setup {
     fn turn(&mut self, page: Page) {
         self.page = page;
         (self.fresh, self.scroll) = (true, ScrollHandle::new());
+        self.sight.borrow_mut().clear();
+        (self.err, self.sure, self.over) = (None, None, None);
     }
 
     /// The page of optional settings that shows: its stretch of pier and its rows, and how many pages there are.
@@ -233,6 +378,7 @@ impl BoardView {
     /// Closes setup to show `to`. False: setup stays in front, because the installer runs, or because switches were
     /// picked and not saved. Then it asks first, and OK goes on to `to`.
     pub fn leave_setup(&mut self, to: Go, cx: &mut Context<Self>) -> bool {
+        self.save_names(cx);
         if self.setup.as_ref().is_some_and(|s| s.page == Page::Running) {
             return false;
         }
@@ -264,6 +410,7 @@ impl BoardView {
     }
 
     fn setup_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.save_names(cx);
         let Some(s) = &mut self.setup else { return };
         s.turn(page);
         let shot = s.shot;
@@ -287,13 +434,20 @@ impl BoardView {
                 let Ok(Some(core)) = core else { break };
                 if let Some(core) = core {
                     let got = cx.background_executor().spawn(async move { core.keys_devices() }).await;
-                    let phone = got.ok().and_then(|d| {
-                        let phones = d.into_iter().filter(|d| d.kind == "phone");
-                        phones.max_by(|a, b| a.paired.total_cmp(&b.paired)).map(|d| d.name)
+                    let phones = got.ok().map(|d| {
+                        let mut all: Vec<_> = d.into_iter().filter(|d| d.kind == "phone").collect();
+                        all.sort_by(|a, b| a.paired.total_cmp(&b.paired));
+                        all
                     });
                     let _ = this.update(cx, |v, cx| {
-                        if let Some(s) = v.setup.as_mut().filter(|s| phone.is_some() && s.phone != phone) {
-                            s.phone = phone;
+                        let Some(phones) = phones else { return };
+                        let Some(s) = &mut v.setup else { return };
+                        s.old_phones.get_or_insert_with(|| phones.iter().map(|p| p.id.clone()).collect());
+                        // Not when it was last seen: that changes all the time and isn't shown.
+                        let who =
+                            |v: &[keys::Device]| v.iter().map(|p| (p.id.clone(), p.name.clone())).collect::<Vec<_>>();
+                        if who(&s.phones) != who(&phones) {
+                            s.phones = phones;
                             cx.notify();
                         }
                     });
@@ -371,6 +525,8 @@ impl BoardView {
         s.turn(Page::Running);
         s.install = Install::new(&hostsetup::plan(s.os, s.hub()));
         (s.heard, s.slow) = (Instant::now(), false);
+        (s.installer, s.leaving) = (Installer::default(), None);
+        s.before = !s.shot && hostsetup::server_installed(s.os);
         cx.notify();
         if s.shot {
             return;
@@ -389,6 +545,7 @@ impl BoardView {
         let path = hostsetup::install_path(s.os, py.as_deref(), &std::env::var("PATH").unwrap_or_default());
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
         let (tx, rx) = smol::channel::unbounded::<Said>();
+        let installer = s.installer.clone();
         let spawned = std::thread::Builder::new().name("sb-install".into()).spawn(move || {
             let mut cmd = sb_core::quiet::command(&prog);
             cmd.args(&args)
@@ -407,6 +564,7 @@ impl BoardView {
                     return;
                 }
             };
+            installer.runs(Some(child.id()));
             let err = child.stderr.take().map(|e| {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
@@ -423,6 +581,7 @@ impl BoardView {
             if let Some(h) = err {
                 let _ = h.join();
             }
+            installer.runs(None);
             let ok = child.wait().is_ok_and(|s| s.success());
             let _ = tx.send_blocking(Said::End(ok));
         });
@@ -462,13 +621,37 @@ impl BoardView {
         .detach();
     }
 
+    /// The installer runs.
+    pub fn setup_installing(&self) -> Option<Installing> {
+        let s = self.setup.as_ref().filter(|s| s.page == Page::Running)?;
+        if s.leaving.is_some() {
+            return Some(Installing::Leaving);
+        }
+        let command = std::env::var_os("HOME").is_some_and(|h| hostsetup::has_command(std::path::Path::new(&h)));
+        Some(Installing::Going { before: s.before, command })
+    }
+
+    /// Leaves once the installer has ended, and stops it first where that's possible.
+    pub fn leave_install(&mut self, restart: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.setup.as_mut().filter(|s| s.page == Page::Running) else { return };
+        s.leaving = Some(restart);
+        (s.heard, s.slow) = (Instant::now(), false);
+        s.installer.stop();
+        cx.notify();
+    }
+
     fn installer_said(&mut self, said: Said, cx: &mut Context<Self>) {
+        if matches!(said, Said::End(_)) && matches!(self.leave_asked(), Some(Leave::Install { .. })) {
+            self.drop_confirm();
+        }
         let Some(s) = &mut self.setup else { return };
         (s.heard, s.slow) = (Instant::now(), false);
         match said {
             Said::Line(l) => s.install.line(&l),
             Said::End(ok) => {
                 s.install.finish(ok);
+                // One that failed by itself says why instead.
+                let leave = s.leaving.take().filter(|_| ok || CAN_STOP);
                 if ok {
                     let _ = self.app.update(cx, |a, cx| {
                         // Notifications here are optional too. On an app that never had a server they start off.
@@ -477,10 +660,15 @@ impl BoardView {
                         }
                         a.use_server(LOCAL_URL, cx)
                     });
-                    self.open_options(cx);
+                    s.turn(Page::Home);
                     self.watch_phone(cx);
                 } else {
                     s.turn(Page::Failed);
+                }
+                match leave {
+                    Some(true) => self.app.update(cx, |a, cx| a.restart_now(cx)),
+                    Some(false) => cx.quit(),
+                    None => {}
                 }
             }
         }
@@ -489,8 +677,15 @@ impl BoardView {
 
     /// The optional settings page: asks the server what there is and what is on.
     fn open_options(&mut self, cx: &mut Context<Self>) {
+        self.save_names(cx);
         let Some(s) = &mut self.setup else { return };
         s.turn(Page::Options);
+        // Switches that were picked and not saved are still picked.
+        if s.choices.as_ref().is_some_and(|c| c.unsaved()) {
+            s.opt = 0;
+            cx.notify();
+            return;
+        }
         s.pass += 1;
         (s.choices, s.choices_err, s.saving, s.opt) = (None, None, false, 0);
         cx.notify();
@@ -566,6 +761,8 @@ impl BoardView {
                 s.saving = false;
                 match res {
                     Ok(_) => {
+                        s.turned.retain(|l| c.rows.iter().any(|o| o.on && o.label == *l));
+                        s.turned.extend(c.turning_on());
                         c.keep();
                         s.choices = Some(c);
                         if matches!(v.leave_asked(), Some(Leave::Setup(_))) {
@@ -590,10 +787,21 @@ impl BoardView {
     /// Gives a page the keyboard when it opens (from render, which has the window). Not under a sheet: that has it.
     pub fn setup_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let free = self.overlay.is_none();
+        // Setup closed, and what had the keyboard went with it: the board has it, unless something else took it.
+        let closed = std::mem::replace(&mut self.setup_seen, self.setup.is_some()) && self.setup.is_none();
+        let now = window.focused(cx).map(|f| f.downgrade());
+        if closed && free && (now.is_none() || now == self.focus_seen) {
+            window.focus(&self.focus, cx);
+        }
         if let Some(s) = self.setup.as_mut().filter(|s| s.fresh && free) {
             s.fresh = false;
             window.focus(&s.focus, cx);
         }
+    }
+
+    /// The page that setup's picture is for.
+    pub fn setup_page_shown(&self) -> Option<Page> {
+        self.setup.as_ref().map(Setup::behind)
     }
 
     /// What gets the keyboard when nothing in a setup page has it: the page.
@@ -616,6 +824,7 @@ impl BoardView {
             }
             Page::Confirm | Page::Running => {}
             Page::Failed => self.setup_page(Page::Checks, cx),
+            Page::Home => self.open_options(cx),
             Page::Options if s.choices.is_none() && s.choices_err.is_some() => self.open_options(cx),
             Page::Options => self.next_options(cx),
             Page::Account => self.setup_page(Page::Phone, cx),
@@ -623,14 +832,10 @@ impl BoardView {
             Page::Computers => self.setup_page(Page::Chat, cx),
             Page::Chat => self.setup_page(Page::Done, cx),
             Page::Done => self.close_setup(cx),
-        }
-    }
-
-    /// After Tab: the switches are scrolled into sight when one of them has the focus.
-    pub fn setup_follow(&self, window: &Window) {
-        if let Some(s) = self.setup.as_ref().filter(|s| s.rows.iter().any(|h| h.is_focused(window))) {
-            // The strip's title is item 0.
-            s.scroll.scroll_to_item(1);
+            Page::SoFar => {
+                let from = s.from;
+                self.setup_page(from, cx)
+            }
         }
     }
 
@@ -653,32 +858,19 @@ impl BoardView {
             .or_else(|| (all.len() == 1).then(|| all[0].name.clone()))
     }
 
-    /// This computer's account with `agent`: the default one, or the first.
-    fn account_here(app: &crate::state::AppState, agent: Agent) -> Option<(Account, State)> {
-        let here = Self::here_name(app)?;
-        let state = |a: &Account| a.machines.iter().find(|m| m.machine == here).map(|m| m.state.clone());
-        let mut all: Vec<_> = app
-            .accounts()
-            .into_iter()
-            .filter(|a| a.agent == agent && !a.api_key)
-            .filter_map(|a| state(&a).map(|s| (a, s)))
-            .collect();
-        all.sort_by_key(|(a, s)| (*s != State::SignedIn, !a.default));
-        (!all.is_empty()).then(|| all.swap_remove(0))
-    }
-
     /// What the picture shows for a setup page. Everything in it is something the app knows.
     pub fn setup_scene(&self, app: &crate::state::AppState, s: &Setup) -> (sb_scene::Setup, Who) {
         use sb_scene::{Link, Step};
-        let step = match s.page {
+        let page = s.behind();
+        let step = match page {
             Page::Again => Step::Open,
-            Page::Intro | Page::Checks | Page::Confirm | Page::Running | Page::Failed => Step::Home,
+            Page::Intro | Page::Checks | Page::Confirm | Page::Running | Page::Failed | Page::Home => Step::Home,
             Page::Options => Step::Options(s.opt_page().map_or(0, |o| o.0)),
             Page::Account => Step::Account,
             Page::Phone => Step::Phone,
             Page::Computers => Step::Computers,
             Page::Chat => Step::Chat,
-            Page::Done => Step::Done,
+            Page::Done | Page::SoFar => Step::Done,
         };
         let far = Self::elsewhere(app, s);
         // The server in use answers. An error is the last thing it, or the way to it, said.
@@ -688,7 +880,7 @@ impl BoardView {
             _ if app.live => Link::On,
             _ => Link::Working(0.),
         };
-        let here = match s.page {
+        let here = match page {
             Page::Intro | Page::Checks | Page::Confirm => Link::Off,
             Page::Running if s.slow => Link::Stalled(s.part()),
             Page::Running => Link::Working(s.part()),
@@ -700,30 +892,45 @@ impl BoardView {
         let mut who = Who { host: far.clone().flatten(), ..Default::default() };
         let mut now = sb_scene::Setup { step, here, host, ..Default::default() };
         now.flags = setupscene::flags(s.choices.as_ref());
-        if matches!(s.page, Page::Intro | Page::Checks | Page::Confirm | Page::Running | Page::Failed) {
+        now.hot = s.over.as_deref().or(s.at.as_deref()).and_then(setupscene::sign);
+        if matches!(page, Page::Intro | Page::Checks | Page::Confirm | Page::Running | Page::Failed) {
             return (now, who);
         }
-        let sign = |agent| match Self::account_here(app, agent) {
-            Some((_, State::SignedIn)) => sb_scene::Account::On,
-            Some((a, _)) if app.sign_in_waiting(&a.id) => sb_scene::Account::Waiting,
-            _ => sb_scene::Account::Off,
-        };
-        (now.claude, now.codex) = (sign(Agent::Claude), sign(Agent::Codex));
-        now.phone = s.phone.is_some();
+        let here = Self::here_name(app).unwrap_or_default();
+        for agent in SIGN_IN {
+            let all = Self::accounts_here(app, agent);
+            if all.is_empty() {
+                now.accounts.push(sb_scene::Account::Off);
+                who.accounts.push(agent.name().into());
+            }
+            for (a, st) in all {
+                now.accounts.push(match () {
+                    _ if app.sign_in_waiting(&here, &a.id) => sb_scene::Account::Waiting,
+                    _ if Self::ready(&a, &st) => sb_scene::Account::On,
+                    _ => sb_scene::Account::Off,
+                });
+                who.accounts.push(if a.default { agent.name().into() } else { a.name });
+            }
+        }
+        if let Some(house) = Self::agy_house(app) {
+            now.accounts.push(house);
+            who.accounts.push(Agent::Antigravity.name().into());
+        }
         let mine = Self::here_name(app);
         let home = who.host.as_ref().map(|h| h.to_lowercase());
-        let other = app
+        let others = app
             .snap
             .machines
             .iter()
-            .filter(|m| Some(&m.name) != mine.as_ref() && Some(m.name.to_lowercase()) != home)
-            .nth(usize::from(far.is_some() && home.is_none()));
-        if let Some(m) = other.filter(|_| mine.is_some()) {
-            now.added = Link::On;
-            who.added = Some(m.label.clone());
-        }
+            .filter(|m| mine.is_some() && Some(&m.name) != mine.as_ref() && Some(m.name.to_lowercase()) != home)
+            .skip(usize::from(far.is_some() && home.is_none()));
+        // What kind of computer it is isn't known.
+        let others = others.map(|m| (format!("computer {}", m.name), m.label.clone(), sb_scene::Kind::Desktop));
+        let phones = s.phones.iter().map(|p| (format!("phone {}", p.id), p.name.clone(), sb_scene::Kind::Phone));
+        setupscene::connect(&mut now, &mut who, others.chain(phones).collect());
         let last = app.snap.sessions().into_iter().next();
-        now.chat = last.is_some();
+        // The ship lies right in front of the houses, so it stays out where those are what the page is about.
+        now.chat = last.is_some() && page != Page::Account;
         who.chat = last.map(|x| x.title.clone()).filter(|x| !x.is_empty());
         (now, who)
     }
@@ -737,12 +944,14 @@ impl BoardView {
             Page::Checks => self.setup_checks(c, s),
             Page::Confirm => self.setup_confirm(c, s),
             Page::Running | Page::Failed => self.setup_running(c, s),
+            Page::Home => self.setup_home(c, s),
             Page::Options => self.setup_options(c, s),
             Page::Account => self.setup_account(c, s),
             Page::Phone => self.setup_phone(c, s),
-            Page::Computers => self.setup_computers(c),
-            Page::Chat => self.setup_chat(c),
+            Page::Computers => self.setup_computers(c, s),
+            Page::Chat => self.setup_chat(c, s),
             Page::Done => self.setup_done(c, s),
+            Page::SoFar => self.setup_so_far(c, s),
         };
         let mut over = vec![];
         if s.page == Page::Options
@@ -752,6 +961,7 @@ impl BoardView {
             // A click on a flag flips its switch. The switch under it is the real control, so this has no name.
             let flags = rows.into_iter().map(|i| ch.rows[i].key.clone()).filter(|k| setupscene::has_flag(k));
             for (key, [from, to]) in flags.zip(at) {
+                let on = key.clone();
                 let hit = div()
                     .id(gpui::ElementId::from(format!("flag-{key}")))
                     .absolute()
@@ -760,18 +970,32 @@ impl BoardView {
                     .left(relative(from))
                     .w(relative(to - from))
                     .cursor_pointer()
+                    .on_hover(c.cx.listener(move |this, h: &bool, _, cx| this.look_at(&on, *h, cx)))
                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.flip(&key, cx)));
                 over.push(hit.into_any_element());
             }
         }
         if s.page != Page::Running {
             let x = ui::icon_btn(&t, "setup-close", "x", 30.)
+                .occlude()
                 .bg(t.panel2)
                 .shadow(vec![Theme::ring(t.line2)])
                 .role(Role::Button)
                 .aria_label("Close setup")
                 .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)));
-            over.push(div().absolute().top(px(12.)).right(px(12.)).child(x).into_any_element());
+            // Once the server runs there may be something to undo.
+            let early = [Page::Again, Page::Intro, Page::Checks, Page::Confirm, Page::Failed, Page::SoFar];
+            let done = (!early.contains(&s.page)).then(|| {
+                named(ui::line_btn(&t, "setup-sofar", 30.).px(px(12.)).bg(t.panel2).occlude(), "What's done so far")
+                    .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(s) = this.setup.as_mut().filter(|s| !s.saving) {
+                            s.from = s.page;
+                            this.setup_page(Page::SoFar, cx);
+                        }
+                    }))
+            });
+            let row = div().absolute().top(px(12.)).right(px(12.)).flex().items_center().gap(px(8.));
+            over.push(row.children(done).child(x).into_any_element());
         }
         self.scene_screen(c, strip, Held { focus: Some(&s.focus), scroll: Some(&s.scroll), over })
     }
@@ -780,6 +1004,46 @@ impl BoardView {
     fn to(&self, c: &Ctx, id: &'static str, label: &str, page: Page, main: bool) -> AnyElement {
         let b = if main { main_btn(&c.t, id, label.to_string()) } else { side_btn(&c.t, id, label.to_string()) };
         b.on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.setup_page(page, cx))).into_any_element()
+    }
+
+    /// Back, to the page before.
+    fn back(&self, c: &Ctx, s: &Setup) -> AnyElement {
+        let page = s.page;
+        side_btn(&c.t, "setup-back", "Back")
+            .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| match page {
+                Page::Options => match this.setup.as_mut().filter(|s| !s.saving) {
+                    Some(s) if s.opt > 0 => {
+                        s.opt -= 1;
+                        s.turn(Page::Options);
+                        cx.notify();
+                    }
+                    Some(s) => {
+                        let first = if s.again { Page::Again } else { Page::Home };
+                        this.setup_page(first, cx)
+                    }
+                    None => {}
+                },
+                // The settings weren't loaded, or that failed.
+                Page::Account if this.setup.as_ref().is_some_and(|s| s.choices.is_none()) => this.open_options(cx),
+                Page::Account => this.setup_page(Page::Options, cx),
+                Page::Phone => this.setup_page(Page::Account, cx),
+                Page::Computers => this.setup_page(Page::Phone, cx),
+                Page::Chat => this.setup_page(Page::Computers, cx),
+                Page::Done => this.setup_page(Page::Chat, cx),
+                _ => this.setup_page(Page::Intro, cx),
+            }))
+            .into_any_element()
+    }
+
+    /// The pointer came to, or left, a setting's switch or its flag.
+    fn look_at(&mut self, key: &str, over: bool, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.setup else { return };
+        if over {
+            s.over = Some(key.into());
+        } else if s.over.as_deref() == Some(key) {
+            s.over = None;
+        }
+        cx.notify();
     }
 
     fn setup_again(&self, c: &Ctx, _s: &Setup) -> Strip {
@@ -1075,7 +1339,14 @@ impl BoardView {
                 .children(shown.into_iter().map(ui::wrap))
         });
         let (title, sub) = if failed {
-            ("Setup didn't finish".into(), "Here's the last thing the installer said. Fix that, then try again.")
+            // The last step is starting it.
+            let start = s.install.steps.last().is_some_and(|x| x.state == StepState::Failed);
+            let title = if start { "The server didn't start" } else { "Setup didn't finish" };
+            (title.into(), "This is the last thing the installer said. Fix that, then try again.")
+        } else if s.leaving.is_some() && CAN_STOP {
+            ("Stopping setup".into(), "Switchboard closes as soon as that's done.")
+        } else if s.leaving.is_some() {
+            (format!("Setting up {}", s.os.this_one()), "Switchboard closes when this is done.")
         } else if s.slow {
             (format!("Setting up {}", s.os.this_one()), "This is taking longer than usual. It's still working.")
         } else {
@@ -1083,16 +1354,24 @@ impl BoardView {
         };
         let mut buttons = vec![];
         if failed {
-            let close = side_btn(&t, "setup-fail-close", "Close")
-                .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)));
-            buttons = vec![close.into_any_element(), self.to(c, "setup-retry", "Try again", Page::Checks, true)];
+            let copy = side_btn(&t, "setup-fail-copy", "Copy details").on_click(c.cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    let said = this.setup.as_ref().map(|s| s.install.tail().join("\n")).unwrap_or_default();
+                    crate::state::copy_text(cx, said);
+                    this.app.update(cx, |a, cx| a.toast("Copied", None, false, cx));
+                },
+            ));
+            buttons = vec![
+                self.back(c, s),
+                copy.into_any_element(),
+                self.to(c, "setup-retry", "Try again", Page::Checks, true),
+            ];
         }
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(div().flex().flex_col().gap(px(8.)).children(steps))
-            .children(log);
+        let body = div().flex().flex_col().gap(px(14.)).map(|d| {
+            let steps = div().flex().flex_col().gap(px(8.)).children(steps);
+            // What went wrong comes first: a small window shows only the top.
+            if failed { d.children(log).child(steps) } else { d.child(steps).children(log) }
+        });
         Strip { title, sub: sub.into(), body: Some(body.into_any_element()), buttons, ..Default::default() }
     }
 
@@ -1111,6 +1390,7 @@ impl BoardView {
         let (Some(ch), Some((_, on_page, pages))) = (&s.choices, s.opt_page()) else {
             if err.is_some() {
                 strip.buttons = vec![
+                    self.back(c, s),
                     self.to(c, "setup-opt-skip", "Skip", Page::Account, false),
                     main_btn(&t, "setup-opt-again", "Try again")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)))
@@ -1126,6 +1406,7 @@ impl BoardView {
         let narrow = self.win_w < 940.;
         let cols = on_page.iter().filter_map(|&i| Some((&ch.rows[i], s.rows.get(i)?))).map(|(o, focus)| {
             let key = o.key.clone();
+            let on = o.key.clone();
             let usage = if o.usage.is_empty() { "Uses none of your plan." } else { o.usage.as_str() };
             let sw = ui::switch(&t, gpui::ElementId::from(format!("setup-opt-{key}")), o.on, false)
                 .track_focus(focus)
@@ -1135,6 +1416,8 @@ impl BoardView {
                 .aria_toggled(if o.on { Toggled::True } else { Toggled::False })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.flip(&key, cx)));
             div()
+                .id(gpui::ElementId::from(format!("setup-col-{on}")))
+                .on_hover(cx.listener(move |this, h: &bool, _, cx| this.look_at(&on, *h, cx)))
                 .min_w_0()
                 .flex()
                 .when(narrow, |d| d.w_full().gap(px(14.)))
@@ -1169,7 +1452,9 @@ impl BoardView {
             .when(!narrow, |d| d.children((on_page.len()..4).map(|_| div().flex_1())));
         strip.body = Some(div().flex().flex_col().gap(px(12.)).child(rows).children(err).into_any_element());
         let last = s.opt + 1 >= pages;
-        strip.hint = Some(format!("{} of {pages}", s.opt + 1));
+        let on = ch.rows.iter().filter(|o| o.on).count();
+        let on = if on == 0 { "all off".into() } else { format!("{on} on") };
+        strip.hint = Some(format!("{} of {pages}, {on}", s.opt + 1));
         if ch.any() && last {
             let none =
                 side_btn(&t, "setup-opt-none", "Turn all off").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1180,16 +1465,7 @@ impl BoardView {
                 }));
             strip.buttons.push(none.into_any_element());
         }
-        if s.opt > 0 {
-            let back = side_btn(&t, "setup-opt-back", "Back").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                if let Some(s) = this.setup.as_mut().filter(|s| !s.saving) {
-                    s.opt = s.opt.saturating_sub(1);
-                    s.turn(Page::Options);
-                    cx.notify();
-                }
-            }));
-            strip.buttons.push(back.into_any_element());
-        }
+        strip.buttons.insert(0, self.back(c, s));
         let label = match (last, ch.any()) {
             (false, _) => "Next",
             (true, true) => "Save and continue",
@@ -1202,141 +1478,7 @@ impl BoardView {
         strip
     }
 
-    fn setup_account(&self, c: &Ctx, _s: &Setup) -> Strip {
-        let t = c.t;
-        let row = |agent: Agent, name: &'static str| {
-            let found = Self::account_here(c.app, agent);
-            let waiting = found.as_ref().is_some_and(|(a, _)| c.app.sign_in_waiting(&a.id));
-            let (said, act): (&str, Option<&'static str>) = match found.as_ref().map(|f| &f.1) {
-                Some(State::SignedIn) => ("Signed in", None),
-                _ if waiting => ("Finish in the window that opened", None),
-                Some(State::NotInstalled) => ("Not on this computer", Some("How to install")),
-                Some(State::SignedOut) => ("Not signed in", Some("Sign in")),
-                Some(_) => ("Not known yet", Some("Open accounts")),
-                None => ("Not found yet", Some("Open accounts")),
-            };
-            let on = matches!(found, Some((_, State::SignedIn)));
-            let id = if agent == Agent::Claude { "setup-claude" } else { "setup-codex" };
-            let button = act.map(|label| {
-                ui::line_btn(&t, id, 32.)
-                    .px(px(14.))
-                    .role(Role::Button)
-                    .aria_label(format!("{label}, {name}"))
-                    .child(label)
-                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.setup_sign_in(agent, cx)))
-            });
-            div()
-                .min_h(px(52.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(name))
-                        .child(ui::wrap(said).text_size(px(12.5)).text_color(if on { t.warm } else { t.ink2 })),
-                )
-                .when(on, |d| d.child(badge(t.warm, "check")))
-                .children(button)
-        };
-        let body = div()
-            .flex()
-            .flex_col()
-            .child(row(Agent::Claude, "Claude"))
-            .child(div().h(px(1.)).bg(t.line))
-            .child(row(Agent::Codex, "Codex"));
-        let signed = [Agent::Claude, Agent::Codex]
-            .iter()
-            .any(|a| matches!(Self::account_here(c.app, *a), Some((_, State::SignedIn))));
-        Strip {
-            title: "Sign in to your accounts".into(),
-            sub: "Chats on this computer use your own Claude or Codex account. One is enough.".into(),
-            body: Some(body.into_any_element()),
-            buttons: vec![self.to(c, "setup-acct-next", if signed { "Continue" } else { "Later" }, Page::Phone, true)],
-            ..Default::default()
-        }
-    }
-
-    /// An account's button: its sign-in, how to install its program, or the Accounts window for anything else.
-    fn setup_sign_in(&mut self, agent: Agent, cx: &mut Context<Self>) {
-        let app = self.app.read(cx);
-        match (Self::account_here(app, agent), Self::here_name(app)) {
-            (Some((_, State::NotInstalled)), _) => crate::state::open_link(cx, agent.install_url()),
-            (Some((a, State::SignedOut)), Some(here)) => {
-                let how = (agent == Agent::Codex).then_some("chatgpt");
-                self.app.update(cx, |s, cx| s.start_sign_in(here, &a, how, cx));
-            }
-            _ => crate::accounts::open(None, cx),
-        }
-        cx.notify();
-    }
-
-    fn setup_phone(&self, c: &Ctx, s: &Setup) -> Strip {
-        let t = c.t;
-        let done = s.phone.is_some();
-        let body = match &s.phone {
-            Some(name) => done_line(&t, format!("{name} is connected.")),
-            None => ui::wrap(hostsetup::find_tip(s.os))
-                .text_size(px(13.))
-                .line_height(relative(1.5))
-                .text_color(t.ink2)
-                .into_any_element(),
-        };
-        let add = side_btn(&t, "setup-phone-add", if done { "Add another" } else { "Add a phone" })
-            .on_click(|_: &ClickEvent, _, cx| crate::settings::open_at(crate::settings::Section::Devices, cx));
-        Strip {
-            title: "Add your phone".into(),
-            sub: "See your chats and answer them from the Switchboard app on your phone.".into(),
-            body: Some(body),
-            buttons: vec![
-                add.into_any_element(),
-                self.to(c, "setup-phone-next", if done { "Continue" } else { "Later" }, Page::Computers, true),
-            ],
-            ..Default::default()
-        }
-    }
-
-    fn setup_computers(&self, c: &Ctx) -> Strip {
-        let t = c.t;
-        let mine = Self::here_name(c.app);
-        let others: Vec<String> = c
-            .app
-            .snap
-            .machines
-            .iter()
-            .filter(|m| mine.is_some() && Some(&m.name) != mine.as_ref())
-            .map(|m| m.label.clone())
-            .collect();
-        let done = !others.is_empty();
-        let body = if done {
-            let are = if others.len() == 1 { "is" } else { "are" };
-            done_line(&t, format!("{} {are} connected.", hostsetup::and_list(&others)))
-        } else {
-            ui::wrap("You get a code to type on the other computer. Nothing changes there until you do.")
-                .text_size(px(13.))
-                .line_height(relative(1.5))
-                .text_color(t.ink2)
-                .into_any_element()
-        };
-        let add = side_btn(&t, "setup-add", if done { "Add another" } else { "Add a computer" })
-            .on_click(|_: &ClickEvent, _, cx| crate::files::open_pair(cx));
-        Strip {
-            title: "Add your other computers".into(),
-            sub: "Chats can run on any computer you add, and you see all of them here.".into(),
-            body: Some(body),
-            buttons: vec![
-                add.into_any_element(),
-                self.to(c, "setup-computers-next", if done { "Continue" } else { "Later" }, Page::Chat, true),
-            ],
-            ..Default::default()
-        }
-    }
-
-    fn setup_chat(&self, c: &Ctx) -> Strip {
+    fn setup_chat(&self, c: &Ctx, s: &Setup) -> Strip {
         let t = c.t;
         let done = !c.app.snap.sessions().is_empty();
         let new = side_btn(&t, "setup-chat-new", "New chat")
@@ -1345,8 +1487,9 @@ impl BoardView {
             title: if done { "Your chats are here" } else { "Start your first chat" }.into(),
             sub: "Pick a folder and say what you want done. The chat shows up on the board.".into(),
             buttons: vec![
+                self.back(c, s),
                 new.into_any_element(),
-                self.to(c, "setup-chat-next", if done { "Continue" } else { "Later" }, Page::Done, true),
+                self.to(c, "setup-chat-next", if done { "Continue" } else { "Do this later" }, Page::Done, true),
             ],
             ..Default::default()
         }
@@ -1380,14 +1523,34 @@ impl BoardView {
                 (!s.again).then(|| col("Starting at login", hostsetup::login_tip(s.os, s.install.by_hand), None));
             d.child(col("Keep it awake", awake, open)).children(login)
         });
-        let said = s.choices.as_ref().map(|ch| ch.summary());
-        let said = said.or_else(|| s.choices_err.clone());
-        let cols = cols.children(said.map(|said| {
-            let back = named(ui::line_btn(&t, "setup-opt-again", 30.).px(px(12.)), "Back to these settings")
-                .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.open_options(cx)))
-                .into_any_element();
-            col("Optional settings", said, Some(back))
-        }));
+        let mut there: Vec<String> = Self::others(c.app)
+            .into_iter()
+            .map(|(_, label, on)| if on { label } else { format!("{label} (off right now)") })
+            .collect();
+        there.extend(s.phones.iter().map(|p| p.name.clone()));
+        let mut accounts: Vec<String> = SIGN_IN
+            .into_iter()
+            .flat_map(|a| Self::accounts_here(c.app, a))
+            .filter(|(a, st)| Self::ready(a, st))
+            .map(|(a, _)| if a.default { a.agent.name().into() } else { format!("{} ({})", a.name, a.agent.name()) })
+            .collect();
+        if Self::agy_here(c.app).is_some_and(|a| a.ready()) {
+            accounts.push(Agent::Antigravity.name().into());
+        }
+        let or = |v: Vec<String>, none: &str| if v.is_empty() { none.into() } else { hostsetup::and_list(&v) };
+        let mut has = vec![
+            col("Your devices", format!("{}. Change it in Settings, Devices.", or(there, "Nothing yet")), None),
+            col("Signed in", format!("{}. Change it in Accounts.", or(accounts, "Nothing yet")), None),
+        ];
+        if let Some(said) = s.choices.as_ref().map(|ch| ch.summary()).or_else(|| s.choices_err.clone()) {
+            has.push(col("Turned on", said, None));
+        }
+        let cols = div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(div().flex().flex_wrap().items_start().gap(px(28.)).children(has))
+            .when(!far, |d| d.child(cols));
         Strip {
             title: if far || s.again {
                 "You're set up".into()
@@ -1398,6 +1561,7 @@ impl BoardView {
             wide: true,
             body: Some(cols.into_any_element()),
             buttons: vec![
+                self.back(c, s),
                 main_btn(&t, "setup-done", "Open the board")
                     .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.close_setup(cx)))
                     .into_any_element(),
@@ -1407,7 +1571,7 @@ impl BoardView {
     }
 
     /// `shots` states for setup: SB_SHOT=setup=<again|intro|checking|checks|laptop|laptopyes|blocked|confirm|nohub|
-    /// running|failed|options|options2|options3|account|phone|computers|chat|done|donelaptop>.
+    /// running|failed|home|options|options2|options3|account|phone|phones|computers|chat|done|donelaptop|sofar>.
     pub fn shot_setup(&mut self, what: &str, cx: &mut Context<Self>) {
         self.find_shot = true;
         let run = self.find.start();
@@ -1458,8 +1622,11 @@ impl BoardView {
                 s.page = Page::Failed;
             }
             "again" => (s.again, s.page) = (true, Page::Again),
+            "home" => s.page = Page::Home,
+            "sofar" => (s.page, s.from) = (Page::SoFar, Page::Chat),
             "account" => s.page = Page::Account,
             "phone" => s.page = Page::Phone,
+            "phones" => s.page = Page::Phone,
             "computers" => s.page = Page::Computers,
             "chat" => s.page = Page::Chat,
             "options" | "options2" | "options3" => {
@@ -1519,6 +1686,13 @@ impl BoardView {
                 s.page = Page::Done;
             }
             _ => {}
+        }
+        if ["phones", "chat", "sofar", "done"].contains(&what) {
+            let phone = |id: &str, name: &str| keys::Device { id: id.into(), name: name.into(), ..Default::default() };
+            s.phones = vec![phone("p1", "Phone"), phone("p2", "Tablet")];
+            s.old_phones = Some(vec![]);
+            s.tried = vec!["a1".into()];
+            s.turned = vec!["Name new chats".into(), "Subagent model rule".into()];
         }
         s.hub_shot = Some(what != "nohub");
         s.install = Install::new(&hostsetup::plan(s.os, s.hub()));
@@ -1587,17 +1761,6 @@ fn point(t: &Theme, title: &str, body: impl Into<gpui::SharedString>) -> gpui::D
         .child(ui::wrap(body).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.ink2))
 }
 
-/// Something that's done, with a mark.
-fn done_line(t: &Theme, text: String) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(badge(t.warm, "check"))
-        .child(ui::wrap(text).text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.ink))
-        .into_any_element()
-}
-
 fn card(t: &Theme) -> gpui::Div {
     div().rounded(px(ui::R_CARD)).border_1().border_color(t.line).bg(t.panel)
 }
@@ -1605,7 +1768,9 @@ fn card(t: &Theme) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{SignInState, Told};
     use crate::view::Main;
+    use gpui::Focusable;
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use sb_core::api::{ApiSetupOption, ApiSetupOptions};
 
@@ -1667,6 +1832,50 @@ mod tests {
             v.close_overlay(window, cx);
             assert!(v.setup.as_ref().unwrap().focus.is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    fn enter_goes_on_after_a_click_on_the_picture(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        go(&v, Page::Phone, cx);
+        v.update_in(cx, |v, window, cx| {
+            let picture = v.picture.as_ref().unwrap().read(cx).focus.clone();
+            window.focus(&picture, cx)
+        });
+        cx.simulate_keystrokes("enter");
+        assert_eq!(page(&v, cx), Some(Page::Computers));
+    }
+
+    #[gpui::test]
+    fn the_boards_shortcuts_work_after_setup_closes(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        let palette = |v: &Entity<BoardView>, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("secondary-k");
+            v.read_with(cx, |v, _| matches!(v.overlay, crate::view::Overlay::Palette))
+        };
+        for picture in [false, true] {
+            v.update(cx, |v, cx| v.open_setup_again(cx));
+            cx.run_until_parked();
+            if picture {
+                v.update_in(cx, |v, window, cx| {
+                    let picture = v.picture.as_ref().unwrap().read(cx).focus.clone();
+                    window.focus(&picture, cx)
+                });
+            }
+            cx.simulate_keystrokes("escape");
+            assert_eq!(page(&v, cx), None);
+            assert!(palette(&v, cx), "picture: {picture}");
+            cx.simulate_keystrokes("escape");
+        }
+        // A sheet that was opened over setup keeps the keyboard when setup closes behind it.
+        v.update(cx, |v, cx| v.open_setup_again(cx));
+        cx.run_until_parked();
+        v.update_in(cx, |v, window, cx| {
+            v.open_palette(window, cx);
+            v.close_setup(cx);
+        });
+        cx.run_until_parked();
+        v.update_in(cx, |v, window, _| assert!(!v.focus.is_focused(window)));
     }
 
     #[gpui::test]
@@ -1741,5 +1950,524 @@ mod tests {
         v.read_with(cx, |v, _| assert!(v.setup.is_some() && v.confirm.is_some() && v.main == Main::Board));
         cx.simulate_keystrokes("enter");
         v.read_with(cx, |v, _| assert!(v.setup.is_none() && v.main == Main::History));
+    }
+
+    /// Setup on the computer called studio, with these accounts there: (id, name, agent, state).
+    fn with_accounts(v: &Entity<BoardView>, all: &[(&str, &str, &str, &str)], cx: &mut VisualTestContext) {
+        let rows: Vec<_> = all
+            .iter()
+            .map(|(id, name, agent, state)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "agent": agent,
+                    "default": *id == "default",
+                    "signed_in": *state == "signed_in",
+                    "installed": *state != "not_installed",
+                })
+            })
+            .collect();
+        // As the helper does: the list says nothing of a default account that's the only one, and op status does.
+        let lone = matches!(all, [("default", ..)]);
+        let said = lone.then(|| serde_json::json!({"ok": true, "accounts": rows}));
+        let rows = if lone { vec![] } else { rows };
+        let list =
+            serde_json::json!({"machines": [{"machine": "studio", "online": true, "can": true, "accounts": rows}]});
+        let list = serde_json::from_value(list).unwrap();
+        v.update(cx, |v, cx| {
+            v.app.update(cx, |a, cx| {
+                a.keys.node = Some(keys::NodeStatus { machine: Some("studio".into()), ..Default::default() });
+                a.accounts_list = Some(list);
+                if let Some(said) = said {
+                    a.heard_accounts("studio", Some(&serde_json::from_value(said).unwrap()));
+                }
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn an_agents_button_does_what_is_left_to_do(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        let next = |cx: &mut VisualTestContext, a| v.read_with(cx, |v, cx| BoardView::next_account(v.app.read(cx), a));
+        with_accounts(&v, &[("default", "Default", "claude", "signed_out")], cx);
+        assert!(matches!(next(cx, Agent::Claude), lists::Next::SignIn(a) if a.id == "default"));
+        let rows = |v: &Entity<BoardView>, cx: &mut VisualTestContext| {
+            v.read_with(cx, |v, cx| BoardView::accounts_here(v.app.read(cx), Agent::Claude).len())
+        };
+        assert_eq!(rows(&v, cx), 0, "the default account isn't one until it's signed in");
+        with_accounts(&v, &[("default", "Default", "claude", "signed_in"), ("a1", "Work", "claude", "signed_in")], cx);
+        assert_eq!((rows(&v, cx), next(cx, Agent::Claude)), (2, lists::Next::Add));
+        // This helper doesn't say that it can use Codex, so it's too old.
+        assert_eq!(next(cx, Agent::Codex), lists::Next::Update);
+        with_accounts(&v, &[("default", "Default", "claude", "not_installed")], cx);
+        assert_eq!(next(cx, Agent::Claude), lists::Next::Install(None));
+        // The scene has a house for each, dark for an agent without an account.
+        let scene = |v: &BoardView, cx: &App| v.setup_scene(v.app.read(cx), v.setup.as_ref().unwrap());
+        with_accounts(&v, &[("default", "Default", "claude", "signed_in"), ("a1", "Work", "claude", "signed_out")], cx);
+        v.read_with(cx, |v, cx| {
+            let (now, who) = scene(v, cx);
+            use sb_scene::Account::{Off, On};
+            assert_eq!(now.accounts, [On, Off, Off]);
+            assert_eq!(who.accounts, ["Claude Code", "Work", Agent::Codex.name()]);
+        });
+    }
+
+    #[gpui::test]
+    fn an_agent_that_is_not_there_is_installed_before_an_account_is_made(cx: &mut TestAppContext) {
+        use sb_core::setup::Op;
+        let (v, _, cx) = in_setup(cx);
+        let setup = |of: serde_json::Value, cx: &mut VisualTestContext| {
+            v.update(cx, |v, cx| {
+                v.app.update(cx, |a, cx| {
+                    let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
+                        "sessions": [], "features": ["codex", "accounts"], "agent_setup": {"codex": of}}]});
+                    a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            v.read_with(cx, |v, cx| BoardView::next_account(v.app.read(cx), Agent::Codex))
+        };
+        let press = |cx: &mut VisualTestContext| {
+            v.update(cx, |v, cx| {
+                v.setup_sign_in(Agent::Codex, cx);
+                // (read before the answer that never comes here)
+                v.app.read(cx).test_setup.clone()
+            })
+        };
+        let gone = || serde_json::json!({"action": "install", "command": "get codex"});
+        with_accounts(&v, &[("a1", "Work", "claude", "signed_in")], cx);
+        assert_eq!(setup(gone(), cx), lists::Next::Install(Some("get codex".into())));
+        let want = serde_json::json!({"op": "install", "machine": "studio", "agent": "codex"});
+        assert_eq!(press(cx), std::slice::from_ref(&want));
+        assert_eq!(press(cx).len(), 1, "one at a time");
+        cx.run_until_parked();
+        v.read_with(cx, |v, _| assert!(v.setup.as_ref().unwrap().made.is_empty(), "no account was made"));
+        // Chats of it run there: the next press goes on.
+        v.update(cx, |v, cx| {
+            v.app.update(cx, |a, _| {
+                let why = "2 chats are running.".to_string();
+                a.setup_question(crate::state::SetupAsk {
+                    machine: "studio".into(),
+                    agent: Agent::Codex,
+                    op: Op::Install,
+                    why,
+                });
+                assert_eq!(a.setup_why("studio", Agent::Codex), Some("2 chats are running."));
+            })
+        });
+        assert_eq!(press(cx).last().unwrap()["anyway"], true);
+        cx.run_until_parked();
+        // Its tab is open: no second installer.
+        v.update(cx, |v, cx| v.app.update(cx, |a, _| a.login_opened("studio", "setup:codex")));
+        assert_eq!(press(cx).len(), 2);
+        v.update(cx, |v, cx| v.app.update(cx, |a, cx| a.login_closed("studio", "setup:codex", 2, cx)));
+        assert_eq!(press(cx).len(), 3);
+        cx.run_until_parked();
+        // An account only where it's sure to be there.
+        assert_eq!(setup(serde_json::json!({"version": "1.2.0"}), cx), lists::Next::Add);
+        let slow = serde_json::json!({"state": "unknown", "action": "install", "command": "get codex"});
+        assert_eq!(setup(slow, cx), lists::Next::Ask(true));
+        with_accounts(&v, &[("c1", "Personal", "codex", "not_installed")], cx);
+        assert_eq!(setup(serde_json::Value::Null, cx), lists::Next::Install(None));
+        // Just installed, and the accounts were read before that.
+        assert_eq!(setup(serde_json::json!({"version": "1.2.0"}), cx), lists::Next::Unsure);
+    }
+
+    #[gpui::test]
+    fn an_account_is_made_only_where_its_agent_is_known_to_be(cx: &mut TestAppContext) {
+        use lists::Next::{Add, Ask, Never, Unsure, Update};
+        let (v, _, cx) = in_setup(cx);
+        // What the button does, and whether pressing it asked for a new account.
+        let press = |more: serde_json::Value, agent, cx: &mut VisualTestContext| {
+            let mut m = serde_json::json!({"name": "studio", "label": "Studio", "online": true, "sessions": [],
+                "features": ["codex", "accounts", "agent_setup"]});
+            m.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v.update(cx, |v, cx| {
+                let raw = serde_json::from_value(serde_json::json!({ "machines": [m] })).unwrap();
+                v.app.update(cx, |a, _| a.snap = sb_core::model::normalize(&raw, 1791782400.));
+                let next = BoardView::next_account(v.app.read(cx), agent);
+                if next != Add {
+                    v.setup_sign_in(agent, cx);
+                    assert_eq!(v.app.read(cx).acct_busy, 0, "no account");
+                }
+                next
+            })
+        };
+        let old = || serde_json::json!({"features": ["codex", "accounts"]});
+        with_accounts(&v, &[("default", "Default", "claude", "signed_in")], cx);
+        for (more, want) in [
+            (serde_json::json!({"os": "windows", "agent_setup": {"codex": {"state": "unsupported"}}}), Never),
+            (serde_json::json!({"os": "windows", "features": ["codex", "accounts"]}), Never),
+            (serde_json::json!({"agent_setup": {"claude": {"version": "2.1.0"}}}), Ask(false)),
+            (serde_json::json!({"agent_setup": {"codex": {}}}), Ask(false)),
+            (serde_json::json!({}), Ask(false)),
+            (serde_json::json!({"online": false, "features": []}), Ask(false)),
+            (old(), Update),
+            (serde_json::json!({"agent_setup": {"codex": {"version": "1.2.0"}}}), Add),
+        ] {
+            assert_eq!(press(more.clone(), Agent::Codex, cx), want, "{more}");
+        }
+        // Claude Code that works is there, also where the helper is older and doesn't say so.
+        assert_eq!(press(old(), Agent::Claude, cx), Add);
+        assert_eq!(press(serde_json::json!({"agent_setup": {}}), Agent::Claude, cx), Add);
+        let slow = serde_json::json!({"agent_setup": {"claude": {"state": "unknown"}}});
+        assert_eq!(press(slow, Agent::Claude, cx), Ask(true));
+        with_accounts(&v, &[("c1", "Personal", "codex", "signed_in")], cx);
+        assert_eq!(press(old(), Agent::Codex, cx), Add, "one that's signed in works");
+        v.update(cx, |v, cx| v.app.update(cx, |a, _| a.told.clear()));
+        assert_eq!(press(old(), Agent::Claude, cx), Unsure);
+    }
+
+    #[gpui::test]
+    fn an_account_nobody_knows_of_never_leads_to_a_second_one(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        let next = |cx: &mut VisualTestContext| {
+            v.read_with(cx, |v, cx| {
+                let app = v.app.read(cx);
+                (BoardView::next_account(app, Agent::Claude), BoardView::accounts_here(app, Agent::Claude).len())
+            })
+        };
+        let told = |said: Option<Told>, cx: &mut VisualTestContext| {
+            v.update(cx, |v, cx| {
+                v.app.update(cx, |a, _| {
+                    a.told.clear();
+                    a.told.extend(said.map(|t| ("studio".to_string(), t)));
+                })
+            });
+        };
+        // The list is empty, as for every computer with only the default account.
+        with_accounts(&v, &[], cx);
+        for (said, want) in [
+            (None, lists::Next::Unsure),
+            (Some(Told::Asking), lists::Next::Look),
+            (Some(Told::Unsure), lists::Next::Unsure),
+        ] {
+            told(said, cx);
+            assert_eq!(next(cx), (want, 0));
+        }
+        // Another computer has accounts, and this one's list is still empty.
+        with_accounts(&v, &[("default", "Default", "claude", "signed_out"), ("a1", "Work", "claude", "signed_in")], cx);
+        v.update(cx, |v, cx| {
+            v.app.update(cx, |a, _| {
+                let l = a.accounts_list.as_mut().unwrap();
+                l.machines[0].machine = "tower".into();
+                l.machines.push(
+                    serde_json::from_value(serde_json::json!({"machine": "studio", "can": true, "accounts": []}))
+                        .unwrap(),
+                );
+            })
+        });
+        assert_eq!(next(cx), (lists::Next::Unsure, 0));
+        // Already signed in to Claude Code: that account shows, and only then can there be another one.
+        with_accounts(&v, &[("default", "Default", "claude", "signed_in")], cx);
+        assert_eq!(next(cx), (lists::Next::Add, 1));
+        // No answer this time doesn't take that back.
+        v.update(cx, |v, cx| v.app.update(cx, |a, _| a.heard_accounts("studio", None)));
+        assert_eq!(next(cx), (lists::Next::Add, 1));
+    }
+
+    #[gpui::test]
+    fn setup_and_accounts_say_the_same_of_a_computer_with_one_account(cx: &mut TestAppContext) {
+        use sb_core::accounts::State;
+        let (v, _, cx) = in_setup(cx);
+        let machine = |name: &str| serde_json::json!({"name": name, "label": name, "online": true, "sessions": []});
+        let snap = serde_json::json!({"machines": [machine("studio"), machine("laptop")]});
+        // Studio lists its default account beside another one. The laptop has only the default one.
+        let list = serde_json::json!({"machines": [
+            {"machine": "studio", "online": true, "can": true, "accounts": [
+                {"id": "default", "name": "Default", "default": true, "agent": "claude", "signed_in": false},
+                {"id": "work", "name": "Work", "agent": "claude", "signed_in": true}]},
+            {"machine": "laptop", "online": false, "can": true, "accounts": []}]});
+        v.update(cx, |v, cx| {
+            v.app.update(cx, |a, _| {
+                a.snap = sb_core::model::normalize(&serde_json::from_value(snap).unwrap(), 0.);
+                a.keys.node = Some(keys::NodeStatus { machine: Some("laptop".into()), ..Default::default() });
+                a.accounts_list = Some(serde_json::from_value(list).unwrap());
+                a.told.clear();
+            })
+        });
+        // The default account on the laptop, in setup and in Accounts, then as a whole in Accounts and in the top bar.
+        let says = |told: Option<Told>, cx: &mut VisualTestContext| {
+            v.update(cx, |v, cx| {
+                v.app.update(cx, |a, _| {
+                    a.told.extend(told.map(|t| ("laptop".to_string(), t)));
+                    let setup = BoardView::states(a, Agent::Claude).into_iter().find(|(a, _)| a.default).unwrap().1;
+                    let of = |all: Vec<Account>| all.into_iter().find(|a| a.default).unwrap();
+                    let (accounts, bar) = (of(a.accounts_told()), of(a.accounts()));
+                    let there = accounts.machines.into_iter().find(|m| m.machine == "laptop").unwrap().state;
+                    (setup, there, accounts.state, bar.state)
+                })
+            })
+        };
+        use State::{SignedIn, SignedOut, Unknown};
+        assert_eq!(says(None, cx), (Unknown, Unknown, SignedOut, SignedOut), "a computer that is off changes nothing");
+        assert_eq!(says(Some(Told::Is(SignedIn)), cx), (SignedIn, SignedIn, SignedIn, SignedOut));
+        assert_eq!(says(Some(Told::Is(SignedOut)), cx), (SignedOut, SignedOut, SignedOut, SignedOut));
+        // The top bar doesn't take a "signed out" that nobody asks about again.
+        v.update(cx, |v, cx| {
+            v.app.update(cx, |a, _| {
+                a.accounts_list = None;
+                a.told.insert("studio".into(), Told::Is(SignedOut));
+                assert_eq!((a.accounts_told()[0].state.clone(), a.accounts()[0].state.clone()), (SignedOut, Unknown));
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn picked_switches_are_still_there_after_going_back(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        picked(&v, cx);
+        go(&v, Page::Again, cx);
+        v.update(cx, |v, cx| v.open_options(cx));
+        cx.run_until_parked();
+        assert_eq!(page(&v, cx), Some(Page::Options));
+        v.read_with(cx, |v, _| assert!(v.setup_unsaved() && v.setup.as_ref().unwrap().choices_err.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_second_sign_in_waits_for_the_first(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        with_accounts(&v, &[("a1", "Work", "claude", "signed_out"), ("c1", "Personal", "codex", "signed_out")], cx);
+        let sign_in = |agent: Agent, cx: &mut VisualTestContext| {
+            v.update(cx, |v, cx| {
+                let (a, _) = BoardView::accounts_here(v.app.read(cx), agent).remove(0);
+                v.sign_in_here(a, cx);
+            })
+        };
+        let now = |cx: &mut VisualTestContext| {
+            v.read_with(cx, |v, cx| v.app.read(cx).sign_ins.last().map(|s| s.account.clone()))
+        };
+        sign_in(Agent::Claude, cx);
+        sign_in(Agent::Codex, cx);
+        assert_eq!(now(cx).as_deref(), Some("a1"));
+        // It couldn't start: its card says why, the other one doesn't, and the next can go.
+        v.update(cx, |v, cx| {
+            v.app.update(cx, |a, _| {
+                a.sign_ins.last_mut().unwrap().state = SignInState::Failed("Claude Code isn't on Studio.".into())
+            });
+            let why = |a| BoardView::why_not(v.app.read(cx), a);
+            assert_eq!(
+                why(Agent::Claude),
+                Some(("The sign-in couldn't start. Claude Code isn't on Studio.".into(), true))
+            );
+            assert_eq!(why(Agent::Codex), None);
+        });
+        sign_in(Agent::Codex, cx);
+        assert_eq!(now(cx).as_deref(), Some("c1"));
+    }
+
+    #[gpui::test]
+    fn a_name_that_was_not_saved_is_still_in_its_field(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        with_accounts(&v, &[("a1", "Work", "claude", "signed_in")], cx);
+        go(&v, Page::Account, cx);
+        let of = || lists::Of::Account("a1".into());
+        v.update_in(cx, |v, window, cx| {
+            let input = v.setup.as_ref().unwrap().fields[0].input.clone();
+            input.update(cx, |i, cx| i.set_value("Personal", window, cx));
+        });
+        // The answer comes when the next page shows.
+        v.update(cx, |v, cx| {
+            v.setup_page(Page::Phone, cx);
+            v.name_said(&of(), "Work", "Personal", Err("That name is taken.".into()), cx);
+        });
+        cx.run_until_parked();
+        v.read_with(cx, |v, cx| assert!(v.app.read(cx).toasts.iter().any(|t| t.title.contains("That name is taken."))));
+        go(&v, Page::Account, cx);
+        let typed = |cx: &mut VisualTestContext| {
+            v.read_with(cx, |v, cx| v.setup.as_ref().unwrap().fields[0].input.read(cx).value().to_string())
+        };
+        assert_eq!(typed(cx), "Personal");
+        v.read_with(cx, |v, _| assert_eq!(v.setup.as_ref().unwrap().wrong.len(), 1));
+    }
+
+    #[gpui::test]
+    fn an_account_that_is_not_signed_in_and_a_new_name_can_be_undone(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        with_accounts(&v, &[("a1", "Work", "claude", "signed_out")], cx);
+        let done = |v: &BoardView, cx: &mut Context<BoardView>| -> Vec<String> {
+            let c = Ctx { t: Theme::dark(), app: v.app.read(cx), now: 0., cx, card_w: 0. };
+            v.so_far(&c, v.setup.as_ref().unwrap()).into_iter().map(|x| x.0).collect()
+        };
+        v.update(cx, |v, cx| {
+            assert!(done(v, cx).is_empty());
+            v.setup.as_mut().unwrap().made.push("a1".into());
+            v.name_said(&lists::Of::Computer("studio".into()), "Studio", "Tower", Ok(()), cx);
+            let all = done(v, cx);
+            assert_eq!(all[0], "Claude Code, Work, was added and isn't signed in");
+            assert_eq!(all[1..], ["Studio is now called Tower"]);
+            // Back to the old name: nothing was changed.
+            v.name_said(&lists::Of::Computer("studio".into()), "Tower", "Studio", Ok(()), cx);
+            assert_eq!(done(v, cx).len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn tab_brings_a_field_into_sight(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        let ids: Vec<String> = (0..12).map(|i| format!("a{i:02}")).collect();
+        let all: Vec<_> = ids.iter().map(|i| (i.as_str(), i.as_str(), "claude", "signed_in")).collect();
+        with_accounts(&v, &all, cx);
+        cx.simulate_resize(gpui::size(px(700.), px(560.)));
+        go(&v, Page::Account, cx);
+        let last = |v: &BoardView, window: &Window, cx: &App| {
+            v.setup.as_ref().unwrap().fields[11].input.read(cx).focus_handle(cx).is_focused(window)
+        };
+        for _ in 0..60 {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            if v.update_in(cx, |v, window, cx| last(v, window, cx)) {
+                break;
+            }
+        }
+        v.update_in(cx, |v, window, cx| {
+            assert!(last(v, window, cx), "Tab got to it");
+            let s = v.setup.as_ref().unwrap();
+            let (at, view) = (s.seen_at("setup-name-account-a11").unwrap(), s.scroll.bounds());
+            assert!(at.top() >= view.top() && at.bottom() <= view.bottom(), "{at:?} in {view:?}");
+        });
+    }
+
+    #[gpui::test]
+    fn leaving_while_the_installer_runs_asks_first_and_stays_by_default(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        go(&v, Page::Running, cx);
+        for key in ["enter", "escape"] {
+            assert!(v.update_in(cx, |v, window, cx| v.ask_before_quit(window, cx)));
+            v.read_with(cx, |v, _| {
+                assert_eq!(v.leave_asked(), Some(&Leave::Install { restart: false, now: false }));
+                assert_eq!(v.confirm.as_ref().unwrap().1.ok, "Keep going");
+            });
+            cx.simulate_keystrokes(key);
+            v.read_with(cx, |v, _| {
+                assert!(v.confirm.is_none() && matches!(v.setup_installing(), Some(Installing::Going { .. })))
+            });
+        }
+        // Told to stop: every quit asks until the installer has ended, however long it says nothing.
+        v.update(cx, |v, cx| {
+            v.setup.as_mut().unwrap().slow = true;
+            v.leave_install(false, cx);
+            assert!(!v.setup.as_ref().unwrap().slow, "the wait starts anew");
+        });
+        for (slow, key) in [(false, "enter"), (true, "escape"), (true, "enter")] {
+            v.update(cx, |v, _| v.setup.as_mut().unwrap().slow = slow);
+            assert!(v.update_in(cx, |v, window, cx| v.ask_before_quit(window, cx)));
+            v.read_with(cx, |v, _| {
+                assert_eq!(v.leave_asked(), Some(&Leave::Install { restart: false, now: true }));
+                assert_eq!(v.confirm.as_ref().unwrap().1.ok, "Keep waiting");
+            });
+            cx.simulate_keystrokes(key);
+            v.read_with(cx, |v, _| assert!(v.confirm.is_none() && v.setup_installing() == Some(Installing::Leaving)));
+        }
+        // It ended while the question was up: there's nothing left to stop.
+        go(&v, Page::Running, cx);
+        v.update_in(cx, |v, window, cx| {
+            (v.setup.as_mut().unwrap().leaving, v.setup.as_mut().unwrap().slow) = (None, false);
+            assert!(v.ask_before_quit(window, cx));
+            v.installer_said(Said::End(false), cx);
+            assert!(v.confirm.is_none() && v.setup.as_ref().unwrap().page == Page::Failed);
+        });
+    }
+
+    #[test]
+    fn the_question_says_what_a_stop_leaves() {
+        let says = |before, command| installing_confirm(Installing::Going { before, command }, false, None).body;
+        let uninstall = "~/.local/bin/switchboard uninstall";
+        assert_eq!(says(false, true).contains(uninstall), CAN_STOP);
+        assert!(!says(false, false).contains(uninstall) && !says(true, true).contains(uninstall));
+        assert_eq!(says(true, true).contains("put back"), CAN_STOP);
+        assert_eq!(installing_confirm(Installing::Leaving, true, None).cancel, "Restart anyway");
+    }
+
+    /// The installer gets the signal it cleans up after, also when Stop comes before it has started.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_lets_the_installer_clean_up() {
+        for early in [false, true] {
+            let installer = Installer::default();
+            if early {
+                installer.stop();
+            }
+            let mut child = sb_core::quiet::command("/bin/sh")
+                .args(["-c", "trap 'echo cleaned; exit 7' TERM; kill -STOP $$; while :; do sleep 0.05; done"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // It stands still once its trap is set, so the signal can't come before that.
+            let pid = child.id() as i32;
+            let mut st = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut st, libc::WUNTRACED) }, pid);
+            assert!(libc::WIFSTOPPED(st));
+            installer.runs(Some(child.id()));
+            if !early {
+                installer.stop();
+            }
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+            let mut said = String::new();
+            std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut said).unwrap();
+            assert_eq!((said.trim(), child.wait().unwrap().code()), ("cleaned", Some(7)));
+        }
+    }
+
+    #[gpui::test]
+    fn escape_in_a_name_brings_the_old_one_back_and_setup_stays(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        with_accounts(&v, &[("a1", "Work", "claude", "signed_in")], cx);
+        go(&v, Page::Account, cx);
+        let input = v.read_with(cx, |v, _| v.setup.as_ref().unwrap().fields[0].input.clone());
+        let focus = |v: &Entity<BoardView>, cx: &mut VisualTestContext| {
+            v.update_in(cx, |_, window, cx| window.focus(&gpui::Focusable::focus_handle(input.read(cx), cx), cx));
+            cx.run_until_parked();
+        };
+        focus(&v, cx);
+        cx.simulate_input("Night ");
+        assert!(input.read_with(cx, |i, _| i.value().contains("Night")));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "Work");
+        assert_eq!(page(&v, cx), Some(Page::Account));
+        // Enter saves it and stays on the page, and a new name from the server is shown.
+        focus(&v, cx);
+        cx.simulate_input("Night ");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(page(&v, cx), Some(Page::Account));
+        with_accounts(&v, &[("a1", "Personal", "claude", "signed_in")], cx);
+        assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "Personal");
+        go(&v, Page::Phone, cx);
+        v.read_with(cx, |v, _| assert!(v.setup.as_ref().unwrap().fields.is_empty()));
+    }
+
+    #[gpui::test]
+    fn what_setup_has_done_goes_back_to_where_it_was_opened(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        go(&v, Page::Computers, cx);
+        v.update(cx, |v, cx| {
+            v.setup.as_mut().unwrap().from = Page::Computers;
+            v.setup_page(Page::SoFar, cx);
+        });
+        cx.run_until_parked();
+        // The picture stays the one of that page.
+        let step = v.read_with(cx, |v, cx| v.setup_scene(v.app.read(cx), v.setup.as_ref().unwrap()).0.step);
+        assert_eq!(step, sb_scene::Step::Computers);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(page(&v, cx), Some(Page::Computers));
+    }
+
+    #[gpui::test]
+    fn the_switch_under_the_pointer_lights_its_flag(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        picked(&v, cx);
+        let hot = |v: &Entity<BoardView>, cx: &mut VisualTestContext| {
+            v.read_with(cx, |v, cx| v.setup_scene(v.app.read(cx), v.setup.as_ref().unwrap()).0.hot)
+        };
+        v.update(cx, |v, cx| v.look_at("ai_chat_names", true, cx));
+        assert_eq!(hot(&v, cx), setupscene::sign("ai_chat_names"));
+        // Leaving another one, which can be told after coming to this one, changes nothing.
+        v.update(cx, |v, cx| v.look_at("ai_auto_machine", false, cx));
+        assert!(hot(&v, cx).is_some());
+        v.update(cx, |v, cx| v.look_at("ai_chat_names", false, cx));
+        assert_eq!(hot(&v, cx), None);
     }
 }

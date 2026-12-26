@@ -304,7 +304,8 @@ class Pack(Fetch):
             for m in (m for m in tar.getmembers() if m.name.endswith(('.py', '/VERSION'))):
                 (self.tmp / 'x' / m.name).parent.mkdir(parents=True, exist_ok=True)
                 (self.tmp / 'x' / m.name).write_bytes(tar.extractfile(m).read())
-            code_line = (self.tmp / 'x' / top / 'VERSION').read_text().splitlines()[1]
+            first, code_line = (self.tmp / 'x' / top / 'VERSION').read_text().splitlines()
+            self.assertRegex(first, r'^\d+\.\d+\.\d+$')  # no commit id of the repository it was made in
             sys.path.insert(0, str(scripts.ROOT / 'server'))
             import serverctl
             self.assertEqual(code_line, 'code ' + serverctl.codeprint(self.tmp / 'x' / top))
@@ -334,6 +335,31 @@ class Pack(Fetch):
         self.assertNotEqual(code, 0, out)
         self.assertIn('Python was not added, so no kit was made.', out)
         self.assertFalse(kit.exists())
+
+    def test_what_the_public_copy_leaves_out_is_in_no_kit(self):
+        repo = self.tmp / 'repo'
+        for d in ('server', 'agent', 'scripts/install'):
+            shutil.copytree(scripts.ROOT / d, repo / d, ignore=shutil.ignore_patterns('__pycache__'))
+        for f in ('LICENSE', 'native/Cargo.toml', 'native/scripts/artifact_paths.py', 'native/crates/sb-core/src/term/schemes.json'):
+            (repo / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(scripts.ROOT / f, repo / f)
+        (repo / 'native/spikes').mkdir()
+        (repo / 'native/spikes/try.rs').write_text('fn main() {}\n')
+        (repo / 'scripts/public').mkdir()
+        (repo / 'scripts/public/paths.txt').write_text('native/\n# a note\n!native/dist/\n!native/spikes/\n!*/__pycache__/*\n')
+        git = ['git', '-c', 'user.name=n', '-c', 'user.email=e', '-c', 'commit.gpgsign=false', '-C', str(repo)]
+        for args in (['init', '-q'], ['add', '-A'], ['commit', '-qm', 'x']):
+            subprocess.run(git + args, check=True, capture_output=True)
+        for rules, there in ((True, False), (False, True)):
+            if not rules:
+                (repo / 'scripts/public/paths.txt').unlink()
+            code, out = self.run_script(repo / 'scripts/install/pack-server-kit.sh', '--out', str(self.tmp / 'p'), '--no-binaries',
+                                        '--no-vendor', '--no-python', PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin')
+            self.assertEqual(code, 0, out)
+            with tarfile.open(self.tmp / 'p' / 'switchboard-server-kit.tar.gz') as tar:
+                names = tar.getnames()
+            self.assertIn('switchboard-server-kit/native/Cargo.toml', names)
+            self.assertEqual('switchboard-server-kit/native/spikes/try.rs' in names, there)
 
 
 if __name__ == '__main__':

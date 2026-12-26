@@ -256,6 +256,9 @@ impl BoardView {
             .child(rule())
             .child(item("am-settings", "gear", "Settings", ui::mod_cap(","), || Box::new(crate::view::Settings)))
             .child(item("am-history", "history", "History", ui::term_cap("B"), || Box::new(crate::view::Browse)))
+            .child(item("am-harbor", "ship", "Board or harbor", ui::mod_cap("Shift H"), || {
+                Box::new(crate::view::ToggleHarbor)
+            }))
             .child(item("am-theme", "contrast", "Switch light and dark", ui::mod_cap("Shift L"), || {
                 Box::new(crate::view::ToggleTheme)
             }))
@@ -304,6 +307,7 @@ impl BoardView {
         let needs = c.app.snap.needs_count(c.now, self.solo.as_deref(), |k| c.app.is_hidden(k));
         let view = match &self.solo {
             Some(m) => format!("{} lane", c.app.snap.label_of(m).unwrap_or_else(|| m.clone())),
+            None if self.harbor_picked(c.app) => "Harbor".into(),
             None => "Board".into(),
         };
         let mut strip = div().flex().items_center().gap(px(2.)).min_w_0().overflow_hidden().child(
@@ -1256,6 +1260,7 @@ impl BoardView {
                 row = row.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.bad).child(words.clone()))
             }
             ChipBody::Checking => row = row.child(div().text_color(t.dim).child("Checking limits")),
+            ChipBody::Unlisted if who.agent == sb_core::accounts::Agent::Antigravity => {}
             ChipBody::Unlisted => row = row.child(div().text_color(t.dim).child("Not in Accounts")),
         }
         if show_others && !chip.others.is_empty() {

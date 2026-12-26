@@ -81,8 +81,8 @@ fi
 
 [ -f "$REPO/server/server.py" ] && [ -f "$REPO/agent/sb.py" ] || { echo "pack-server-kit.sh: run this in a copy of the repository" >&2; exit 1; }
 VERSION=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$REPO/native/Cargo.toml" 2>/dev/null | head -n 1)
-COMMIT=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)
 STAMP=$(git -C "$REPO" log -1 --format=%ct 2>/dev/null || date +%s)
+# (VERSION has no commit id: a kit is public, and the repository it is made in may not be)
 # What these files are, so a server can tell when its files are not all this version's (serverctl.py).
 CODE=$(python3 -B "$REPO/server/serverctl.py" codeprint "$REPO")
 [ -n "$CODE" ] || { echo "pack-server-kit.sh: the server's files could not be read" >&2; exit 1; }
@@ -113,7 +113,7 @@ if [ "$VENDOR" = 1 ]; then
 fi
 
 # Python's tarfile makes the same archive on macOS and Linux: sorted names, one time stamp, no owners.
-python3 - "$REPO" "$KIT" "${VERSION:-unknown}${COMMIT:+ ($COMMIT)}" "$STAMP" "$BINARIES" "$SOURCES" "$WHEELS" "$PYDIR" "$CODE" "$PUBKEY" <<'PY'
+python3 - "$REPO" "$KIT" "${VERSION:-unknown}" "$STAMP" "$BINARIES" "$SOURCES" "$WHEELS" "$PYDIR" "$CODE" "$PUBKEY" <<'PY'
 import glob, gzip, io, os, subprocess, sys, tarfile, zipfile
 repo, out, version, stamp = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 binaries, sources, wheels, pydir = sys.argv[5] == '1', sys.argv[6] == '1', sys.argv[7], sys.argv[8]
@@ -139,8 +139,14 @@ if sources:
         tracked = subprocess.run(['git', '-C', repo, 'ls-files', '-z', 'native'], capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
         sys.exit('pack-server-kit.sh: the Rust sources are read from git; this is not a git checkout (try --no-sources)')
+    # In the private repository: a kit is public, so what the public copy leaves out (scripts/public/paths.txt) stays out.
+    private = ('native/dist/', 'native/target/')
+    rules = os.path.join(repo, 'scripts', 'public', 'paths.txt')
+    if os.path.isfile(rules):
+        with open(rules, encoding='utf-8') as f:
+            private += tuple(l.strip()[1:] for l in f if l.startswith('!native/'))
     files += [os.path.join(repo, n) for n in tracked.decode().split('\0')
-              if n and not n.startswith(('native/dist/', 'native/target/')) and '/screenshots/' not in n]
+              if n and not n.startswith(private) and '/screenshots/' not in n]
 files = sorted(set(f for f in files if os.path.isfile(f)))
 
 def add(tar, name, data, mode):
@@ -179,6 +185,13 @@ with open(out, 'wb') as fh, gzip.GzipFile(filename='', mode='wb', fileobj=fh, mt
 print(f'{len(files) + 1} files; ready-made builds: {", ".join(kept) or "none"}; Rust sources: {"yes" if sources else "no"}; '
       f'vendored: {", ".join(vendored) or "none"}; Python: {", ".join(pythons) or "none"}')
 PY
+
+# Nobody's home folder path goes out with a kit: the ready-made builds can have the build computer's in them.
+python3 "$REPO/native/scripts/artifact_paths.py" "$KIT" >&2 || {
+  rm -f "$KIT"
+  echo "pack-server-kit.sh: no kit was made. Build the hub and node again with native/scripts/build-*.sh, or pass --no-binaries." >&2
+  exit 1
+}
 
 ( cd "$OUT" && if command -v sha256sum >/dev/null; then sha256sum switchboard-server-kit.tar.gz; else shasum -a 256 switchboard-server-kit.tar.gz; fi ) >"$KIT.sha256"
 if [ -n "$BASE" ]; then

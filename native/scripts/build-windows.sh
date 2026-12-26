@@ -11,6 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/hosts.sh
 . scripts/remote-dir.sh
+export -n SB_WIN_SIGN_PASSWORD 2>/dev/null || true  # (only this script needs it, not the programs it runs)
 sb_hosts SB_WINDOWS_BUILD_HOST
 H=$SB_WINDOWS_BUILD_HOST
 # SB_REMOTE: the build folder under the build account's home, so two working copies don't share one.
@@ -20,6 +21,9 @@ sb_update_env
 TMP=$(mktemp -d /tmp/sb-win.XXXXXX)
 trap 'rm -rf "${TMP:?}"' EXIT
 
+# SB_SIGN_STEP (release.py): "build" brings back a list of the programs it built, and "sign" has exactly those signed
+# and packed. No source is sent for it and nothing is built.
+STEP=${SB_SIGN_STEP:-}
 # Plain files only: no AppleDouble or xattrs in the tarball.
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --exclude ./target --exclude ./dist -czf "$TMP/src.tar.gz" . -C .. branding.toml
 # The build account's home as scp wants it (C:/Users/<name>); its ssh shell is PowerShell.
@@ -27,7 +31,8 @@ W=$(ssh -q $H 'Write-Output $env:USERPROFILE' | tr -d '\r' | tr '\\' /)
 [ -n "$W" ] || { echo "build-windows: $H did not say its home folder" >&2; exit 1; }
 D=$W/$REMOTE
 ssh -q $H "New-Item -ItemType Directory -Force -Path '$(dirname "$D")' | Out-Null"
-scp -q "$TMP/src.tar.gz" "$H:$D.tar.gz"
+if [ "$STEP" = sign ]; then scp -q dist/unsigned-windows.sha256 "$H:$D/dist/approved.sha256"
+else scp -q "$TMP/src.tar.gz" "$H:$D.tar.gz"; fi
 scp -q scripts/remote/windows-build.ps1 "$H:$D-build.ps1"
 # ---- Signing: passed on only when set (windows-build.ps1 signs only when SB_WIN_SIGN_CERT is set) ----
 # The password goes over ssh's input, in base64 so any character survives, and never on a command line: other programs
@@ -40,8 +45,9 @@ if [ -n "${SB_WIN_SIGN_PASSWORD:-}" ]; then
   SIGN="$SIGN \$env:SB_WIN_SIGN_PASSWORD=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((@(\$input) -join '').Trim()));"
 fi
 # ---- end of signing ----
-printf '%s' "${SB_WIN_SIGN_PASSWORD:-}" | base64 | tr -d '\n' | ssh -q $H "\$env:SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY'; \$env:SB_UPDATE_FEED='$SB_UPDATE_FEED'; \$env:SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT';$SIGN powershell -NoProfile -ExecutionPolicy Bypass -File $D-build.ps1 -Root $D"
+printf '%s' "${SB_WIN_SIGN_PASSWORD:-}" | base64 | tr -d '\n' | ssh -q $H "\$env:SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY'; \$env:SB_UPDATE_FEED='$SB_UPDATE_FEED'; \$env:SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT';${SB_BUILD:+ \$env:SB_BUILD='$SB_BUILD';}${STEP:+ \$env:SB_SIGN_STEP='$STEP';}$SIGN powershell -NoProfile -ExecutionPolicy Bypass -File $D-build.ps1 -Root $D"
 mkdir -p dist
+[ "$STEP" != build ] || scp -q "$H:$D/dist/unsigned.sha256" dist/unsigned-windows.sha256
 rm -f dist/Switchboard-Setup-*.exe
 scp -q "$H:$D/dist/Switchboard-Setup-*.exe" dist/
 scp -q "$H:$D/dist/Switchboard-windows.zip" dist/Switchboard-windows.zip

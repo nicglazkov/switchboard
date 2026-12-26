@@ -215,6 +215,11 @@ impl BoardView {
     /// Opens the drawer for a chat and reads what it runs with.
     pub fn open_flags(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(s) = self.app.read(cx).snap.session(&key) else { return };
+        if s.is_antigravity() {
+            self.menu = None;
+            self.app.update(cx, |a, cx| a.toast("Antigravity chats have no options to change here", None, false, cx));
+            return cx.notify();
+        }
         if s.is_codex() {
             // The drawer changes Claude Code's flags; a Codex chat takes none of them.
             self.menu = None;

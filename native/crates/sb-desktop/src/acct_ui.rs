@@ -10,7 +10,7 @@ use gpui::{
     relative, svg,
 };
 use sb_core::Tone;
-use sb_core::accounts::{Account, Agent, Color, Shape, Win};
+use sb_core::accounts::{Account, Agent, Color, Shape, State, Win};
 
 use crate::theme::{NUM, Theme};
 
@@ -336,11 +336,11 @@ pub fn state_pill(t: &Theme, a: &Account, now: f64) -> Div {
     let (word, c): (String, Hsla) = if a.limit(now).is_some() && a.state.ok() {
         ("Limit reached".into(), t.bad)
     } else if a.state.alarm() {
-        (a.state.word().into(), t.bad)
-    } else if a.state.ok() {
-        (a.state.word().into(), t.warm)
+        (a.word(), t.bad)
+    } else if a.state == State::SignedIn {
+        (a.word(), t.warm)
     } else {
-        (a.state.word().into(), t.dim)
+        (a.word(), t.dim)
     };
     div()
         .flex_none()

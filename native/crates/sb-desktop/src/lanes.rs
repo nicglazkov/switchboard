@@ -384,7 +384,7 @@ impl BoardView {
     }
 
     /// The status line: the server's note (or a calm word), and a button when the note is about one chat.
-    fn sub_bar(&self, c: &Ctx, g: Geo) -> AnyElement {
+    pub fn sub_bar(&self, c: &Ctx, g: Geo) -> AnyElement {
         let t = c.t;
         let cx = c.cx;
         if let Some(away) = c.app.away() {
@@ -439,6 +439,7 @@ impl BoardView {
                     }))
                     .into_any_element()
             }))
+            .children(self.view_switch(c))
             .into_any_element()
     }
 
@@ -477,6 +478,7 @@ impl BoardView {
                         ui::wrap(line).text_size(px(12.5)).line_height(relative(1.45)).text_color(t.faint)
                     })),
             )
+            .children(self.view_switch(c))
     }
 
     /// "N chats are open but not in use": only when there are some (and they were not put off with "Not now"). Review
@@ -1267,6 +1269,9 @@ impl BoardView {
                                     .child(s.topic.clone()),
                             )
                             .when_some(tag, |d, tg| d.child(ui::name_tag(&t, tg, s.tag_kind)))
+                            .when(s.is_antigravity(), |d| {
+                                d.child(crate::acct_ui::outline_mark(sb_core::accounts::Agent::Antigravity, 15., t.dim))
+                            })
                             .when(s.is_sent(), |d| d.child(ui::sent_mark(&t))),
                     )
                     // In a tab group: a small dot in its color, apart from the star and the pill.
@@ -1387,6 +1392,9 @@ impl BoardView {
                     this.select(Some(key.clone()), cx);
                 }
             }))
+            .when(s.is_antigravity(), |d| {
+                d.child(crate::acct_ui::outline_mark(sb_core::accounts::Agent::Antigravity, 14., t.dim))
+            })
             .child(ui::line(s.topic.clone()).flex_1())
             // No cold pill here: nearly every quiet chat is cold, so a pill on each row said nothing and cut the
             // names short. A pill that says something else stays (`quiet_pill`), and a scheduled-task check with
@@ -1442,7 +1450,7 @@ impl BoardView {
             .child(hint(&[&ui::mod_cap("K")], "commands"))
             .child(hint(&[&ui::mod_cap("T")], "terminal"))
             .when(board, |d| d.child(hint(&["N"], "new")))
-            .when(full && board, |d| {
+            .when(full && board && self.pier.view.is_none(), |d| {
                 d.child(hint(&["J", "K"], "chats")).child(hint(&["H", "L"], "columns")).child(hint(&["F"], "fresh"))
             })
             .child(ui::spacer())

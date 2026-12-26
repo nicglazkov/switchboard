@@ -8,7 +8,7 @@ use sb_scene::camera::Camera;
 use sb_scene::gpu::Gpu;
 use sb_scene::islands::Islands;
 use sb_scene::stage::{Draw, Pass, SOFT};
-use sb_scene::{Account, Flag, Link, News, Setup, Sign, Stage, Step, View};
+use sb_scene::{Account, Device, Flag, Kind, Link, News, Setup, Sign, Stage, Step, View};
 
 fn setup(step: Step, on: usize) -> Setup {
     let flags = Sign::ALL.into_iter().enumerate();
@@ -111,8 +111,16 @@ fn main() {
     stage.set(Setup { here: Link::Off, ..setup(Step::Open, 0) });
     let first = frames(&rx, &stage);
     println!("first picture after {:?}, settled after {:?}", first[0] - t, first[first.len() - 1] - t);
-    let phone = |step| Setup { claude: Account::On, phone: true, ..setup(step, 8) };
-    let two = |step| Setup { added: Link::On, ..phone(step) };
+    let phone = |step| Setup {
+        accounts: vec![Account::On; 6],
+        devices: vec![Device { id: 1, kind: Kind::Phone }],
+        ..setup(step, 8)
+    };
+    let two = |step| {
+        let mut s = phone(step);
+        s.devices.push(Device { id: 2, kind: Kind::Desktop });
+        Setup { newest: Some(2), ..s }
+    };
     let moves = [
         ("the lamp comes on", Setup { here: Link::Working(0.), ..setup(Step::Open, 0) }),
         ("open to home", Setup { here: Link::Working(0.5), ..setup(Step::Home, 0) }),
@@ -122,11 +130,11 @@ fn main() {
         ("next page", setup(Step::Options(1), 1)),
         ("seven flags at once", setup(Step::Options(1), 8)),
         ("options to accounts", setup(Step::Account, 8)),
-        ("to the phone", Setup { claude: Account::On, ..setup(Step::Phone, 8) }),
+        ("to the phone", Setup { accounts: vec![Account::On; 6], ..setup(Step::Phone, 8) }),
         ("the boat comes in", phone(Step::Phone)),
         ("to another computer", phone(Step::Computers)),
-        ("the bridge is built", two(Step::Computers)),
-        ("the kite goes up", Setup { chat: true, ..two(Step::Chat) }),
+        ("another light comes up", two(Step::Computers)),
+        ("the ship comes in", Setup { chat: true, ..two(Step::Chat) }),
         ("to all set", Setup { chat: true, ..two(Step::Done) }),
     ];
     for (name, s) in moves {

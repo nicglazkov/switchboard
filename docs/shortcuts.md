@@ -24,6 +24,7 @@ use ++ctrl++ on Windows and Linux in place of ++cmd++.
 | ++cmd+o++ | ++ctrl+o++ | Find a chat and open it in a terminal |
 | ++cmd+b++ | ++ctrl+b++ | Open History |
 | ++cmd+1++ | ++ctrl+1++ | Show the board |
+| ++cmd+shift+h++ | ++ctrl+shift+h++ | Switch between the board and [the harbor](features/harbor.md) |
 | ++cmd+2++ to ++cmd+8++ | ++ctrl+2++ to ++ctrl+8++ | Show a terminal tab, in the order of the tab row. Tabs in a folded group are skipped |
 | ++cmd+9++ | ++ctrl+9++ | Show the last tab in the row |
 | ++cmd+w++ | ++ctrl+w++ | Close the thing on top: a sheet, a floating terminal, a tab, then the window. With terminal tabs open, the window closes on a second press |
@@ -51,6 +52,16 @@ The letter keys work when nothing is open over the board and you aren't typing i
 | ++c++ | Continue on another computer |
 | ++n++ | Start a new chat |
 | ++tab++, ++shift+tab++ | Move between buttons |
+
+## On the picture in setup
+
+Click the picture first, or go to it with ++tab++.
+
+| Key | What it does |
+|---|---|
+| ++left++, ++right++, ++up++, ++down++ | Turn the picture |
+| ++plus++, ++minus++ | Zoom in and out |
+| ++home++ or ++0++ | Put it back |
 
 ## In the new chat sheet
 

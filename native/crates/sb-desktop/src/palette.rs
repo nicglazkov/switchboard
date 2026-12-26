@@ -47,6 +47,8 @@ pub enum PalRun {
     Local(String),
     /// v2: the session browser window.
     Browse,
+    /// The harbor (true) or the board.
+    Harbor(bool),
     /// v2: Files and Add a machine windows.
     Files,
     Pair,
@@ -108,6 +110,12 @@ impl BoardView {
             Some(&ui::term_cap("B")),
             PalRun::Browse,
         ));
+        if self.solo.is_none() && !snap.machines.is_empty() {
+            let on = !self.harbor_picked(app);
+            let (title, icon) = if on { ("Show the harbor", "ship") } else { ("Show the board", "grid") };
+            let key = ui::mod_cap("Shift H");
+            out.push(row(title, None, PalIcon::Icon(icon.into()), Some(&key), PalRun::Harbor(on)));
+        }
         out.push(row(
             "Files",
             Some("The Claude folder on each computer".into()),
@@ -275,13 +283,14 @@ impl BoardView {
                 let chips: Vec<String> = s.chips(true).into_iter().map(|c| c.long).collect();
                 let group = app.snap.group_of(s).map(|g| g.name.as_str()).unwrap_or("");
                 let text = format!(
-                    "{} {} {} {} {} {} {group}",
+                    "{} {} {} {} {} {} {group}{}",
                     s.topic,
                     s.machine_label,
                     s.project,
                     s.folder,
                     s.tag.as_deref().unwrap_or(""),
-                    chips.join(" ")
+                    chips.join(" "),
+                    if s.is_antigravity() { " Antigravity" } else { "" }
                 );
                 let sc = search::score(&text, q);
                 (sc > 0).then_some((sc, s))
@@ -304,18 +313,27 @@ impl BoardView {
         list.into_iter()
             .take(n)
             .map(|(sc, s)| {
+                let agent = if s.is_antigravity() { "Antigravity, " } else { "" };
                 let (sub, run) = if term {
-                    let how = if s.background() && s.alive {
+                    let how = if s.is_antigravity() || s.background() && s.alive {
                         ""
                     } else if s.alive {
                         ", open on its computer"
                     } else {
                         ", resumes first"
                     };
-                    (format!("{}, {}{how}", s.phrase(now), s.machine_label), PalRun::Term(s.key.clone(), !s.alive))
+                    (
+                        format!("{agent}{}, {}{how}", s.phrase(now), s.machine_label),
+                        PalRun::Term(s.key.clone(), !s.alive),
+                    )
                 } else {
                     (
-                        format!("{}{}, {}", if s.stale { "Older, " } else { "" }, s.phrase(now), s.machine_label),
+                        format!(
+                            "{agent}{}{}, {}",
+                            if s.stale { "Older, " } else { "" },
+                            s.phrase(now),
+                            s.machine_label
+                        ),
                         if s.stale { PalRun::Older(s.key.clone()) } else { PalRun::Select(s.key.clone()) },
                     )
                 };
@@ -447,6 +465,7 @@ impl BoardView {
             PalRun::Term(k, resume) => self.open_terminal(k, resume, cx),
             PalRun::Chats => self.open_chat_palette(window, cx),
             PalRun::Local(id) => self.open_local(Some(&id), cx),
+            PalRun::Harbor(on) => self.show_harbor(on, window, cx),
             PalRun::Browse => crate::browser::open(cx),
             PalRun::Files => crate::files::open_files(cx),
             PalRun::Accounts => crate::accounts::open(None, cx),

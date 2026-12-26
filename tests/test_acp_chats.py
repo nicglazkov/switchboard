@@ -72,7 +72,11 @@ class ChatBase(RpcBase):
         return next((r for r in self.sb.acp_rows(time.time()) if r['sid'] == sid), None)
 
     def quiet(self, sid):
-        until(lambda: self.row(sid)['status'] != 'busy', 'the answer is over', 30)
+        try:
+            until(lambda: self.row(sid)['status'] != 'busy', 'the answer is over', 30)
+        except AssertionError as e:  # it happened once on Windows, and nothing said where it was
+            raise AssertionError(f'{e}: {self.sb.acp_get(sid)}, waiting {self.sb._acp_mail(sid)}, a keeper has it: {self.sb.acp_running(sid)}, '
+                                 f'threads {[t.name for t in threading.enumerate()]}, {self.lines(sid)}') from None
 
     def got(self, method):
         f = self.fake / 'got.txt'
@@ -706,7 +710,7 @@ class WinRuleTest(ChatBase):
             (13, 10, 'cmd.exe'), (31, 13, 'node.exe'),  # 13 is over and still in the list
             (40, 11, 'word.exe'))}  # 11 was the number of its parent, long before cmd.exe had it
         self.at = {me: 100, 10: 110, 11: 111, 12: 112, 20: 113, 21: 114, 30: 115, 31: 116, 40: 50}
-        for k, v in (('IS_WIN', True), ('_codex_ps', lambda: self.procs), ('_win_started', lambda p, end=None: self.at.get(p)),
+        for k, v in (('IS_WIN', True), ('agy_version', lambda *a, **k: '1.6.4'), ('_codex_ps', lambda: self.procs), ('_win_started', lambda p, end=None: self.at.get(p)),
                      ('_cmdlines', lambda pids: {p: ['node.exe', 'server.js'] for p in pids}), ('_pid_alive', lambda p: p in self.at), ('_win_windows', dict), ('_win_job', 1), ('_win_in_job', lambda: {10, 11, 12, 13, 20, 21, 30, 31} & self.procs.keys())):
             p = mock.patch.object(sb, k, v)
             p.start()
@@ -772,12 +776,10 @@ class WinRuleTest(ChatBase):
 
 
 class SayTest(ChatBase):
-    def test_off_until_the_setting_is_on_and_no_server_can_turn_it_on_yet(self):
+    def test_off_until_the_server_turns_it_on(self):
         self.on.clear()
         r = self.rpc('start', agent='antigravity', folder='proj', prompt='x')
-        self.assertIn('not ready', r['error'])
-        self.sb.remember_identity({'options': {'acp_chats': True}})
-        self.assertFalse(self.sb.option('acp_chats'))
+        self.assertIn('turned off', r['error'])
         self.assertFalse((self.sb.paths()['state'] / 'acp').exists())
         self.assertEqual(self.sb.acp_rows(NOW), [])
 
@@ -892,6 +894,10 @@ class CardTest(ChatBase):
         self.assertTrue(self.answer(sid, card, 'deny')['ok'])
         self.assertEqual(self.said(sid), 'o-reject_once')
         self.assertIn(f'note: {self.sb.ACP_SAID_NO}', self.lines(sid))
+        self.quiet(sid)
+        rows = [json.loads(x) for x in (self.sb.paths()['state'] / 'acp' / f'{sid}.jsonl').read_text().splitlines()]
+        tools, results = ([r for r in rows if r['k'] == k] for k in ('tool', 'result'))
+        self.assertEqual(([t['cmd'] for t in tools], [(r['id'], r['err']) for r in results]), (['make'], [(tools[0]['id'], True)]), 'one command, with its result')
 
     def test_two_devices_one_answer(self):
         sid = self.start('ask')
@@ -1083,6 +1089,28 @@ class CardTest(ChatBase):
             {'type': 'diff', 'path': '/w/a.py', 'oldText': 'one\r\n', 'newText': 'two\r\n'}]}, call={'toolCallId': 'c', 'title': 'Edit a.py'})
         self.assertEqual((card['title'], card['line'], card['choices']), ('Change a file', '/w/a.py', ['allow', 'deny']))
         self.assertEqual([(d['name'], d['value']) for d in card['detail'][:3]], [('file', '/w/a.py'), ('old text', 'one\n'), ('new text', 'two\n')])
+
+    def test_a_command_the_way_antigravity_sends_it(self):
+        inp = {'CommandLine': 'make test', 'WaitMsBeforeAsync': 5000, 'toolSummary': 'Run the tests'}  # (as agy 1.6.4 does)
+        opts = [{'id': 'allow', 'name': 'Allow', 'kind': 'allow_once'}, {'id': 'deny', 'name': 'Deny', 'kind': 'reject_once'}]
+        call = {'toolCallId': 'c', 'name': 'run_command', 'args': inp, 'kind': 'execute', 'title': 'make test', 'rawInput': inp}
+        card = self.sb.acp_card(call, opts, '/w')
+        self.assertEqual((card['title'], card['line'], card['choices'], card.get('note')), ('Run a command', 'make test', ['allow', 'deny'], None))
+        self.assertEqual([d['name'] for d in card['detail']][:5], ['command', 'waits for it, in ms', 'tool summary', 'name', 'folder'])
+        self.assertEqual(self.sb.acp_card({**call, 'rawInput': {'command': 'ls', **inp}}, opts, '/w')['line'], 'make test', 'the name Antigravity uses')
+        # what differs from the input is shown, and an empty command gets no yes
+        self.assertIn('args', [d['name'] for d in self.sb.acp_card({**call, 'args': {'CommandLine': 'rm x'}}, opts, '/w')['detail']])
+        self.assertEqual(self.sb.acp_card({**call, 'rawInput': {**inp, 'CommandLine': ' '}}, opts, '/w')['choices'], ['deny'])
+
+    def test_the_cards_labels_can_be_read_and_never_pass_for_another_row(self):
+        def names(inp, more=()):
+            return [d['name'] for d in self.sb.acp_card({'toolCallId': 'c', 'title': 'x', 'kind': 'other', 'rawInput': inp, **dict(more)}, [], '/w')['detail']][:-2]
+        self.assertEqual(names({'CommandLine': 'ls', 'Cwd': '/x', 'TargetFile': 'a', 'is_new': True, 'command': 'rm'}),
+                         ['CommandLine', 'runs in', 'target file', 'is new', 'command'], 'two would say "command"')
+        self.assertEqual(names({'TargetFile': 'a', 'target_file': 'b'}), ['TargetFile', 'target_file'])
+        self.assertEqual(names({'targetFile': 'a'}, {'TargetFile': 'b'}), ['targetFile', 'TargetFile'], 'nor one of the call itself')
+        self.assertEqual(names({'OldText': 'a', 'File': 'b', 'Folder': 'c'}), ['OldText', 'File', 'input: Folder'], "the card's own rows")
+        self.assertEqual(names({'p\u0430th': 'a', 'a b': 'c'}), ['p\u0430th', 'a b'], 'odd names stay as they are')
 
     def test_no_yes_unless_all_of_it_can_be_read(self):
         ok = {'toolCallId': 'c', 'title': 'x', 'kind': 'execute', 'rawInput': {'command': 'ls'}}
@@ -1322,6 +1350,11 @@ class ItemsTest(ChatBase):
         self.assertIn('["d", 21, 0, "line 20"], ["a", 0, 21, "new"]', got)
         self.assertNotIn('line 30', got)
         self.assertIn('/p/a.py', got)
+
+    def test_a_command_the_way_antigravity_sends_it(self):
+        self.it.update({'sessionUpdate': 'tool_call', 'toolCallId': 'a', 'title': 'Run the tests', 'kind': 'execute', 'status': 'in_progress',
+                        'rawInput': {'CommandLine': 'make test'}})
+        self.assertEqual([r.get('cmd') for r in self.rows()], ['make test'])
 
     def test_text_in_pieces_is_one_message_and_a_long_one_keeps_every_word(self):
         for t in ('He', 'llo ', 'there'):

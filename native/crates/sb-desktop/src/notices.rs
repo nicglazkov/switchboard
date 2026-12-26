@@ -292,7 +292,7 @@ impl BoardView {
                                                     this.app.update(cx, |s, cx| s.fix_setup(&machine, &id, &fix, cx))
                                                 }
                                                 RowAct::Notice(id) => {
-                                                    if let Some(NoticeAct::Terminal { key }) =
+                                                    if let Some(NoticeAct::Terminal { key, .. }) =
                                                         this.app.update(cx, |s, cx| s.notice_act(id, cx))
                                                     {
                                                         this.notices_open = false;

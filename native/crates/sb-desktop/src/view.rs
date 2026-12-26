@@ -17,7 +17,9 @@ use sb_core::board::{self, Board, Column};
 use sb_core::fmt;
 
 use crate::archive::ArcTab;
+use crate::harbor::Steer;
 use crate::link::{LinkEvent, LinkSheet};
+use crate::setupscene::{NEARER, STEER};
 use crate::sheet::{NewSheet, SheetEvent};
 use crate::state::{AppEvent, AppState};
 use crate::term::{Start, TermEvent, TermTab};
@@ -63,7 +65,15 @@ actions!(
         Tab8,
         Tab9,
         FocusNext,
-        FocusPrev
+        FocusPrev,
+        ToggleHarbor,
+        TurnLeft,
+        TurnRight,
+        TurnUp,
+        TurnDown,
+        ZoomIn,
+        ZoomOut,
+        ResetView
     ]
 );
 
@@ -73,6 +83,9 @@ pub fn bind_keys(cx: &mut App) {
     let k = Some("Board && keys");
     // Single letters only while nothing in the window could be typing: "letters" (letter_keys_ok).
     let l = Some("Board && letters");
+    // The harbor's keys: like the letters, only while nothing could be typing.
+    let s = Some("Board && harbor");
+    let hb = Some("HarborBox > Input");
     cx.bind_keys([
         // Before the plain "n": the Mac's File menu shows an action's first binding beside it.
         KeyBinding::new("secondary-n", NewSession, b),
@@ -122,6 +135,23 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-t", NewTerminal, b),
         KeyBinding::new("secondary-o", ChatPalette, b),
         KeyBinding::new("secondary-b", Browse, b),
+        KeyBinding::new("secondary-shift-h", ToggleHarbor, b),
+        KeyBinding::new("left", TurnLeft, s),
+        KeyBinding::new("right", TurnRight, s),
+        KeyBinding::new("up", TurnUp, s),
+        KeyBinding::new("down", TurnDown, s),
+        KeyBinding::new("=", ZoomIn, s),
+        KeyBinding::new("+", ZoomIn, s),
+        KeyBinding::new("-", ZoomOut, s),
+        KeyBinding::new("0", ResetView, s),
+        KeyBinding::new("n", NewSession, s),
+        KeyBinding::new("tab", FocusNext, s),
+        KeyBinding::new("shift-tab", FocusPrev, s),
+        // The harbor's box: Enter starts, Shift+Enter is a new line.
+        KeyBinding::new("enter", StartNew, hb),
+        KeyBinding::new("secondary-enter", StartNew, hb),
+        KeyBinding::new("tab", FocusNext, hb),
+        KeyBinding::new("shift-tab", FocusPrev, hb),
         KeyBinding::new("secondary-1", Tab1, b),
         KeyBinding::new("secondary-2", Tab2, b),
         KeyBinding::new("secondary-3", Tab3, b),
@@ -306,6 +336,12 @@ pub enum Leave {
     Group(String),
     /// Close setup, with switches that weren't saved.
     Setup(Go),
+    /// Quit, or restart into an update, while setup's installer runs. OK stays; the other button leaves once the
+    /// installer has ended, or `now`, when that was already chosen.
+    Install {
+        restart: bool,
+        now: bool,
+    },
 }
 
 /// What shows once setup is closed.
@@ -350,7 +386,9 @@ pub struct BoardView {
     /// A text field somewhere in this window has the keyboard, as of the last frame drawn (single letters type
     /// there), and what had the focus then.
     field_focus: bool,
-    focus_seen: Option<gpui::WeakFocusHandle>,
+    pub focus_seen: Option<gpui::WeakFocusHandle>,
+    /// Setup was open when the window was drawn last.
+    pub setup_seen: bool,
     /// This window has drawn a frame: only then is there a frame to ask about the keyboard's place in it.
     drawn_once: bool,
     /// The details popped out into their own window (detached.rs), which follows the selection; None = the sheet.
@@ -421,6 +459,8 @@ pub struct BoardView {
     pub setup: Option<crate::serversetup::Setup>,
     /// The picture over setup and the first run's screens, while one of them shows (setupscene.rs).
     pub picture: Option<Entity<crate::setupscene::Picture>>,
+    /// The harbor, the board's other look (harbor.rs).
+    pub pier: crate::harbor::Pier,
     pub(crate) pending_rename: Option<String>,
     pub tab_menu_sub: bool,
     pub drop_group: Option<String>,
@@ -576,6 +616,7 @@ impl BoardView {
                         window.activate_window();
                     }
                 }
+                AppEvent::Harbor => this.show_harbor(true, window, cx),
                 // A job's new chat: nothing comes forward and no typing is cut off. Only a window idle on the
                 // board, its selection untouched since the job began, moves to the new chat.
                 AppEvent::JobReady { key, started } => {
@@ -616,7 +657,20 @@ impl BoardView {
                     this.add_tab(tab, cx);
                     window.activate_window();
                 }
+                AppEvent::OpenTalk { machine, sid, label, title } if this.solo.is_none() => {
+                    let key = format!("{machine}:{sid}");
+                    if this.tab_for(&key, cx).is_some() {
+                        this.open_terminal(key, false, cx);
+                    } else {
+                        let (machine, sid) = (machine.clone(), sid.clone());
+                        let start = Start::Talk { machine, sid, label: label.clone(), title: title.clone() };
+                        let tab = cx.new(|cx| TermTab::new(start, cx));
+                        this.add_tab(tab, cx);
+                    }
+                    window.activate_window();
+                }
                 AppEvent::OpenTerm { .. }
+                | AppEvent::OpenTalk { .. }
                 | AppEvent::OpenJobTerm { .. }
                 | AppEvent::NewIn { .. }
                 | AppEvent::OpenLogin { .. } => {}
@@ -808,9 +862,11 @@ impl BoardView {
         window.focus(&focus, cx);
         let shot = std::env::var("SB_SHOT").ok().filter(|s| !s.is_empty() && solo.is_none());
         let hist = crate::history::Hist::new(window, cx);
+        let kept_harbor = app.read(cx).settings.harbor;
         let mut v = BoardView {
             app,
             main: Main::Board,
+            pier: crate::harbor::Pier { on: kept_harbor, ..Default::default() },
             spare_open: false,
             sent_open: HashSet::new(),
             stop_armed: None,
@@ -831,6 +887,7 @@ impl BoardView {
             field_focus: false,
             drawn_once: false,
             focus_seen: None,
+            setup_seen: false,
             detached: None,
             open: HashSet::new(),
             overlay: Overlay::None,
@@ -1059,6 +1116,7 @@ impl BoardView {
                 self.reveal_col(col.index(), cx);
             }
         }
+        self.harbor_pick(key.as_ref());
         self.sel = key;
         cx.notify();
     }
@@ -1131,15 +1189,17 @@ impl BoardView {
         match &self.overlay {
             Overlay::Archive { key, .. } => key.clone(),
             // The selected chat is out of sight behind setup.
-            Overlay::None if self.setup.is_none() => self.sel.clone(),
+            Overlay::None if self.setup.is_none() && self.pier.view.is_none() => self.sel.clone(),
             _ => None,
         }
     }
 
     fn on_activate(&mut self, _: &Activate, window: &mut Window, cx: &mut Context<Self>) {
         // A button reached with Tab has the focus: Enter presses that button, not the selected card.
+        // Setup's picture has nothing to press: there it's the page's main button too.
+        let picture = self.picture.as_ref().is_some_and(|p| p.read(cx).focus.is_focused(window));
         let button = window.focused(cx).is_some_and(|f| f != self.focus && Some(&f) != self.setup_handle());
-        if button && nav_keys_ok(&self.key_state(cx)) {
+        if button && !picture && nav_keys_ok(&self.key_state(cx)) {
             cx.propagate();
             return;
         }
@@ -1163,7 +1223,7 @@ impl BoardView {
         }
         // Setup shows: Enter is for its page, never for the board behind it.
         if self.setup.is_some() && self.overlay.is_none() {
-            if button {
+            if button && !picture {
                 cx.propagate()
             } else {
                 self.setup_enter(cx)
@@ -1171,7 +1231,7 @@ impl BoardView {
             return;
         }
         // History or a terminal tab is what shows: Enter is not for the board's selection, out of sight behind it.
-        if self.overlay.is_none() && (self.tab != 0 || self.main == Main::History) {
+        if self.overlay.is_none() && (self.tab != 0 || self.main == Main::History || self.pier.view.is_some()) {
             cx.propagate();
             return;
         }
@@ -1198,6 +1258,7 @@ impl BoardView {
         let tab = {
             let app = self.app.read(cx);
             match app.snap.session(&key) {
+                Some(s) if s.is_antigravity() => Some(false),
                 Some(s) if s.alive && s.background() => Some(false),
                 Some(s) if !s.alive && can_resume(s, &app.snap) => Some(true),
                 _ => None,
@@ -1312,6 +1373,7 @@ impl BoardView {
             self.cont_open = None;
         } else if !self.overlay.is_none() {
             self.close_overlay(window, cx);
+        } else if self.name_undo(window, cx) {
         } else if self.setup.is_some() {
             self.close_setup(cx);
         } else if self.flags.is_some() {
@@ -1321,6 +1383,8 @@ impl BoardView {
                 Some(d) if d.stage == crate::flagsui::Stage::Confirm => d.stage = crate::flagsui::Stage::Edit,
                 _ => self.flags_dismiss(cx),
             }
+        } else if self.pier.view.is_some() {
+            self.harbor_escape(window, cx);
         } else if self.sel.is_some() && self.tab == 0 && self.main == Main::Board {
             // Only where the selection shows: behind History or a terminal there is nothing to see close.
             self.sel = None;
@@ -1394,8 +1458,22 @@ impl BoardView {
     /// The same question before quitting (`Leave::Quit`) or restarting into an update (`Leave::Restart`).
     fn ask_before_leaving(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let busy = self.busy_locals(cx);
+        let restart = leave == Leave::Restart;
+        let (leave, installing) = match self.setup_installing() {
+            Some(is) => {
+                let now = is == crate::serversetup::Installing::Leaving;
+                (Leave::Install { restart, now }, Some(is))
+            }
+            None => (leave, None),
+        };
         let asked = if leave == Leave::Restart { restart_confirm(&busy) } else { quit_confirm(&busy) };
-        let asked = if self.setup_unsaved() { Some(with_unsaved(asked, &leave, self.setup_saving())) } else { asked };
+        let asked = if let Some(is) = installing {
+            Some(crate::serversetup::installing_confirm(is, restart, asked.map(|c| c.body)))
+        } else if self.setup_unsaved() {
+            Some(with_unsaved(asked, &leave, self.setup_saving()))
+        } else {
+            asked
+        };
         let Some(c) = asked else { return false };
         self.confirm = Some((String::new(), c));
         self.confirm_chrome = false;
@@ -1579,7 +1657,7 @@ impl BoardView {
     pub fn close_stops(&self, key: &str, tab: gpui::EntityId, cx: &App) -> bool {
         let app = self.app.read(cx);
         app.close_stops_on()
-            && app.snap.session(key).is_some_and(|s| s.background() && s.alive && !s.keep)
+            && app.snap.session(key).is_some_and(|s| s.background() && s.alive && !s.keep && !s.is_antigravity())
             && !self.shown_elsewhere(key, tab, cx)
     }
 
@@ -1979,16 +2057,28 @@ impl BoardView {
             return;
         }
         self.plan_open = false;
-        let machine = machine
-            .or_else(|| self.solo.clone())
-            .or_else(|| self.sel.as_ref().and_then(|k| k.split_once(':').map(|(m, _)| m.to_string())));
+        let machine = machine.or_else(|| self.solo.clone()).or_else(|| {
+            self.sel
+                .as_ref()
+                .filter(|_| self.pier.view.is_none())
+                .and_then(|k| k.split_once(':').map(|(m, _)| m.to_string()))
+        });
+        if self.quick_yields(machine.is_none(), window, cx) {
+            return;
+        }
         let app = self.app.clone();
         let sheet = cx.new(|cx| NewSheet::new(app, machine, window, cx));
+        self.show_sheet(sheet, window, cx);
+    }
+
+    pub fn show_sheet(&mut self, sheet: Entity<NewSheet>, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.subscribe_in(&sheet, window, |this, _, ev: &SheetEvent, window, cx| match ev {
             SheetEvent::Close => this.close_overlay(window, cx),
             SheetEvent::Started { job, machine, label, title } => {
                 this.open_job_terminal(job.clone(), machine.clone(), label.clone(), title.clone(), cx)
             }
+            // (the harbor's box only)
+            SheetEvent::More | SheetEvent::Failed(_) => {}
         });
         self.sheet_sub = Some(sub);
         sheet.update(cx, |s, cx| s.focus_message(window, cx));
@@ -2096,7 +2186,8 @@ impl BoardView {
     fn key_state(&self, cx: &App) -> KeyState {
         let app = self.app.read(cx);
         KeyState {
-            board: self.tab == 0 && self.main == Main::Board,
+            board: self.tab == 0 && self.main == Main::Board && self.pier.view.is_none(),
+            harbor: self.pier.view.is_some(),
             sheet: !matches!(self.overlay, Overlay::None | Overlay::Archive { .. }),
             confirm: self.confirm.is_some(),
             naming: self.ask_focus || self.group_edit.is_some() || self.chat_edit.is_some(),
@@ -2120,6 +2211,9 @@ impl BoardView {
         }
         if letter_keys_ok(&s) {
             kc.add("letters");
+        }
+        if letter_keys_ok(&KeyState { board: s.harbor, ..s }) {
+            kc.add("harbor");
         }
         kc
     }
@@ -2148,6 +2242,18 @@ impl BoardView {
                     }
                 }
                 "new" => self.open_new(None, window, cx),
+                // An Antigravity chat's page ("chat=<machine>/<sid>"), and the sheet on that agent.
+                "chat" => self.open_terminal(arg.replacen('/', ":", 1), false, cx),
+                "antigravity" => {
+                    if let Overlay::New(s) = &self.overlay {
+                        s.update(cx, |s, cx| {
+                            s.pick_agent(sb_core::accounts::Agent::Antigravity, cx);
+                            if !arg.is_empty() {
+                                s.set_machine(arg.to_string(), cx);
+                            }
+                        });
+                    }
+                }
                 "ultra" => {
                     if let Overlay::New(s) = &self.overlay {
                         s.update(cx, |s, cx| s.set_mode("ultracode", cx));
@@ -2270,6 +2376,18 @@ impl BoardView {
                     }
                 }
                 "history" => self.view_history(cx),
+                // harbor: the harbor; harbor=<machine>/<chat> with its card; harbor=box with the box typed into.
+                "harbor" => {
+                    self.show_harbor(true, window, cx);
+                    if arg == "box" {
+                        self.open_quick(window, cx);
+                        if let Some((q, _)) = &self.pier.quick {
+                            q.update(cx, |q, cx| q.set_message("Fix the date test", window, cx));
+                        }
+                    } else if !arg.is_empty() {
+                        self.harbor_pick(Some(&arg.replacen('/', ":", 1)));
+                    }
+                }
                 // popout: the first chat's details in their own window, opened the way the sheet's button does it.
                 "popout" => {
                     let k = self.order(cx).into_iter().next();
@@ -2874,6 +2992,7 @@ impl Render for BoardView {
             }
         }
         self.setup_focus(window, cx);
+        self.setup_fields(window, cx);
         if self.shot.is_some() {
             self.apply_shot(window, cx);
         }
@@ -2913,6 +3032,7 @@ impl Render for BoardView {
             window.request_animation_frame();
         }
         self.picture_step(window, cx);
+        self.harbor_step(window, cx);
         // Starred tabs sit at the left; a star changed anywhere (here, the iPhone) moves its tab.
         self.order_tabs(cx);
         // The tab that shows is never hidden in a folded group (its chat joined one elsewhere, or the tab beside it
@@ -3034,6 +3154,7 @@ impl Render for BoardView {
         let sheet_open = self.setup.is_none()
             && term_tab.is_none()
             && self.main == Main::Board
+            && self.pier.view.is_none()
             && self.detached.is_none()
             && selected.is_some();
         let g = crate::lanes::Geo::at(w, self.solo.is_some(), 0.);
@@ -3056,7 +3177,9 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_activate))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
-                window.focus_next(cx);
+                if !this.harbor_tab(window, cx) {
+                    window.focus_next(cx);
+                }
                 this.setup_follow(window);
             }))
             .on_action(cx.listener(|this, _: &FocusPrev, window, cx| {
@@ -3075,6 +3198,14 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_chat_palette))
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(|this, _: &Browse, _, cx| this.view_history(cx)))
+            .on_action(cx.listener(|this, _: &ToggleHarbor, window, cx| this.on_toggle_harbor(window, cx)))
+            .on_action(cx.listener(|this, _: &TurnLeft, _, cx| this.on_steer(Steer::Turn(STEER[0], 0.), cx)))
+            .on_action(cx.listener(|this, _: &TurnRight, _, cx| this.on_steer(Steer::Turn(-STEER[0], 0.), cx)))
+            .on_action(cx.listener(|this, _: &TurnUp, _, cx| this.on_steer(Steer::Turn(0., STEER[1]), cx)))
+            .on_action(cx.listener(|this, _: &TurnDown, _, cx| this.on_steer(Steer::Turn(0., -STEER[1]), cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.on_steer(Steer::Zoom(NEARER), cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.on_steer(Steer::Zoom(1. / NEARER), cx)))
+            .on_action(cx.listener(|this, _: &ResetView, _, cx| this.on_steer(Steer::Reset, cx)))
             .on_action(cx.listener(|this, _: &OpenWindow, _, cx| {
                 if let Some(k) = this.target() {
                     this.open_terminal_in(k, crate::place::Place::Window, cx)
@@ -3179,6 +3310,9 @@ impl Render for BoardView {
             _ if self.setup.is_some() => root.children(self.setup.as_ref().map(|s| self.setup_view(&c, s))),
             Some(tab) => root.child(div().flex_1().min_h_0().flex().flex_col().child(tab)),
             None if self.main == Main::History => root.child(self.history_view(&c, w)).child(self.statusbar(&c, w)),
+            None if self.pier.view.is_some() => {
+                root.child(self.harbor_screen(&c, self.sub_bar(&c, g))).child(self.statusbar(&c, w))
+            }
             None => root
                 .child(div().flex_1().min_h_0().flex().flex_col().child(self.board_area(&c, g, w, tail, panel)))
                 .child(self.statusbar(&c, w)),
@@ -3523,6 +3657,7 @@ impl BoardView {
                 Leave::Quit => cx.quit(),
                 Leave::Restart => self.app.update(cx, |s, cx| s.restart_now(cx)),
                 Leave::Group(gid) => self.close_group_now(&gid, cx),
+                Leave::Install { .. } => {} // it keeps going
                 Leave::Setup(to) => {
                     self.drop_setup();
                     match to {
@@ -3550,6 +3685,11 @@ impl BoardView {
 
     fn confirm_box(&self, c: &Ctx, conf: &Confirm) -> impl IntoElement {
         let t = c.t;
+        // Here OK, Enter and Esc all stay, and the other button is the one that leaves.
+        let leaves = match self.leave_asked() {
+            Some(Leave::Install { restart, now }) => Some((*restart, *now)),
+            _ => None,
+        };
         let cx = c.cx;
         div()
             .absolute()
@@ -3609,9 +3749,19 @@ impl BoardView {
                                     .px(px(14.))
                                     .gap(px(8.))
                                     .child(conf.cancel.clone())
-                                    .child(div().font_family(NUM).text_size(px(11.)).text_color(t.faint).child("Esc"))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    .when(leaves.is_none(), |b| {
+                                        b.child(
+                                            div().font_family(NUM).text_size(px(11.)).text_color(t.faint).child("Esc"),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.drop_confirm();
+                                        match leaves {
+                                            Some((true, true)) => this.app.update(cx, |s, cx| s.restart_now(cx)),
+                                            Some((false, true)) => cx.quit(),
+                                            Some((restart, false)) => this.leave_install(restart, cx),
+                                            None => {}
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -3619,7 +3769,9 @@ impl BoardView {
                                 ui::primary_btn(&t, "cf-ok", 36.)
                                     .px(px(14.))
                                     .child(ui::icon(
-                                        if matches!(self.leave_asked(), Some(Leave::Quit | Leave::Restart)) {
+                                        if leaves.is_some() {
+                                            "check"
+                                        } else if matches!(self.leave_asked(), Some(Leave::Quit | Leave::Restart)) {
                                             "out"
                                         } else if self.confirm_close.is_some() || self.leave_asked().is_some() {
                                             "x"
@@ -3782,11 +3934,16 @@ impl BoardView {
                                 ) {
                                     // A fresh start, a resume or a new session is ready: its terminal, one click away.
                                     let jid = j.id.clone();
+                                    let (icon, label) = if c.app.talk_job(&j.id) {
+                                        ("reply", "Open chat")
+                                    } else {
+                                        ("term", "Open terminal")
+                                    };
                                     ui::line_btn(&t, SharedString::from(format!("job-term-{}", j.id)), 28.)
                                         .px(px(10.))
                                         .text_size(px(12.5))
-                                        .child(ui::icon("term", 13., t.dim))
-                                        .child("Open terminal")
+                                        .child(ui::icon(icon, 13., t.dim))
+                                        .child(label)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             cx.stop_propagation();
                                             let id = jid.clone();
@@ -4129,6 +4286,8 @@ pub fn grid_row(label: Option<AnyElement>, cells: Vec<AnyElement>) -> gpui::Div 
 pub(crate) struct KeyState {
     /// The first tab shows, and it shows the board (not History).
     board: bool,
+    /// It shows the harbor.
+    harbor: bool,
     /// The palette or a sheet is up (the archive list is not one: the keys move along its rows).
     sheet: bool,
     confirm: bool,
@@ -4250,7 +4409,8 @@ fn stopped_tab_stays(star: bool, cut: bool, auto_stopped: bool) -> bool {
 }
 
 fn tab_stays(s: &sb_core::Session) -> bool {
-    stopped_tab_stays(s.star, s.cut, s.auto_stopped())
+    // (an Antigravity chat's page starts nothing, so it always comes back)
+    s.is_antigravity() || stopped_tab_stays(s.star, s.cut, s.auto_stopped())
 }
 
 /// `known`: the chat as the board has it (running; its tab stays when it is not, `tab_stays`), or None when it is

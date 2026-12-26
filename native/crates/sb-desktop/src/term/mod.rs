@@ -53,6 +53,7 @@ use sb_core::term::ws::{Closed, FromHub, ToHub};
 use sb_core::term::{Need, TermError, TermRequest, TermTicket};
 use smol::channel::{Receiver, Sender};
 
+use crate::chatpage::ChatPage;
 use crate::state::{AppEvent, AppState};
 use crate::theme::{Theme, mix};
 use crate::ui::{self, MAC};
@@ -357,6 +358,8 @@ pub enum Start {
     Stopped(String),
     /// A job already started (New session with "Open its terminal").
     Job { id: String, machine: String, label: String, title: String },
+    /// An Antigravity chat the board doesn't have (from History): its page.
+    Talk { machine: String, sid: String, label: String, title: String },
     /// A shell on this computer (local.rs): no chat, no server, never on the board.
     Local(Profile),
     /// An account's own sign-in or sign-out (Accounts window): the agent's login runs on its machine in this tab,
@@ -445,6 +448,9 @@ fn login_ended(exit: Option<Option<i64>>) -> bool {
     matches!(exit, Some(Some(c)) if c != 255)
 }
 
+/// What a sign-in or installer tab says when its program ended with an error, or by Ctrl+C.
+const LOGIN_STOPPED: &str = "It stopped before it was done. What it said is above.";
+
 /// What a sign-in tab says when its link went before the program was done. `said`: the hub's own error.
 fn login_lost(said: Option<String>, closed: &Closed) -> String {
     match (said, closed) {
@@ -492,6 +498,9 @@ pub struct TermTab {
     prefer_bg: bool,
     /// A sign-in tab (Start::Login): the account it signs in, and the sign-in try that opened it.
     login: Option<(String, u64)>,
+    /// An Antigravity chat (#95): it has no terminal, so this tab shows its page and none of the rest runs.
+    talk: bool,
+    page: Option<Entity<ChatPage>>,
     /// Try again was clicked in a sign-in tab: the new try's tab takes its place when it opens.
     login_retry: bool,
     /// The program a test says runs here.
@@ -655,6 +664,8 @@ impl TermTab {
             url: None,
             prefer_bg: false,
             login: None,
+            talk: false,
+            page: None,
             login_retry: false,
             #[cfg(test)]
             test_busy: None,
@@ -752,6 +763,10 @@ impl TermTab {
                 tab.fill(&key, cx);
                 tab.resume(cx);
             }
+            Start::Stopped(key) if app.read(cx).snap.session(&key).is_some_and(|s| s.is_antigravity()) => {
+                tab.fill(&key, cx);
+                tab.connect(cx);
+            }
             Start::Stopped(key) => {
                 tab.fill(&key, cx);
                 // starred says so first: that is why its tab always comes back, restart or not
@@ -763,12 +778,21 @@ impl TermTab {
                 tab.machine = machine;
                 tab.label = label;
                 tab.title = if title.is_empty() { "New chat".into() } else { title };
+                tab.talk = app.read(cx).talk_job(&id);
                 tab.phase = Phase::Job(id);
+            }
+            Start::Talk { machine, sid, label, title } => {
+                tab.key = Some(format!("{machine}:{sid}"));
+                (tab.machine, tab.sid, tab.label, tab.title) = (machine, Some(sid), label, title);
+                tab.talk = true;
+                tab.connect(cx);
             }
             Start::Login { ticket, title, account, attempt } => {
                 tab.machine = ticket.machine.clone();
                 tab.label = ticket.label.clone().unwrap_or_default();
                 tab.title = title;
+                let m = tab.machine.clone();
+                tab.app.update(cx, |s, _| s.login_opened(&m, &account));
                 tab.login = Some((account, attempt));
                 tab.dial(&ticket, cx);
             }
@@ -791,7 +815,24 @@ impl TermTab {
             self.bg = s.bg_id.clone();
             self.title = s.topic.clone();
             self.url = s.url.clone();
+            self.talk = s.is_antigravity();
         }
+    }
+
+    /// The chat's page in place of a terminal. Nothing starts there: Antigravity itself starts with a message.
+    fn open_page(&mut self, cx: &mut Context<Self>) {
+        self.epoch += 1;
+        self.reviving = false;
+        match (&self.page, self.sid.clone()) {
+            (Some(_), _) => self.phase = Phase::Open,
+            (None, Some(sid)) => {
+                let (app, machine) = (self.app.clone(), self.machine.clone());
+                self.page = Some(cx.new(|cx| ChatPage::new(app, machine, sid, cx)));
+                self.phase = Phase::Open;
+            }
+            (None, None) => self.phase = Phase::Failed("Switchboard doesn't know which chat this is.".into()),
+        }
+        self.changed(cx);
     }
 
     /// The chat's live state (Working, Warm with its countdown, Cold), from the board's numbers and this terminal's
@@ -866,6 +907,10 @@ impl TermTab {
     /// shows on the tab again. Hidden, it gets no frame to notice by itself.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.close_colors(cx);
+        if let Some(p) = &self.page {
+            self.focused = false;
+            return p.update(cx, |p, _| p.hide());
+        }
         self.revive.hidden();
         // The blink stops where the tab is drawn, and it's not drawn now.
         self.blink_task = None;
@@ -1083,13 +1128,13 @@ impl TermTab {
     fn on_list(&mut self, cx: &mut Context<Self>) {
         if self.login_retry
             && let Some((account, attempt)) = &self.login
-            && let Some(why) = self.app.read(cx).login_refused(account, *attempt)
+            && let Some(no) = self.app.read(cx).login_refused(&self.machine, account, *attempt)
         {
             self.login_retry = false;
-            self.phase = Phase::Ended { note: why, retry: true, code: None };
+            self.phase = Phase::Ended { note: no.why, retry: no.again, code: None };
             return self.changed(cx);
         }
-        if self.local.is_some() {
+        if self.local.is_some() || self.page.is_some() {
             return;
         }
         match &self.phase {
@@ -1142,6 +1187,9 @@ impl TermTab {
     pub fn connect(&mut self, cx: &mut Context<Self>) {
         if self.login.is_some() {
             return self.login_again(cx);
+        }
+        if self.talk {
+            return self.open_page(cx);
         }
         self.patient = false;
         self.reviving = false;
@@ -1426,7 +1474,7 @@ impl TermTab {
         self.in_snapshot = false;
         self.apply_size(false);
         // coming back with a screen: keep this view's own scrollback, the hub sends only the screen
-        let conn = self.app.read(cx).core.term_connect(ticket, cols, rows, !self.has_output);
+        let conn = self.app.read(cx).core.term_connect(ticket, cols, rows, !self.has_output, self.login.is_some());
         self.conn = Some(conn.tx);
         self.fresh = true;
         self.phase = Phase::Dial;
@@ -1599,8 +1647,10 @@ impl TermTab {
                         // the link went first, the program went with it, so it says so and offers another try.
                         let said = self.exit_note.take().filter(|_| exit.is_none());
                         self.phase = if login_ended(exit) {
-                            let code = exit.flatten().filter(|c| *c != 0);
-                            Phase::Ended { note: "Done. You can close this tab.".into(), retry: false, code }
+                            // (Ctrl+C ends it with a code too)
+                            let failed = exit != Some(Some(0));
+                            let note = if failed { LOGIN_STOPPED } else { "Done. You can close this tab." };
+                            Phase::Ended { note: note.into(), retry: failed, code: None }
                         } else {
                             Phase::Ended { note: login_lost(said, &c), retry: true, code: None }
                         };
@@ -1887,6 +1937,9 @@ impl TermTab {
     /// Resume and open: the resume job first; `on_app` asks for the ticket when it ends. What is typed until the
     /// chat is attached waits for it.
     pub fn resume(&mut self, cx: &mut Context<Self>) {
+        if self.talk {
+            return self.open_page(cx);
+        }
         let Some(key) = self.key.clone() else { return };
         self.epoch += 1;
         // keys typed a moment ago at a parked tab whose chat turned out to be stopped still wait (`took_ticket`)
@@ -2021,6 +2074,9 @@ impl TermTab {
     /// Pastes `text`, a path (a bracketed paste, no Enter), once the chat is ready for it. A tab that doesn't open in
     /// a couple of minutes gets nothing, and a notice says so with the path.
     pub fn paste_when_open(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(p) = &self.page {
+            return p.update(cx, |p, cx| p.add_text(&text, cx));
+        }
         cx.spawn(async move |this, cx| {
             for ticks in 0.. {
                 let step = this.update(cx, |t, cx| {
@@ -2066,7 +2122,8 @@ impl TermTab {
     }
 
     fn on_app(&mut self, ev: &AppEvent, cx: &mut Context<Self>) {
-        if let (true, AppEvent::OpenLogin { account, .. }) = (self.login_retry, ev)
+        if let (true, AppEvent::OpenLogin { account, ticket, .. }) = (self.login_retry, ev)
+            && ticket.machine == self.machine
             && self.login.as_ref().is_some_and(|(a, _)| a == account)
         {
             return cx.emit(TermEvent::Close);
@@ -2106,12 +2163,27 @@ impl TermTab {
         }
     }
 
+    /// The question that keeps this Install or Update tab from trying again: that agent's chats run there.
+    fn setup_question(&self, cx: &App) -> Option<crate::state::SetupAsk> {
+        let (account, attempt) = self.login.as_ref()?;
+        let ended = matches!(self.phase, Phase::Ended { retry: true, .. });
+        self.app.read(cx).setup_asks_tab(&self.machine, account, *attempt).filter(|_| ended).cloned()
+    }
+
     /// What Enter (or the card's main button) does when the terminal is not attached.
     fn primary(&mut self, cx: &mut Context<Self>) {
         if self.reconnect.is_some() {
             return self.reconnect_now(cx);
         }
+        if let Some(ask) = self.setup_question(cx) {
+            // read on this very card, so it goes on
+            self.login_retry = true;
+            self.phase = Phase::Ticket;
+            self.app.update(cx, |s, cx| s.setup_run(ask.machine, ask.agent, ask.op, true, cx));
+            return self.changed(cx);
+        }
         match &self.phase {
+            Phase::Ended { .. } if self.sign_in_took(cx) == Some(Some(true)) => {} // (its card says Finished)
             Phase::Ended { retry: true, .. } | Phase::Failed(_) | Phase::Need { need: Need::Offline, .. } => {
                 self.connect(cx)
             }
@@ -2978,6 +3050,29 @@ impl TermTab {
         }
     }
 
+    /// For a sign-in tab, whether somebody is signed in there now, if that's known. None: not a sign-in.
+    fn sign_in_took(&self, cx: &App) -> Option<Option<bool>> {
+        let (account, attempt) = self.login.as_ref()?;
+        let agy = account == sb_core::talk::ANTIGRAVITY;
+        if *attempt == 0 || account.contains(':') || (agy && *attempt != 1) {
+            return None; // a sign-out, an installer
+        }
+        Some(self.app.read(cx).sign_in_took(&self.machine, account, *attempt))
+    }
+
+    /// The card of a sign-in or installer tab that ended.
+    fn login_card(&self, note: &str, retry: bool, cx: &App) -> (String, String, Option<&'static str>) {
+        let (title, body) = match self.sign_in_took(cx) {
+            // (however its program ended: Ctrl+C is a way to leave it, too)
+            Some(Some(true)) => return ("Finished".into(), "You're signed in. You can close this tab.".into(), None),
+            _ if retry => return ("Couldn't finish".into(), ensure_stop(note), Some("Try again")),
+            Some(Some(false)) => ("Couldn't finish", "Nobody is signed in there yet."),
+            Some(None) => ("The sign-in ended", "Settings shows if it worked."),
+            None => ("Finished", note),
+        };
+        (title.into(), body.into(), None)
+    }
+
     fn card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let label = if self.label.is_empty() { self.machine.clone() } else { self.label.clone() };
         if self.reconnect.is_some() {
@@ -2988,6 +3083,9 @@ impl TermTab {
             // the process ended and the list has not said why yet: no "Detached" for a chat Switchboard stopped
             return None;
         }
+        let asked = self.setup_question(cx).map(|a| {
+            (format!("{} {} on {label}?", a.op.label(), a.agent.name()), ensure_stop(&a.why), Some(a.op.anyway()))
+        });
         let (title, body, main): (String, String, Option<&str>) = match &self.phase {
             // a parked tab connects the moment it shows: nothing to say or to ask
             Phase::Open | Phase::Parked => return None,
@@ -3032,13 +3130,13 @@ impl TermTab {
                 let body = if self.reviving {
                     reviving_text(self.ahead.state(Instant::now()), &step)
                 } else {
-                    format!("{}. The terminal opens as soon as it's running.", step.trim_end_matches('.'))
+                    let what = if self.talk { "chat" } else { "terminal" };
+                    format!("{}. The {what} opens as soon as it's running.", step.trim_end_matches('.'))
                 };
                 (title, body, None)
             }
-            Phase::Ended { note, retry: true, .. } if self.login.is_some() => {
-                ("Couldn't finish".into(), ensure_stop(note), Some("Try again"))
-            }
+            Phase::Ended { .. } if asked.is_some() => asked.unwrap_or_default(),
+            Phase::Ended { note, retry, .. } if self.login.is_some() => self.login_card(note, *retry, cx),
             Phase::Ended { note, retry, code: Some(_) } => {
                 ("Process exited".into(), note.clone(), retry.then_some("Restart"))
             }
@@ -3667,7 +3765,7 @@ fn web(u: &str) -> bool {
 }
 
 /// A server message as the first sentence of a card.
-fn ensure_stop(s: &str) -> String {
+pub(crate) fn ensure_stop(s: &str) -> String {
     let s = s.trim();
     if s.ends_with(['.', '!', '?']) { s.to_string() } else { format!("{s}.") }
 }
@@ -3700,6 +3798,12 @@ impl Render for TermTab {
             cx.defer(move |cx| {
                 let _ = me.update(cx, |t, cx| t.unpark(cx));
             });
+        }
+        if let Some(page) = self.page.clone() {
+            if self.focus.is_focused(window) {
+                page.update(cx, |p, cx| p.focus(window, cx));
+            }
+            return div().id("term-tab").track_focus(&self.focus).size_full().child(page);
         }
         let t = Theme::get(cx);
         let pal = colors::current(cx);
@@ -4489,14 +4593,16 @@ mod local_tests {
 #[cfg(test)]
 mod login_tests {
     use super::*;
-    use crate::state::{SignIn, SignInState, init_for_test};
+    use crate::state::{SetupAsk, SignIn, SignInState, init_for_test};
     use gpui::TestAppContext;
+    use sb_core::accounts::Agent;
+    use sb_core::setup::Op;
 
     /// Try 7 of signing "work" in waits, and its tab is open.
     fn signing_in(cx: &mut TestAppContext) -> (Entity<AppState>, Entity<TermTab>) {
         let app = cx.update(init_for_test);
         app.update(cx, |s, _| {
-            s.sign_in = Some(SignIn {
+            s.sign_ins.push(SignIn {
                 account: "work".into(),
                 machine: "studio".into(),
                 name: "Work".into(),
@@ -4512,6 +4618,7 @@ mod login_tests {
                 let start =
                     Start::Job { id: "j".into(), machine: "studio".into(), label: "Studio".into(), title: "".into() };
                 let mut t = TermTab::new(start, cx);
+                t.machine = "studio".into();
                 t.login = Some(("work".into(), 7));
                 t.phase = Phase::Open;
                 t
@@ -4530,11 +4637,11 @@ mod login_tests {
     #[gpui::test]
     fn closing_the_tab_ends_the_wait_at_once(cx: &mut TestAppContext) {
         let (app, tab) = signing_in(cx);
-        assert!(app.read_with(cx, |s, _| s.sign_in_waiting("work")));
+        assert!(app.read_with(cx, |s, _| s.sign_in_waiting("studio", "work")));
         tab.update(cx, |t, cx| t.closed(cx));
-        assert!(!app.read_with(cx, |s, _| s.sign_in_waiting("work")), "Sign in works again right away");
+        assert!(!app.read_with(cx, |s, _| s.sign_in_waiting("studio", "work")), "Sign in works again right away");
         cx.run_until_parked();
-        let state = app.read_with(cx, |s, _| s.sign_in.clone().unwrap().state);
+        let state = app.read_with(cx, |s, _| s.sign_ins[0].state.clone());
         assert!(matches!(state, SignInState::Failed(_)), "{state:?}");
     }
 
@@ -4559,15 +4666,159 @@ mod login_tests {
     }
 
     #[gpui::test]
+    fn a_cancelled_sign_in_or_a_failed_install_never_says_done(cx: &mut TestAppContext) {
+        for login in [("work", 7), (sb_core::talk::ANTIGRAVITY, 1), ("setup:codex", 2)] {
+            let (_, tab) = signing_in(cx);
+            tab.update(cx, |t, _| t.login = Some((login.0.into(), login.1)));
+            let last = vec![FromHub::Exit { code: Some(130), note: None }, FromHub::Closed(Closed::Normal)];
+            assert_eq!(end(&tab, last, cx), Phase::Ended { note: LOGIN_STOPPED.into(), retry: true, code: None });
+        }
+        // a program that ends well without a sign-in: the account decides
+        let (app, tab) = signing_in(cx);
+        end(&tab, vec![FromHub::Exit { code: Some(0), note: None }, FromHub::Closed(Closed::Normal)], cx);
+        let title = |retry, cx: &mut TestAppContext| tab.read_with(cx, |t, cx| t.login_card("x", retry, cx).0);
+        assert_eq!(title(false, cx), "The sign-in ended", "not known yet");
+        app.update(cx, |s, _| s.sign_ins[0].state = SignInState::Failed("Sign-in didn't finish.".into()));
+        assert_eq!(title(false, cx), "Couldn't finish");
+        assert_eq!(title(true, cx), "Couldn't finish");
+        app.update(cx, |s, _| s.sign_ins[0].state = SignInState::Done);
+        assert_eq!(title(false, cx), "Finished");
+        assert_eq!(title(true, cx), "Finished", "signed in, then left with Ctrl+C");
+        tab.update(cx, |t, cx| t.primary(cx));
+        assert_eq!(app.read_with(cx, |s, _| s.sign_ins[0].attempt), 7, "Enter starts no second one");
+    }
+
+    #[gpui::test]
+    fn antigravitys_sign_in_opens_one_tab(cx: &mut TestAppContext) {
+        let (app, tab) = signing_in(cx);
+        let agy = |s: &mut AppState, cx: &mut Context<AppState>| {
+            s.agy_open("studio".into(), sb_core::talk::AgyRun::SignIn, cx);
+            s.agy_opening("studio")
+        };
+        tab.update(cx, |t, _| t.login = Some((sb_core::talk::ANTIGRAVITY.into(), 1)));
+        app.update(cx, |s, cx| {
+            s.login_opened("studio", sb_core::talk::ANTIGRAVITY);
+            assert!(!agy(s, cx) && s.agy_signing("studio") && !s.agy_signing("laptop"));
+        });
+        tab.update(cx, |t, cx| t.closed(cx));
+        app.update(cx, |s, cx| assert!(!s.agy_signing("studio") && agy(s, cx), "and again once that tab is over"));
+
+        // an installer, the same
+        let run = |s: &mut AppState, cx: &mut Context<AppState>| {
+            s.setup_run("studio".into(), sb_core::accounts::Agent::Codex, sb_core::setup::Op::Update, false, cx);
+            s.test_setup.len()
+        };
+        app.update(cx, |s, cx| {
+            s.login_opened("studio", "setup:codex");
+            assert_eq!(run(s, cx), 0);
+            s.login_closed("studio", "setup:codex", 3, cx);
+            assert_eq!(run(s, cx), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn an_old_failure_goes_once_the_account_is_signed_in(cx: &mut TestAppContext) {
+        let (app, _) = signing_in(cx);
+        app.update(cx, |s, _| {
+            s.sign_ins[0].state = SignInState::Failed("Sign-in didn't finish".into());
+            let mut list = |on: bool| {
+                let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [],
+                    "accounts": [{"id": "work", "name": "Work", "signed_in": on}]}]});
+                s.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), AppState::now());
+                s.settle_sign_ins();
+                s.sign_in_error("studio", "work").is_some()
+            };
+            assert!(list(false), "still signed out: the reason stays");
+            assert!(!list(true));
+            assert!(!list(false), "and doesn't come back when it's signed out later");
+        });
+    }
+
+    #[gpui::test]
     fn try_again_after_a_lost_link_starts_a_new_sign_in(cx: &mut TestAppContext) {
         let (app, tab) = signing_in(cx);
         end(&tab, vec![FromHub::Closed(Closed::Lost("The terminal hub stopped answering.".into()))], cx);
         tab.update(cx, |t, cx| t.primary(cx));
-        assert!(app.read_with(cx, |s, _| s.sign_in_waiting("work") && s.sign_in.as_ref().unwrap().attempt != 7));
+        assert!(app.read_with(cx, |s, _| s.sign_in_waiting("studio", "work") && s.sign_ins[0].attempt != 7));
         // there is no server in a test: the new try can't start, and the tab says so and offers another
         cx.run_until_parked();
         let phase = tab.read_with(cx, |t, _| t.phase.clone());
         assert!(matches!(phase, Phase::Ended { retry: true, .. }), "{phase:?}");
+    }
+
+    #[gpui::test]
+    fn the_same_account_signs_in_on_several_computers_at_once(cx: &mut TestAppContext) {
+        let (app, tab) = signing_in(cx);
+        let a = crate::accounts::blank("work");
+        app.update(cx, |s, cx| {
+            s.start_sign_in("studio".into(), &a, None, cx);
+            assert_eq!((s.sign_ins.len(), s.sign_ins[0].attempt), (1, 7), "the one that waits there stays");
+            s.start_sign_in("laptop".into(), &a, None, cx);
+            assert!(s.sign_in_waiting("laptop", "work") && s.sign_in_waiting("studio", "work"));
+        });
+        // the laptop's is refused (no server in a test), and Studio's goes on
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            assert!(s.sign_in_error("laptop", "work").is_some());
+            assert!(s.sign_in_waiting("studio", "work") && s.sign_in_error("studio", "work").is_none());
+        });
+        tab.update(cx, |t, cx| t.closed(cx));
+        assert!(!app.read_with(cx, |s, _| s.sign_in_waiting("studio", "work")));
+    }
+
+    /// An Update tab of Claude Code on Studio whose link dropped.
+    fn update_dropped(cx: &mut TestAppContext) -> (Entity<AppState>, Entity<TermTab>) {
+        let (app, tab) = signing_in(cx);
+        tab.update(cx, |t, _| t.login = Some(("setup:claude".into(), 3)));
+        end(&tab, vec![FromHub::Closed(Closed::Lost("The terminal hub stopped answering.".into()))], cx);
+        (app, tab)
+    }
+
+    #[gpui::test]
+    fn try_again_on_an_update_looks_before_it_starts_one(cx: &mut TestAppContext) {
+        let (app, tab) = update_dropped(cx);
+        tab.update(cx, |t, cx| t.primary(cx));
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |s, _| s.test_setup.is_empty()), "that computer couldn't be asked: nothing starts");
+        assert!(matches!(tab.read_with(cx, |t, _| t.phase.clone()), Phase::Ended { retry: true, .. }));
+
+        // it ran to its end: said, and no second one
+        app.update(cx, |s, cx| {
+            s.setup_from.insert("studio:claude".into(), Some("2.1.4".into()));
+            s.setup_looked("studio".into(), Agent::Claude, Op::Update, Some("2.1.5".into()), cx);
+            assert!(s.test_setup.is_empty());
+            let said = s.login_refused("studio", "setup:claude", 3).unwrap();
+            assert!(!said.again && said.why.contains("2.1.5"), "{said:?}");
+            assert!(s.login_refused("laptop", "setup:claude", 3).is_none());
+            // the version it had, or none to go by: Update again, with the server's question first
+            for now in [Some("2.1.4".to_string()), None] {
+                s.test_setup.clear();
+                s.agy_busy.clear();
+                s.setup_looked("studio".into(), Agent::Claude, Op::Update, now, cx);
+                assert!(s.test_setup.len() == 1 && s.test_setup[0].get("anyway").is_none());
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn the_question_in_an_update_tab_can_be_answered_there(cx: &mut TestAppContext) {
+        let (app, tab) = update_dropped(cx);
+        tab.update(cx, |t, _| t.login_retry = true);
+        app.update(cx, |s, cx| {
+            let why = "2 chats are running on Studio.".to_string();
+            s.setup_question(SetupAsk { machine: "studio".into(), agent: Agent::Claude, op: Op::Update, why });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        tab.read_with(cx, |t, cx| assert!(t.setup_question(cx).is_some() && !t.login_retry));
+        tab.update(cx, |t, cx| t.primary(cx));
+        app.read_with(cx, |s, _| assert!(s.test_setup.len() == 1 && s.test_setup[0]["anyway"] == true));
+        // it was refused: said, and Try again looks again instead of going on by itself
+        cx.run_until_parked();
+        tab.read_with(cx, |t, cx| assert!(t.setup_question(cx).is_none()));
+        tab.update(cx, |t, cx| t.primary(cx));
+        cx.run_until_parked();
+        assert_eq!(app.read_with(cx, |s, _| s.test_setup.len()), 1);
     }
 
     #[gpui::test]

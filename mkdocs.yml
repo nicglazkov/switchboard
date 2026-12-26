@@ -151,6 +151,7 @@ nav:
       - Continue on another computer: features/continue-on-another-computer.md
       - Chats sent by Claude: features/chats-sent-by-claude.md
       - Tidy up: features/tidy-up.md
+      - The harbor: features/harbor.md
   - Tools:
       - Terminals: terminals.md
       - History and files: history-files.md

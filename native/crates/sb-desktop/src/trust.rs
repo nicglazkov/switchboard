@@ -31,6 +31,19 @@ pub fn words(shown: &str, declined: bool, on: &str, what: &str) -> Words {
     }
 }
 
+/// The same question for an Antigravity chat.
+pub fn antigravity(shown: &str, on: &str) -> Words {
+    let folder = if shown.is_empty() { "this folder" } else { shown };
+    Words {
+        title: format!("Let Antigravity work in {folder}?"),
+        body: format!(
+            "Antigravity hasn't worked in this folder on {on} yet. If you say yes, it can read and change the files in it. That covers only this folder and the ones inside it."
+        ),
+        declined: None,
+        yes: "Yes, start the chat".into(),
+    }
+}
+
 /// The card itself, with its two buttons. The caller places it (over the board, or over the New sheet).
 pub fn card(
     t: &Theme,

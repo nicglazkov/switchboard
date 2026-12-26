@@ -34,8 +34,18 @@ impl V3 {
         if l > 0. { self * (1. / l) } else { self }
     }
 
+    pub fn lerp(self, to: V3, t: f32) -> V3 {
+        self + (to - self) * t
+    }
+
     pub fn arr(self) -> [f32; 3] {
         [self.x, self.y, self.z]
+    }
+}
+
+impl From<[f32; 3]> for V3 {
+    fn from([x, y, z]: [f32; 3]) -> V3 {
+        v3(x, y, z)
     }
 }
 
@@ -122,6 +132,11 @@ impl M4 {
     /// A square box of half width `r`, depth 0 to 1.
     pub fn ortho(r: f32, n: f32, f: f32) -> M4 {
         M4([[1. / r, 0., 0., 0.], [0., 1. / r, 0., 0.], [0., 0., 1. / (n - f), 0.], [0., 0., n / (n - f), 1.]])
+    }
+
+    /// How much it stretches things at most.
+    pub fn most(&self) -> f32 {
+        self.0[..3].iter().map(|c| c[0].hypot(c[1]).hypot(c[2])).fold(0., f32::max)
     }
 
     pub fn point(&self, p: V3) -> V3 {

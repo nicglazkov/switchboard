@@ -15,6 +15,9 @@ into <dest>.incoming):
       hashes every artifact, checks latest.json agrees (it is kept byte for byte, so its
       signature still holds), fills the page template, writes SHA256SUMS, and replaces <dest>
       with the new folder in two renames, so the server never serves a half copied page.
+      The page that was there stays in <dest>.previous.
+  python3 - undo --dest DIR [--node DIR]
+      puts <dest>.previous back, and the node folder that went out with the same version (publish.sh --undo).
 """
 import argparse
 import base64
@@ -204,9 +207,69 @@ def sign_main(argv):
         f.write(sign(a.key, data) + '\n')
 
 
+def page_version(folder):
+    """The version a published page offers, or ''."""
+    try:
+        with open(os.path.join(folder, 'latest.json'), encoding='utf-8') as f:
+            return str(json.load(f).get('version') or '')
+    except (OSError, ValueError, AttributeError):
+        return ''
+
+
+def newer(a, b):
+    """Whether version a is a newer one than b, by their three numbers."""
+    a, b = (tuple(map(int, re.findall(r'\d+', re.split('[-+]', v)[0]))) for v in (a, b))
+    return a > b
+
+
+def node_version(folder):
+    """The version of the node folder publish-node.sh made, or ''."""
+    try:
+        with open(os.path.join(folder, 'VERSION'), encoding='utf-8') as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ''
+
+
+def go_back(folder):
+    """<folder>.previous takes the folder's place. What was there goes to <folder>.undone and not to .previous, so a
+    second undo can't publish it again."""
+    if os.path.isdir(folder):
+        shutil.rmtree(folder + '.undone', ignore_errors=True)
+        os.rename(folder, folder + '.undone')
+    os.rename(folder + '.previous', folder)
+
+
+def undo_main(argv):
+    ap = argparse.ArgumentParser(prog='publish_render.py undo')
+    ap.add_argument('--dest', required=True)
+    ap.add_argument('--node')
+    ap.add_argument('--version', required=True)
+    a = ap.parse_args(argv)
+    dest = safe_dir(a.dest)
+    was = page_version(dest)
+    # (with no page at all, the publish stopped between moving the old one away and the new one in)
+    if os.path.isdir(dest) and was != a.version:
+        print(f'the page offers {was or "no version that can be read"}, not {a.version}, so nothing was changed')
+        return
+    if not os.path.isdir(dest + '.previous'):
+        die(f'there is no earlier page to go back to ({dest}.previous). Nothing was changed')
+    # The node folder first, and only when it is from the version that is taken back: a publish that stopped halfway
+    # may not have got to it, and then its .previous is a version too old.
+    if a.node:
+        node = safe_dir(a.node)
+        if was and node_version(node) == was and os.path.isdir(node + '.previous'):
+            go_back(node)
+            print(f'the node folder is back to {node_version(node) or "the one before"}')
+        else:
+            print('the node folder was left as it is')
+    go_back(dest)
+    print(f'the page offers {page_version(dest) or "the version before"} again, not {a.version}')
+
+
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('manifest', 'sign'):
-        return (manifest_main if sys.argv[1] == 'manifest' else sign_main)(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] in ('manifest', 'sign', 'undo'):
+        return {'manifest': manifest_main, 'sign': sign_main, 'undo': undo_main}[sys.argv[1]](sys.argv[2:])
     ap = argparse.ArgumentParser()
     ap.add_argument('--dest', required=True)
     ap.add_argument('--base', required=True)
@@ -296,14 +359,23 @@ def main():
     if not os.path.isfile(latest_path + '.sig'):
         print('publish: latest.json is not signed, so no app will offer this version as an update')
 
-    # Swap: dest -> dest.previous, stage -> dest, then drop dest.previous.
-    if os.path.isdir(old):
-        shutil.rmtree(old)
-    if os.path.isdir(dest):
+    # (with no page at all, a publish stopped between the two renames below, and the page before is the one that counts)
+    was = page_version(dest if os.path.isdir(dest) else old)
+    if newer(was, a.version):
+        die(f'the page offers {was} already, which is newer than {a.version}, so nothing was changed. '
+            f'To go back, take that one back: publish.sh --undo {was}')
+
+    # Swap: dest -> dest.previous, stage -> dest. The page before stays, for undo. When this version is published a
+    # second time, the one that stays is still the version before it.
+    if os.path.isdir(dest) and page_version(dest) == a.version:
+        shutil.rmtree(dest + '.replaced', ignore_errors=True)
+        os.rename(dest, dest + '.replaced')
+    elif os.path.isdir(dest):
+        if os.path.isdir(old):
+            shutil.rmtree(old)
         os.rename(dest, old)
     os.rename(stage, dest)
-    if os.path.isdir(old):
-        shutil.rmtree(old)
+    shutil.rmtree(dest + '.replaced', ignore_errors=True)
 
     print(f'published {a.version} ({values["BUILT"]}) to {dest}')
     for line in sums:

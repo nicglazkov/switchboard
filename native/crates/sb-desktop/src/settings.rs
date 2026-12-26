@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+#[path = "settings_agents.rs"]
+mod agents_ui;
 #[path = "settings_devices.rs"]
 mod devices_ui;
 #[path = "settings_library.rs"]
@@ -304,6 +306,10 @@ pub struct SettingsView {
     edit: Option<Edit>,
     /// Remove asks twice (the second click within a few seconds).
     removing: Option<(String, f64)>,
+    /// The computer and agent whose Install or Update shows its command (settings_agents.rs).
+    agent_ask: Option<(String, sb_core::accounts::Agent)>,
+    /// Turning Google Antigravity chats off waits for a word, because there are some.
+    agy_off_ask: bool,
     adding: bool,
     add_os: &'static str,
     field: Entity<InputState>,
@@ -418,6 +424,8 @@ impl SettingsView {
             order: None,
             edit: None,
             removing: None,
+            agent_ask: None,
+            agy_off_ask: false,
             addr,
             dev_relay,
             addr_err: None,
@@ -483,6 +491,7 @@ impl SettingsView {
         self.machine = None;
         self.picker = None;
         self.edit = None;
+        self.agy_off_ask = false;
         self.scroll.scroll_to_item(0);
         if s == Section::Library {
             self.app.update(cx, |s, cx| s.load_library(cx));
@@ -497,6 +506,7 @@ impl SettingsView {
         }
         self.section = Section::Machines;
         self.edit = None;
+        self.agy_off_ask = false;
         self.error = None;
         if self.picker.as_ref().is_some_and(|p| p.machine != name) {
             self.picker = None;
@@ -1612,60 +1622,52 @@ impl SettingsView {
         } else {
             "Shows up once it's online."
         };
-        body = body.child(Self::group(
-            t,
-            "About this computer",
-            None,
-            vec![
-                Self::crow(
-                    t,
-                    "System",
-                    None,
-                    Some(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(t.dim)
-                            .child(if os.is_empty() { "Not known yet".to_string() } else { os.to_string() })
-                            .into_any_element(),
-                    ),
+        let mut about = vec![
+            Self::crow(
+                t,
+                "System",
+                None,
+                Some(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(t.dim)
+                        .child(if os.is_empty() { "Not known yet".to_string() } else { os.to_string() })
+                        .into_any_element(),
                 ),
-                Self::crow(
-                    t,
-                    "Id",
-                    Some("Switchboard's own name for it. It never changes.".into()),
-                    Some(
-                        div()
-                            .font_family(NUM)
-                            .text_size(px(13.))
-                            .text_color(t.dim)
-                            .child(name.clone())
-                            .into_any_element(),
-                    ),
+            ),
+            Self::crow(
+                t,
+                "Id",
+                Some("Switchboard's own name for it. It never changes.".into()),
+                Some(
+                    div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(name.clone()).into_any_element(),
                 ),
-                Self::crow(t, "Connection", Some(how), None),
-                Self::crow(
-                    t,
-                    "Claude Code",
-                    if v.claude.is_none() { Some(unknown.into()) } else { None },
-                    v.claude.clone().map(|c| {
-                        div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element()
-                    }),
-                ),
-                Self::crow(
-                    t,
-                    "Switchboard agent",
-                    if v.agent.is_none() {
-                        Some(unknown.into())
-                    } else {
-                        Some("The build running there, to compare computers.".into())
-                    },
-                    v.agent.clone().map(|c| {
-                        div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element()
-                    }),
-                ),
-            ],
-        ));
+            ),
+            Self::crow(t, "Connection", Some(how), None),
+            Self::crow(
+                t,
+                "Switchboard agent",
+                if v.agent.is_none() {
+                    Some(unknown.into())
+                } else {
+                    Some("The build running there, to compare computers.".into())
+                },
+                v.agent
+                    .clone()
+                    .map(|c| div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element()),
+            ),
+        ];
+        if !self.app.read(cx).snap.machine(&name).is_some_and(agents_ui::says_claude) {
+            let version = v
+                .claude
+                .clone()
+                .map(|c| div().font_family(NUM).text_size(px(13.)).text_color(t.dim).child(c).into_any_element());
+            about.insert(3, Self::crow(t, "Claude Code", v.claude.is_none().then(|| unknown.into()), version));
+        }
+        body = body.child(Self::group(t, "About this computer", None, about));
 
+        // Install, Update, Sign in
+        body = body.children(self.agents_group(t, &name, cx));
         // Claude folder
         body = body.child(self.folder_group(t, &m, focused, cx));
         // Beyond it: Anywhere in home

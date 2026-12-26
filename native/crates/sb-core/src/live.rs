@@ -154,7 +154,7 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
     let cache_detail = match cache_kind {
         LiveKind::Warm => format!("cache good for {}", clock(left)),
         LiveKind::Cold => format!("next message re-reads {k}"),
-        _ if s.ctx > 0 && !s.is_codex() => "cache ?".to_string(),
+        _ if s.ctx > 0 && s.is_claude() => "cache ?".to_string(),
         _ => String::new(),
     };
     let word = if hint {
@@ -193,7 +193,7 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
         _ => match cache {
             Cache::Warm => (Some("warm"), LiveKind::Warm),
             Cache::Cold => (Some("cold"), LiveKind::Cold),
-            Cache::Unknown if s.ctx > 0 && !s.is_codex() => (Some("cache ?"), LiveKind::Idle),
+            Cache::Unknown if s.ctx > 0 && s.is_claude() => (Some("cache ?"), LiveKind::Idle),
             Cache::Unknown => (None, LiveKind::Idle),
         },
     };
@@ -204,7 +204,7 @@ pub fn live(s: &Session, now: f64, link: bool, last_out: Option<f64>) -> Live {
     let cache_tag = match cache {
         _ if s.ctx == 0 => None,
         // A Codex model whose cache time is not known never gets one: a question mark that stays says nothing.
-        Cache::Unknown if s.is_codex() => None,
+        Cache::Unknown if !s.is_claude() => None,
         Cache::Warm => Some(CacheTag {
             kind: LiveKind::Warm,
             word: "Warm",

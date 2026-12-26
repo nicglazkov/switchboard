@@ -69,9 +69,11 @@ LATER = (('stop-check-2026-12', ('ai_stop_check',)),)
 LATER_KEYS = tuple(k for _, keys in LATER for k in keys)
 # Options that start off on every server, new or not: an install only has one once the user turns it on.
 OFF_KEYS = ('setup_shared_context', 'setup_own_codex')
+SENT = KEYS + ('antigravity', 'compact_at', 'summary_model')  # what a poll tells the computers
 MIGRATIONS = (MIGRATION,) + tuple(name for name, _ in LATER)
 # In prefs.json: true where whatever is on was chosen, because the settings started off or the person was asked. Installs
 # from before #276 was fixed don't have it, and are asked once whether to keep what that bug turned on (asked).
+UNSENT = 'options_unsent'  # in prefs.json: the names in SENT nobody chose on this server yet, so no computer is told of them
 ANSWERED = 'opt_in_answered'
 ASK_KEYS = tuple(k for k in KEYS if k not in OFF_KEYS)  # what the bug turned on
 ANSWERS = ('keep', 'off')
@@ -221,10 +223,32 @@ def clean(d):
     return {k: d.get(k) is True for k in KEYS}
 
 
+def sent(prefs, wait=()):
+    """What every computer's helper hears of them, without the ones in `wait`. One setting of the server, `antigravity`,
+    is two of the helper's: chats with it, and its questions as answer cards."""
+    on = prefs.get('antigravity') is True
+    return dict({k: v for k, v in clean(prefs).items() if k not in wait}, **({} if 'antigravity' in wait else {'acp_chats': on, 'acp_cards': on}))
+
+
+def unsent(raw):
+    """The settings nobody chose on this server yet, from prefs.json as read. Only a server that started without one has any."""
+    v = raw.get(UNSENT)
+    return [k for k in SENT if k in v] if isinstance(v, list) else []
+
+
+def still_unsent(raw, body, answered=False):
+    """unsent() after a save of `body`. `answered`: someone was shown every optional setting. The switch for long chats
+    shows its size with it, so choosing the switch chooses the size too."""
+    now = set(body) | (set(KEYS) if answered else set())
+    if 'setup_compact_window' in now:
+        now.add('compact_at')
+    return [k for k in unsent(raw) if k not in now]
+
+
 def fresh():
     """prefs.json for a new server: everything optional off, notifications too, and nothing left to migrate or mention."""
     return dict(clean({}), notify={k: False for k in NOTIFY_KEYS}, migrations=list(MIGRATIONS), options_seen=list(SETUP_KEYS),
-                **{ANSWERED: True})
+                **{ANSWERED: True, UNSENT: list(SENT)})
 
 
 def migrate(stored, existing):
@@ -330,11 +354,15 @@ def setup_changes(raw, body):
     return out
 
 
-def view(opts, push_ready, notify=None, compact=None, push=None):
+NOT_CHOSEN = 'Not chosen here yet, so your computers keep what they have. '
+
+
+def view(opts, push_ready, notify=None, compact=None, push=None, wait=()):
     """GET /api/prefs: each option with its words, the compact window with its range and stops, and whether
-    notifications are set up."""
+    notifications are set up. `wait`: unsent()."""
     at = compact_at(compact)
-    return {'options': [dict(o, on=bool(opts.get(o['key']))) for o in listed(OPTIONS, at)],
+    return {'options': [dict(o, on=bool(opts.get(o['key'])), chosen=o['key'] not in wait,
+                             explain=(NOT_CHOSEN if o['key'] in wait else '') + o['explain']) for o in listed(OPTIONS, at)],
             'compact': {'at': at, 'on': bool(opts.get('setup_compact_window')), 'min': COMPACT_MIN, 'max': COMPACT_MAX,
                         'recommended': COMPACT_DEFAULT, 'stops': list(COMPACT_STOPS)},
             'notify_kinds': [{'key': k, 'label': label, 'explain': what, 'on': notify_clean(notify)[k]} for k, label, what in NOTIFY],

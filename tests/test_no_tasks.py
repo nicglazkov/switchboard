@@ -5,6 +5,8 @@ from unittest import mock
 from tests import no_tasks
 from tests.helpers import ROOT, fresh_sb
 from tests.test_install_server import Scripts
+sys.path.insert(0, str(ROOT / 'server'))
+import addresses  # noqa: E402
 
 
 class NoTasksTest(unittest.TestCase):
@@ -32,6 +34,21 @@ class NoTasksTest(unittest.TestCase):
                 said = self.asked(lambda: r.append(subprocess.run([first, 'sbt-none'], env={}, capture_output=True)))
                 self.assertEqual((said.strip(), r[0].returncode), (f'{t} sbt-none', 0), first)
         self.assertEqual(subprocess.run(['schtasks', '/Query', '/TN', 'sbt-none'], env={}).returncode, 1)
+
+    def test_the_real_tailscale_is_never_started(self):
+        # as the server looks for it: on PATH, and then the Mac's app, whose command is the app itself
+        code = ('import sys\nsys.path.insert(0, "server")\nimport addresses\n'
+                'a = addresses.Addresses(1)\na.which = lambda n: sys.argv[1] == "path"\na.exists = lambda p: True\n'
+                'print([a.tailscale_status()])')
+        for where in ('path', 'app'):
+            r = []
+            said = self.asked(lambda: r.append(subprocess.run([sys.executable, '-c', code, where], cwd=ROOT, capture_output=True, text=True)))
+            self.assertEqual((said.strip(), r[0].stdout.strip()), ('tailscale status --json', "['']"), (where, r[0].stderr))
+        no_tasks._expected.clear()
+        for first in ('tailscale', *addresses.PLACES['tailscale']):
+            r = subprocess.run([first, 'status', '--json'], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''), first)
+        self.assertEqual(no_tasks.unexpected(), [])  # asking is no reason to fail a test
 
     def test_a_python_that_a_test_starts_is_kept_away_too(self):
         code = "import subprocess; subprocess.run(['schtasks', '/run', '/tn', 'sbt-none'], check=True)"

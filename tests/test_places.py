@@ -7,6 +7,15 @@ from unittest import mock
 from tests.test_rpc import RpcBase, NOW
 
 
+def link(to, at):
+    try:
+        os.symlink(to, at)
+    except OSError as e:
+        if getattr(e, 'winerror', None) != 1314:
+            raise
+        raise unittest.SkipTest("this Windows account can't make symbolic links") from None
+
+
 class PlacesBase(RpcBase):
     def setUp(self):
         super().setUp()
@@ -42,7 +51,7 @@ class ResolveTest(PlacesBase):
                          self.home / 'Library' / 'Mobile Documents' / 'com~apple~CloudDocs' / 'Notes')
 
     def test_never_private_folders_absolute_paths_or_escapes(self):
-        os.symlink('/etc', self.home / 'Documents' / 'etc-link')
+        link('/etc', self.home / 'Documents' / 'etc-link')
         for bad in ('~/.ssh', '~/Documents/../.ssh', '~/Library', '~/Library/Keychains', '~/AppData/Roaming', '/etc',
                     'C:\\Windows', '~/Documents/etc-link', '~/../x', '~/nope', '@Nope', '~/a\x00b', 7):
             with self.subTest(bad=bad):
@@ -258,9 +267,9 @@ class PrivateByAnyNameTest(PlacesBase):
             self.assertIsNone(self.sb._below('/home/you', '/home/You/x'))
 
     def test_a_symlink_into_a_private_folder(self):
-        os.symlink(self.home / '.ssh', self.home / 'Documents' / 'keys')
-        os.symlink(self.home / 'Library' / 'Keychains', self.home / 'Documents' / 'chains')
-        os.symlink(self.home / 'Library' / 'Mobile Documents' / 'com~apple~CloudDocs', self.home / 'Documents' / 'cloud')
+        link(self.home / '.ssh', self.home / 'Documents' / 'keys')
+        link(self.home / 'Library' / 'Keychains', self.home / 'Documents' / 'chains')
+        link(self.home / 'Library' / 'Mobile Documents' / 'com~apple~CloudDocs', self.home / 'Documents' / 'cloud')
         for bad in ('~/Documents/keys', '~/Documents/chains'):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
@@ -290,7 +299,7 @@ class PrivateByAnyNameTest(PlacesBase):
         drive = (self.tmp / 'drive').resolve()
         (drive / '.secrets').mkdir(parents=True)
         (drive / '.secrets' / 'k.txt').write_text('private')
-        os.symlink(drive / '.secrets', drive / 'plain')
+        link(drive / '.secrets', drive / 'plain')
         with self.conf(places=[{'name': 'Data', 'path': str(drive)}]):
             with self.assertRaises(ValueError):
                 self.sb.resolve_folder('@Data/plain')
@@ -368,7 +377,7 @@ class HomeIsTheClaudeFolderTest(PlacesBase):
         self.assertFalse(self.rpc(verb='files', folder='Documents/site/.git')['ok'])
 
     def test_a_symlink_in_home_into_a_private_folder(self):
-        os.symlink(self.home / 'Library' / 'Keychains', self.home / 'chains')
+        link(self.home / 'Library' / 'Keychains', self.home / 'chains')
         with self.assertRaises(ValueError):
             self.sb.resolve_folder('chains')
         r = self.rpc(verb='files', folder='chains', name='login.txt')

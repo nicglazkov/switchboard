@@ -702,6 +702,17 @@ impl Client {
     /// A POST with the same headers as every other, returning the status and body unchecked, so the caller can
     /// read fields `check` drops (like /api/term's `need`).
     fn post_raw<B: Serialize>(&self, base: &str, path: &str, body: &B) -> Result<(u16, Vec<u8>), CoreError> {
+        self.post_raw_as(base, path, body, None)
+    }
+
+    /// `post_raw`, with the request's own id when it has one: the server gives a repeat its first answer.
+    fn post_raw_as<B: Serialize>(
+        &self,
+        base: &str,
+        path: &str,
+        body: &B,
+        id: Option<&str>,
+    ) -> Result<(u16, Vec<u8>), CoreError> {
         let mut r = self
             .agent
             .post(&format!("{base}{path}"))
@@ -709,9 +720,11 @@ impl Client {
             .timeout_global(Some(self.patience(path)))
             .build()
             .header("X-Switchboard", "1")
-            .header("Content-Type", "application/json")
-            .send_json(body)
-            .map_err(|e| post_failed(&e))?;
+            .header("Content-Type", "application/json");
+        if let Some(id) = id {
+            r = r.header("X-Request-Id", id);
+        }
+        let mut r = r.send_json(body).map_err(|e| post_failed(&e))?;
         let status = r.status().as_u16();
         let out = r.body_mut().read_to_vec().map_err(|e| post_failed(&e))?;
         Ok((status, out))
@@ -1298,20 +1311,33 @@ impl Client {
 
     /// POST /api/accounts op login or logout: the terminal ticket the agent's own sign-in runs in.
     pub fn account_login(&self, body: &serde_json::Value) -> Result<crate::term::TermTicket, CoreError> {
+        match self.agent_setup(body)? {
+            crate::setup::Reply::Ticket(t) => Ok(t),
+            crate::setup::Reply::Running(message) => Err(CoreError::Server { status: 409, message }),
+        }
+    }
+
+    /// POST /api/accounts op install or update: the ticket too, or that the agent's chats run there.
+    pub fn agent_setup(&self, body: &serde_json::Value) -> Result<crate::setup::Reply, CoreError> {
         self.with_base(|base| {
+            // (ok:false with a question in it is no error, so this comes before the check)
+            let (status, raw) = self.post_raw(base, "/api/accounts", body)?;
+            if let Some(why) = crate::setup::running(&raw) {
+                return Ok(crate::setup::Reply::Running(why));
+            }
+            check(status, &raw)?;
             let r: crate::accounts::ApiAccountReply =
-                serde_json::from_slice(&self.post_json(base, "/api/accounts", body)?)
-                    .map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
+                serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))?;
             let ws =
                 r.ws.filter(|w| !w.is_empty())
                     .ok_or_else(|| CoreError::Bad("The server sent no terminal address.".into()))?;
-            Ok(crate::term::TermTicket {
+            Ok(crate::setup::Reply::Ticket(crate::term::TermTicket {
                 ws: crate::term::absolute_ws(&ws, base),
                 bg: r.bg.filter(|b| !b.is_empty()),
                 title: None,
                 machine: r.machine.unwrap_or_default(),
                 label: r.label.filter(|l| !l.is_empty()),
-            })
+            }))
         })
     }
 
@@ -1457,6 +1483,54 @@ impl Client {
 
     pub fn new_session(&self, req: &NewRequest) -> Result<ApiPostReply, CoreError> {
         self.with_base(|base| parse_reply(&self.post_json(base, "/api/new", req)?))
+    }
+
+    /// `new_session` with an id for the request, so that sending it again starts nothing twice.
+    pub fn new_session_once(&self, req: &NewRequest, id: &str) -> Result<ApiPostReply, CoreError> {
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/new", req, Some(id))?;
+            check(status, &out)?;
+            parse_reply(&out)
+        })
+    }
+
+    /// GET /api/transcript/<machine>/<sid>
+    pub fn transcript(
+        &self,
+        machine: &str,
+        sid: &str,
+        after: Option<u64>,
+        before: Option<u64>,
+    ) -> Result<crate::talk::ApiTranscript, CoreError> {
+        let at = match (after, before) {
+            (Some(n), _) => format!("?after={n}"),
+            (None, Some(n)) => format!("?before={n}"),
+            (None, None) => String::new(),
+        };
+        self.get_json(&format!("/api/transcript/{}/{}{at}", enc(machine), enc(sid)))
+    }
+
+    /// GET /api/asks/<machine>/<sid>
+    pub fn requests(&self, machine: &str, sid: &str) -> Result<crate::talk::ApiRequests, CoreError> {
+        self.get_json(&format!("/api/asks/{}/{}", enc(machine), enc(sid)))
+    }
+
+    /// POST /api/answer. The same answer twice goes in once.
+    pub fn answer(&self, machine: &str, sid: &str, id: &str, choice: crate::talk::Choice) -> Result<(), CoreError> {
+        let body = serde_json::json!({"machine": machine, "sid": sid, "id": id, "choice": choice.key()});
+        self.with_base(|base| self.post_json(base, "/api/answer", &body).map(|_| ()))
+    }
+
+    /// POST /api/message: a job. `id` is the message's own.
+    pub fn message(&self, machine: &str, sid: &str, text: &str, id: &str) -> Result<ApiPostReply, CoreError> {
+        let body = serde_json::json!({"machine": machine, "sid": sid, "text": text, "id": id});
+        self.with_base(|base| parse_reply(&self.post_json(base, "/api/message", &body)?))
+    }
+
+    /// POST /api/interrupt
+    pub fn interrupt(&self, machine: &str, sid: &str) -> Result<(), CoreError> {
+        let body = serde_json::json!({"machine": machine, "sid": sid});
+        self.with_base(|base| self.post_json(base, "/api/interrupt", &body).map(|_| ()))
     }
 
     pub fn continue_session(&self, req: &ContinueRequest) -> Result<ApiPostReply, CoreError> {

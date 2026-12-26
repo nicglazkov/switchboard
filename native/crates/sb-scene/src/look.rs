@@ -1,35 +1,32 @@
 //! How it's lit: every number that changes the look and not the shapes. Matched to the preview (design-lab/setup).
 
 use crate::math::{V3, hex, v3};
+use crate::scene::Optics;
 
+#[derive(Debug, Clone, Copy)]
 pub struct Light {
-    pub color: u32,
-    pub power: f32,
     /// Which way it is from the middle of the scene, and how far.
     pub dir: V3,
     pub far: f32,
-    /// How wide it is. Wider makes softer shadows.
+    /// How wide it is. Wider makes softer shadows. The sun's comes from the scene's `Optics`.
     pub wide: f32,
     /// The width of its shadow picture.
     pub map: u32,
 }
 
-pub const SUN: Light =
-    Light { color: 0xfff8ed, power: 3.9, dir: v3(-0.55, 0.6, 0.55), far: 15., wide: 0.42, map: 2048 };
-pub const SKY: Light = Light { color: 0xdce9ff, power: 1.25, dir: v3(0.1, 0.9, 0.42), far: 14., wide: 9.5, map: 1024 };
-/// What the lights look at, and how much around it gets shadows.
+pub const SUN: Light = Light { dir: v3(-0.55, 0.6, 0.55), far: 15., wide: 0.5, map: 2048 };
+pub const SKY: Light = Light { dir: v3(0.1, 0.9, 0.42), far: 14., wide: 9.5, map: 1024 };
+/// What the lights look at.
 pub const LIT_AT: V3 = v3(0., 0.6, 0.);
-pub const REACH: f32 = 8.4;
 
-pub const BACK: u32 = 0xb4d0f5;
-/// How far behind what the camera looks at the water starts to fade into the sky, and where it's gone.
-pub const HAZE: [f32; 2] = [3., 40.];
+/// For the harbor in setup, which is close.
+pub const NEAR: Optics = Optics { haze: [12., 64.], lens: 0.0011, reach: 10., soft: 0.5, cone: [0.98801, 0.99973] };
+/// For the live one, which is seen from further away.
+pub const FAR: Optics = Optics { haze: [16., 60.], lens: 0.0008, reach: 19., soft: 0.4, cone: [0.99156, 0.99981] };
+/// How far the camera sees behind what it looks at: past all haze.
+pub const DEEP: f32 = 69.;
 pub const EXPOSURE: f32 = 1.;
-pub const VIGNETTE: f32 = 0.07;
-/// How far the eye moves for the soft background, as a part of its distance.
-pub const LENS: f32 = 0.0011;
-/// How strong the reflections of the room are.
-pub const ROOM: f32 = 0.42;
+pub const VIGNETTE: f32 = 0.1;
 /// How far apart the samples of a soft shadow edge are, in steps of the sun's and the sky's shadow pictures.
 pub const EDGE: [f32; 2] = [3., 7.];
 

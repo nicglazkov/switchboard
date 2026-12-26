@@ -44,10 +44,12 @@ class ServerValueTest(unittest.TestCase):
         app = app_at(state)
         r = app.post('/api/prefs', {'setup_compact_window': True, 'compact_at': 500_000})
         self.assertEqual((r['compact_at'], r['setup_compact_window']), (500_000, True))
+        app.fleet.state['desk']['features'] = ['options_part']
         self.assertEqual(app.fleet._list_req(app.fleet.machines['desk'])['compact_at'], 500_000)
         self.assertEqual(app.sessions()['prefs']['compact_at'], 500_000)
         again = app_at(state)
         self.assertEqual(again.get('/api/prefs')['compact']['at'], 500_000)
+        again.fleet.state['desk']['features'] = ['options_part']
         self.assertEqual(again.fleet._list_req(again.fleet.machines['desk'])['compact_at'], 500_000)
         row = next(o for o in again.get('/api/prefs')['options'] if o['key'] == 'setup_compact_window')
         self.assertEqual(row['label'], 'Compact long chats at 500k tokens')  # an older app shows the switch, worded right

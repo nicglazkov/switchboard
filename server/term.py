@@ -136,15 +136,21 @@ class Terms:
         name = body.get('machine')
         if not isinstance(name, str) or name not in self.fleet.machines:
             raise BadRequest('unknown machine')
-        snap = next(m for m in self.fleet.snapshot()['machines'] if m['name'] == name)
-        label = snap.get('label') or name
-        chats = list(snap.get('sessions') or []) + list(snap.get('replaced') or [])
         bg, sid = body.get('bg'), body.get('sid')
+
+        def look():
+            snap = next(m for m in self.fleet.snapshot()['machines'] if m['name'] == name)
+            return snap, list(snap.get('sessions') or []) + list(snap.get('replaced') or [])
+        snap, chats = look()
+        label = snap.get('label') or name
         if bg is not None:
             if not isinstance(bg, str) or not BG_RE.fullmatch(bg):
                 raise BadRequest('bad background id')
         elif not isinstance(sid, str) or not sid_re.fullmatch(sid):
             raise BadRequest('bad session id')
+        elif snap.get('online') and not any(c.get('sid') == sid for c in chats):  # it may have started since the last list
+            self.fleet.look(name)
+            snap, chats = look()
         s = next((c for c in chats if (c.get('bg_id') == bg if bg is not None else c.get('sid') == sid)), None)
         # A need says which chat it is about too, so a page opened from a link can name it.
         about = {'machine': name, 'label': label, 'title': (s or {}).get('title'), 'sid': (s or {}).get('sid') or sid}

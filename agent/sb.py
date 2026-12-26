@@ -26,6 +26,7 @@ SB_HOME = Path(os.environ.get('SB_HOME') or Path.home() / '.claude' / 'switchboa
 ACCOUNT_DEFAULT = 'default'  # the account Claude Code uses with no CLAUDE_CONFIG_DIR set (see Accounts)
 AGENT_CLAUDE = 'claude'
 AGENT_CODEX = 'codex'  # OpenAI's Codex CLI (see Codex): its accounts are folders named by CODEX_HOME
+AGENT_AGY = 'antigravity'
 AGENTS = (AGENT_CLAUDE, AGENT_CODEX)
 
 
@@ -2711,18 +2712,24 @@ def remember_identity(req):
         want['summary_model'] = req['summary_model']
     if isinstance(req.get('roam'), bool):  # Settings: chats may start anywhere in home, or only in the Claude folder
         want['roam'] = req['roam']
+    part, known = req.get('options_part') is True, OPTION_KEYS + (ACP_KEY, ACP_CARDS)
     if isinstance(req.get('options'), dict):  # the opt-in settings (server/options.py), each true or false
-        want['options'] = {k: req['options'].get(k) is True for k in OPTION_KEYS}
+        want['options'] = {k: req['options'].get(k) is True for k in known if k in req['options'] or not part}
         # where long chats compact, beside its switch; a server that names none (an older one) means 300k
-        want['compact_at'] = compact_ok(req.get('compact_at'))
+        if 'compact_at' in req or not part:
+            want['compact_at'] = compact_ok(req.get('compact_at'))
+
+    def full(d):  # `part`: nobody chose the others on the server yet, so they stay as they are here
+        old = d.get('options') or {}
+        return dict(want, options=dict({k: old.get(k) is True for k in known}, **want['options'])) if part and 'options' in want else want
     cur = _conf_read()
-    if cur is None or cur.get('unread') or dict(cur, **want) != cur or (cur and _jgood(SB_HOME / 'agent.json.bak') != cur):
+    if cur is None or cur.get('unread') or dict(cur, **full(cur)) != cur or (cur and _jgood(SB_HOME / 'agent.json.bak') != cur):
         cur = None
 
         def change(d):
             nonlocal cur
             cur = d
-            new = dict({k: v for k, v in d.items() if k != 'unread'}, **want)
+            new = dict({k: v for k, v in d.items() if k != 'unread'}, **full(d))
             return new if new != d else None
         try:
             agent_conf_update(change)
@@ -2730,6 +2737,7 @@ def remember_identity(req):
             pass
         if cur is None:
             return  # it can't be read right now, and the person's own places are in it: the next check-in tries again
+        want = full(cur)
         if 'options' in want and (cur.get('options') or {}).get(OWN_CODEX_KEY) and not want['options'][OWN_CODEX_KEY]:
             try:
                 codex_own_forget()
@@ -2738,7 +2746,7 @@ def remember_identity(req):
         setup_keys = [k for k in OPTION_KEYS if k.startswith('setup_')]
         if 'options' in want and ({k: (cur.get('options') or {}).get(k) for k in setup_keys} !=
                                   {k: want['options'][k] for k in setup_keys}
-                                  or compact_ok(cur.get('compact_at')) != want['compact_at']):
+                                  or compact_ok(cur.get('compact_at')) != compact_ok(want.get('compact_at', cur.get('compact_at')))):
             try:
                 if (claude_dir(ACCOUNT_DEFAULT) / 'switchboard').resolve() == SB_HOME.resolve():  # only the Claude setup sb.py is installed in
                     apply_setup(claude_dir(ACCOUNT_DEFAULT), want['options'])
@@ -9369,15 +9377,18 @@ def rpc(req, now, agents=None):
                 root, root_set = trust_key(machine_root(wait=False)), root_is_set()
             except ValueError:
                 root = root_set = None  # not known right now
+            claude_now = claude_version()
             return {'ok': True, 'machine': machine_name(), 'os': device['os'], 'device': device, 'root_set': root_set,
+                    'roam': None if agent_conf().get('unread') else roam_on(),
                     'root': root, 'sessions': sessions, 'setup': setup,
                     'replaced': replaced, 'limits': latest_limits(now), 'account': account_view(), 'now': now,
                     'agents_ok': known,  # False: Claude Code could not be asked, so no row says what runs
                     'clock': now + (time.time() - t0),  # as it answers: the server converts this machine's times with it
                     'launcher': {'alive': None} if IS_WIN else launcher_status(now), 'mem': mem_or_none(ags, procs) if known else None,
-                    'features': list(AGENT_FEATURES), 'versions': {'agent': agent_version(), 'claude': claude_version(),
+                    'features': list(AGENT_FEATURES), 'versions': {'agent': agent_version(), 'claude': claude_now,
                                                                    'codex': codex_version() if not IS_WIN else None},
                     'models': models_or_none(), 'root_suggest': root_suggest() if root_set is False else None,
+                    **agy_or_nothing(now), **setup_or_nothing(now, claude_now),
                     'compact': compact_or_none(), 'spend': spend, 'up': uptime_s(), 'accounts': accounts_wire(now)}
         if verb == 'folders':
             list_sessions(now, _NoAgents())  # for the index only: nobody was asked, so nothing counts as stopped
@@ -9518,7 +9529,7 @@ def rpc(req, now, agents=None):
         return rpc_jobs(verb, req, now, get_agents)
     except (ValueError, RpcError) as e:
         retry = getattr(e, 'retry_s', None)
-        return {'ok': False, 'error': str(e), **(e.extra() if isinstance(e, TrustNeeded) else {}),
+        return {'ok': False, 'error': str(e), **(e.extra() if isinstance(e, (TrustNeeded, AgyNeeds)) else {}),
                 **({'retry_s': retry} if isinstance(retry, (int, float)) and retry > 0 else {})}
     except Exception:
         log(f'rpc failed: {traceback.format_exc()}')
@@ -9644,9 +9655,13 @@ def run_term(cmd, isatty=None, run=None, execve=None, watch=None):
         return 2
     login = login_take(arg)
     codex_run = None if login else codex_run_get(arg)
+    if login and login['action'] in AGENT_SETUP:
+        return setup_term(login, run, watch, out)
     if login and account_agent(login['account']) == AGENT_CODEX:  # Codex's own login, in its account's CODEX_HOME
         argv, env = login_argv(login), codex_env(login['account'], term=True)
         log(f'term {login["action"]} for codex account {login["account"]}')
+    elif login and login.get('agent') == AGENT_AGY:
+        return agy_term(login, run, watch, out)
     elif login:  # Sign in / Sign out from the apps: Claude Code's own login, in this terminal, for that account
         argv, env = login_argv(login), attach_env(login['account'])
         log(f'term {login["action"]} for account {login["account"]}')
@@ -10755,6 +10770,10 @@ def parse_bg_id(text):
     return m.group(1) if m else None
 
 
+class ClaudeSlow(RuntimeError):
+    """It had to be ended, because it didn't finish in time."""
+
+
 def _run_to_file(argv, timeout, merge=True, **kw):
     """Run and return (rc, output). Output goes through a file, not a pipe: `claude` may start its background
     service, which inherits our stdout and would hold a pipe open for as long as it lives."""
@@ -10772,7 +10791,7 @@ def _run_to_file(argv, timeout, merge=True, **kw):
             kill_tree(p)
             f.seek(0)
             tail = ' '.join(ANSI_RE.sub('', f.read().decode('utf-8', 'replace')).split())[-300:]
-            raise RuntimeError(f'claude did not finish within {timeout}s' + (f'; it said: {tail}' if tail else '; it printed nothing'))
+            raise ClaudeSlow(f'claude did not finish within {timeout}s' + (f'; it said: {tail}' if tail else '; it printed nothing'))
         f.seek(0)
         return rc, f.read().decode('utf-8', 'replace')
 
@@ -14503,19 +14522,26 @@ def setup_fix(fix, now):
     return {'ok': True, 'fixed': fixed}
 
 
-def claude_version(runner=None):
-    """Claude Code's version on this machine ('2.1.296'), cached per build of the executable; None when unknown."""
-    exe = _claude_exe()
+_CLAUDE_SLOW = [False]  # it was there and didn't answer in time when its version was last asked for
+
+
+def claude_version(runner=None, again=False):
+    """Claude Code's version on this machine ('2.1.296'), cached per build of the executable; None when unknown.
+    again: ask it, whatever is cached. One that is slow then keeps the version it had."""
+    exe, _CLAUDE_SLOW[0] = _claude_exe(), False
     try:
         mt = os.stat(exe).st_mtime
     except OSError:
         return None
     p = paths()['state'] / 'claude_version.json'
     d = _jdict(p)
-    if d.get('exe') == exe and d.get('mtime') == mt and d.get('version'):
+    if not again and d.get('exe') == exe and d.get('mtime') == mt and d.get('version'):
         return d['version']
     try:
         text = (runner or (lambda: run_claude_cmd(['--version'], timeout=20)))() or ''
+    except ClaudeSlow:
+        _CLAUDE_SLOW[0] = True
+        return d['version'] if d.get('exe') == exe and d.get('mtime') == mt and d.get('version') else None  # (as Codex)
     except Exception:
         return None
     v = _ver(text)
@@ -14740,7 +14766,7 @@ AGENT_FEATURES = ('places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rena
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
                   'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'endpoints',
-                   'answer', 'any_name', 'codex_history', 'start_id', 'search', 'changes')  # the server checks before it uses one
+                   'answer', 'any_name', 'codex_history', 'start_id', 'search', 'changes', 'antigravity', 'agent_setup', 'options_part')  # the server checks before it uses one
 
 
 def rpc_feat(verb, req, now, get_agents):
@@ -17829,7 +17855,7 @@ def account_new_id(name, taken):
     """An id for a new account from its name, one ACCOUNT_ID_RE takes: cut to length first, then no dash left at
     either end (a name cut at a space would end in one)."""
     base = re.sub(r'[^a-z0-9]+', '-', name.lower())[:24].strip('-') or 'account'
-    if base == ACCOUNT_DEFAULT:
+    if base in (ACCOUNT_DEFAULT, AGENT_AGY):
         base = 'account'
     aid, n = base, 2
     while aid in taken:
@@ -17897,7 +17923,7 @@ def account_add(req, now, install=None):
     if agent == AGENT_CODEX and req.get('endpoint'):
         raise ValueError('A custom endpoint is for Claude Code accounts.')
     asked_id = req.get('id')
-    if asked_id is not None and not (isinstance(asked_id, str) and ACCOUNT_ID_RE.fullmatch(asked_id)) or asked_id == ACCOUNT_DEFAULT:
+    if asked_id is not None and not (isinstance(asked_id, str) and ACCOUNT_ID_RE.fullmatch(asked_id)) or asked_id in (ACCOUNT_DEFAULT, AGENT_AGY):
         raise ValueError('That account id is not allowed.')
     folders = _folders_ok(req.get('folders') or [])
     made = {}
@@ -18100,6 +18126,15 @@ def account_login(req, now, action):
             raise ValueError(CODEX_MISSING)
     elif method is not None and method not in LOGIN_METHODS:
         raise ValueError('method must be claudeai or console')
+    token = _login_token({'account': aid, 'action': action, 'method': method}, now)
+    try:
+        (paths()['state'] / f'auth_status{_acct_suffix(aid)}.json').unlink()  # asked again after this
+    except OSError:
+        pass
+    return {'ok': True, 'token': token, 'account': aid, 'action': action}
+
+
+def _login_token(login, now):
     token = os.urandom(16).hex()
     d = paths()['state'] / 'logins'
     d.mkdir(parents=True, exist_ok=True)
@@ -18109,12 +18144,8 @@ def account_login(req, now, action):
                 f.unlink()
         except OSError:
             pass
-    _jput(d / f'{token}.json', {'account': aid, 'action': action, 'method': method, 'at': now})
-    try:
-        (paths()['state'] / f'auth_status{_acct_suffix(aid)}.json').unlink()  # asked again after this
-    except OSError:
-        pass
-    return {'ok': True, 'token': token, 'account': aid, 'action': action}
+    _jput(d / f'{token}.json', dict(login, at=now))
+    return token
 
 
 def login_take(token, now=None):
@@ -18132,6 +18163,10 @@ def login_take(token, now=None):
     now = time.time() if now is None else now
     if not (isinstance(d.get('at'), (int, float)) and 0 <= now - d['at'] <= LOGIN_TTL):
         return None
+    if d.get('action') in AGENT_SETUP and d.get('agent') in SETUP_NAMES:
+        return d
+    if d.get('agent') == AGENT_AGY:
+        return d if d.get('action') in ('login', 'logout') else None
     if d.get('action') not in ('login', 'logout') or not any_account(d.get('account')):
         return None
     return d
@@ -18149,11 +18184,18 @@ def login_argv(login, exe=None):
     return argv
 
 
-ACCOUNT_VERBS = ('accounts', 'account_add', 'account_set', 'account_remove', 'account_login', 'account_logout',
+AGENT_SETUP = ('install', 'update')
+ACCOUNT_VERBS = ('agent_install', 'agent_update', 'accounts', 'account_add', 'account_set', 'account_remove', 'account_login', 'account_logout',
                  'account_key')
 
 
 def rpc_accounts(verb, req, now, get_agents):
+    if verb in ('agent_install', 'agent_update'):
+        return rpc_agent_setup(verb, req, now)
+    if req.get('account') == AGENT_AGY and not any_account(AGENT_AGY):
+        return rpc_agy_account(verb, req, now)
+    if verb == 'accounts' and req.get('refresh') is True and not req.get('account') and req.get('agent') in (AGENT_CLAUDE, AGENT_CODEX):
+        return rpc_setup_status(req['agent'], now)
     if verb == 'accounts':  # the Accounts window: every account, signed in or not (asked of its agent), its usage
         rows = all_accounts()
         fresh = req.get('refresh') is True
@@ -18991,43 +19033,65 @@ def _codex_candidates():
     return out
 
 
-_CODEX_PROBE = {}
-CODEX_PROBE_S = 86400
+_CODEX_PROBE = {}  # {exe: (version, the file's time, when it was asked, whether it was too slow to say)}
+CODEX_PROBE_S, CODEX_AGAIN_S = 86400, 600  # how long a version is taken as known, and how long that there was none
 
 
 def _codex_probe(exe, now=None):
-    """`codex --version` of one install (codex-cli 0.178.0 -> 0.178.0), None when it does not run. Kept a day, and
-    asked again when the file changes (an update or reinstall)."""
+    """`codex --version` of one install (codex-cli 0.178.0 -> 0.178.0), None when it does not run. Kept a day, no
+    answer for minutes, and asked again when the file changes (an update or reinstall). One that is slow for once keeps the
+    version it had."""
     now = time.time() if now is None else now
     try:
         mt = os.stat(exe).st_mtime  # follows the npm link: a new install is a new file
     except OSError:
         return None
+    fresh = lambda ver, at: 0 <= now - at < (CODEX_PROBE_S if ver else CODEX_AGAIN_S)  # noqa: E731
     hit = _CODEX_PROBE.get(exe)
-    if hit and hit[1] == mt and 0 <= now - hit[2] < CODEX_PROBE_S:
+    if hit and hit[1] == mt and fresh(hit[0], hit[2]):
         return hit[0]
     p = paths()['state'] / 'codex_version.json'
     d = _jget(p)
     d = d if isinstance(d, dict) and d.get('v') == 2 and isinstance(d.get('exes'), dict) else {'v': 2, 'exes': {}}
     e = d['exes'].get(exe)
-    if isinstance(e, dict) and e.get('mtime') == mt and isinstance(e.get('at'), (int, float)) and 0 <= now - e['at'] < CODEX_PROBE_S:
-        _CODEX_PROBE[exe] = (e.get('version'), mt, e['at'])
+    e = e if isinstance(e, dict) and e.get('mtime') == mt and isinstance(e.get('at'), (int, float)) else {}
+    if e and fresh(e.get('version'), e['at']):
+        _CODEX_PROBE[exe] = (e.get('version'), mt, e['at'], e.get('slow') is True)
         return e.get('version')
+    slow = False
     try:
-        r = subprocess.run([exe, '--version'], capture_output=True, encoding='utf-8', errors='replace', timeout=15,
+        r = subprocess.run([exe, '--version'], capture_output=True, encoding='utf-8', errors='replace', timeout=5 if e and not e['version'] and e['at'] else 15,
                            env=_codex_path_env(dict(os.environ), exe), stdin=subprocess.DEVNULL)
         m = re.search(r'(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)', r.stdout or '') if r.returncode == 0 else None
         ver = m.group(1)[:32] if m else None
+    except subprocess.TimeoutExpired:
+        ver, slow = e.get('version'), True
+        now -= CODEX_PROBE_S - CODEX_AGAIN_S if ver else 0  # (asked again after CODEX_AGAIN_S)
     except (OSError, subprocess.SubprocessError):
         ver = None
-    _CODEX_PROBE[exe] = (ver, mt, now)
+    _CODEX_PROBE[exe] = (ver, mt, now, slow)
     d['exes'] = {k: x for k, x in d['exes'].items() if os.path.isfile(k)}
-    d['exes'][exe] = {'version': ver, 'mtime': mt, 'at': now}
+    d['exes'][exe] = {'version': ver, 'mtime': mt, 'at': now, **({'slow': True} if slow else {})}
     try:
         _jput(p, d)
     except OSError:
         pass
     return ver
+
+
+def _codex_ask_anew():
+    """Before something a person clicked, and after it: every codex is asked again."""
+    _CODEX_PROBE.clear()
+    p = paths()['state'] / 'codex_version.json'
+    d = _jget(p)
+    if isinstance(d, dict) and isinstance(d.get('exes'), dict):
+        for e in d['exes'].values():
+            if isinstance(e, dict):
+                e['at'] = 0
+        try:
+            _jput(p, d)
+        except OSError:
+            pass
 
 
 def _codex_path_env(env, exe):
@@ -21541,44 +21605,504 @@ def acp_option(ask, yes):
     return got[0] if len(got) == 1 else None
 
 
-AGY_ACP = (1, 5, 0)  # the first Antigravity CLI with `agy acp` (its changelog, November 4, 2026)
-AGY_MISSING = "Antigravity CLI isn't installed on this computer."
+AGY_NEED = (1, 5, 28)  # the first Antigravity CLI with all that is used here: acp came with 1.5.0, login with 1.5.28 (its changelog)
+AGY_SLOW = "Antigravity CLI on this computer hasn't answered yet. Check again in a moment."
+AGY_MISSING = "Antigravity CLI isn't installed on this computer, or doesn't run."
 AGY_OLD = 'This computer has Antigravity CLI {have}. Switchboard needs {need} or newer. Update it with its own installer.'
+AGY_OUT = 'Antigravity is signed out on this computer. Sign in, or check again if you just did.'
+AGY_KEEP_S, AGY_AGAIN_S = 86400, 600  # how long a version is taken as known, and how long that there was none
+AGY_VERSION_S, AGY_LOOK_S = 5, 60  # how long one may take to say its version, and a look at all of them
 
 
-def agy_exe():
-    """The agy command on this computer, or None. SB_AGY_EXE names it for tests."""
+# With this set to true, agy keeps its sign-in in a file only the user can read, not in the system's keyring. It isn't in Google's
+# docs: it was found in agy 1.6.4 itself, so a later one may ignore it. Then the status says signed out, and nothing else breaks.
+AGY_IN_FILE = 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'
+AGY_SHUT = "Windows can't save a sign-in over SSH. Link this computer with the Switchboard node, or run agy login on it."
+
+
+class AgyNeeds(ValueError):
+    """A chat can't start before someone does something about agy there. need: install or sign_in."""
+
+    def __init__(self, need, text):
+        super().__init__(text)
+        self.need = need
+
+    def extra(self):
+        return {'need': self.need}
+
+
+def _agy_own():
+    """Where Google's installer puts it, on PATH or not."""
+    if IS_WIN:
+        return Path(os.environ.get('LOCALAPPDATA') or user_home() / 'AppData' / 'Local') / 'agy' / 'bin' / 'agy.exe'
+    return user_home() / '.local' / 'bin' / 'agy'
+
+
+def _agy_candidates():
+    """Every agy on this computer, in the order to try them. The Antigravity editor puts an agy on PATH too, which only opens
+    the editor, so the installer's place goes first and one from PATH counts only once it says its version as the CLI does."""
+    out = []
+    for p in (_agy_own(), shutil.which('agy.exe' if IS_WIN else 'agy'), *(() if IS_WIN else ('/opt/homebrew/bin/agy', '/usr/local/bin/agy'))):
+        if p and os.path.isfile(p) and str(p) not in out and (not IS_WIN or str(p).lower().endswith('.exe')):
+            out.append(str(p))
+    return out
+
+
+class AgyUnseen(ValueError):
+    """There's an agy here that hasn't said its version: nobody has asked it yet, or it took too long."""
+
+    def __init__(self):
+        super().__init__(AGY_SLOW)
+
+
+def _agy_probe(exe, now=None, wait=True, again=False):
+    """agy_version, kept until the file changes. wait=False, for the list, which has to answer at once: what was last known, and a
+    process of its own asks again when that is old. again=True asks whatever was known. A program that says nothing for once keeps
+    the version it had, and one that never answered in time is AgyUnseen."""
+    now = time.time() if now is None else now
+    try:
+        mt = os.stat(exe).st_mtime
+    except OSError:
+        return None
+    p = paths()['state'] / 'agy_version.json'
+    d = _jdict(p)
+    e = d.get(exe)
+    e = e if isinstance(e, dict) else {'slow': True}
+    known = e.get('mtime') == mt and isinstance(e.get('at'), (int, float)) \
+        and 0 <= now - e['at'] < (AGY_KEEP_S if e.get('version') else AGY_LOOK_S if e.get('slow') else AGY_AGAIN_S)
+    if not again and (known or not wait):
+        if not known:
+            agy_look_soon(now)
+        if e.get('slow') and not e.get('version'):
+            raise AgyUnseen
+        return e.get('version')
+    slow = False
+    try:
+        ver = agy_version(exe)
+    except AgyUnseen:
+        ver, slow = None, True
+    if not ver and e.get('mtime') == mt and e.get('version'):
+        ver, now = e['version'], now - AGY_KEEP_S + AGY_AGAIN_S  # (asked again after AGY_AGAIN_S)
+    try:
+        _jput(p, dict({k: x for k, x in d.items() if os.path.isfile(k)}, **{exe: {'version': ver, 'mtime': mt, 'at': now, 'slow': slow}}))
+    except OSError:
+        pass
+    if slow and not ver:
+        raise AgyUnseen
+    return ver
+
+
+def agy_look_soon(now):
+    """Ask in a process of its own (agy_look), one at a time, so that a slow or stuck agy never holds up the list."""
+    lock = paths()['state'] / 'agy_look.lock'
+    if not lock_take(lock, now, AGY_LOOK_S, mine=False):
+        return
+    args, kw = [sys.executable, str(Path(__file__).resolve()), 'agy-look'], {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}
+    try:
+        if not IS_WIN:
+            subprocess.Popen(args, start_new_session=True, **kw)
+            return
+        base = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        try:
+            subprocess.Popen(args, creationflags=base | 0x01000000, **kw)  # CREATE_BREAKAWAY_FROM_JOB
+        except OSError:
+            subprocess.Popen(args, creationflags=base, **kw)
+    except OSError:
+        lock_drop(lock)
+
+
+def agy_look():
+    """That process: every version, then the slot is free."""
+    lock = paths()['state'] / 'agy_look.lock'
+    lock_own(lock, time.time())
+    try:
+        agy_find()
+    except AgyUnseen:
+        pass  # (written down)
+    finally:
+        lock_drop(lock)
+
+
+def agy_find(now=None, wait=True, again=False):
+    """(the agy command on this computer, its version). (None, None): it isn't here. A version of None: it's here and doesn't
+    run. AgyUnseen: nobody knows yet. SB_AGY_EXE names it for tests."""
     v = os.environ.get('SB_AGY_EXE')
-    if v:
-        return v if os.path.isfile(v) else None
-    p = user_home() / '.local' / 'bin' / ('agy.exe' if IS_WIN else 'agy')
-    return shutil.which('agy') or (str(p) if p.is_file() else None)
+    found, runs = [v] if v and os.path.isfile(v) else [] if v else _agy_candidates(), []
+    unseen = False
+    for p in found:
+        try:
+            ver = _agy_probe(p, now, wait, again)
+        except AgyUnseen:
+            unseen = True
+            continue
+        if agy_new(ver):
+            return p, ver
+        if ver:
+            runs.append((p, ver))
+    if unseen:
+        raise AgyUnseen
+    if runs:
+        return runs[0]
+    return next((p for p in found if v or p == str(_agy_own())), None), None
 
 
-def agy_env():
+def agy_new(ver):
+    return bool(ver) and tuple(int(x) for x in ver.split('.')[:3]) >= AGY_NEED
+
+
+def _agy_need():
+    return '.'.join(map(str, AGY_NEED))
+
+
+def agy_env(in_file=None):
     """What agy runs with: nothing of the other agents, and no Google key from the user's shell. The account signs in with
-    Google, and agy would take such a key instead: someone else pays then."""
-    return {k: v for k, v in other_agents_out().items() if k.upper() not in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', ACP_MARK)}
+    Google, and agy would take such a key instead: someone else pays then. in_file: whether it takes its sign-in from its file
+    (AGY_IN_FILE), by default when it was last seen there."""
+    env = {k: v for k, v in other_agents_out().items() if k.upper() not in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', ACP_MARK)}
+    if _agy_linux() and (_jdict(_agy_signed_file()).get('in_file') is True if in_file is None else in_file):
+        env[AGY_IN_FILE] = 'true'
+    return env
+
+
+def _agy_linux():
+    """Where a service often finds the keyring locked, because nobody signed in at the screen."""
+    return sys.platform.startswith('linux')
+
+
+def _agy_keyring(run=None):
+    """Whether a sign-in can go to this computer's keyring: not when it is locked or there is none. It only asks, so no prompt
+    comes up. Without busctl nobody knows, and agy decides."""
+    if not _agy_linux() or not shutil.which('busctl'):
+        return True
+    try:
+        r = (run or subprocess.run)(['busctl', '--user', '--auto-start=no', '--timeout=3', 'get-property', 'org.freedesktop.secrets',
+                                     '/org/freedesktop/secrets/aliases/default', 'org.freedesktop.Secret.Collection', 'Locked'],
+                                    capture_output=True, encoding='utf-8', errors='replace', timeout=5, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and r.stdout.split() == ['b', 'false']
 
 
 def agy_version(exe, run=None):
     try:
-        r = (run or subprocess.run)([exe, '--version'], capture_output=True, encoding='utf-8', errors='replace', timeout=15,
-                                    env=agy_env(), stdin=subprocess.DEVNULL, **({'creationflags': 0x08000000} if IS_WIN else {}))
+        r = (run or subprocess.run)([exe, '--version'], capture_output=True, encoding='utf-8', errors='replace', timeout=AGY_VERSION_S,
+                                    env=agy_env(False), stdin=subprocess.DEVNULL, **({'creationflags': 0x08000000} if IS_WIN else {}))
+    except subprocess.TimeoutExpired:
+        raise AgyUnseen from None
     except (OSError, subprocess.SubprocessError):
         return None
-    return _ver(r.stdout) if r.returncode == 0 else None
+    said = re.fullmatch(r'(?:agy |antigravity )?v?(\d+\.\d+\.\d+)\S*', (r.stdout or '').strip(), re.I)  # (the editor's agy says three lines)
+    return said.group(1) if said and r.returncode == 0 else None
+
+
+# Whether it's signed in is known from its exit code alone, and from what a chat runs into. Its look at the system's keyring can
+# raise a prompt on that computer's screen, so nothing here looks by itself: only a person's Check again does, and the terminal
+# they just signed in with. On Linux also a chat's first start, which would look there anyway.
+def _agy_signed_file():
+    return paths()['state'] / 'agy_signed.json'
+
+
+def agy_signed():
+    """(signed in or not, when that was seen). (None, None): nobody has looked."""
+    d = _jdict(_agy_signed_file())
+    return (d['signed_in'], d.get('at')) if isinstance(d.get('signed_in'), bool) else (None, None)
+
+
+def agy_signed_put(yes, now=None, in_file=False):
+    try:
+        _jput(_agy_signed_file(), {'signed_in': yes, 'at': time.time() if now is None else now, **({'in_file': True} if in_file else {})})
+    except OSError:
+        pass
+
+
+def _agy_shut():
+    """Over ssh, Windows keeps its credential store shut: a sign-in can't be saved there or seen."""
+    return IS_WIN and any(os.environ.get(k) for k in ('SSH_CONNECTION', 'SSH_CLIENT'))
+
+
+def agy_check(exe, run=None, no=True):
+    """Ask agy whether it's signed in. What it prints is not read. No answer changes nothing. On Linux a no is asked once more
+    about agy's file, so whoever is signed in through the keyring stays with it. no=False: only a yes is written down."""
+    end, rc = time.monotonic() + 30, None
+    for in_file in (False, True) if _agy_linux() else (False,):
+        try:
+            rc = (run or subprocess.run)([exe, 'login', '--status'], timeout=max(5, end - time.monotonic()), env=agy_env(in_file), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **({'creationflags': 0x08000000} if IS_WIN else {})).returncode
+        except (OSError, subprocess.SubprocessError):
+            return
+        if rc == 0:
+            return agy_signed_put(True, in_file=in_file)
+        if rc != 1:
+            return
+    if no and not _agy_shut():  # (there a "no" says nothing)
+        agy_signed_put(False)
+
+
+def agy_wire(now, wait=True):
+    """What the apps know of agy on this computer. One that doesn't run is as good as missing: installing it again helps."""
+    try:
+        (exe, ver), unseen = agy_find(now, wait), False
+    except AgyUnseen:
+        exe, ver, unseen = None, None, True
+    yes, at = agy_signed()
+    state = 'unknown' if unseen else 'missing' if not ver else 'old' if not agy_new(ver) else 'signed_out' if yes is False else 'ok'
+    brew = exe and _brew_update(exe)
+    return {'state': state, 'version': ver, 'need': _agy_need(), 'signed_in': yes, 'checked': at, 'brew': ' '.join(['brew'] + brew[1:]) if brew else None,
+            'can_sign_in': not _agy_shut()}
+
+
+def _brew_update(exe):
+    """The command that updates a program that came from Homebrew, or None. Its place names the package."""
+    p = '' if IS_WIN else os.path.realpath(exe)
+    m = None if '/node_modules/' in p else re.fullmatch(r'(/.+)/(Caskroom|Cellar)/([a-z0-9][a-z0-9@._+-]*)/.+', p)
+    return m and [f'{m[1]}/bin/brew', 'upgrade', '--cask' if m[2] == 'Caskroom' else '--formula', m[3]]
+
+
+# Install and Update for each agent: the vendors' own commands (code.claude.com/docs/en/setup, learn.chatgpt.com/docs/codex/cli,
+# antigravity.google/docs/cli/install), and nothing a request could add to.
+SETUP_NAMES = {AGENT_CLAUDE: 'Claude Code', AGENT_CODEX: 'Codex', AGENT_AGY: 'Antigravity CLI'}
+SETUP_SH = {AGENT_CLAUDE: 'curl -fsSL https://claude.ai/install.sh | bash', AGENT_CODEX: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh',
+            AGENT_AGY: 'curl -fsSL https://antigravity.google/cli/install.sh | bash'}
+SETUP_PS = {AGENT_CLAUDE: 'irm https://claude.ai/install.ps1 | iex', AGENT_AGY: 'irm https://antigravity.google/cli/install.ps1 | iex'}
+CODEX_UPDATES = (0, 128, 0)  # the first with `codex update` (its release notes). An older one would take the word for a task
+
+
+def setup_look(agent, now=None, claude=None, again=False):
+    """(an agent's command on this computer or None, its version or None). claude: Claude Code's version, when it was just asked:
+    one that says nothing is not asked twice for the same list. again: ask the program, whatever was known."""
+    if agent == AGENT_AGY:
+        return agy_find(now, again=again)
+    if agent == AGENT_CODEX:
+        if again:
+            _codex_ask_anew()
+            now = None  # (what is written down next is not from before `now`)
+        exe = codex_exe()
+        return exe, exe and _codex_probe(exe, now)
+    exe = _claude_exe()
+    if os.path.isfile(exe):
+        return exe, claude() if claude else claude_version(again=again)
+    # Not known to be gone when a look fails, or when a name of it is anywhere on the PATH: a link that leads nowhere, or a file
+    # that can't run yet, may be an update at work, and shutil.which passes both over.
+    names = ('claude.exe', 'claude.cmd') if IS_WIN else ('claude',)
+    for p in (exe, *(os.path.join(d, n) for d in os.get_exec_path() if d for n in names)):
+        try:
+            os.lstat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            pass
+        return p, None
+    return None, None
+
+
+def setup_argv(agent, action, look=None):
+    """What Install or Update runs. None: there is nothing to update, or no command of its own to do it with."""
+    if action == 'install':
+        if not IS_WIN:
+            return ['/bin/bash', '-c', 'set -o pipefail; ' + SETUP_SH[agent]]
+        ps = Path(os.environ.get('SystemRoot') or r'C:\Windows') / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
+        return agent in SETUP_PS and [str(ps), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', SETUP_PS[agent]] or None
+    exe, ver = look or setup_look(agent)
+    if not exe:
+        return None
+    if IS_WIN and agent == AGENT_CLAUDE and 'winget' in os.path.realpath(exe).lower().split(os.sep):
+        return ['winget', 'upgrade', '--exact', '--id', 'Anthropic.ClaudeCode']
+    if agent == AGENT_CODEX and not _brew_update(exe) and tuple(int(x) for x in re.findall(r'\d+', ver or '')[:3]) < CODEX_UPDATES:
+        return None
+    return _brew_update(exe) or [exe, 'update']
+
+
+def setup_or_nothing(now, claude, only=None):
+    """For the list, which goes on without it: Claude Code and Codex on this computer, and the command that updates each.
+    Antigravity has its own entry. Codex chats don't run on Windows yet, so it isn't offered there."""
+    try:
+        out = {}
+        for agent in (only,) if only else (AGENT_CLAUDE,) if IS_WIN else (AGENT_CLAUDE, AGENT_CODEX):
+            look = setup_look(agent, now, lambda: claude)
+            argv = setup_argv(agent, 'update', look)
+            slow = _CLAUDE_SLOW[0] if agent == AGENT_CLAUDE else (_CODEX_PROBE.get(look[0]) or (0,))[-1]
+            out[agent] = {'here': bool(look[0]), **({'slow': True} if look[0] and not look[1] and slow else {}), 'version': look[1], 'update': look[1] and argv and ' '.join([re.split(r'[\\/]', argv[0])[-1].split('.')[0], *argv[1:]])}
+        return {'agent_setup': out}
+    except Exception:
+        log_once('agent-setup', f'agent setup: {traceback.format_exc(limit=2)}')
+        return {}
+
+
+def _setup_from(agent, action, now=None):
+    """setup_look before an Install or Update. An agy that never answers may be installed again, not updated."""
+    try:
+        return setup_look(agent, now, again=True)
+    except AgyUnseen:
+        if action != 'install':
+            raise
+        return None, None
+
+
+def rpc_agent_setup(verb, req, now):
+    """Install or Update of an agent, after a person's click: a one-use token for a terminal, as for signing in. running: how many
+    of its chats run here, which the person was told; the terminal says it too."""
+    agent, running = req.get('agent'), req.get('running')
+    if agent not in SETUP_NAMES or IS_WIN and agent == AGENT_CODEX:
+        raise ValueError('agent must be claude, codex or antigravity' if agent not in SETUP_NAMES else 'Codex chats run on macOS and Linux for now.')
+    if agent == AGENT_AGY:
+        _acp_on()
+    action, name = verb[len('agent_'):], SETUP_NAMES[agent]
+    look = _setup_from(agent, action, now)
+    if action == 'install' and look[1]:  # (one that doesn't run may be installed again)
+        raise ValueError(f'{name} is on this computer already.')
+    if action == 'update' and not look[1]:
+        raise ValueError(f"{name} isn't installed on this computer, or doesn't run.")
+    if not setup_argv(agent, action, look):
+        raise ValueError(f"This computer has {name} {look[1]}, which can't update itself. Update it the way it was installed.")
+    if type(running) is not int or not 0 < running < 10_000:
+        running = 0
+    return {'ok': True, 'token': _login_token({'account': agent, 'agent': agent, 'action': action, 'running': running}, now), 'agent': agent, 'action': action}
+
+
+def rpc_setup_status(agent, now):
+    """Check again for Claude Code or Codex: the program is asked now, whatever was known."""
+    if IS_WIN and agent == AGENT_CODEX:
+        raise ValueError('Codex chats run on macOS and Linux for now.')
+    look = setup_look(agent, now, again=True)
+    return {'ok': True, **setup_or_nothing(time.time(), look[1], agent)}
+
+
+def setup_term(login, run=None, watch=None, out=sys.stderr):
+    """Install or Update in this terminal, and then what is there."""
+    agent, action, n = login['agent'], login['action'], login.get('running')
+    name = SETUP_NAMES[agent]
+    try:
+        look = _setup_from(agent, action)
+    except AgyUnseen as e:
+        out.write(f'Switchboard: {e}\r\n')
+        return 127
+    argv = setup_argv(agent, action, look)
+    if not argv:
+        out.write(f"Switchboard: {name} can't be updated from here.\r\n")
+        return 127
+    if n:
+        out.write(f'Switchboard: {n} {name} chat{"s are" if n > 1 else " is"} running here, and an update can disturb {"them" if n > 1 else "it"}.\r\n')
+    env = agy_env() if agent == AGENT_AGY else other_agents_out()
+    if agent == AGENT_CODEX and action == 'install':  # its installer asks to start Codex in this tab, and to remove another Codex: no to both
+        env['CODEX_NON_INTERACTIVE'] = '1'
+    code = _term_run(action, agent, argv, _codex_path_env(env, look[0]) if look[0] else env, run, watch, out)  # (npm's node and npm are beside it)
+    try:
+        ver = setup_look(agent, again=True)[1]
+    except AgyUnseen as e:
+        out.write(f'Switchboard: {e}\r\n')
+        return code
+    if agent == AGENT_AGY and ver and not agy_new(ver):
+        out.write(f'Switchboard: This computer still has Antigravity CLI {ver}. Switchboard needs {_agy_need()} or newer.\r\n')
+    else:
+        out.write(f'Switchboard: This computer has {name} {ver}.\r\n' if ver else f"Switchboard: {name} doesn't run on this computer yet.\r\n")
+    return code
+
+
+def _term_run(action, agent, argv, env, run, watch, out):
+    """A vendor's own command in this terminal, until it ends or the person ends it. Its exit code."""
+    env.setdefault('COLORTERM', 'truecolor')
+    log(f'term {action} for {agent}')
+    out.write('Switchboard: Ctrl+C ends this.\r\n')
+    try:
+        if IS_WIN:
+            return (run or subprocess.run)(argv, env=env, cwd=str(Path.home())).returncode
+        return watch(argv, env) if watch else attach_watch(argv, env, children=lambda pid: ())
+    except KeyboardInterrupt:  # Windows: Ctrl+C reaches this program too
+        return 130
+    except OSError as e:
+        out.write(f"Switchboard: couldn't start that here ({e.strerror or e}).\r\n")
+        return 127
+
+
+def agy_or_nothing(now):
+    """For the list, which goes on without it."""
+    try:
+        return {'antigravity': agy_wire(now, wait=False)} if option(ACP_KEY) else {}
+    except Exception:
+        log_once('agy-wire', f'agy: {traceback.format_exc(limit=2)}')
+        return {}
+
+
+def agy_sure(now):
+    """Refuses when a chat could not start."""
+    w = agy_wire(now)
+    if w['state'] == 'unknown':
+        raise AgyUnseen
+    if w['state'] == 'missing':
+        raise AgyNeeds('install', AGY_MISSING)
+    if w['state'] == 'old':
+        raise AgyNeeds('install', AGY_OLD.format(have=w['version'] or 'of an unknown version', need=w['need']))
+    if w['state'] == 'signed_out':
+        raise AgyNeeds('sign_in', AGY_OUT)
+
+
+def rpc_agy_account(verb, req, now):
+    """The Accounts window's verbs for Antigravity: one Google account for each computer, in agy itself."""
+    _acp_on()
+    if verb == 'accounts':
+        if req.get('refresh') is True:
+            try:
+                exe, ver = agy_find(now, again=True)
+                if agy_new(ver):
+                    agy_check(exe)
+            except AgyUnseen:
+                pass  # agy_wire says so
+        return {'ok': True, 'antigravity': agy_wire(now)}
+    if verb not in ('account_login', 'account_logout'):
+        raise ValueError("That can't be changed for Antigravity.")
+    if req.get('method') not in (None, 'device'):
+        raise ValueError('method must be device')
+    exe, ver = agy_find(now)
+    if not agy_new(ver):
+        agy_sure(now)
+    if _agy_shut():
+        raise ValueError(AGY_SHUT)
+    action = verb[len('account_'):]
+    token = _login_token({'account': AGENT_AGY, 'agent': AGENT_AGY, 'action': action, 'method': req.get('method')}, now)
+    return {'ok': True, 'token': token, 'account': AGENT_AGY, 'action': action}
+
+
+def agy_term(login, run=None, watch=None, out=sys.stderr):
+    """What the person clicked, in this terminal: Google's sign-in or sign-out. Then a look at how it went. Whoever signed in is
+    there for a keyring prompt."""
+    action = login['action']
+    try:
+        exe, ver = agy_find()
+    except AgyUnseen as e:
+        out.write(f'Switchboard: {e}\r\n')
+        return 127
+    if not agy_new(ver):
+        out.write(f'Switchboard: {AGY_MISSING}\r\n')
+        return 127
+    if _agy_shut():
+        out.write(f'Switchboard: {AGY_SHUT}\r\n')
+        return 1
+    argv = [exe, action] + (['--no-browser'] if action == 'login' and login.get('method') == 'device' else [])
+    code = _term_run(action, AGENT_AGY, argv, agy_env(not _agy_keyring() if action == 'login' else None), run, watch, out)
+    began = time.time()
+    agy_check(exe, run)
+    yes, at = agy_signed()
+    yes = yes if at and at >= began - 1 else None
+    out.write('Switchboard: ' + ('This computer is signed in to Antigravity.' if yes else
+                                 "agy didn't say whether it's signed in. Check again in a moment." if yes is None else
+                                 'This computer is signed out of Antigravity.' if action == 'logout' else
+                                 "Nobody is signed in to Antigravity here. If you finished signing in, this computer's keyring may be locked: unlock it and try again.") + '\r\n')
+    return code
 
 
 def agy_client(cwd, chat=None, **kw):
     """An AcpClient for Google's own program, unchanged and with its own sign-in: `with agy_client(folder) as c:`. An older
     version is told apart first: it could take `acp` for a message and start working."""
-    exe = agy_exe()
+    try:
+        exe, have = agy_find()
+    except AgyUnseen as e:
+        raise AcpGone(str(e)) from None
     if not exe:
         raise AcpGone(AGY_MISSING)
-    have = agy_version(exe)
-    if not have or tuple(int(x) for x in (have + '.0').split('.')[:3]) < AGY_ACP:
-        raise AcpTooOld(AGY_OLD.format(have=have or 'of an unknown version', need='.'.join(map(str, AGY_ACP))))
+    if not agy_new(have):
+        raise AcpTooOld(AGY_OLD.format(have=have or 'of an unknown version', need=_agy_need()))
+    if _agy_linux() and agy_signed()[0] is None:
+        agy_check(exe, no=False)  # where its sign-in is
     return AcpClient([exe, 'acp'], cwd, env=dict(agy_env(), **({ACP_MARK: chat} if chat else {})), **kw)
 
 
@@ -21590,9 +22114,8 @@ def agy_client(cwd, chat=None, **kw):
 #   <chat>.jsonl  the chat as items (see chat_items), one a line. The agent keeps the real one
 #   <chat>.in/    messages and stops on their way to the keeper, a file each, in the order they came, taken once
 #   <chat>.lock   the keeper holds it (the system's own lock), so a keeper that died never seems to run, and there is one
-ACP_KEY = 'acp_chats'     # the setting. No server sends it yet, and what it does not send is off (remember_identity)
-ACP_CARDS = 'acp_cards'   # the same. A server sends it once it and the apps show these questions. Until then each is told no
-AGENT_AGY = 'antigravity'
+ACP_KEY = 'acp_chats'     # the setting. What a server does not send is off (remember_identity)
+ACP_CARDS = 'acp_cards'   # the same, for a server and apps that show these questions. Without it each is told no
 ACP_IDLE_S = 30 * 60
 ACP_TICK_S = 0.2
 ACP_CANCEL_S, ACP_STOP_S = 15, 5  # to stop an answer by itself, when only that is stopped and when the chat is
@@ -21620,7 +22143,7 @@ ACP_TITLES = {'execute': 'Run a command', 'edit': 'Change a file', 'delete': 'De
 ACP_LEFT_OUT = 'left out'  # in a tool call that is not kept whole: then there is no yes
 ACP_CALL_ROOM = 1 << 20   # a tool call kept for a question about it. A larger one could never be shown whole
 ACP_LOST = "Some of this chat isn't shown here, because this computer couldn't save it. Its disk may be full."
-ACP_SIGN_IN = 'Antigravity is signed out on this computer. Run agy login in a terminal there, then send the message again.'
+ACP_SIGN_IN = 'Antigravity is signed out on this computer. Sign in, then send the message again.'
 ACP_ENDS = {'max_tokens': 'The answer was cut off, because it got too long.', 'refusal': "Antigravity wouldn't answer this.",
             'max_turn_requests': 'Antigravity stopped after many steps. Send a message to go on.'}
 
@@ -21783,11 +22306,19 @@ class AcpItems:
 
     @staticmethod
     def _note(text):
-        return {'k': 'note', 'what': 'error', 'text': text}
+        return {'k': 'note', 'what': 'error', 'text': text, **({'code': 'sign_in'} if text == ACP_SIGN_IN else {})}
 
     def note(self, text):
         self.end()
         self.put(self._note(text))
+
+    def aside(self, text):
+        """A note in the middle of a turn: what the open calls come to is still on its way."""
+        with self.lock:
+            self.flush()
+            for c in self.calls.values():
+                self._show(c, False)
+            self.put(self._note(text))
 
     def cut(self):
         """The agent or the keeper is gone in the middle of a turn. With nothing after the message, nobody knows if it arrived."""
@@ -21868,7 +22399,7 @@ class AcpItems:
                 return
             c.update({k: u[k][:2000] for k in ('title', 'kind', 'status') if isinstance(u.get(k), str)})
             inp = u.get('rawInput') if isinstance(u.get('rawInput'), dict) else {}
-            c['inp'].update({k: _chat_clip(_codex_cmd(inp[k]), 8000)[0] for k in ('command', 'cmd', 'url', 'query', 'pattern') if inp.get(k)})
+            c['inp'].update({k: _chat_clip(_codex_cmd(inp[k]), 8000)[0] for k in ('command', 'cmd', 'CommandLine', 'url', 'query', 'pattern') if inp.get(k)})
             where = u['locations'] if isinstance(u.get('locations'), list) else []
             for p in [x.get('path') for x in where if isinstance(x, dict)] + [inp.get('path'), inp.get('file_path')]:
                 if isinstance(p, str) and p:
@@ -21908,7 +22439,7 @@ class AcpItems:
     @staticmethod
     def _lines(c):
         title, kind, path, inp = _chat_line(c.get('title')), c.get('kind'), c.get('path'), c['inp']
-        cmd = inp.get('command') or inp.get('cmd')
+        cmd = inp.get('command') or inp.get('cmd') or inp.get('CommandLine')
         say = lambda n, **x: [_chat_tool({'name': n, 'id': c['id'], 'input': x})]  # noqa: E731
         if c['files']:
             return _codex_file_tools(c['id'], c['files'])
@@ -22344,6 +22875,7 @@ def _acp_why(e):
     """An error in our words. The agent's own could hold a link or a code to sign in with, so they are left out."""
     if isinstance(e, AcpError):
         if e.signed_out:
+            agy_signed_put(False)
             return ACP_SIGN_IN
         if e.code == ACP_NOT_FOUND:
             return "Antigravity doesn't have this chat anymore. Start a new one."
@@ -22366,17 +22898,42 @@ def acp_digest(cwd, call, options):
     return hashlib.sha256(json.dumps([cwd, call, options], sort_keys=True).encode('ascii')).hexdigest()
 
 
+ACP_CARD_OWN = ('folder', "in antigravity's words", "yes, in antigravity's words", 'text', 'file', 'old text', 'new text', 'content', 'path', 'input')
+ACP_LABELS = {'CommandLine': 'command', 'Cwd': 'runs in', 'WaitMsBeforeAsync': 'waits for it, in ms'}
+
+
+def acp_labels(inp, more):
+    """The fields of a call's input and of the call itself, as a person reads them: TargetFile is "target file". A field keeps its own
+    name when its label could be taken for another row of the card. ({field: label}, {field: label})"""
+    def label(k):
+        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,60}', k):
+            return k
+        return ACP_LABELS.get(k) or ' '.join(re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', k).lower().replace('_', ' ').split()) or k
+    keys = [*inp, *more]
+    said = [x for i, k in enumerate(keys) for x in {(i, k.strip().lower()), (i, label(k).lower())}]
+
+    def name(i, k):
+        new = label(k)
+        if new != k and (new in ACP_CARD_OWN or any(w == new.lower() and j != i for j, w in said)):
+            new = k
+        return f'input: {k}' if new.strip().lower() in ACP_CARD_OWN[:3] else new
+    named = [name(i, k) for i, k in enumerate(keys)]
+    return dict(zip(inp, named)), dict(zip(more, named[len(inp):]))
+
+
 def acp_card(call, options, cwd):
     """What an agent asks, for a person to read, in the form gate_card gives. The command, the paths and the changes are there in
     full, and the agent's own title as its words. A yes is only offered when all of it can be read. `note` says why there is none."""
     rows, odd = [], False
     text = lambda v: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, indent=1)  # noqa: E731
-    name = lambda k: f'input: {k}' if k.strip().lower() in ('folder', "in antigravity's words", "yes, in antigravity's words") else k  # (those rows are the card's own)  # noqa: E731
     inp = call.get('rawInput')
+    more = {k: v for k, v in call.items() if k not in ('toolCallId', 'title', 'kind', 'rawInput', 'content', 'locations')
+            and not (k == 'args' and v == inp)}  # (the same once more)
+    in_name, more_name = acp_labels(inp if isinstance(inp, dict) else {}, more)
     real = any(text(v).strip() not in ('', 'null', '[]', '{}') for k, v in (inp.items() if isinstance(inp, dict) else [('', inp)])
                if k.strip().lower() not in ('description', 'explanation', 'reason'))  # (those only talk about it)
     if isinstance(inp, dict):
-        rows += [(name(k), text(v)) for k, v in inp.items()]
+        rows += [(in_name[k], text(v)) for k, v in inp.items()]
     elif inp is not None:
         rows.append(('input', text(inp)))
     inp, paths_, same, diff = inp if isinstance(inp, dict) else {}, [], False, False
@@ -22402,7 +22959,7 @@ def acp_card(call, options, cwd):
         else:
             odd = True
             rows.append(('path', text(x)))
-    rows += [(name(k), text(v)) for k, v in call.items() if k not in ('toolCallId', 'title', 'kind', 'rawInput', 'content', 'locations')]
+    rows += [(more_name[k], text(v)) for k, v in more.items()]
     odd = odd or not rows or ACP_LEFT_OUT in call or any(not isinstance(call.get(k), (str, type(None))) for k in ('title', 'kind')) \
         or not isinstance(call.get('toolCallId'), str)  # (nobody could say then which later change is about it)
     rows.append(('folder', cwd))
@@ -22420,7 +22977,7 @@ def acp_card(call, options, cwd):
         cut = cut or len(k) + len(v) > left
         detail.append({'name': k[:max(0, left)], 'value': v[:max(0, left - len(k))]})
         left -= len(k) + len(v)
-    cmd = _codex_cmd(inp.get('command') or inp.get('cmd') or '')
+    cmd = _codex_cmd(inp.get('CommandLine') or inp.get('command') or inp.get('cmd') or '')  # (the first is Antigravity's name for it)
     lead = next((v for v in (cmd, *paths_, inp.get('path'), inp.get('file_path'), inp.get('url'), call.get('title')) if isinstance(v, str) and v), '')
     kind = call.get('kind') if isinstance(call.get('kind'), str) else None
     # paths, the agent's own words and fields nobody knows don't say what would happen
@@ -22569,7 +23126,7 @@ class AcpKeeper:
                     self.take(p)
                     if self.turning:
                         self.late = self.late or time.monotonic() + ACP_CANCEL_S
-                    elif says:  # it is still being opened: the message it waits for does not go in
+                    elif says and says[0][0].name < p.name:  # it is still being opened: the message it waits for does not go in
                         self.items.note(f'Not sent: {says[0][1]}')
                         self.take(says.pop(0)[0])
             if self.t and self.t.is_alive():
@@ -22665,6 +23222,8 @@ class AcpKeeper:
             s = c.new_session(cwd)
             acp_set(self.sid, session=s)
         self.session = s
+        if agy_signed()[0] is not True:
+            agy_signed_put(True, in_file=(getattr(c, 'env', None) or {}).get(AGY_IN_FILE) == 'true')
 
     def turn(self, text):
         start = time.monotonic()
@@ -22768,7 +23327,7 @@ class AcpKeeper:
         if not no:  # (the loop does it: cancel() would wait for whoever calls this)
             self.late = self.late or time.monotonic() + ACP_CANCEL_S
         if say and went:
-            self.items.note(say)
+            self.items.aside(say)
         return went
 
     def open_ask(self, ask, call):
@@ -22924,7 +23483,7 @@ def _acp_text(text):
 
 def _acp_on():
     if not option(ACP_KEY):
-        raise ValueError('Antigravity chats are not ready yet.')
+        raise ValueError('Antigravity is turned off in Switchboard.')
 
 
 def acp_start(req, now):
@@ -22935,8 +23494,7 @@ def acp_start(req, now):
     if name is not None:
         need_name(name)
     text = _acp_text(req.get('prompt') or '')
-    if not agy_exe():
-        raise ValueError(AGY_MISSING)
+    agy_sure(now)
     folder = str(cwd)
     if outside_root(folder) and not _is_home(folder) and req.get('trust') is not True:
         raise TrustNeeded(shown_path(cwd))
@@ -23051,6 +23609,8 @@ def _acp_row(sid, now, hidden):
             finally:
                 _acp_let_go(sid, hold)
     busy = acp_busy(sid)
+    waits = [p for p, _ in _acp_mail(sid, 'say') if p.name not in (r.get('on'), r.get('sent'))]
+    waits = waits if r.get('status') == 'busy' else waits[1:]  # (the first is about to be answered)
     opens = gate_opens(now, sid) if busy else []
     try:
         written = chat.stat().st_mtime
@@ -23076,10 +23636,10 @@ def _acp_row(sid, now, hidden):
                 **({'needs': f"{opens[0]['title']}: {opens[0]['line']}"} if opens else {}), **gate_row({'kind': 'background'}, opens),
                 'status': 'waiting' if opens else 'busy' if busy else 'idle' if running else 'stopped', 'state': None, 'bg_id': _acp_bg(sid), 'url': None,
                 'handoff': False, 'handoff_fresh': False, 'flags': {}, 'started': r.get('created'), 'now': {}, 'launch': None,
-                'handoff_of': None, 'last_ts': last, 'archived': None, 'account': AGENT_AGY, 'agent': AGENT_AGY})
+                'handoff_of': None, 'last_ts': last, 'archived': None, 'account': AGENT_AGY, 'agent': AGENT_AGY, 'queued': len(waits)})
 
 
-ACP_VERBS = ('busy', 'stop', 'dismiss', 'resume', 'rename', 'fresh', 'handoff', 'compact', 'summary', 'tail', 'subagents', 'say', 'interrupt')
+ACP_VERBS = ('busy', 'stop', 'dismiss', 'resume', 'relaunch', 'rename', 'fresh', 'handoff', 'compact', 'summary', 'tail', 'subagents', 'say', 'interrupt')
 
 
 def rpc_acp(verb, req, now, rec):
@@ -23092,9 +23652,26 @@ def rpc_acp(verb, req, now, rec):
     if verb == 'subagents':
         return {'ok': True, 'sid': sid, 'agents': [], 'counts': dict.fromkeys(('running', 'finished', 'failed', 'stopped'), 0),
                 'more': 0, 'now': now}
-    if verb == 'say':
-        acp_say(sid, req.get('text'), now)
-        return {'ok': True}
+    if verb == 'say':  # job: the server's id for it, so that the same message twice is one. cut: stop the answer first
+        jid = job_id(req)
+        text = _acp_text(req.get('text'))
+        if came_before(jid):
+            return {'ok': True, 'job': jid}
+        if req.get('cut') is True and acp_busy(sid):
+            _acp_post(sid, 'cancel')
+        try:
+            acp_say(sid, text, now)
+        except Exception:
+            if jid:  # it was not taken, so the same id may come again
+                (paths_q()['queue'] / f'{jid}.start').unlink(missing_ok=True)
+            raise
+        if not jid:
+            return {'ok': True}
+        try:
+            _jput(paths_q()['queue'] / f'{jid}.result.json', _acp_done(rec, now))
+        except OSError:
+            log('acp: a message was taken, but that could not be written down')  # the server then says it may have arrived
+        return {'ok': True, 'job': jid}
     if verb == 'interrupt':  # only the answer: the chat goes on
         if acp_busy(sid):
             _acp_post(sid, 'cancel')
@@ -25433,6 +26010,9 @@ def main(argv):
         if cmd == 'handoff':
             with as_account(account_of_path(argv[2])):  # the summary is written on the chat's own account
                 generate_handoff(argv[2], argv[3])
+            return 0
+        if cmd == 'agy-look':  # the background ask for agy's version
+            agy_look()
             return 0
         if cmd == 'account-usage':  # the background ask for Claude Code's own usage report (of one account)
             aid = argv[2] if len(argv) > 2 and any_account(argv[2]) else ACCOUNT_DEFAULT

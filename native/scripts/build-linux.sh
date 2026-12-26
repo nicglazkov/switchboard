@@ -33,34 +33,7 @@ if [ "${SB_KIT_PYTHON:-0}" = 1 ]; then
 else
   ssh -q $H "rm -rf $REMOTE/kit/python"
 fi
-ssh -q $H "set -e; export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/$REMOTE
-export SB_BUILD=\${SB_BUILD:-\$(date -u +%Y%m%d%H%M%S)}
-export SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY' SB_UPDATE_FEED='$SB_UPDATE_FEED' SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT'
-start=\$(date +%s)
-# Keep the line tables in the binary for objcopy to split off below (Cargo.toml's release profile says why).
-CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off CARGO_PROFILE_RELEASE_STRIP=none \\
-  cargo build --release --locked -q -p sb-desktop -p sb-node -p sb-hub
-secs=\$(( \$(date +%s) - start ))
-VER=\$(sed -n 's/^version = \"\\(.*\\)\"/\\1/p' Cargo.toml | head -1)
-SYM=dist/symbols/\$VER-\$SB_BUILD
-rm -rf dist/symbols dist/pkg
-mkdir -p \$SYM dist/pkg
-# Symbols to SYM/<name>.debug; the shipped copy is stripped and points at it by name (gnu-debuglink).
-for b in Switchboard switchboard-node; do
-  objcopy --only-keep-debug target/release/\$b \$SYM/\$b.debug
-  objcopy --strip-all --add-gnu-debuglink=\$SYM/\$b.debug target/release/\$b dist/\$b.stripped
-done
-mv dist/Switchboard.stripped dist/Switchboard-linux-x86_64
-echo \$SB_BUILD > dist/Switchboard-linux-x86_64.build
-mv dist/switchboard-node.stripped dist/switchboard-node-linux
-cp dist/Switchboard-linux-x86_64 dist/pkg/Switchboard
-cp packaging/linux/switchboard.desktop packaging/linux/switchboard.png packaging/THIRD-PARTY-NOTICES.txt dist/pkg/
-# The server kit beside the program, for \"Run the server on this computer\" (sb-core/src/hostsetup.rs).
-strip -o dist/switchboard-hub-linux target/release/switchboard-hub
-bash scripts/server-kit.sh kit dist/pkg/server-kit dist/switchboard-hub-linux dist/switchboard-node-linux
-tar -czf dist/Switchboard-linux-x86_64.tar.gz -C dist/pkg Switchboard switchboard.desktop switchboard.png THIRD-PARTY-NOTICES.txt server-kit
-echo \"symbols: \$SYM (\$(du -sk \$SYM | cut -f1) KB)\"
-echo \"linux: build=\${secs}s binary=\$(stat -c %s dist/Switchboard-linux-x86_64) bytes tar.gz=\$(stat -c %s dist/Switchboard-linux-x86_64.tar.gz) bytes\""
+ssh -q $H "SB_BUILD='${SB_BUILD:-}' SB_UPDATE_PUBKEY='$SB_UPDATE_PUBKEY' SB_UPDATE_FEED='$SB_UPDATE_FEED' SB_RELAY_DEFAULT='$SB_RELAY_DEFAULT' bash $REMOTE/scripts/remote/linux-build.sh"
 mkdir -p dist
 scp -q $H:$REMOTE/dist/Switchboard-linux-x86_64 $H:$REMOTE/dist/Switchboard-linux-x86_64.build $H:$REMOTE/dist/Switchboard-linux-x86_64.tar.gz $H:$REMOTE/dist/switchboard-node-linux $H:$REMOTE/dist/switchboard-hub-linux dist/
 rsync -a $H:$REMOTE/dist/symbols/ dist/symbols/

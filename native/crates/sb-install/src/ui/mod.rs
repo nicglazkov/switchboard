@@ -123,19 +123,14 @@ fn closes_after(res: &Result<Outcome, String>) -> bool {
 /// The platform the window is using, so whatever happens it gets its cleanup once the window is gone.
 static PLATFORM: std::sync::OnceLock<Arc<dyn Platform>> = std::sync::OnceLock::new();
 
-/// Says why the window cannot open: a message box on Windows (there is no console there), stderr elsewhere.
-fn cannot_open(why: &str) {
-    eprintln!("switchboard-install: {why}");
-    #[cfg(windows)]
-    platform::windows::alert(&format!("{} installer", crate::brand::NAME), why);
-}
-
 pub fn run(args: Args) {
     // GPUI draws with DirectX 11 on Windows and stops before any window when there is none: say so plainly instead.
     #[cfg(windows)]
     if std::env::var_os("SB_SHOT").is_none() && platform::windows::graphics() == platform::windows::Graphics::None {
         let why = platform::windows::Graphics::None.warning().unwrap_or_default();
-        cannot_open(&format!("{why}\n\nThe installer needs it too. To install without a window, run it with --quiet."));
+        crate::startup::cannot_start(&format!(
+            "{why}\n\nThe installer needs it too. To install without a window, run it with --quiet."
+        ));
         std::process::exit(1);
     }
     let uninstall = args.uninstall;
@@ -185,10 +180,13 @@ pub fn run(args: Args) {
         });
         match made {
             Ok(_) => {
+                crate::startup::window_is_open();
                 cx.on_window_closed(|cx, _| cx.quit()).detach();
             }
             Err(e) => {
-                cannot_open(&format!("Couldn't open the installer's window ({e:#}). Run it with --quiet instead."));
+                crate::startup::cannot_start(&format!(
+                    "Couldn't open the installer's window ({e:#}). Run it with --quiet instead."
+                ));
                 cx.quit();
             }
         }

@@ -196,6 +196,8 @@ page.
 | Group | Setting | Default | What it does |
 |---|---|---|---|
 | **About this computer** | **Rename** | The name it was added with | Changes the name shown on the board. Its **Id** never changes |
+| **Agents** | **Install**, **Update**, **Sign in** | | Installs, updates or signs in to Claude Code, Codex and Antigravity on that computer, in a terminal tab. Install and Update show the command first, and ask when chats are running there |
+| **Agents** | **Google Antigravity chats** | Off | Starts and follows chats with Google's Antigravity, on all your computers. Windows computers aren't offered yet. When you turn it off, Antigravity chats stay in the list but take no new messages. A running answer goes on, but any question it asks gets a no. Messages that already wait in a chat still go out |
 | **Claude folder** | **Choose**, **Type a path** | Not picked, so chats start in the home folder | Sets where new chats start on that computer |
 | **Beyond the Claude folder** | **Anywhere in home** | On | Lets chats and Files use any folder in that computer's home folder. Claude still asks before it works in a folder for the first time |
 | **Capabilities** | **Let Auto send work here** | | Lets Auto count this computer in, with the tools Switchboard found there |
@@ -203,7 +205,7 @@ page.
 | **MCP servers** | **Add to library** | | Shares one of that computer's MCP servers with every computer. Only names and commands show, and secrets never leave the computer |
 | | **Remove this computer** | | Switchboard stops watching it. Its chats and files stay on it. Asks you to click again |
 
-For the first two groups, see [Places and folders](concepts/places-and-folders.md).
+For the Claude folder and the places beyond it, see [Places and folders](concepts/places-and-folders.md).
 
 ## Devices
 

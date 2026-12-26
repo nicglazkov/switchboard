@@ -3,6 +3,8 @@
 /// Where setup is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Step {
+    /// The sand banks behind the icons of the disk image for the Mac.
+    Disk,
     /// The installer.
     Install,
     #[default]
@@ -45,7 +47,7 @@ impl Link {
     }
 }
 
-/// An account with Claude or Codex: one cottage each.
+/// An account with an agent: a house on the quay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Account {
     #[default]
@@ -53,6 +55,29 @@ pub enum Account {
     /// Signing in, in the other tool's own window.
     Waiting,
     On,
+}
+
+/// What another device is. A computer gets a lighthouse of its own kind, and a phone or a tablet a boat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Phone,
+    Tablet,
+    Laptop,
+    Desktop,
+    Server,
+}
+
+impl Kind {
+    pub fn boat(self) -> bool {
+        matches!(self, Kind::Phone | Kind::Tablet)
+    }
+}
+
+/// A device that's connected. `id` stays the same for as long as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Device {
+    pub id: u64,
+    pub kind: Kind,
 }
 
 /// The sign on a flag.
@@ -93,7 +118,7 @@ pub struct Flag {
     pub on: bool,
 }
 
-/// Everything the picture is about. Names of computers aren't in here: the app writes them itself, at a frame's `spots`.
+/// Everything the picture is about. Names of computers aren't in here: the app writes them itself, at a frame's `names`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Setup {
     pub step: Step,
@@ -105,32 +130,63 @@ pub struct Setup {
     pub host: Link,
     /// How many characters of its code have been typed, while the app asks for it.
     pub code: Option<u8>,
-    /// The computer being added.
-    pub added: Link,
+    /// What's connected, in the order it came. There's room for four computers and four boats.
+    pub devices: Vec<Device>,
+    /// The one that connected just now, by its `id`. The beam goes to it.
+    pub newest: Option<u64>,
     pub flags: Vec<Flag>,
-    pub claude: Account,
-    pub codex: Account,
-    pub phone: bool,
+    /// The setting that's being looked at.
+    pub hot: Option<Sign>,
+    /// In the order they're listed. There's room for six.
+    pub accounts: Vec<Account>,
     /// The first chat runs.
     pub chat: bool,
+    pub winter: bool,
 }
 
-/// Something in the picture that the app may write a name under (or beside, for the chat).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Setup {
+    /// This computer couldn't become the home computer: a gull has the plug.
+    pub fn failed(&self) -> bool {
+        self.step == Step::Home && self.here == Link::Failed && self.host == Link::Off && self.code.is_none()
+    }
+
+    /// The home computer is another one, or it's being joined.
+    pub fn joining(&self) -> bool {
+        self.host != Link::Off || self.code.is_some()
+    }
+
+    /// The place on the pier for a setting: its page, then its turn on that page. Four to a page.
+    pub fn slot(&self, sign: Sign) -> Option<usize> {
+        let f = self.flags.iter().find(|f| f.sign == sign)?;
+        let n = self.flags.iter().take_while(|o| o.sign != sign).filter(|o| o.page == f.page).count();
+        Some(f.page as usize * 4 + n.min(3))
+    }
+
+    /// How many other computers and boats there's room for.
+    pub fn fleet(&self) -> [usize; 2] {
+        let boats = self.devices.iter().filter(|d| d.kind.boat()).count();
+        [self.devices.len() - boats, boats].map(|n| n.min(4))
+    }
+}
+
+/// Something in the picture that the app may write a name at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Spot {
     Here,
     Host,
-    Added,
-    Claude,
-    Codex,
-    Phone,
+    /// One of `Setup::devices`, by its `id`.
+    Device(u64),
+    /// One of `Setup::accounts`, by its place in the list.
+    Account(u8),
+    /// The boat that waits outside until a phone connects.
+    Waiting,
+    /// To the right of the ship's mast.
     Chat,
 }
 
-impl Spot {
-    pub const ALL: [Spot; 7] =
-        [Spot::Here, Spot::Host, Spot::Added, Spot::Claude, Spot::Codex, Spot::Phone, Spot::Chat];
-}
+/// The things in a picture that can have a name written at them, and where they are, as a part of the picture from its top
+/// left. Outside of 0 to 1 they can't be seen.
+pub type Names = Vec<(Spot, [f32; 2])>;
 
 /// Where the picture goes, in logical pixels. The picture fills the window; `free` is the part that nothing covers.
 #[derive(Debug, Clone, Copy, PartialEq)]

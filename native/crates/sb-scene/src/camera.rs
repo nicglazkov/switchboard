@@ -1,37 +1,58 @@
 //! Where the picture is seen from. Six springs, so the camera can be sent somewhere else in the middle of a move.
 
+use std::time::Instant;
+
+use crate::hand::{Base, Grab};
+use crate::harbor::Hand;
 use crate::look;
 use crate::math::{M4, V3, v3};
 use crate::spring::Spring;
 use crate::state::{Link, Setup, Step, View};
 
 const FOV: f32 = 24.;
-const NEAR: f32 = 0.5;
+const NEAR: f32 = 1.;
 
-struct Aim {
-    look: [f32; 3],
+/// What the camera should show.
+pub struct Aim {
+    pub look: [f32; 3],
     /// Around and up, in radians.
-    az: f32,
-    el: f32,
+    pub az: f32,
+    pub el: f32,
     /// How much of the scene has to fit, across and up.
-    fit: [f32; 2],
+    pub fit: [f32; 2],
+    /// How quickly it goes there.
+    pub stiff: f32,
 }
 
 fn aim(s: &Setup, small: bool) -> Aim {
-    let a = |look, az, el, fit| Aim { look, az, el, fit };
-    let hosted = s.host == Link::On;
+    let a = |look, az, el, fit| Aim { look, az, el, fit, stiff: 13. };
+    let [computers, boats] = s.fleet();
+    let many = computers > 1 || boats > 2;
+    // Both home computers in one picture.
+    let both = |wide| a([-7.2, 1.9, -0.5], 0.04, 0.15, [wide, 5.6]);
     match s.step {
-        Step::Install => a([-2.3, 1.85, 0.], -0.2, 0.2, [5.6, 5.]),
-        Step::Open => a([0.3, 1.68, 0.], -0.2, 0.2, [9., 5.6]),
-        Step::Home if s.code.is_some() || hosted => a([-5., 1.6, -1.2], 0.08, 0.28, [12.4, 5.7]),
-        Step::Home => a([if small { -1.2 } else { 0.2 }, 1.76, 0.], -0.14, 0.2, [6., 5.5]),
-        Step::Options(_) => a([-0.1, 1.62, 0.1], 0., 0.19, [10., 4.5]),
-        Step::Account => a([-1.45, 0.95, 0.7], -0.06, 0.24, [5.4, 2.9]),
-        Step::Phone => a([0.4, 1.6, 0.5], -0.1, 0.28, [8., 5.7]),
-        Step::Computers => a([1.1, 1.62, -0.3], 0.06, 0.28, [9., 5.75]),
-        Step::Chat => a([-0.2, 1.95, 0.3], -0.1, 0.2, [7., 5.6]),
-        Step::Done if hosted && s.added != Link::On => a([-5., 1.6, -1.2], 0.08, 0.3, [13., 6.]),
-        Step::Done => a([1.5, 1.6, -0.3], 0.04, 0.27, [if small { 9.6 } else { 11. }, 5.9]),
+        Step::Disk => a([-9., 0., 11.17], 0., 1.3, [6.6, 4.1]),
+        Step::Install => a([-2., 2., 0.], -0.16, 0.12, [6.2, 5.2]),
+        Step::Open => a([1.9, 2.05, 0.], -0.1, 0.12, [11.4, 5.6]),
+        _ if s.failed() => a([-1.05, 0.74, 1.2], -0.1, 0.14, [3.2, 1.6]),
+        Step::Home if s.joining() => both(15.6),
+        Step::Home => a([if small { -1.2 } else { -0.2 }, 2.05, 0.], -0.12, 0.12, [7., 5.5]),
+        Step::Options(_) if small => {
+            // Two flags at a time: the ones around the setting that's being looked at.
+            let far = s.hot.and_then(|h| s.slot(h)).is_some_and(|i| i % 4 > 1);
+            a([if far { 3.51 } else { -3.51 }, 2.12, 0.1], 0., 0.085, [7.4, 3.9])
+        }
+        Step::Options(_) => a([0., 2.12, 0.1], 0., 0.085, [14.7, 3.9]),
+        Step::Account => a([-4.75, 0.74, 0.9], -0.05, 0.13, [if small { 5.4 } else { 6. }, 1.65]),
+        Step::Phone if boats > 2 => a([4.2, 1.75, 0.8], -0.05, 0.15, [14.2, 5.1]),
+        Step::Phone => a([2.3, 1.75, 0.8], -0.05, 0.15, [9.6, 5.1]),
+        Step::Computers if computers > 1 => a([1.2, 2.15, -0.6], 0.03, 0.14, [16.5, 5.6]),
+        Step::Computers => a([1.8, 2.1, -0.4], 0.04, 0.14, [9.6, 5.5]),
+        Step::Chat => a([-2.3, 1.75, 0.6], 0.03, 0.14, [11., 5.1]),
+        Step::Done if s.host == Link::On => both(16.),
+        Step::Done if small => a([0.6, 2.15, 0.], 0.03, 0.135, [9.6, 6.1]),
+        Step::Done if many => a([1., 2.15, 0.], 0.03, 0.135, [18.6, 6.1]),
+        Step::Done => a([-0.4, 2.15, 0.], 0.03, 0.135, [14., 6.1]),
     }
 }
 
@@ -47,6 +68,8 @@ pub struct Shot {
     pub far: f32,
     /// The middle of the free part, 0 to 1 from the top left.
     pub mid: [f32; 2],
+    /// The top left corner of the picture one step ahead of the eye (right and up), and how wide and high it is there.
+    pub rays: [f32; 4],
 }
 
 pub struct Camera {
@@ -54,11 +77,14 @@ pub struct Camera {
     /// that every number here is about as fine as the others.
     s: [Spring; 8],
     size: [f32; 2],
+    /// How wide the scene is that has to fit.
+    fit: f32,
+    pub hand: Grab,
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        Camera { s: [Spring::new(0., 13., 1.); 8], size: [0.; 2] }
+        Camera { s: [Spring::new(0., 13., 1.); 8], size: [0.; 2], fit: 1., hand: Grab::default() }
     }
 }
 
@@ -72,10 +98,30 @@ impl Shot {
     }
 }
 
+impl Shot {
+    /// Whether a ball could be in the picture, with some room to spare for the soft background.
+    pub fn sees(&self, p: V3, r: f32) -> bool {
+        let d = p - self.eye;
+        let far = d.dot(self.up.cross(self.right));
+        let (x, y) = (d.dot(self.right), d.dot(self.up));
+        let [l, t, w, h] = self.rays;
+        // How far a point is outside of a side that leans out by `s`.
+        let over = |v: f32, s: f32| (v - s * far) / (1. + s * s).sqrt();
+        let r = r * 1.02 + 0.05;
+        far > -r && over(x, l + w) < r && over(-x, -l) < r && over(y, t) < r && over(-y, h - t) < r
+    }
+}
+
 impl Camera {
     /// True if it looks somewhere else than it was going to.
     pub fn aim(&mut self, setup: &Setup, view: &View, now: bool) -> bool {
-        let a = aim(setup, view.small());
+        self.point(&aim(setup, view.small()), view, now)
+    }
+
+    /// Shows that. True if it looks somewhere else than it was going to.
+    pub fn point(&mut self, a: &Aim, view: &View, now: bool) -> bool {
+        self.fit = a.fit[0];
+        self.s.iter_mut().for_each(|s| s.stiff(a.stiff));
         let ([x, y, w, h], [ow, oh]) = (view.free, self.size);
         // With next to no room left it would go so far away that it never gets there.
         let (w, h) = (w.max(view.w * 0.1), h.max(view.h * 0.1));
@@ -93,27 +139,54 @@ impl Camera {
         for (s, t) in self.s.iter_mut().zip(to) {
             if now { s.jump(t) } else { s.go(t, 0.) }
         }
+        self.hand.again(&self.base(), now);
         new || [ow, oh] != self.size
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
-        self.s.iter_mut().fold(false, |b, s| s.step(dt) | b)
+        self.s.iter_mut().fold(false, |b, s| s.step(dt) | b) | self.hand.step(dt)
     }
 
     pub fn rest(&mut self) {
         self.s.iter_mut().for_each(Spring::rest);
+        self.hand.rest();
+    }
+
+    /// Moved by hand, at the time `when`; `now` to be there at once.
+    pub fn grab(&mut self, hand: Hand, when: Instant, now: bool) {
+        self.hand.act(hand, when, &self.base(), now);
+    }
+
+    fn base(&self) -> Base {
+        let h = self.size[1];
+        Base {
+            az: self.s[3].v,
+            el: self.s[4].v,
+            far: self.s[5].v,
+            to_el: self.s[4].target(),
+            to_far: self.s[5].target(),
+            fit: self.fit,
+            pixel: 2. * (FOV.to_radians() / 2.).tan() / h,
+            mid: [self.s[6].v * h, self.s[7].v * h],
+        }
     }
 
     /// `lens` moves the eye a little sideways while it keeps looking at the same spot, for a soft background; `shift`
     /// moves the picture by parts of a pixel (as a part of the window), for clean edges.
     pub fn shot(&self, lens: [f32; 2], shift: [f32; 2]) -> Shot {
-        let v = self.s.map(|s| s.v);
+        let mut v = self.s.map(|s| s.v);
+        let [az, el, zoom, x, z] = self.hand.adds();
+        for (i, by) in [(0, x), (2, z), (3, az), (4, el)] {
+            v[i] += by;
+        }
+        v[5] *= zoom.exp();
         let aspect = self.size[0] / self.size[1];
         let mid = [v[6] / aspect, v[7]];
         let at = v3(v[0], v[1], v[2]);
         let (sa, ca) = v[3].sin_cos();
         let (se, ce) = v[4].sin_cos();
         let mut eye = at + v3(sa * ce, se, ca * ce) * v[5];
+        eye.y = eye.y.max(self.hand.floor(eye.x, eye.z));
         let axes = |eye: V3| {
             let z = (eye - at).unit();
             let x = v3(0., 1., 0.).cross(z).unit();
@@ -126,8 +199,9 @@ impl Camera {
         let (h, w) = (2. * top, 2. * top * aspect);
         let l = -w / 2. + (0.5 - mid[0] + shift[0]) * w;
         let t = top - (0.5 - mid[1] + shift[1]) * h;
-        let proj = M4::frustum(l, l + w, t - h, t, NEAR, v[5] + look::HAZE[1] + 5.);
-        Shot { eye, proj_view: proj * M4::look(eye, at), right, up, far: v[5], mid }
+        let proj = M4::frustum(l, l + w, t - h, t, NEAR, v[5] + look::DEEP);
+        let rays = [l / NEAR, t / NEAR, w / NEAR, h / NEAR];
+        Shot { eye, proj_view: proj * M4::look(eye, at), right, up, far: v[5], mid, rays }
     }
 }
 

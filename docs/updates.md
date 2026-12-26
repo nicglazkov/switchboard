@@ -117,8 +117,8 @@ app reconnects automatically when the home computer is back. **What's new** open
     under **Windows** in the next section.
 
     A home computer on a Mac or Linux that you set up from inside the app, with version 0.9.23 or older, can't take
-    0.9.24 from the app either: **Update server** fails. Run the install line below on it once. Later updates work
-    from the app again.
+    0.9.24 or newer from the app either: **Update server** fails. Run the install line below on it once. Later updates
+    work from the app again.
 
 ### Update the home computer by hand
 
@@ -159,6 +159,9 @@ After the home computer is updated, the files it hands to computers you add are 
 
 The helper doesn't update automatically, and the installer keeps a helper that is already there unless you add
 `--update`.
+
+Update the home computer first. Until a computer's helper is version 0.9.25 or newer, its page in **Settings** doesn't
+show **Install** and **Update** for Claude Code and Codex.
 
 === "macOS and Linux"
 

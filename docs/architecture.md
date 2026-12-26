@@ -437,27 +437,45 @@ it out. The log folder is `~/Library/Logs/Switchboard` on macOS, `%LOCALAPPDATA%
 
 ## The picture in setup: `native/crates/sb-scene`
 
-The lighthouse picture is drawn with wgpu (Vulkan, Metal or DirectX 12) into memory, on its own thread, and handed to
-the app as images. It has no window and doesn't know about GPUI. `Setup` is all it's told: the step, how each computer
-is doing (off, working with a real number, stalled, failed, on), the settings, the accounts, the phone and the first
-chat. `islands.rs` turns that into targets for springs, so a change in the middle of a move goes on from there.
-`camera.rs` does the same for the camera.
+The harbor is drawn with wgpu (Vulkan, Metal or DirectX 12) into memory, on its own thread, and handed to the app as
+images. It has no window and doesn't know about GPUI. `Setup` is all it's told: the step, how each home computer is doing
+(off, working with a real number, stalled, failed, on), the settings, the accounts, the connected computers, phones and
+tablets, and the first chat. `islands.rs` turns that into targets for springs, so a change in the middle of a move goes on
+from there. `camera.rs` does the same for the camera. `parts.rs` and `flags.rs` have the shapes, `season.rs` the light of
+each hour and season (winter in December, January and February), and `routes.rs` the ways of the boats, which never touch.
+The app doesn't know what kind of computer another one is, so it shows them all as desktops.
 
-`Stage` has the thread. While something moves it draws 60 pictures a second, each while the one before comes back from the chip. Then it adds up 64 slightly shifted
-pictures into one clean one, and sleeps until the app says something: no timer runs. It also sleeps while the window
-can't be seen. Dropping the `Stage` ends the thread and gives the graphics memory back. What stays is wgpu's instance, because NVIDIA's Linux driver can only be loaded a
-dozen or so times in one program. Each `Frame` says where the
-computers, accounts, phone and chat are in the picture, so the app writes the names as its own text.
+`Stage` has the thread. While something moves it draws 60 pictures a second, each while the one before comes back from the chip.
+After a change the water moves for about 7 more seconds, or up to 27 in winter. Then it adds up 64 slightly shifted pictures
+into one clean one, and sleeps until the app says something: no timer runs. It also sleeps while the window can't be seen.
+Dropping the `Stage` ends the thread, also between the steps of starting the chip, and gives the graphics memory back. What stays is wgpu's instance, because NVIDIA's
+Linux driver can only be loaded a dozen or so times in one program. Each `Frame` says where the computers, accounts,
+phones and chat are in the picture, so the app writes the names as its own text.
 
 A picture must never harm the program it's in. wgpu panics when the chip is lost, so nothing of the renderer's runs outside
 a `catch_unwind`, and a renderer whose chip is gone or hangs is left alone instead of dropped. The app hears `News::Still`
 first and never waits for the thread. News that changes nothing in the picture (most reports of progress) doesn't draw.
 
 Without a real graphics chip, when wgpu fails, or when it can't keep up even at its lowest sharpness, the app gets
-`News::Still` and shows `still(..)` instead. Those JPEGs come from the design
-preview, 1.8 MB in the app and 0.1 MB in the installer. `cargo run -p sb-scene --example steps -- <folder> 1120 688 1 258` draws
-the same steps with the crate, to compare. Built without its `gpu` feature the crate has only the state and the still
-pictures, and wgpu isn't in the program.
+`News::Still` and shows `still(..)` instead. The crate draws those pictures itself, always in summer:
+`cargo run -p sb-scene --example steps -- <folder> stills`, then save them as JPEG in `stills/`. They take 2.3 MB in the app
+and 0.1 MB in the installer. Without `stills`, it draws every step, to look at. Built without its `gpu` feature the crate
+has only the state and the still pictures, and wgpu isn't in the program.
+
+### The live harbor
+
+`harbor.rs` is the second scene in the crate: a computer is a lighthouse and a chat is a ship. The app sets a whole
+`Harbor` each time (computers, chats, the hour, the season, what's pointed at), and the scene works out the moves by id.
+Each `Picture` comes with a `Map` that says what's under a point and where names fit without covering each other.
+`live.rs` draws it, and `hand.rs` is the camera moved by hand, which setup's picture uses too. What
+the hand does is added to where a step puts the camera, so the app only has to send `Hand::Reset` when the step changes.
+
+`traffic.rs` sails the ships and draws nothing, so its test can run hours of it: no two ships touch, and none waits forever.
+A ship books its whole way, place and time, before it leaves, and waits where it is until that way is clear. When a
+harbor is full the ship waits out at sea. The numbers are constants at the top of the file.
+
+After two minutes without the pointer or a key the ships come to rest and nothing is drawn, as in setup. The thread, the
+chip and the end of the program work as described above.
 
 ## The installer: `native/crates/sb-install`
 

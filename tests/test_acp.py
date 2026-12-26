@@ -339,6 +339,7 @@ class AntigravityTest(AcpBase):
         self.addCleanup(p.stop)
 
     def test_a_chat_with_no_key_of_anyone(self):
+        self.sb.agy_signed_put(True)  # (else Linux looks first where its sign-in is)
         with self.sb.agy_client(self.dir) as c:
             self.assertEqual(c.prompt(c.new_session(self.dir), 'hi'), 'end_turn')
         self.assertEqual((self.dir / 'ran.txt').read_text().split('\n')[:-1], ['--version', 'acp'])
@@ -347,9 +348,10 @@ class AntigravityTest(AcpBase):
         self.assertFalse(names & {'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CLAUDE_CODE_X', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'})
 
     def test_a_version_without_acp_is_told_apart_and_never_started(self):
-        for v in ('1.1.25', '1.4.99', 'none'):
+        for v in ('1.1.25', '1.5.27', 'none'):
             (self.dir / 'ran.txt').write_text('')
-            with mock.patch.dict(os.environ, FAKE_ACP_VERSION=v), self.assertRaisesRegex(self.sb.AcpTooOld, '1.5.0 or newer'):
+            (self.sb.paths()['state'] / 'agy_version.json').unlink(missing_ok=True)
+            with mock.patch.dict(os.environ, FAKE_ACP_VERSION=v), self.assertRaisesRegex(self.sb.AcpTooOld, '1.5.28 or newer'):
                 self.sb.agy_client(self.dir)
             self.assertEqual((self.dir / 'ran.txt').read_text(), '--version\n')
 
@@ -364,9 +366,8 @@ class AntigravityTest(AcpBase):
         with mock.patch.dict(os.environ, SB_AGY_EXE=str(self.dir / 'no')), self.assertRaisesRegex(self.sb.AcpGone, "isn't installed"):
             self.sb.agy_client(self.dir)
 
-    def test_nothing_offers_it_yet(self):
+    def test_it_is_no_account_a_person_adds(self):
         self.assertEqual(self.sb.AGENTS, ('claude', 'codex'))
-        self.assertFalse({'acp', 'antigravity', 'agy'} & set(self.sb.AGENT_FEATURES))
 
 
 if __name__ == '__main__':

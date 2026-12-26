@@ -1,5 +1,5 @@
 """Switchboard: every Claude session on every machine, in one page. LAN + Tailscale only, no login."""
-import base64, ipaddress, json, os, re, socket, socketserver, subprocess, sys, threading, time, traceback, uuid
+import base64, hashlib, ipaddress, json, os, re, socket, socketserver, subprocess, sys, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -476,11 +476,9 @@ class App:
             fleet.on_save = self._fleet_saved
             fleet.servers = list(server_cfg.origins) if server_cfg else []
             fleet.keys, fleet.port = (server_cfg.keys if server_cfg else keys_mod.OFF), PORT
-            fleet.closed = self._fleet_shut or durable.broken(self.fleet_cfg.path)  # fleet.json was lost, or isn't known: see FleetConfig.load
+            fleet.closed = durable.broken(self.fleet_cfg.path) and not self._fleet_shut  # fleet.json was lost: see FleetConfig.load
         self._migrate_options()
-        fleet.summary_model = self.prefs()['summary_model']  # the agents hear it on every poll
-        fleet.options = self.options()  # ... and the opt-in settings (options.py)
-        fleet.compact_at = self.prefs()['compact_at']  # ... and where long chats compact, beside its switch
+        self._tell_helpers(self._prefs_raw())
         if getattr(fleet, 'history', False) is None:  # every poll writes down the weekly percent for the widgets
             fleet.history = fleet_mod.WeekHistory(self.state_dir / 'week_history.json')
         if hasattr(fleet, 'keep_spend'):  # what each machine's chats used this week outlives a restart
@@ -604,7 +602,8 @@ class App:
         return None
 
     ACCOUNT_OPS = {'status': 'accounts', 'add': 'account_add', 'set': 'account_set', 'remove': 'account_remove',
-                   'key': 'account_key', 'login': 'account_login', 'logout': 'account_logout'}
+                   'key': 'account_key', 'login': 'account_login', 'logout': 'account_logout',
+                   'install': 'agent_install', 'update': 'agent_update'}  # these two: {agent} instead of an account
     ACCOUNT_FIELDS = ('account', 'name', 'color', 'auth', 'home', 'folders', 'endpoint', 'id', 'delete', 'key', 'method',
                       'refresh', 'agent', 'preset')
 
@@ -659,21 +658,66 @@ class App:
         if body.get('preset') and fleet_mod.ENDPOINTS_FEATURE not in (self.fleet.state.get(name, {}).get('features') or []):
             # An older helper would drop the preset and make a plain Claude Code account that sends this key to Anthropic.
             raise HttpError(409, f'Update Switchboard on {self._label(name)} to add this kind of account there.')
+        if body.get('agent') == fleet_mod.AGY or \
+                body.get('account') == fleet_mod.AGY and not self._account_agent(name, fleet_mod.AGY):  # (an account may have had that id before)
+            self._sure_agy(name)
         req = {'verb': self.ACCOUNT_OPS[op]}
-        req.update({k: body[k] for k in self.ACCOUNT_FIELDS if k in body})
+        if op in ('install', 'update'):
+            ask = self._setup_need(name, op, body)
+            if ask.get('need'):
+                return ask
+            req.update(ask)
+        else:
+            req.update({k: body[k] for k in self.ACCOUNT_FIELDS if k in body})
+        again = op == 'status' and body.get('refresh') is True and not body.get('account') and body.get('agent') in tuple(fleet_mod.SETUP_PAGES)
+        if again and fleet_mod.SETUP_FEATURE not in (self.fleet.state.get(name, {}).get('features') or []):
+            raise HttpError(409, f'Update Switchboard on {self._label(name)} first.')
         r = self._call(name, req, timeout=60)
+        if again:  # Check again for Claude Code or Codex
+            self._refresh_soon(name, 0.5)
+            return {'ok': True, 'agent_setup': fleet_mod.setup_view(fleet_mod.clean_setup(r.get('agent_setup')), self._os(name))}
         if op in ('add', 'set', 'remove', 'key'):
             self._refresh_soon(name, 0.5)
-        if op in ('login', 'logout'):
+        if op == 'status' and 'antigravity' in r:
+            self._refresh_soon(name, 0.5)
+            return {'ok': True, 'antigravity': fleet_mod.agy_view(fleet_mod.clean_agy(r['antigravity']), self._os(name))}
+        if op in ('login', 'logout', 'install', 'update'):
             try:
                 return dict(self.terms.login_ticket(name, r.get('token'), host), account=r.get('account'), action=r.get('action'),
-                            machine=name, label=self._label(name))
+                            machine=name, label=self._label(name), **({'agent': r['agent']} if r.get('agent') else {}))
             except term_mod.BadRequest as e:
                 raise HttpError(502, str(e))
             except OSError as e:
                 log(f'terminal key: {e}')
                 raise HttpError(500, "Switchboard couldn't read its terminal key.")
         return r
+
+    def _setup_need(self, name, op, body):
+        """What the helper gets for Install or Update of an agent. While its chats run there it asks first
+        ({ok: False, need: 'running', running}), until the person says to go on (anyway: true). An install asks too: it's also
+        offered for a program that gave no version."""
+        agent = body.get('agent')
+        label = {'claude': 'Claude Code', 'codex': 'Codex', fleet_mod.AGY: 'Antigravity'}.get(agent) if isinstance(agent, str) else None
+        if not label:
+            raise HttpError(400, 'agent is claude, codex or antigravity')
+        if agent != fleet_mod.AGY:
+            self.sure_of(name, f'whether {label} can be installed there')
+        if fleet_mod.SETUP_FEATURE not in ((self.fleet.state.get(name) or {}).get('features') or []):
+            raise HttpError(409, f'Update Switchboard on {self._label(name)} to install or update {label} there.')
+        with self.fleet.lock:
+            st = dict(self.fleet.state.get(name) or {})
+        still = (None, 'stopped', 'done') + (('idle',) if agent == fleet_mod.AGY else ())  # (its chats say idle whether or not it runs)
+        n = sum((s.get('agent') or 'claude') == agent and s.get('status') not in still for s in st.get('sessions') or [])
+        # `claude agents` can't answer where there's no Claude Code, and then nothing of it runs. Chats of it on the list say
+        # that there is or was one, maybe where the helper doesn't look, so that asks.
+        never = (st.get('agent_setup') or {}).get('claude', {}).get('here') is False and \
+            not any((s.get('agent') or 'claude') == 'claude' for s in st.get('sessions') or [])
+        known = agent != 'claude' or st.get('agents_ok') is not False or never
+        if (n or not known) and body.get('anyway') is not True:
+            say = f'{n} {label} chat{"s are" if n > 1 else " is"} running on {self._label(name)}.' if n else \
+                f"Switchboard can't tell right now whether {label} chats are running on {self._label(name)}."
+            return {'ok': False, 'need': 'running', 'running': n or None, 'error': f'{say} An {op} can disturb a chat while it runs.'}
+        return {'agent': agent, 'running': n}
 
     def _has_accounts(self, name):
         """Does the machine's helper know accounts (and so take account "default" in a start)?"""
@@ -740,6 +784,42 @@ class App:
         return self._start(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
                                   'tools': None, 'by': by}, when)
 
+    def _os(self, name):
+        return next((m.get('os') for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
+
+    def _sure_agy(self, name):
+        if not self.prefs()['antigravity']:
+            raise HttpError(409, 'Antigravity is turned off in Switchboard.')
+        self.sure_of(name, 'whether Antigravity can run there')
+        if fleet_mod.AGY not in ((self.fleet.state.get(name) or {}).get('features') or []):
+            raise HttpError(409, f'Update Switchboard on {self._label(name)} to use Antigravity there.')
+
+    def _new_agy(self, name, body, origin):
+        """POST /api/new with agent: antigravity. Its model, effort and mode can't be picked yet, so asking for one is refused."""
+        if name == 'auto':
+            raise HttpError(400, 'Pick a computer for an Antigravity chat.')
+        for k in ('folder', 'prompt', 'name'):
+            if not isinstance(body.get(k), (str, type(None))):
+                raise HttpError(400, f'{k} must be text')
+        extra = next((k for k in ('model', 'effort', 'flags', 'other', 'chrome', 'chrome_machine', 'computer', 'codex', 'tools') if body.get(k)), None)
+        if extra or body.get('mode') not in (None, '', 'normal'):
+            raise HttpError(400, f'{extra or "mode"} is not for Antigravity chats.')
+        if body.get('account') not in (None, '', fleet_mod.AGY):
+            raise HttpError(400, 'That account is for another agent.')
+        self._sure_agy(name)
+        folder = body.get('folder') or ''
+        req = {'verb': 'start', 'agent': fleet_mod.AGY, 'folder': folder, 'prompt': body.get('prompt') or '', 'origin': origin}
+        if body.get('trust') is True:
+            req['trust'] = True
+        if body.get('name'):
+            req['name'] = body['name']
+        by = body.get('by', 'you' if origin in features_mod.APP_ORIGINS else 'claude')
+        if by not in features_mod.STARTED_BY:
+            raise HttpError(400, 'by is "you" or "claude"')
+        when = self.feat.later.parse(body.get('when'), name, None)
+        return self._start(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
+                                  'tools': None, 'by': by}, when)
+
     def _start(self, name, plan, when=None):
         """A new chat, now or (`when`, a rule from later.parse) from the queue."""
         if when:
@@ -772,7 +852,8 @@ class App:
             err.maybe_delivered = True
             raise err
         if not r.get('ok'):
-            extra = {'need': 'trust', **{k: r[k] for k in ('folder_shown', 'declined') if k in r}} if r.get('need') == 'trust' else None
+            extra = {'need': r['need'], **{k: r[k] for k in ('folder_shown', 'declined') if k in r}} \
+                if r.get('need') in ('trust', 'install', 'sign_in') else None
             err = HttpError(409 if extra else 400, r.get('error') or 'request failed', extra)
             err.retry_s = r.get('retry_s')  # "do not ask again before": a check the machine makes once a day
             raise err
@@ -882,6 +963,11 @@ class App:
             self.forget_names(known)
         self._apply_overlay(snap)
         prefs = self.prefs()
+        for m in snap['machines']:  # with the setting off, or a helper that says nothing of it, there is no such field
+            agy = m.pop('antigravity', None)
+            if agy and prefs['antigravity']:
+                m['antigravity'] = fleet_mod.agy_view(agy, m.get('os'))
+            m['agent_setup'] = fleet_mod.setup_view(m.get('agent_setup'), m.get('os'))
         try:  # first: what is hidden is in nothing that follows (the counts, the top line, the cleanup card)
             self.feat.started.apply(snap, show=all or prefs['show_all_chats'])
         except Exception:
@@ -895,7 +981,7 @@ class App:
         snap['prefs'] = dict({'chrome_machine': prefs.get('chrome_machine'), 'appearance': prefs['appearance'],
                               'summary_model': prefs['summary_model'], 'auto_stop_h': prefs['auto_stop_h'],
                               'cmd_stop_h': prefs['cmd_stop_h'], 'show_claude_procs': prefs['show_claude_procs'],
-                              'show_all_chats': prefs['show_all_chats'], 'compact_at': prefs['compact_at']},
+                              'show_all_chats': prefs['show_all_chats'], 'antigravity': prefs['antigravity'], 'compact_at': prefs['compact_at']},
                              **options_mod.clean(prefs))
         optional = options_mod.pending(self._prefs_raw())
         if optional:  # a question about the optional settings, or a new one to mention: gone on every device once dealt with
@@ -925,9 +1011,15 @@ class App:
         return sm
 
     # ---- flags of a running session, and relaunching it with others
-    def _session(self, name, sid):
-        m = next((m for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
-        s = next((s for s in (m or {}).get('sessions') or [] if s.get('sid') == sid), None)
+    def _session(self, name, sid, look=False):
+        """(computer, chat). look, for what a person asked: a chat that isn't listed may have started since that computer was
+        last asked, so it is asked once more first."""
+        find = lambda: next(((m, s) for m in self.fleet.snapshot()['machines'] if m['name'] == name  # noqa: E731
+                             for s in m.get('sessions') or [] if s.get('sid') == sid), (None, None))
+        m, s = find()
+        if s is None and look and (self.fleet.state.get(name) or {}).get('online'):
+            self.fleet.look(name)
+            m, s = find()
         if s is None:
             raise HttpError(404, "That chat isn't on the list anymore.")
         return m, s
@@ -1036,7 +1128,7 @@ class App:
         name = self._machine(name)
         if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
             raise HttpError(400, 'bad session id')
-        m, s = self._session(name, sid)
+        m, s = self._session(name, sid, look=True)
         return dict(flags_mod.view(s), ok=True, machine=name, sid=sid, label=m.get('label') or name, title=s.get('title'),
                     kind=s.get('kind'), status=s.get('status'),
                     running=s.get('kind') == 'background' and s.get('status') in ('idle', 'busy', 'waiting'))
@@ -1046,7 +1138,7 @@ class App:
         name, sid = self._machine(body), body.get('sid')
         if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
             raise HttpError(400, 'bad session id')
-        _, s = self._session(name, sid)
+        _, s = self._session(name, sid, look=True)
         try:
             return dict(flags_mod.plan(s, body.get('want'), (self.fleet.state.get(name) or {}).get('root'),
                                        self.ask_mode(name), *self.reported()), ok=True)
@@ -1093,7 +1185,7 @@ class App:
         if not isinstance(effort, (str, type(None))) or not self.model_ok(model, self._chat_account(name, sid)) or \
                 (not self.effort_ok(effort) and effort != 'ultracode'):
             raise HttpError(400, 'unknown model or effort')
-        m, s = self._session(name, sid)
+        m, s = self._session(name, sid, look=True)
         label = m.get('label') or name
         if 'relaunch' not in ((self.fleet.state.get(name) or {}).get('features') or []):  # an older agent would just resume
             raise HttpError(409, f'Update Switchboard on {label} to relaunch with new flags.')
@@ -1198,11 +1290,16 @@ class App:
             old = self._sent_before(name, sid, mid, text)
         if old:
             return old
-        _, s = self._session(name, sid)
+        _, s = self._session(name, sid, look=True)
         if s.get('kind') == 'interactive' and s.get('status') not in (None, 'stopped'):
             return {'ok': False, 'need': 'terminal', 'error': f'This chat is open in a terminal on {self._label(name)}. Type your message there.'}
         if s.get('status') == 'waiting':
             raise HttpError(409, 'This chat is asking something. Answer that first, then send your message.')
+        if s.get('agent') == fleet_mod.AGY:  # nothing is resumed there: that computer takes it, and it waits its turn
+            return self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {})},
+                                                  # the same message always goes under the same id there, and is taken once
+                                                  'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
+                                                  'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid))
         need = self.busy_need(name, sid, when, BUSY_THEN['message'])
         if need:
             return need
@@ -1218,6 +1315,8 @@ class App:
                 if x.get('id') == mid:
                     if chat[1] != sid or x.get('text') != text:
                         raise HttpError(409, 'That message id was used for another message.')
+                    if j.get('state') == 'error' and (p.get('req') or {}).get('verb') == 'say':
+                        continue  # asked again: its computer knows the id, and takes it only if it didn't then
                     return {'ok': True, 'job': jid, 'machine': 'server'}
 
     def interrupt(self, body, origin, peer, host=''):
@@ -1300,7 +1399,7 @@ class App:
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v) or (k != 'dirs' and len(v) != 1):
                 raise HttpError(400, f'{k}: give one value' if k != 'dirs' else 'dirs: give a list of folders')
             vals[k] = v
-        _, s = self._session(name, sid)
+        _, s = self._session(name, sid, look=True)
         flags, *current = self._runs_with(s, keys, remove)
         for k, flag in self.EDIT_FLAGS.items():
             if k not in vals or k in remove:
@@ -1829,8 +1928,9 @@ class App:
                 rows = self.fleet_cfg.load()
                 if durable.shut(self.fleet_cfg.path):
                     return False
+                self.fleet.closed = durable.broken(self.fleet_cfg.path)  # first: a computer the hub links from here on goes by it
                 self.fleet.replace(rows)
-                self._fleet_shut, self.fleet.closed = False, durable.broken(self.fleet_cfg.path)
+                self._fleet_shut = False
             else:
                 return True
         log('fleet.json opens again: its list of computers is in use')
@@ -1851,7 +1951,7 @@ class App:
             out.append({'name': m['name'], 'label': m['label'], 'os': m.get('os') or '', 'form': m.get('form'),
                         'icon': fleet_mod.icon_of(m), 'via': 'link' if linked else 'ssh', 'target': None if linked else m['target'],
                         'root': m.get('root'), 'online': s.get('online'), 'root_shown': self._root_shown(m, s),
-                        'roam': m.get('roam') is not False,
+                        'roam': m.get('roam', s.get('roam')),  # what was chosen here, else what the computer says. None: not known
                         'needs_root': not m.get('root') and s.get('root_set') is False, 'root_suggest': s.get('root_suggest'),
                         'versions': s.get('versions'), 'features': s.get('features') or [], 'updated': s.get('updated'),
                         'compact': s.get('compact'),  # its own compact window, as its Claude Code settings hold it
@@ -2007,7 +2107,17 @@ class App:
                      'notify': options_mod.notify_clean(d.get('notify')),
                      'quiet_hours': options_mod.quiet_clean(d.get('quiet_hours')),
                      'hide_alert_text': d.get('hide_alert_text') is True,
+                     'antigravity': d.get('antigravity') is True,  # Antigravity chats on this server (#95)
                      'compact_at': options_mod.compact_at(d.get('compact_at'))}, **options_mod.clean(d))
+
+    def _tell_helpers(self, raw):
+        """What every poll says of the settings: only what someone chose here. The hub may have computers that another server
+        set up, or this one before its data folder was lost, and they keep the rest as it is (#591). A new one has all off."""
+        d, wait = self.prefs(raw), options_mod.unsent(raw)
+        self.fleet.summary_model = None if 'summary_model' in wait else d['summary_model']
+        self.fleet.options = options_mod.sent(d, wait)  # the opt-in settings (options.py)
+        self.fleet.options_wait = wait
+        self.fleet.compact_at = None if 'compact_at' in wait else d['compact_at']  # where long chats compact, beside its switch
 
     def options(self):
         """The opt-in settings (options.py): {key: bool}."""
@@ -2031,7 +2141,7 @@ class App:
             return
         d.update(opts, migrations=done)
         if not existing:
-            d[options_mod.ANSWERED] = True
+            d.update({options_mod.ANSWERED: True, options_mod.UNSENT: list(options_mod.SENT)})
         self._save_json('prefs.json', dict(raw, **d))
         log('options: ' + ('this server ran before this change, so every opt-in setting stays on' if existing
                            else 'a new server, or one that lost prefs.json: every opt-in setting starts off'))
@@ -2125,6 +2235,10 @@ class App:
             if not isinstance(body['show_all_chats'], bool):
                 raise HttpError(400, 'show_all_chats is true or false')
             d['show_all_chats'] = body['show_all_chats']
+        if 'antigravity' in body:
+            if not isinstance(body['antigravity'], bool):
+                raise HttpError(400, 'antigravity is true or false')
+            d['antigravity'] = body['antigravity']
         if 'notify' in body:  # {kind: bool} for the kinds given; the others stay as they were
             n = body['notify']
             if not isinstance(n, dict) or any(k not in options_mod.NOTIFY_KEYS or not isinstance(v, bool) for k, v in n.items()):
@@ -2153,10 +2267,10 @@ class App:
             d['options_seen'] = list(options_mod.SETUP_KEYS)
         if answered or not options_mod.asked(raw) or not options_mod.asked(dict(raw, **d)):
             d[options_mod.ANSWERED] = True  # none of them was on, or none is now: what is on from here was chosen
+        if options_mod.UNSENT in raw:
+            d[options_mod.UNSENT] = options_mod.still_unsent(raw, body, answered)
         self._save_json('prefs.json', dict(raw, **d), force=True)  # keys this server does not know stay in the file
-        self.fleet.summary_model = d['summary_model']
-        self.fleet.options = options_mod.clean(d)
-        self.fleet.compact_at = d['compact_at']
+        self._tell_helpers(dict(raw, **d))
         if not d[features_mod.OWN_CODEX]:
             self.feat.forget_own_codex()
         self.bump()
@@ -2467,7 +2581,7 @@ class App:
                 old = self._sent_before(machine, req.get('sid'), x['id'], x['text'])
                 if old:  # sent twice at the same moment
                     return old
-            same = self._one_job(kind, machine, plan, title) if kind in ONE_JOB else None
+            same = self._one_job(kind, machine, plan, title) if kind in ONE_JOB and req.get('verb') != 'say' else None
             if same:
                 return same
             if kind in ('resume', 'fresh') and req.get('sid') and not req.get('relaunch'):
@@ -2587,8 +2701,8 @@ class App:
         gets its job's id from here, so a server that restarts meanwhile can ask what became of it (_take_jobs)."""
         mark = {}
         with self.jobs_lock:
-            kept = self.jobs[jid].get('start_id')
-        if req.get('verb') == 'start' and 'start_id' in ((self.fleet.state.get(name) or {}).get('features') or []):
+            kept = self.jobs[jid].get('start_id') or (self.jobs[jid].get('plan') or {}).get('want')
+        if req.get('verb') in ('start', 'say') and 'start_id' in ((self.fleet.state.get(name) or {}).get('features') or []):
             mark = {'want': kept or os.urandom(6).hex(), 'machine': name}
             req = dict(req, job=mark['want'])
         for wait in (*self.retry_waits, None):
@@ -3009,7 +3123,8 @@ class App:
             return dict(self.prefs(), ok=True, flags=sorted(flags_mod.START_FLAGS), chips=flags_mod.CHIP_FLAGS,
                         takes={k: v is not None for k, v in flags_mod.START_FLAGS.items()}, aliases=flags_mod.ALIASES,
                         live=flags_mod.LIVE, labels=flags_mod.LABELS,
-                        **options_mod.view(self.options(), self.push_ready, self._prefs_raw().get('notify'), self.prefs()['compact_at'], push))
+                        **options_mod.view(self.options(), self.push_ready, self._prefs_raw().get('notify'), self.prefs()['compact_at'], push,
+                                           options_mod.unsent(self._prefs_raw())))
         if path == '/api/summary':
             return self.summary()
         if path == '/api/usage':
@@ -3291,10 +3406,12 @@ class App:
         if path == '/api/new':
             auto = body.get('machine') == 'auto'  # v2: Claude picks the machine when the job runs (features.Auto)
             name = 'auto' if auto else self._machine(body)
+            if body.get('agent') == fleet_mod.AGY:
+                return self._new_agy(name, body, origin)
             if body.get('agent') == 'codex' or (not auto and self._account_agent(name, body.get('account')) == 'codex'):
                 return self._new_codex(name, body, origin)
             if body.get('agent') not in (None, 'claude'):
-                raise HttpError(400, 'agent is claude or codex')
+                raise HttpError(400, 'agent is claude, codex or antigravity')
             folder, model, mode = body.get('folder') or '', body.get('model') or None, body.get('mode') or 'normal'
             effort = body.get('effort') or None
             for k, v in (('folder', folder), ('model', model), ('mode', mode), ('effort', effort), ('prompt', body.get('prompt')),

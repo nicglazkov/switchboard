@@ -91,6 +91,10 @@ runs on your own computers, with no account.</p>
 
     Let idle chats sleep, dismiss what you're done with, and keep the ones that matter running.
 
+-   [The harbor](features/harbor.md)
+
+    The same chats as ships, and your computers as lighthouses.
+
 </div>
 
 ## Tools

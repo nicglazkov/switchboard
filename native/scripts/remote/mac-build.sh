@@ -25,8 +25,15 @@ FEATURES=()
 
 # The build id the app compares with the download page's latest.json ("Restart to update").
 export SB_BUILD="${SB_BUILD:-$(date -u +%Y%m%d%H%M%S)}"
+# No local folders in the programs (scripts/clean-paths.sh); target/ is still where everything is built.
+. scripts/clean-paths.sh
+neutral_target
+clean_paths
+. scripts/remote/easy.sh
+easy
+easy_wait
 start=$(date +%s)
-cargo build --release --locked -q -p sb-desktop --target aarch64-apple-darwin --target x86_64-apple-darwin ${FEATURES[@]+"${FEATURES[@]}"}  # bash 3.2: an empty array trips set -u
+cargo build --config target/clean-paths.toml --release --locked -q -p sb-desktop --target aarch64-apple-darwin --target x86_64-apple-darwin ${FEATURES[@]+"${FEATURES[@]}"}  # bash 3.2: an empty array trips set -u
 secs=$(( $(date +%s) - start ))
 
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -62,9 +69,11 @@ printf 'APPL????' > dist/Switchboard.app/Contents/PkgInfo
 
 # switchboard-node for Add a machine and switchboard-hub for the server kit: universal binaries, signed ad hoc like
 # the app.
-cargo build --release --locked -q -p sb-node -p sb-hub --target aarch64-apple-darwin --target x86_64-apple-darwin
+easy_wait
+cargo build --config target/clean-paths.toml --release --locked -q -p sb-node -p sb-hub --target aarch64-apple-darwin --target x86_64-apple-darwin
 lipo -create -output dist/switchboard-node-mac target/aarch64-apple-darwin/release/switchboard-node target/x86_64-apple-darwin/release/switchboard-node
 lipo -create -output dist/switchboard-hub-mac target/aarch64-apple-darwin/release/switchboard-hub target/x86_64-apple-darwin/release/switchboard-hub
+python3 scripts/artifact_paths.py dist/switchboard-node-mac dist/switchboard-hub-mac  # before anything is signed
 codesign --force -s - dist/switchboard-node-mac
 codesign --force -s - dist/switchboard-hub-mac
 for t in "${TARGETS[@]}"; do
@@ -78,6 +87,8 @@ KIT_SRC=""
 for d in kit ..; do [ -f "$d/server/server.py" ] && [ -f "$d/scripts/install/install-server.sh" ] && { KIT_SRC=$d; break; }; done
 [ -n "$KIT_SRC" ] || { echo "mac-build: no server/ and scripts/install/ to put in the server kit (see build-mac.sh)" >&2; exit 1; }
 bash scripts/server-kit.sh "$KIT_SRC" dist/Switchboard.app/Contents/Resources/server-kit dist/switchboard-hub-mac dist/switchboard-node-mac
+
+python3 scripts/artifact_paths.py dist/Switchboard.app
 
 # The kit's Python, when it has one: each of its programs and libraries is signed on its own (--deep leaves files
 # in Resources alone).

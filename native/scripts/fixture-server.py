@@ -696,6 +696,10 @@ def accounts_view():
 
 def accounts_post(body):
     op, machine = body.get('op'), body.get('machine') or 'studio'
+    if op == 'status' and body.get('agent'):
+        return {'ok': True, 'agent_setup': {k: v for k, v in setup_view(machine).items() if k == body['agent']}}
+    if SETUP and op == 'login':
+        raise HttpError(502, f'{machine.title()} did not answer in time.')
     if op == 'status':
         return {'ok': True, 'accounts': acct_rows(machine)}
     if op == 'add':
@@ -765,6 +769,8 @@ def flags_plan(body):
 
 def browse(q):
     d = shifted()
+    if AGY:
+        agy_decorate(d)
     rows = []
     for m in d['machines']:
         for x in m['sessions']:
@@ -773,6 +779,7 @@ def browse(q):
                          'model': x.get('model'), 'ctx': x.get('ctx'), 'size': 180000, 'last': x.get('active') or x.get('mtime'),
                          'started': (x.get('active') or 0) - 7200, 'state': state, 'url': x.get('url'),
                          'first_prompt': 'Look at how this works and tell me what to change first.', 'history': [], 'history_count': 0,
+                         **({'agent': x['agent']} if x.get('agent') else {}),
                          **({'sent': x['sent']} if x.get('sent') else {})})
     one = lambda k: (q.get(k) or [''])[0]
     if one('machine'):
@@ -1204,6 +1211,108 @@ JOIN_ERRORS = {  # the node's own sentences (sb-link pairing.rs, sb-node keys.rs
 }
 
 
+# SB_FIXTURE_ANTIGRAVITY=1: Antigravity (#95), with its setting on (=off: off). Studio can start it, Laptop is signed out, Tower doesn't have it. Studio
+# has three such chats: one asking, one working, one done. A message to the done one is answered a moment later.
+AGY = bool(os.environ.get('SB_FIXTURE_ANTIGRAVITY'))
+AGY_ON = {
+    'studio': {'state': 'ok', 'signed_in': True, 'version': '1.5.30', 'need': '1.5.28'},
+    'laptop': {'state': 'signed_out', 'signed_in': False, 'version': '1.5.30', 'need': '1.5.28'},
+    'tower': {'state': 'missing', 'signed_in': None, 'need': '1.5.28', 'install': {
+        'command': 'curl -fsSL https://antigravity.google/cli/install.sh | bash', 'page': 'https://antigravity.google/docs'}}}
+AGY_CHATS = {
+    'a1': ('Tidy the photo export script', 'waiting', 41_000), 'a2': ('Check the links in the handbook', 'busy', 18_500),
+    'a3': ('Sort the receipts folder by month', 'idle', 9_200)}
+AGY_SAID = {
+    'a1': [{'k': 'user', 'text': 'The export script writes every photo twice. Find out why and fix it.'},
+           {'k': 'text', 'text': 'I will read the script first, then run its tests.'},
+           {'k': 'tool', 'id': '1', 'verb': 'Read', 'arg': 'export.py'}, {'k': 'result', 'id': '1', 'out': '148 lines'},
+           {'k': 'text', 'text': 'The loop over albums also walks the "All photos" album, so each photo is written once for its album and once more there. I would like to run the tests to see that nothing else depends on it.'}],
+    'a2': [{'k': 'user', 'text': 'Go through docs/handbook and tell me which links no longer work.'},
+           {'k': 'tool', 'id': '1', 'verb': 'Ran', 'arg': 'List the pages', 'cmd': 'ls docs/handbook'},
+           {'k': 'result', 'id': '1', 'out': 'start.md\nmoney.md\nholidays.md'},
+           {'k': 'text', 'text': 'Three pages. I am opening each link now.'},
+           {'k': 'tool', 'id': '2', 'verb': 'Ran', 'arg': 'Check the links in money.md', 'cmd': 'python3 check.py money.md'}],
+    'a3': [{'k': 'user', 'text': 'Put the receipts into one folder per month.'},
+           {'k': 'tool', 'id': '1', 'verb': 'Ran', 'arg': 'Move the files', 'cmd': 'python3 sort.py'},
+           {'k': 'result', 'id': '1', 'err': True, 'out': 'PermissionError: march.pdf'},
+           {'k': 'text', 'text': 'Done, except for march.pdf, which another program has open. The other 41 receipts are in 9 folders, from January to September.'}]}
+AGY_ASK = {'id': 'q1', 'kind': 'permission', 'title': 'Antigravity wants to run a command', 'line': 'python3 -m unittest',
+           'detail': [{'name': 'Command', 'value': 'python3 -m unittest tests.test_export'}, {'name': 'Folder', 'value': '~/code/photos'}],
+           'choices': ['allow', 'deny']}
+AGY_IDS, AGY_JOBS = set(), {}
+if AGY:
+    PREFS['antigravity'] = os.environ['SB_FIXTURE_ANTIGRAVITY'] != 'off'
+# SB_FIXTURE_SETUP=1: Install and Update of Claude Code and Codex. Studio has both and chats of Claude Code run there,
+# Laptop has no Codex, no sign-in starts, and Tower has a Claude Code that is slow to answer and a Codex that only its
+# own instructions can update. No installer runs: the tab of one says at once that its link is gone.
+SETUP = bool(os.environ.get('SB_FIXTURE_SETUP'))
+SETUP_PAGE = {'claude': 'https://code.claude.com/docs/en/setup', 'codex': 'https://learn.chatgpt.com/docs/codex/cli'}
+SETUP_ON = {
+    'studio': {'claude': ('2.1.88', 'update', 'claude update'), 'codex': ('0.60.1', 'update', 'brew upgrade --cask codex')},
+    'laptop': {'claude': ('2.1.88', 'update', 'claude update'), 'codex': (None, 'install', 'curl -fsSL https://chatgpt.com/codex/install.sh | sh')},
+    'tower': {'claude': (None, 'install', 'curl -fsSL https://claude.ai/install.sh | bash'), 'codex': ('0.58.0', None, None)}}
+
+
+def setup_view(name):
+    return {a: dict({'version': v, 'action': act, 'command': cmd, 'page': SETUP_PAGE[a]},
+                    **({'state': 'unknown'} if (name, a) == ('tower', 'claude') else {}))
+            for a, (v, act, cmd) in SETUP_ON.get(name, {}).items()}
+
+
+def setup_decorate(d):
+    for m in d['machines']:
+        m['agent_setup'] = setup_view(m['name'])
+
+
+def setup_post(body):
+    if body['op'] == 'update' and body.get('agent') == 'claude' and body.get('anyway') is not True:
+        return {'ok': False, 'need': 'running', 'running': 2,
+                'error': '2 Claude Code chats are running on Studio. An update can disturb a chat while it runs.'}
+    return {'ok': True, 'ws': '/term?t=fixture', 'bg': '0' * 32, 'machine': body['machine'], 'label': body['machine'].title()}
+
+
+
+
+def agy_decorate(d):
+    now = time.time()
+    for m in d['machines']:
+        if PREFS.get('antigravity'):
+            m['antigravity'] = AGY_ON.get(m['name'])
+        if m['name'] == 'studio':
+            for i, (sid, (title, status, ctx)) in enumerate(AGY_CHATS.items()):
+                m['sessions'].append({
+                    'sid': sid, 'title': title, 'cwd': '/Users/you/code/photos', 'folder': 'photos', 'mtime': now - 60 * i, 'active': now - 60 * i,
+                    'ctx': ctx, 'limit': 1_000_000, 'model': None, 'kind': 'background', 'status': status, 'agent': 'antigravity',
+                    'account': 'antigravity', 'url': None, 'needs': 'Run python3 -m unittest tests.test_export?' if status == 'waiting' else None})
+
+
+def agy_get(p):
+    sid = p.rsplit('/', 1)[-1]
+    if p.startswith('/api/asks/'):
+        return {'ok': True, 'asks': [AGY_ASK] if AGY_CHATS[sid][1] == 'waiting' else []}
+    items = AGY_SAID[sid]
+    return {'ok': True, 'items': items, 'start': 0, 'end': len(items), 'more': False, 'reset': True, 'agent': 'antigravity',
+            'working': AGY_CHATS[sid][1] == 'busy'}
+
+
+def agy_post(p, body):
+    sid = body.get('sid')
+    if p == '/api/message':
+        if body['id'] not in AGY_IDS:  # the same id again is the same message
+            AGY_IDS.add(body['id'])
+            AGY_SAID[sid].append({'k': 'user', 'text': body['text']})
+            AGY_SAID[sid].append({'k': 'text', 'text': 'All right. I will look at that next.'})
+        job = f'm{len(AGY_JOBS)}'
+        AGY_JOBS[job] = {'ok': True, 'state': 'done'}
+        return {'ok': True, 'job': job}
+    if p == '/api/new':
+        AGY_JOBS['n1'] = {'ok': True, 'state': 'done', 'sid': 'a3', 'machine': 'studio'}
+        return {'ok': True, 'job': 'n1'}
+    title, _, ctx = AGY_CHATS[sid]
+    AGY_CHATS[sid] = (title, 'busy' if p == '/api/answer' and body.get('choice') == 'allow' else 'idle', ctx)
+    return {'ok': True}
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -1233,7 +1342,15 @@ class H(BaseHTTPRequestHandler):
             d = shifted()
             GROUPS.decorate(d)
             acct_decorate(d)
+            if AGY:
+                agy_decorate(d)
+            if SETUP:
+                setup_decorate(d)
             return self._json(d)
+        if AGY and p.startswith(('/api/transcript/', '/api/asks/')):
+            return self._json(agy_get(p))
+        if AGY and p.startswith('/api/job/'):
+            return self._json(AGY_JOBS.get(p.rsplit('/', 1)[-1]) or {'ok': True, 'state': 'done'})
         if p == '/api/accounts':
             return self._json(accounts_view())
         if p == '/api/usage' and (q.get('account') or [''])[0] not in ('', 'default'):
@@ -1356,6 +1473,10 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         p = urlsplit(self.path).path
+        if AGY and (p in ('/api/message', '/api/answer', '/api/interrupt') or p == '/api/new' and body.get('agent') == 'antigravity'):
+            return self._json(agy_post(p, body))
+        if SETUP and p == '/api/accounts' and body.get('op') in ('install', 'update'):
+            return self._json(setup_post(body))
         if p == '/api/accounts':
             try:
                 return self._json(accounts_post(body))

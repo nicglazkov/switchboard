@@ -20,6 +20,11 @@ impl Spring {
         Spring { v, vel: 0., to: v, next: v, wait: 0., w: stiff.sqrt(), z: damp }
     }
 
+    /// From now on it answers as quickly as this.
+    pub fn stiff(&mut self, stiff: f32) {
+        self.w = stiff.sqrt();
+    }
+
     pub fn target(&self) -> f32 {
         self.next
     }

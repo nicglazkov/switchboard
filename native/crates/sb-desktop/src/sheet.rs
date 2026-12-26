@@ -27,17 +27,23 @@ use crate::state::AppState;
 use crate::theme::{NUM, Theme};
 use crate::ui;
 
+#[path = "agysheet.rs"]
+mod agysheet;
 #[path = "sheetmore.rs"]
 mod sheetmore;
+#[path = "sheetquick.rs"]
+mod sheetquick;
 #[path = "switcher.rs"]
 mod switcher;
 use sheetmore::{INDENT, LABEL_W, More};
+pub use sheetquick::ASK as QUICK_ASK;
 
 /// The first message box: its line height (13.5 px text at 1.5), padding, the rows it starts with, and the length at
 /// which it shows how much is in it.
 const MSG_LINE: f32 = 20.25;
 const MSG_PAD: f32 = 22.;
 const MSG_MIN_ROWS: usize = 3;
+const EMPTY_ASK: &str = "What should it work on? Leave it empty to start idle.";
 const MSG_COUNT_FROM: usize = 1000;
 
 /// What is typed in the New session sheet, kept on disk as it changes so a crash or a close never loses it. It comes
@@ -139,6 +145,9 @@ pub enum SheetEvent {
         label: String,
         title: String,
     },
+    /// Only from the harbor's box (sheetquick.rs): show it as the whole sheet, and why it couldn't start.
+    More,
+    Failed(String),
 }
 
 pub struct NewSheet {
@@ -150,6 +159,8 @@ pub struct NewSheet {
     model: String,
     /// The account picked in the switcher; None follows the folder's tie, else the default account.
     account: Option<String>,
+    /// Antigravity is picked (agysheet.rs), and its last start when nobody knows if it arrived.
+    agy: bool,
     /// A Codex chat's model and effort ("" is Codex's own default), kept apart from Claude's.
     codex_model: String,
     codex_effort: String,
@@ -230,6 +241,9 @@ pub struct NewSheet {
     chooser: Option<(Entity<FilesView>, bool, Subscription)>,
     /// More options (name, computer use, worktree, agent, fast mode, style, instructions, tools) and Codex's own.
     more: More,
+    /// Drawn as the harbor's box (sheetquick.rs), and whether its last start got no answer, so it may have happened.
+    quick: bool,
+    unsure: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -242,11 +256,7 @@ impl NewSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> NewSheet {
-        let msg = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("What should it work on? Leave it empty to start idle.")
-                .auto_grow(MSG_MIN_ROWS, 8)
-        });
+        let msg = cx.new(|cx| TextareaState::new(window, cx).placeholder(EMPTY_ASK).auto_grow(MSG_MIN_ROWS, 8));
         let newf = cx.new(|cx| InputState::new(window, cx).placeholder("New folder"));
         let other = cx.new(|cx| InputState::new(window, cx).placeholder("--fallback-model sonnet"));
         let preset = cx.new(|cx| InputState::new(window, cx).placeholder("Name this setup"));
@@ -265,6 +275,7 @@ impl NewSheet {
                 if let InputEvent::Change = ev {
                     this.msg_len = input.read(cx).text().len_chars();
                     this.error = None;
+                    this.unsure = false;
                     this.preview(cx);
                     cx.notify();
                 }
@@ -351,7 +362,10 @@ impl NewSheet {
             check_seq: 0,
             trust_ask: None,
             chooser: None,
+            agy: false,
             more,
+            quick: false,
+            unsure: false,
             _subs: subs.into_iter().chain(more_subs).collect(),
         };
         s.set_machine(machine, cx);
@@ -373,6 +387,7 @@ impl NewSheet {
             if d.machine == s.machine {
                 s.pick_folder(d.folder.clone(), cx);
             }
+            s.agy = s.agy_doubt(&d.msg, cx);
             s.draft_saved = d;
         }
         s.app.update(cx, |st, cx| st.load_library(cx));
@@ -903,7 +918,7 @@ impl NewSheet {
         cx.notify();
     }
 
-    pub(super) fn set_machine(&mut self, machine: String, cx: &mut Context<Self>) {
+    pub fn set_machine(&mut self, machine: String, cx: &mut Context<Self>) {
         if machine == self.machine {
             return;
         }
@@ -1065,7 +1080,7 @@ impl NewSheet {
     fn name(&self, cx: &App) -> String {
         let msg = self.msg.read(cx).value().to_string();
         let folder = self.target(cx).map(|t| t.0).unwrap_or_default();
-        names::created(&names::topic_from(&msg, &folder), self.mode)
+        names::created(&names::topic_from(&msg, &folder), if self.agy_on(cx) { "normal" } else { self.mode })
     }
 
     /// Nothing can start: the picked machine is off, or Auto has no machine it can use.
@@ -1083,6 +1098,7 @@ impl NewSheet {
             return if self.is_auto() { "Check the folder name" } else { "Check the new folder name" }.into();
         };
         let auto_place = if folder.is_empty() { String::new() } else { format!(", in {folder}") };
+        let agy = self.agy_on(cx);
         let folder = places::shown(&folder, "Claude folder");
         let place = if create {
             format!("a new folder, {folder}")
@@ -1092,11 +1108,12 @@ impl NewSheet {
             folder
         };
         let mode = match self.mode {
+            _ if agy => "",
             "ultracode" => ", UltraCode on Opus",
             "max" => ", max effort",
             _ => "",
         };
-        let model = if !self.locked() && !self.model.is_empty() {
+        let model = if !agy && !self.locked() && !self.model.is_empty() {
             format!(", {}", sb_core::actions::model_word(&self.model))
         } else {
             String::new()
@@ -1112,8 +1129,11 @@ impl NewSheet {
         !self.sending
             && !self.offline(cx)
             && self.target(cx).is_some()
-            && self.other_error().is_none()
-            && self.more_error(cx).is_none()
+            && if self.agy_on(cx) {
+                !self.is_auto() && self.agy_why_not(cx).is_none()
+            } else {
+                self.other_error().is_none() && self.more_error(cx).is_none()
+            }
     }
 
     pub fn start(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1121,6 +1141,8 @@ impl NewSheet {
         if let Some(c) = self.check.as_ref().filter(|c| c.needs_yes() && c.folder == self.folder)
             && self.can_start(cx)
             && self.new_name(cx).is_none()
+            // (that answer is about Claude: the server asks for Antigravity itself)
+            && !self.agy_on(cx)
         {
             self.trust_ask = Some((c.shown.clone(), c.declined()));
             cx.notify();
@@ -1156,8 +1178,10 @@ impl NewSheet {
             (!self.model.is_empty()).then(|| self.model.clone())
         };
         let effort = (!flags::effort_locked(self.mode) && !self.opt.effort.is_empty()).then(|| self.opt.effort.clone());
-        let codex = self.codex_account(cx);
+        let agy = self.agy_on(cx);
+        let codex = self.codex_account(cx).filter(|_| !agy);
         let req = match &codex {
+            _ if agy => self.agy_request(folder, create, prompt, trust),
             // A Codex chat: its account always, its own options, and none of Claude's flags, mode or tools.
             Some(a) => NewRequest {
                 machine: self.machine.clone(),
@@ -1192,7 +1216,11 @@ impl NewSheet {
                 computer: self.computer_to_send(cx),
             },
         };
+        let once = agy.then(|| self.agy_once(&req, cx));
         let quiet_codex = codex.is_some() && req.prompt.is_empty();
+        if let Some(o) = &once {
+            self.app.update(cx, |s, _| s.agy_start_out(o.clone()));
+        }
         let label = self.label(cx);
         let name = self.name(cx);
         // What was typed is saved before it is sent (the last keys may still be waiting for their pause): if the
@@ -1200,6 +1228,9 @@ impl NewSheet {
         self.keep_draft(cx);
         if let Some(p) = &self.draft_path {
             self.draft_saved.save(p);
+        }
+        if self.quick {
+            self.quick_sent();
         }
         self.sending = true;
         self.error = None;
@@ -1214,7 +1245,10 @@ impl NewSheet {
                 req,
                 label,
                 name,
+                once.as_ref().map(|o| o.0.clone()),
                 move |res: Result<Option<String>, CoreError>, cx: &mut App| {
+                    let agy_said = once.and_then(|(id, _)| app.update(cx, |s, _| s.agy_start_said(&id, &res)));
+                    let said = agy_said.clone();
                     let shown = me.update(cx, |s, cx| {
                         s.sending = false;
                         match &res {
@@ -1232,7 +1266,9 @@ impl NewSheet {
                                     });
                                 }
                                 // The server remembers this setup as the last one used.
-                                s.app.update(cx, |st, cx| st.load_prefs(|_, _| {}, cx));
+                                if !agy {
+                                    s.app.update(cx, |st, cx| st.load_prefs(|_, _| {}, cx));
+                                }
                                 if let (true, Some(job)) = (open_term, job) {
                                     cx.emit(SheetEvent::Started { job: job.clone(), machine, label: l2, title: n2 });
                                 }
@@ -1245,16 +1281,37 @@ impl NewSheet {
                                 } else {
                                     folder_shown.clone()
                                 };
+                                if s.quick {
+                                    s.quick_failed(format!("Claude needs your OK to work in {shown}. Open the harbor to answer."), cx);
+                                }
                                 s.trust_ask = Some((shown, *declined));
                             }
-                            Err(e) => s.error = Some(e.to_string()),
+                            Err(e) => {
+                                // (a dropped connection too: the server may have read it before that)
+                                s.unsure = matches!(sb_core::talk::outcome(&res), sb_core::talk::Outcome::Unsure);
+                                let said = agy_said.unwrap_or_else(|| e.to_string());
+                                if s.quick {
+                                    s.quick_failed(
+                                        if s.unsure {
+                                            sb_core::talk::MAYBE_STARTED.into()
+                                        } else {
+                                            format!("The chat didn't start. {said}")
+                                        },
+                                        cx,
+                                    );
+                                }
+                                s.error = Some(said);
+                            }
                         }
                         cx.notify();
                     });
                     // Closed before the answer came back: say it in the corner instead, and a draft that started
                     // does not come back next time.
                     match (shown, res) {
-                        (Err(_), Err(e)) => app.update(cx, |s, cx| s.toast(e.to_string(), None, true, cx)),
+                        (Err(_), Err(e)) => {
+                            let why = said.unwrap_or_else(|| e.to_string());
+                            app.update(cx, |s, cx| s.toast(why, None, true, cx))
+                        }
                         (Err(_), Ok(_)) => {
                             if let Some(p) = &draft_path {
                                 Draft::default().save(p);
@@ -1304,7 +1361,7 @@ impl NewSheet {
                     .when(!on, |d| d.shadow(vec![Theme::ring(line2)]))
                     .when(on, |d| d.child(ui::icon("check", 11., on_accent))),
             )
-            .child("Open its terminal")
+            .child(if self.agy_on(cx) { "Open the chat" } else { "Open its terminal" })
     }
 
     /// The tools this chat starts with: Auto, or the ones on for every new chat (the server adds them too) then the
@@ -2378,7 +2435,11 @@ impl NewSheet {
     /// The trust question, over the whole sheet.
     fn trust_overlay(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
         let (shown, declined) = self.trust_ask.clone()?;
-        let w = crate::trust::words(&shown, declined, &self.label(cx), "start the chat");
+        let w = if self.agy_on(cx) {
+            crate::trust::antigravity(&shown, &self.label(cx))
+        } else {
+            crate::trust::words(&shown, declined, &self.label(cx), "start the chat")
+        };
         let me = cx.entity().downgrade();
         let me2 = me.clone();
         Some(
@@ -2516,7 +2577,9 @@ impl Render for NewSheet {
         let sheet_max = (h - ui::header() - 24.).max(360.);
         self.keep_draft(cx);
         // The message box grows until the rest of the sheet would no longer fit beside it, then scrolls.
-        self.fit_message((((sheet_max - 560.) / MSG_LINE) as usize).clamp(MSG_MIN_ROWS, 14), cx);
+        if !self.quick {
+            self.fit_message((((sheet_max - 560.) / MSG_LINE) as usize).clamp(MSG_MIN_ROWS, 14), cx);
+        }
         if let Some(v) = self.pending_other.take() {
             self.other.update(cx, |n, cx| n.set_value(v, window, cx));
         }
@@ -2530,6 +2593,9 @@ impl Render for NewSheet {
         if no_ultra && self.mode == "ultracode" {
             self.mode = "normal";
         }
+        if self.quick {
+            return self.quick_box(window, cx);
+        }
         let other_focused = self.other.focus_handle(cx).is_focused(window);
         let preset_focused = self.preset.focus_handle(cx).is_focused(window);
         let snap = &self.app.read(cx).snap;
@@ -2541,8 +2607,9 @@ impl Render for NewSheet {
         let mut machines = ui::seg_box(&t).flex_shrink(1.).max_w_full().flex_wrap();
         let auto_ready = snap.auto_ready();
         // A Codex chat runs on a computer picked here (no Auto), one whose helper runs Codex and has the account.
-        let codex_on = self.codex_account(cx).map(|a| self.codex_machines(&a, cx));
-        if (auto_ready || self.is_auto()) && codex_on.is_none() {
+        let agy = self.agy_on(cx);
+        let codex_on = self.codex_account(cx).filter(|_| !agy).map(|a| self.codex_machines(&a, cx));
+        if (auto_ready || self.is_auto()) && codex_on.is_none() && !agy {
             let on = self.is_auto();
             let b = ui::seg_btn(&t, "nm-auto", on, !auto_ready)
                 .child(ui::icon("auto", 13., if on { t.accent } else { t.dim }))
@@ -2554,7 +2621,9 @@ impl Render for NewSheet {
             });
         }
         for m in &snap.machines {
-            let off = m.is_offline() || codex_on.as_ref().is_some_and(|ok| !ok.contains(&m.name));
+            let off = m.is_offline()
+                || codex_on.as_ref().is_some_and(|ok| !ok.contains(&m.name))
+                || agy && m.antigravity.is_none();
             let name = m.name.clone();
             let b = ui::seg_btn(&t, SharedString::from(format!("nm-{}", m.name)), m.name == self.machine, off)
                 .min_w_0()
@@ -2665,16 +2734,20 @@ impl Render for NewSheet {
             .flex()
             .flex_col()
             .gap(px(14.))
+            .children(self.agent_row(&t, cx).map(|row| Self::field(&t, "Agent", row)))
             .child(Self::field(&t, "Computer", machines).when(auto, |d| d.child(self.preview_line(&t, cx))))
-            .when(codex_on.is_none(), |d| {
+            .children(self.agy_box(&t, cx).filter(|_| agy))
+            .when(codex_on.is_none() && !agy, |d| {
                 d.child(Self::field(&t, "Mode", modes).when(!locked, |d| {
                     d.child(div().text_size(px(12.)).line_height(relative(1.35)).text_color(t.faint).child(mode_hint))
                 }))
                 .children(ultra)
             })
-            .child(match self.switcher(&t, &menu, cx) {
-                Some(sw) => Self::field(&t, "Account and model", sw),
-                None => Self::field(&t, "Model", models),
+            .when(!agy, |d| {
+                d.child(match self.switcher(&t, &menu, cx) {
+                    Some(sw) => Self::field(&t, "Account and model", sw),
+                    None => Self::field(&t, "Model", models),
+                })
             })
             .child(self.message_box(&t, msg_focused, cx));
 
@@ -2742,7 +2815,7 @@ impl Render for NewSheet {
                     } else {
                         self.picker(&t, cx).into_any_element()
                     })
-                    .when(!auto, |d| d.children(self.check_line(&t)))
+                    .when(!auto && !agy, |d| d.children(self.check_line(&t)))
                     .into_any_element()
             })
             .child(
@@ -2850,14 +2923,13 @@ impl Render for NewSheet {
                                     .text_color(t.ink)
                                     .child("New chat"),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(t.faint)
-                                    .child("Runs in the background on that computer, with a link to open it anywhere."),
-                            ),
+                            .child(div().text_size(px(12.)).text_color(t.faint).child(if agy {
+                                "Runs in the background on that computer. You read and answer it here."
+                            } else {
+                                "Runs in the background on that computer, with a link to open it anywhere."
+                            })),
                     )
-                    .child(self.setups(&t, preset_focused, cx))
+                    .when(!agy, |d| d.child(self.setups(&t, preset_focused, cx)))
                     .child(
                         ui::icon_btn(&t, "nw-close", "x", 26.)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SheetEvent::Close))),
@@ -2880,7 +2952,9 @@ impl Render for NewSheet {
                             .child(
                                 div().flex().gap(px(22.)).pt(px(10.)).px(px(22.)).pb(px(14.)).child(left).child(right),
                             )
-                            .child(if codex_on.is_none() {
+                            .child(if agy {
+                                div().into_any_element()
+                            } else if codex_on.is_none() {
                                 self.options(&t, other_focused, window, cx).into_any_element()
                             } else {
                                 self.codex_options(&t, window, cx)
@@ -2921,6 +2995,13 @@ impl Render for NewSheet {
                                     .when_some(tag, |d, tg| d.child(ui::tag(&t, &tg))),
                             )
                             .child(match &self.error {
+                                // (nobody knows if it did)
+                                Some(e) if e == sb_core::talk::MAYBE_STARTED => {
+                                    ui::wrap(e.clone()).text_size(px(12.)).text_color(t.bad)
+                                }
+                                None if !self.sending && agy && self.agy_doubt(&self.msg.read(cx).value(), cx) => {
+                                    ui::wrap(sb_core::talk::MAYBE_STARTED).text_size(px(12.)).text_color(t.bad)
+                                }
                                 Some(e) => div()
                                     .flex()
                                     .items_center()
@@ -2949,6 +3030,7 @@ impl Render for NewSheet {
             )
             .children(trust)
             .children(self.chooser_overlay(&t))
+            .into_any_element()
     }
 }
 

@@ -27,6 +27,8 @@
 #   --allow-missing    publish whichever builds exist; the page marks the rest as not published
 #   --dist DIR         read the builds from DIR instead of native/dist (for testing)
 #   --unsigned         publish without signing; no app offers these builds as an update
+#   --undo VERSION     take this version back: the page from before it, and the node that went with it. When the page
+#                      doesn't offer this version, nothing changes. Computers that took the update already keep it
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -37,6 +39,7 @@ DEST=switchboard-lab/app
 BASE=""
 ALLOW=""
 UNSIGNED=""
+UNDO=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -46,14 +49,15 @@ while [ $# -gt 0 ]; do
     --allow-missing) ALLOW=--allow-missing; shift ;;
     --dist) DIST="$(cd "${2:?--dist needs a folder}" && pwd)"; shift 2 ;;
     --unsigned) UNSIGNED=1; shift ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    --undo) UNDO="${2:?--undo needs the version to take back, like 1.2.3}"; shift 2 ;;
+    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
     *) echo "publish: unknown option $1 (see --help)" >&2; exit 2 ;;
   esac
 done
 
 . "$HERE/hosts.sh"
 [ -n "$H" ] || { sb_hosts SB_PUBLISH_HOST; H=$SB_PUBLISH_HOST; }
-[ -n "$BASE" ] || { sb_hosts SB_PUBLISH_BASE; BASE=$SB_PUBLISH_BASE; }
+[ -n "$UNDO" ] || [ -n "$BASE" ] || { sb_hosts SB_PUBLISH_BASE; BASE=$SB_PUBLISH_BASE; }
 BASE="${BASE%/}"
 
 DEST="${DEST#\~/}"
@@ -62,6 +66,13 @@ case "$DEST" in
   ""|/*|*..*|*[!A-Za-z0-9._/-]*) echo "publish: --dest must be a plain folder under the remote home, got '$DEST'" >&2; exit 2 ;;
 esac
 STAGE="$DEST.incoming"
+
+if [ -n "$UNDO" ]; then
+  case "$UNDO" in *[!A-Za-z0-9.+-]*|-*) echo "publish: --undo takes a version like 1.2.3, got '$UNDO'" >&2; exit 2 ;; esac
+  NODE=""; [ "$DEST" != switchboard-lab/app ] || NODE="--node switchboard-lab/node"
+  ssh "$H" "cd ~ && python3 - undo --dest '$DEST' --version '$UNDO' $NODE" < "$HERE/publish_render.py"
+  exit
+fi
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$NATIVE/Cargo.toml" | head -n 1)"
 [ -n "$VERSION" ] || { echo "publish: no version in $NATIVE/Cargo.toml" >&2; exit 1; }
@@ -86,6 +97,15 @@ if [ ${#MISSING[@]} -gt 0 ]; then
 fi
 [ ${#FILES[@]} -gt 0 ] || { echo "publish: nothing in $DIST to publish" >&2; exit 1; }
 
+KIT="$NATIVE/../dist/server-kit/switchboard-server-kit.tar.gz"  # scripts/install/pack-server-kit.sh
+# Nobody's home folder path goes out with a build (docs/building.md, Paths and names in the builds). The build
+# computers check too; this is the last look, before anything is signed or uploaded.
+CHECK=("${FILES[@]}")
+for f in "$KIT" "$DIST/switchboard-node-mac" "$DIST/switchboard-node-linux" "$DIST/switchboard-node.exe"; do
+  [ -f "$f" ] && CHECK+=("$f")
+done
+python3 "$HERE/artifact_paths.py" "${CHECK[@]}" || { echo "publish: nothing was signed or uploaded" >&2; exit 1; }
+
 # latest.json and its signature, made here. Each build's id (SB_BUILD, written next to it by the build scripts)
 # goes into it, and the apps offer only a newer version and build.
 KEY=""
@@ -101,7 +121,6 @@ if [ -z "$UNSIGNED" ]; then
 fi
 SIGNED="$(mktemp -d)"
 trap 'rm -rf "${SIGNED:?}"' EXIT
-KIT="$NATIVE/../dist/server-kit/switchboard-server-kit.tar.gz"  # scripts/install/pack-server-kit.sh
 KIT_ARG=()
 [ -f "$KIT" ] && KIT_ARG=(--kit "$KIT")
 python3 "$HERE/publish_render.py" manifest --dist "$DIST" --version "$VERSION" --out "$SIGNED/latest.json" \

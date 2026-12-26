@@ -461,6 +461,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_job_keeps_its_reason() {
+        let why = "Claude is signed out on Studio.";
+        for kind in [JobKind::Start, JobKind::Stop, JobKind::Fresh] {
+            let mut j = Job::new("s-1", kind, None, "Studio", "Studio", None, None, 1000.0);
+            let got = serde_json::json!({"state": "error", "error": why, "maybe_sent": true});
+            j.update(&serde_json::from_value(got).unwrap(), 1001.0);
+            assert_eq!(j.error.as_deref(), Some(why));
+        }
+        // only the start of an Antigravity chat adds what to do
+        assert_eq!(crate::talk::start_failed(why, true), format!("{why} {}", crate::talk::MAYBE_STARTED));
+        assert_eq!(crate::talk::start_failed(why, false), why);
+    }
+
+    #[test]
     fn compact_job_follows_the_servers_steps() {
         let mut j = Job::new(
             "s-0123456789ab",

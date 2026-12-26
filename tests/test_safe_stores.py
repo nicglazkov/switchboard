@@ -56,7 +56,7 @@ class PrefsTest(unittest.TestCase):
         self.prefs.write_bytes(ZEROS)
         app, said = self.app()
         self.assertEqual(app.options(), {k: False for k in options.KEYS})
-        self.assertEqual(app.fleet.options, {k: False for k in options.KEYS}, 'and no machine is told otherwise')
+        self.assertEqual(app.fleet.options, {k: False for k in (*options.KEYS, 'acp_chats', 'acp_cards')}, 'and no machine is told otherwise')
         self.assertFalse(self.prefs.exists(), 'nothing was written in its place')
         self.assertEqual((self.state / kept(self.prefs)[0]).read_bytes(), ZEROS)
         self.assertIn('prefs.json could not be read', said)
@@ -190,7 +190,7 @@ class FleetConfigTest(unittest.TestCase):
         self.full = [{'name': 'studio', 'label': 'Studio', 'target': 'me@x', 'os': 'mac', 'form': 'laptop',
                       'root': '~/Claude', 'roam': False},
                      {'name': 'tower', 'label': 'Tower', 'target': 'me@y', 'os': 'windows'}]
-        self.closed = [dict(m, roam=False) for m in self.full]  # as it comes back from a copy
+        self.closed = [dict(m, roam=False) if 'roam' in m else m for m in self.full]  # as it comes back from a copy
 
     def cfg(self):
         return fleet.FleetConfig(self.p, seed=self.seed)
@@ -213,12 +213,13 @@ class FleetConfigTest(unittest.TestCase):
 
     def test_anywhere_in_home_does_not_come_back_from_the_copy(self):
         c = self.cfg()
-        c.save(self.full)   # tower may start chats anywhere in home
+        c.save([dict(m, roam=m['name'] == 'tower') for m in self.full])   # tower may start chats anywhere in home
         write(self.p, {'machines': [dict(m, roam=False) for m in self.full]})  # turned off by hand,
         self.p.write_text(self.p.read_text(encoding='utf-8')[:-2], encoding='utf-8')  # with a typo
         got, said = quiet(self.cfg().load)
         self.assertEqual([m.get('roam') for m in got], [False, False])
         self.assertIn('Anywhere in home', said)
+        self.assertIn('by hand since that copy are not in use', said)
         self.assertEqual([m.get('roam') for m in self.cfg().load()], [False, False], 'and it stays off after a restart')
 
     def test_a_good_start_keeps_a_copy_even_if_nothing_is_ever_saved_again(self):
@@ -235,6 +236,30 @@ class FleetConfigTest(unittest.TestCase):
             got, _ = quiet(self.cfg().load)
         self.assertEqual(got, self.closed)
         self.assertEqual(self.p.read_bytes(), before)
+
+    def test_a_list_that_will_not_open_and_has_no_copy_limits_nobody(self):
+        write(self.p, {'machines': self.full})
+        with test_safe_load.unreadable(self.p), mock.patch.object(durable, 'READ_RETRY', (0, 0)):
+            got, _ = quiet(self.cfg().load)
+            self.assertEqual([(m['name'], m.get('roam')) for m in got], [('studio', None), ('tower', None)])
+            app, _ = quiet(server.App, fleet.Fleet(got, Quiet()), state_dir=self.d, web_dir=self.d, cfg_dir=self.p.parent)
+            self.assertFalse(app.fleet.closed, 'nor one the hub links meanwhile')
+        self.assertEqual(self.cfg().load(), self.full)
+
+    def test_a_list_that_turns_out_damaged_limits_who_links_at_that_moment(self):
+        write(self.p, {'machines': self.full})
+        with test_safe_load.unreadable(self.p), mock.patch.object(durable, 'READ_RETRY', (0, 0)):
+            app, _ = quiet(server.App, fleet.Fleet(self.cfg().load(), Quiet()), state_dir=self.d, web_dir=self.d, cfg_dir=self.p.parent)
+        self.p.write_bytes(ZEROS)
+        self.p.with_name('fleet.json.bak').unlink(missing_ok=True)
+        replace = app.fleet.replace
+
+        def linked(rows):  # the hub's list comes in right after the new one is in use
+            replace(rows)
+            app.fleet.add_machine({'name': 'new', 'label': 'New', 'target': 'node:new', 'os': 'linux'}, by_user=False)
+        with mock.patch.object(app.fleet, 'replace', linked):
+            self.assertTrue(quiet(app.fleet_open)[0])
+        self.assertIs(app.fleet.machines['new'].get('roam'), False)
 
     def test_with_no_copy_the_machines_keep_working_but_stay_in_their_claude_folders(self):
         write(self.p, '{"machines": [{"name": "stu')
@@ -287,7 +312,7 @@ class FleetSavesTest(unittest.TestCase):
     def test_a_change_in_settings_is_saved_and_ends_it(self):
         self.assertEqual(self.app.machines_view()['machines'][0]['roam'], False)
         self.app.machines_post({'op': 'roam', 'machine': 'studio', 'roam': True})
-        self.assertEqual(json.loads(self.p.read_text())['machines'], [dict(MACH[0])])
+        self.assertEqual(json.loads(self.p.read_text())['machines'], [dict(MACH[0], roam=True)])
         self.assertFalse(durable.broken(self.p))
         import nodes
         with mock.patch.object(nodes, 'hub_call', lambda *a, **k: {'nodes': [{'name': 'lab', 'label': 'Lab', 'os': 'linux', 'online': False}]}):

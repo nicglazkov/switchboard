@@ -48,14 +48,17 @@ fi
 [ -d "${ANDROID_NDK_HOME:-}" ] || { echo "build-mobile-android: no Android NDK found (set ANDROID_NDK_HOME)" >&2; exit 1; }
 
 start=$(date +%s)
+. scripts/clean-paths.sh; clean_paths  # no local folders in the library
 T=()
 for abi in $ABIS; do T+=(-t "$abi"); done
 rm -rf "$JNI" "$GEN"
 mkdir -p "$JNI" "$GEN/kotlin"
-cargo ndk "${T[@]}" --platform "$API" -o "$JNI" build --locked --profile "$PROFILE" -p sb-mobile --lib
+cargo ndk "${T[@]}" --platform "$API" -o "$JNI" build --config target/clean-paths.toml --locked --profile "$PROFILE" -p sb-mobile --lib
 # (cargo-ndk also copies the shared libraries two of iroh's crates build for themselves; the app loads only ours,
 # which has them inside)
 find "$JNI" -name '*.so' ! -name libsb_mobile.so -delete
+
+[ "$PROFILE" = dev ] || python3 scripts/artifact_paths.py "$JNI"
 
 # The Kotlin file comes from the library itself: a build for this computer is read for what it exports.
 cargo build --locked -p sb-mobile --features bindgen

@@ -15,6 +15,9 @@ A stand-in that a test makes itself, anywhere in the run's temp folder, is used 
 A test that asks for one of these programs without a stand-in of its own fails. One that means to says so first, with
 expect('systemctl').
 
+Tailscale has a stand-in too, which knows no addresses. Asking it changes nothing, and every server that a test starts asks
+it, so that fails no test. The real one is the person's own VPN, and on a Mac the command is the app itself.
+
 On Windows, os.kill(pid, 0) is no question: it's Ctrl+C to every program on the console, and 1 is Ctrl+Break. A test that
 runs the code of the other systems there asks one all the same, so here it gets the answer it would get on those. Code that
 knows it's on Windows (its IS_WIN is true) must not ask: that fails the test, also when the code swallows the error.
@@ -30,6 +33,7 @@ import sys
 KEY = 'SB_TESTS_NO_TASKS'  # the folder with the stand-ins, for the programs a test starts
 TOOLS = ('schtasks', 'wscript', 'launchctl', 'systemctl', 'systemd-run', 'loginctl', 'crontab', 'security', 'secret-tool',
          'open', 'dns-sd', 'avahi-publish-service', 'uv', 'winget', 'brew')
+ONLY_ASKED = ('tailscale',)  # a test may ask these
 ASKED = 'asked.txt'
 KILL = 'os.kill'  # in there for a signal to the whole console (kill_there)
 SH = '#!/bin/sh\necho "{0} $*" >> "$(dirname "$0")/' + ASKED + '"\ncase "$*" in */[Qq]uery*) exit 1 ;; esac\n'
@@ -47,7 +51,7 @@ def tool(args):
         first = first[1:].split('"')[0] if first.startswith('"') else first.split(' ')[0]
     name = ntpath.basename(first).lower()
     name = name[:-4] if name.endswith('.exe') else name
-    return (name, first) if name in TOOLS else None
+    return (name, first) if name in TOOLS + ONLY_ASKED else None
 
 
 def _in_run(path):
@@ -188,7 +192,7 @@ def use():
     if first:
         folder = os.environ[KEY] = os.path.join(os.environ['SB_TESTS_TMP'], 'no-tasks')
         os.makedirs(folder, exist_ok=True)
-        for t in TOOLS:
+        for t in TOOLS + ONLY_ASKED:
             if not shutil.which(t):
                 continue  # not on this computer, and a test may ask whether it is
             p = os.path.join(folder, t + ('.cmd' if os.name == 'nt' else ''))

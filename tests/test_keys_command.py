@@ -672,7 +672,7 @@ class WindowsScripts(unittest.TestCase):
     def test_the_windows_build_makes_the_hub_and_the_kit_carries_it(self):
         native = INSTALL.parent.parent / 'native' / 'scripts'
         build = (native / 'remote' / 'windows-build.ps1').read_text(encoding='utf-8')
-        self.assertIn('cargo build --release --locked -q -p sb-node -p sb-hub', build)
+        self.assertIn('cargo build --config $cleanPaths --release --locked -q -p sb-node -p sb-hub', build)
         self.assertIn("foreach ($b in 'switchboard-node', 'switchboard-hub') {", build)
         self.assertIn("foreach ($b in 'Switchboard', 'switchboard-node', 'switchboard-hub', 'switchboard-install') {", build)
         self.assertIn('scp -q "$H:$D/dist/switchboard-hub.exe" dist/switchboard-hub.exe', (native / 'build-windows.sh').read_text())

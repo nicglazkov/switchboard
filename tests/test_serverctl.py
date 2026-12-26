@@ -72,6 +72,8 @@ class VersionTest(unittest.TestCase):
 
     def test_new_files_do_not_change_the_version_of_a_server_that_still_runs(self):
         with TemporaryDirectory() as d, self.copy(d):
+            (Path(d) / 'VERSION').write_text(f'0.9.1\ncode {serverctl.codeprint(d)}\n')  # a release's kit has no commit id
+            self.assertIsNone(serverctl.version_note())
             (Path(d) / 'VERSION').write_text('0.9.1\n')
             self.assertEqual(serverctl.version()[0], '0.9.1')
             (Path(d) / 'VERSION').write_text('0.9.2\n')

@@ -97,11 +97,37 @@ is no account to sign in to. If it finds none, it offers two choices:
 :   Makes this computer the home computer. Setup then asks about the optional settings, your Claude and Codex
     accounts, your phone and your other computers. You can skip any of them. See [Install Switchboard](install.md).
 
+While setup is open you can:
+
+- Name things right in their row: this computer, each account and each other computer. A name is saved when you
+  press Enter or leave the field.
+- Add as many Claude Code and Codex accounts as you use. A sign-in opens the agent's own window.
+  If an agent isn't on this computer yet, **Install** shows the command and runs it in a window you see.
+- Go back a page with **Back**.
+- Choose **What's done so far** to see what setup changed, and undo any of it there. Closing setup keeps it all.
+- Quit while the server installs. It asks first. **Keep going** stays, and **Stop and quit** ends the install. On Windows
+  it can't be stopped halfway, so the app quits when it's done.
+
+If you stop an update of the server, the one that was here before is put back, or the new one stays if it already runs. If
+you stop a first install, parts of the server may stay, and may run or start when you log in. Run setup again to finish
+it. To remove it all instead, run this in a terminal:
+
+```sh
+~/.local/bin/switchboard uninstall
+```
+
+If that command isn't there yet, nothing runs: delete the folder `~/.local/share/switchboard`.
+
 To go through these questions later, open **Settings**, then **Server**, and choose **Run setup again**. What you
 already set up stays as it is.
 
-The picture in setup shows what's done so far. If your system is set to reduce motion, or the computer has no
-graphics chip that can draw it, you see still pictures instead.
+The harbor in setup shows what's done so far. Lighthouses are computers, sailboats are phones and tablets, houses are
+accounts, flags are optional settings, and the ship is your first chat. If your system is set to reduce motion, or the
+computer has no graphics chip that can draw it, you see still pictures instead.
+
+Drag the picture to turn it. Drag with the right button, or hold Shift, to slide it, and scroll or pinch to zoom. After a
+click on it the arrow keys turn it too, and plus and minus zoom. **Normal view**, a double click or the Home key puts it
+back, and so does the next page.
 
 ## Update the app
 

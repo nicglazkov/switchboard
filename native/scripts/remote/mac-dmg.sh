@@ -21,12 +21,26 @@ NAME=$(brand app name); ID=$(brand app id)
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 INSTALLER="Install $NAME"
 
+I="dist/$INSTALLER.app"
+
+# SB_SIGN_STEP (release.py): "build" also keeps what was built, "sign" signs exactly that and builds nothing.
+. scripts/remote/built-list.sh
+if [ "${SB_SIGN_STEP:-}" = sign ]; then
+  [ -n "${SB_SIGN_IDENTITY:-}" ] || { echo "mac-dmg: SB_SIGN_STEP=sign needs SB_SIGN_IDENTITY" >&2; exit 1; }
+  take_built dist
+else
+
 # 1. The app (dist/Switchboard.app), universal and signed ad hoc.
+. scripts/remote/easy.sh
+easy  # (first, so one limit covers the waiting of all three builds)
 bash scripts/remote/mac-build.sh
 
 # 2. The installer, universal, as "Install Switchboard.app".
-cargo build --release --locked -q -p sb-install --target aarch64-apple-darwin --target x86_64-apple-darwin
-I="dist/$INSTALLER.app"
+. scripts/clean-paths.sh
+neutral_target
+clean_paths
+easy_wait
+cargo build --config target/clean-paths.toml --release --locked -q -p sb-install --target aarch64-apple-darwin --target x86_64-apple-darwin
 rm -rf "$I"
 mkdir -p "$I/Contents/MacOS" "$I/Contents/Resources"
 lipo -create -output "$I/Contents/MacOS/switchboard-install" \
@@ -53,9 +67,13 @@ cat >"$I/Contents/Info.plist" <<EOF
 EOF
 plutil -lint -s "$I/Contents/Info.plist"
 printf 'APPL????' >"$I/Contents/PkgInfo"
+python3 scripts/artifact_paths.py "$I"  # before it is signed
 codesign --force --deep -s - "$I" 2>/dev/null
 codesign --verify --deep --strict "$I"
 echo "installer mac: v$VER [$(lipo -archs "$I/Contents/MacOS/switchboard-install")] $(stat -f %z "$I/Contents/MacOS/switchboard-install") bytes"
+if [ "${SB_SIGN_STEP:-}" = build ]; then save_built dist Switchboard.app "$INSTALLER.app" switchboard-node-mac switchboard-hub-mac; fi
+
+fi  # (what follows is the same for files built just now and for approved ones)
 
 # ---------------------------------------------------------------------------------------------------------------
 # Signing and notarizing (apps). Skipped unless SB_SIGN_IDENTITY is set; the ad hoc signatures above stay.
@@ -86,7 +104,8 @@ else
 fi
 
 # 3. The image's contents.
-W=$(mktemp -d "${TMPDIR:-/tmp}/sb-dmg.XXXXXX")
+# Not in $TMPDIR: the image keeps the path it was laid out at (in .DS_Store), and that one can name the user.
+W=$(mktemp -d /private/tmp/sb-dmg.XXXXXX)
 trap 'hdiutil detach -quiet "$W/mnt" 2>/dev/null || true; rm -rf "$W"' EXIT
 S="$W/src"
 mkdir -p "$S/.background"
@@ -100,9 +119,11 @@ cp packaging/macos/AppIcon.icns "$S/.VolumeIcon.icns"
 
 # 4. A writable image to lay out, then the compressed one.
 MB=$(( $(du -sm "$S" | cut -f1) + 20 ))
-hdiutil create -quiet -ov -srcfolder "$S" -volname "$NAME" -fs HFS+ -format UDRW -size "${MB}m" "$W/rw.dmg"
+# (empty, and filled where Finder does not show it: -srcfolder mounts the new image on the desktop)
+hdiutil create -quiet -ov -size "${MB}m" -volname "$NAME" -fs HFS+ -type UDIF "$W/rw.dmg"
 mkdir -p "$W/mnt"
 hdiutil attach -quiet -nobrowse -noautoopen -noverify -mountpoint "$W/mnt" "$W/rw.dmg"
+ditto "$S" "$W/mnt"
 if command -v SetFile >/dev/null; then
   SetFile -a C "$W/mnt"  # the volume uses .VolumeIcon.icns
 else
@@ -150,6 +171,7 @@ hdiutil detach -quiet "$W/mnt"
 OUT="dist/Switchboard-$VER.dmg"
 rm -f "$OUT"
 hdiutil convert -quiet "$W/rw.dmg" -format UDZO -imagekey zlib-level=9 -o "$OUT"
+python3 scripts/artifact_paths.py "$OUT"  # the whole image, with the window layout, before it is signed
 
 # ---------------------------------------------------------------------------------------------------------------
 # Signing and notarizing (image). Skipped unless SB_SIGN_IDENTITY is set. Notarizing also needs either

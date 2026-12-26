@@ -8,9 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString, SystemNotification};
+use sb_core::accounts::Agent;
 use sb_core::actions::{self, ActionId};
 use sb_core::api::{ApiCleanItem, ApiJob, ApiPrefs, ApiThreadChat};
 use sb_core::durable;
+use sb_core::setup::{self, Op, Reply};
+use sb_core::talk::{self, Outcome};
 use sb_core::{
     BusyInfo, ContinueRequest, Core, CoreConfig, CoreError, Job, JobKind, JobState, Lamp, NewRequest, Snapshot, cache,
     fmt, names,
@@ -34,7 +37,7 @@ pub struct SignIn {
     pub account: String,
     pub machine: String,
     pub name: String,
-    pub agent: sb_core::accounts::Agent,
+    pub agent: Agent,
     /// Codex's sign-in method ("chatgpt" or "device"); None for Claude Code.
     pub method: Option<&'static str>,
     pub state: SignInState,
@@ -50,6 +53,19 @@ pub enum SignInState {
     Waiting,
     Done,
     Failed(String),
+}
+
+/// Why a sign-in that did open came to nothing.
+pub const UNFINISHED: &str = "Sign-in didn't finish";
+
+/// What a computer said when it was asked about its default account. The list leaves that account out where it's the
+/// only one, so this is the only place its sign-in shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Told {
+    Asking,
+    /// It didn't answer, or it doesn't know.
+    Unsure,
+    Is(sb_core::accounts::State),
 }
 
 /// Whether `open_link` may open this URL. Links come from the server too (a chat's link, "What's new"), and the
@@ -380,6 +396,11 @@ pub struct Settings {
     /// The Notices tray: toasts and job cards that left the corner, newest first.
     #[serde(default)]
     pub notices: Vec<Notice>,
+    /// Messages to chats without a terminal, and the start of one, that nobody can call sent or refused yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsent: Vec<talk::Unsent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsure_start: Option<talk::UnsureStart>,
     /// "dark" | "light" | absent (follow the system).
     #[serde(default)]
     pub theme: Option<String>,
@@ -397,6 +418,9 @@ pub struct Settings {
     /// The shell Cmd+T opens, by profile id (sb_core::term::shells). Absent: the first one found.
     #[serde(default)]
     pub term_profile: Option<String>,
+    /// The first tab shows the harbor instead of the board.
+    #[serde(default)]
+    pub harbor: bool,
     /// Folded lanes, by machine name.
     #[serde(default)]
     pub shut: Vec<String>,
@@ -459,18 +483,26 @@ pub struct Toast {
 pub enum NoticeAct {
     /// Resume the chat it just stopped.
     Resume { machine: String, sid: String, title: Option<String> },
-    /// Open the terminal of the chat a job started ("machine:sid").
-    Terminal { key: String },
+    /// Open the terminal of the chat a job started ("machine:sid"). `page`: it has a chat page in place of one.
+    Terminal {
+        key: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        page: bool,
+    },
     /// Open a link (a saved handoff).
     Link { url: String },
+    /// Open the harbor again. Only on a toast: it's never saved, because an older app couldn't read its settings then.
+    Harbor,
 }
 
 impl NoticeAct {
     pub fn label(&self) -> &'static str {
         match self {
             NoticeAct::Resume { .. } => "Resume",
+            NoticeAct::Terminal { page: true, .. } => "Open chat",
             NoticeAct::Terminal { .. } => "Open terminal",
             NoticeAct::Link { .. } => "Open",
+            NoticeAct::Harbor => "Try again",
         }
     }
 }
@@ -529,6 +561,8 @@ fn toast_ok(title: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     Select(String),
+    /// "Try again" after the harbor went away.
+    Harbor,
     /// Run setup again, from Settings: the board window opens it.
     Setup,
     /// A job's new chat is on the board (the job began at `started`). A window idle on the board selects it; nothing
@@ -565,6 +599,13 @@ pub enum AppEvent {
         account: String,
         /// The sign-in try it belongs to (0 for a sign-out).
         attempt: u64,
+    },
+    /// From History: an Antigravity chat the board no longer has. Its page opens all the same.
+    OpenTalk {
+        machine: String,
+        sid: String,
+        label: String,
+        title: String,
     },
     /// v2, from Files: a new session in that folder.
     NewIn {
@@ -605,6 +646,46 @@ pub enum AppEvent {
         command: String,
         error: String,
     },
+}
+
+/// The account name of an installer's tab: no account has a colon in its id.
+const SETUP_TAB: &str = "setup:";
+
+/// The agent whose Install, Update or own sign-in a tab with this `account` runs. None: an account's sign-in.
+fn setup_agent(account: &str) -> Option<Agent> {
+    let agent = account.strip_prefix(SETUP_TAB).or((account == talk::ANTIGRAVITY).then_some(account))?;
+    Some(Agent::parse(Some(agent)))
+}
+
+/// What such a tab runs, by its `attempt`. None: Antigravity's sign-in.
+fn setup_op(attempt: u64) -> Option<Op> {
+    match attempt {
+        2 => Some(Op::Install),
+        3 => Some(Op::Update),
+        _ => None,
+    }
+}
+
+fn setup_key(machine: &str, agent: Agent) -> String {
+    format!("{machine}:{}", agent.key())
+}
+
+/// Why a tab's Try again opened no new tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub why: String,
+    /// There is still something to try. False: it turned out to be done already.
+    pub again: bool,
+}
+
+/// An update that waits for the person's word, because chats of that agent run there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupAsk {
+    pub machine: String,
+    pub agent: Agent,
+    pub op: Op,
+    /// The server's words.
+    pub why: String,
 }
 
 /// v2: a chat's thread as the inspector's History shows it, fetched when the chat is shown and again after a minute
@@ -762,8 +843,10 @@ pub struct AppState {
     pub acct_usage: HashMap<String, sb_core::api::ApiUsage>,
     /// Each other account's budget, read when its details open (the default account's is `snap.budget`).
     pub acct_budget: HashMap<String, sb_core::api::ApiBudget>,
-    /// A sign-in under way from the Accounts window.
-    pub sign_in: Option<SignIn>,
+    /// Each computer's answer about its default account.
+    pub told: HashMap<String, Told>,
+    /// The last sign-in of each account on each computer.
+    pub sign_ins: Vec<SignIn>,
     /// The last sign-in try's number.
     sign_in_tries: u64,
     /// How many account changes are on their way, and the last one's error.
@@ -822,6 +905,21 @@ pub struct AppState {
     pub update_fails: u32,
     pub update_started: f64,
     pub update_busy: bool,
+    /// Jobs whose new chat has a page (Antigravity), and what is under way for Antigravity by computer.
+    talk_jobs: HashSet<String>,
+    pub(crate) agy_busy: HashSet<String>,
+    /// The Install, Update and own sign-in tabs that are open now (`setup_key`): one for each agent on a computer.
+    setup_tabs: HashSet<String>,
+    /// Why Google Antigravity chats couldn't be turned on or off.
+    pub agy_chats_err: Option<String>,
+    /// What became of the last press for an agent there, by `setup_key`, for the tab that tries again.
+    setup_said: HashMap<String, Refused>,
+    setup_asked: HashMap<String, SetupAsk>,
+    /// The version there when its Install or Update opened, by `setup_key`.
+    pub(crate) setup_from: HashMap<String, Option<String>>,
+    /// What was sent for Install and Update.
+    #[cfg(test)]
+    pub test_setup: Vec<serde_json::Value>,
     /// The tool library (Settings > Library, the New sheet's Tools, a chat's Tools), once asked for.
     pub library: Option<Result<sb_core::api::ApiLibrary, String>>,
     /// Bumped per read of the library, and the newest read shown: an older read that comes back later is dropped.
@@ -1019,7 +1117,8 @@ impl AppState {
                 accounts_shown: std::cell::Cell::new(0.0),
                 acct_usage: HashMap::new(),
                 acct_budget: HashMap::new(),
-                sign_in: None,
+                told: HashMap::new(),
+                sign_ins: vec![],
                 sign_in_tries: 0,
                 acct_busy: 0,
                 ties: HashMap::new(),
@@ -1053,6 +1152,15 @@ impl AppState {
                 update_fails: 0,
                 update_started: AppState::now(),
                 update_busy: false,
+                talk_jobs: HashSet::new(),
+                agy_busy: HashSet::new(),
+                setup_tabs: HashSet::new(),
+                agy_chats_err: None,
+                setup_said: HashMap::new(),
+                setup_asked: HashMap::new(),
+                setup_from: HashMap::new(),
+                #[cfg(test)]
+                test_setup: vec![],
                 library: None,
                 lib_seq: 0,
                 lib_shown: 0,
@@ -1240,6 +1348,7 @@ impl AppState {
                 let settled = before != self.before;
                 self.before = before;
                 self.snap = snap;
+                self.settle_sign_ins();
                 self.apply_stars(now);
                 self.groups_server = self.snap.groups.clone();
                 self.apply_groups(now);
@@ -1621,8 +1730,9 @@ impl AppState {
         } else {
             Tone::Info
         };
+        let act = t.act.filter(|a| !matches!(a, NoticeAct::Harbor));
         let id = self.notice_id();
-        self.park(Notice { id, at: Self::now(), title: t.title, sub: t.sub, tone, act: t.act, new: true });
+        self.park(Notice { id, at: Self::now(), title: t.title, sub: t.sub, tone, act, new: true });
     }
 
     fn park_job(&mut self, j: &Job) {
@@ -1644,7 +1754,7 @@ impl AppState {
                 title: j.from.clone(),
             })
         } else if let (Some(m), Some(s), false) = (&j.new_machine, &j.new_sid, j.kind == JobKind::Handoff) {
-            Some(NoticeAct::Terminal { key: format!("{m}:{s}") })
+            Some(NoticeAct::Terminal { key: format!("{m}:{s}"), page: self.talk_job(&j.id) })
         } else {
             j.url.clone().map(|url| NoticeAct::Link { url })
         };
@@ -1719,7 +1829,7 @@ impl AppState {
         match &act {
             NoticeAct::Resume { machine, sid, title } => self.resume_chat(machine, sid, title.clone(), cx),
             NoticeAct::Link { url } => open_link(cx, url),
-            NoticeAct::Terminal { .. } => {} // the window opens it
+            NoticeAct::Terminal { .. } | NoticeAct::Harbor => {} // the window opens it
         }
         cx.notify();
         Some(act)
@@ -1739,7 +1849,8 @@ impl AppState {
         match act {
             NoticeAct::Resume { machine, sid, title } => self.resume_chat(&machine, &sid, title, cx),
             NoticeAct::Link { url } => open_link(cx, &url),
-            NoticeAct::Terminal { key } => cx.emit(AppEvent::Select(key)),
+            NoticeAct::Terminal { key, .. } => cx.emit(AppEvent::Select(key)),
+            NoticeAct::Harbor => cx.emit(AppEvent::Harbor),
         }
         cx.notify();
     }
@@ -2024,6 +2135,8 @@ impl AppState {
                 None => {
                     let sub = if s.alive && !s.background() {
                         format!("It's open in the terminal on {}.", s.machine_label)
+                    } else if s.is_antigravity() {
+                        return cx.emit(AppEvent::OpenTerm { key: key.to_string(), resume: false });
                     } else if s.is_codex() {
                         format!("Codex chats have none. Open its terminal to use it on {}.", s.machine_label)
                     } else if let (true, Some(id)) = (s.alive, &s.bg_id) {
@@ -2098,6 +2211,9 @@ impl AppState {
             ActionId::Unlink => return self.unlink(key, false, cx),
             ActionId::Split => return self.unlink(key, true, cx),
             _ => {}
+        }
+        if id == ActionId::Stop && self.snap.session(key).is_some_and(|s| s.is_antigravity()) {
+            return self.stop_answer(key, cx);
         }
         let Some(verb) = id.verb() else { return };
         // The row can be a current chat or a replaced one (Resume as is, Dismiss).
@@ -2200,6 +2316,318 @@ impl AppState {
                         st.toast(e.to_string(), None, true, cx);
                     }
                 }
+                cx.notify();
+            },
+        );
+    }
+
+    // ---------- Antigravity (#95) ----------
+
+    /// Stop in an Antigravity chat: its answer ends and the chat goes on.
+    fn stop_answer(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some((machine, sid)) = self.snap.session(key).map(|s| (s.machine.clone(), s.sid.clone())) else { return };
+        let busy = format!("{key}:stop");
+        if !self.busy.insert(busy.clone()) {
+            return;
+        }
+        cx.notify();
+        self.call(
+            cx,
+            move |core| core.interrupt(&machine, &sid),
+            move |st, res, cx| {
+                st.busy.remove(&busy);
+                match talk::outcome(&res) {
+                    Outcome::Done => {}
+                    Outcome::Refused(why) => st.toast(why, None, true, cx),
+                    Outcome::Unsure => st.toast("Switchboard can't tell if it stopped.", None, true, cx),
+                }
+                st.refresh_in(Duration::from_millis(600), cx);
+                cx.notify();
+            },
+        );
+    }
+
+    /// The job `id` starts a chat that has a page in place of a terminal.
+    pub fn talk_job(&self, id: &str) -> bool {
+        self.talk_jobs.contains(id)
+    }
+
+    /// The messages to `chat` that are not settled, oldest first.
+    pub fn unsent(&self, chat: &str) -> Vec<talk::Unsent> {
+        self.settings.unsent.iter().filter(|u| u.chat == chat).cloned().collect()
+    }
+
+    /// A message goes out: kept with its id until its end is known.
+    pub fn unsent_put(&mut self, chat: String, s: &talk::Sending) {
+        if self.settings.unsent.iter().all(|u| u.id != s.id) {
+            let (id, text) = (s.id.clone(), s.text.clone());
+            self.settings.unsent.push(talk::Unsent { chat, id, text, at: Self::now(), why: None });
+            self.save_settings();
+        }
+    }
+
+    /// How message `id` ended. A no waits here until the chat's page has said it.
+    pub fn unsent_is(&mut self, id: &str, how: &talk::Outcome, cx: &mut Context<Self>) {
+        match how {
+            talk::Outcome::Done => return self.unsent_drop(&[id.to_string()], cx),
+            talk::Outcome::Unsure => return,
+            talk::Outcome::Refused(why) => {
+                let Some(u) = self.settings.unsent.iter_mut().find(|u| u.id == id) else { return };
+                u.why = Some(why.clone());
+            }
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn unsent_drop(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let n = self.settings.unsent.len();
+        self.settings.unsent.retain(|u| !ids.contains(&u.id));
+        if self.settings.unsent.len() != n {
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    /// An Antigravity start goes out: its id is known again if the same is asked while nobody knows its end.
+    pub fn agy_start_out(&mut self, (id, body): (String, String)) {
+        // (counted from the first time it went out)
+        if self.settings.unsure_start.as_ref().is_none_or(|u| u.id != id) {
+            self.settings.unsure_start = Some(talk::UnsureStart { body, id, at: Self::now() });
+            self.save_settings();
+        }
+    }
+
+    /// The server's answer to a start: what to say when it wasn't a yes.
+    pub fn agy_start_said(&mut self, id: &str, res: &Result<Option<String>, CoreError>) -> Option<String> {
+        let said = match talk::outcome(res) {
+            talk::Outcome::Unsure => return Some(talk::MAYBE_STARTED.into()),
+            talk::Outcome::Done => None,
+            talk::Outcome::Refused(why) => Some(why),
+        };
+        if self.settings.unsure_start.take_if(|u| u.id == id).is_some() {
+            self.save_settings();
+        }
+        said
+    }
+
+    /// Its sign-in or installer is on its way to a terminal tab.
+    pub fn agy_opening(&self, machine: &str) -> bool {
+        self.setup_opening(machine, Agent::Antigravity)
+    }
+
+    /// An agent's sign-in or installer is on its way to a terminal tab.
+    pub fn setup_opening(&self, machine: &str, agent: Agent) -> bool {
+        self.agy_busy.contains(&format!("{machine}:{}:run", agent.key()))
+    }
+
+    /// An agent's installer, or Antigravity's sign-in, is open in a tab there.
+    pub fn setup_tab(&self, machine: &str, agent: Agent) -> bool {
+        self.setup_tabs.contains(&setup_key(machine, agent))
+    }
+
+    /// Such a tab opened. Any other sign-in tab is told by its own try (`sign_ins`).
+    pub fn login_opened(&mut self, machine: &str, account: &str) {
+        if let Some(agent) = setup_agent(account) {
+            self.setup_tabs.insert(setup_key(machine, agent));
+        }
+    }
+
+    /// Antigravity's sign-in or installer is open there, or about to be.
+    pub fn agy_signing(&self, machine: &str) -> bool {
+        self.agy_opening(machine) || self.setup_tab(machine, Agent::Antigravity)
+    }
+
+    /// Why this agent's last Install or Update didn't start there, if it didn't.
+    pub fn setup_why(&self, machine: &str, agent: Agent) -> Option<&str> {
+        self.setup_said.get(&setup_key(machine, agent)).filter(|r| r.again).map(|r| r.why.as_str())
+    }
+
+    /// The question that keeps this agent's update waiting there.
+    pub fn setup_asks(&self, machine: &str, agent: Agent) -> Option<&SetupAsk> {
+        self.setup_asked.get(&setup_key(machine, agent))
+    }
+
+    pub fn setup_drop_ask(&mut self, machine: &str, agent: Agent, cx: &mut Context<Self>) {
+        self.setup_asked.remove(&setup_key(machine, agent));
+        cx.notify();
+    }
+
+    /// The question a tab of `account` (an Install or Update, by `attempt`) can answer.
+    pub fn setup_asks_tab(&self, machine: &str, account: &str, attempt: u64) -> Option<&SetupAsk> {
+        let (agent, op) = (setup_agent(account)?, setup_op(attempt)?);
+        self.setup_asks(machine, agent).filter(|a| a.op == op)
+    }
+
+    fn setup_version(&self, machine: &str, agent: Agent) -> Option<String> {
+        let m = self.snap.machine(machine)?;
+        if agent == Agent::Antigravity {
+            return m.antigravity.as_ref()?.version.clone();
+        }
+        m.agent_setup.as_ref()?.get(agent.key())?.version.clone()
+    }
+
+    fn setup_refused(&mut self, key: String, why: String) {
+        self.setup_said.insert(key, Refused { why, again: true });
+    }
+
+    /// Try again on an Install or Update whose link dropped: that computer says first which version it has now, for
+    /// the update may have run to its end. Only when it hasn't, or can't tell, does it start over.
+    fn setup_again(&mut self, machine: String, agent: Agent, op: Op, cx: &mut Context<Self>) {
+        let key = setup_key(&machine, agent);
+        let busy = format!("{key}:run");
+        if !self.agy_busy.insert(busy.clone()) {
+            return;
+        }
+        self.setup_said.remove(&key);
+        self.setup_asked.remove(&key);
+        cx.notify();
+        let body = setup::look(&machine, agent);
+        self.call(
+            cx,
+            move |core| core.account_op(&body),
+            move |st, res, cx| {
+                st.agy_busy.remove(&busy);
+                match res {
+                    Ok(r) => st.setup_looked(machine, agent, op, r.setup_version(agent), cx),
+                    Err(e) => st.setup_refused(key, e.to_string()),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// `now`: the version that computer found, None when it can't tell.
+    pub fn setup_looked(&mut self, machine: String, agent: Agent, op: Op, now: Option<String>, cx: &mut Context<Self>) {
+        let key = setup_key(&machine, agent);
+        let before = self.setup_from.get(&key).cloned().flatten();
+        let done = match (&before, &now) {
+            (Some(b), Some(n)) => b != n,
+            (None, Some(_)) => op == Op::Install,
+            _ => false,
+        };
+        let Some(v) = now.filter(|_| done) else { return self.setup_run(machine, agent, op, false, cx) };
+        let label = self.snap.machine(&machine).map_or(machine.clone(), |m| m.label.clone());
+        let why = format!("{} on {label} is version {v} now. You can close this tab.", agent.name());
+        self.setup_said.insert(key, Refused { why, again: false });
+        self.refresh(cx);
+    }
+
+    /// Install or Update of an agent on a computer, in a terminal tab. Only ever from a press, once at a time for
+    /// each agent there. `anyway`: the person read that its chats run there and goes on.
+    pub fn setup_run(&mut self, machine: String, agent: Agent, op: Op, anyway: bool, cx: &mut Context<Self>) {
+        let key = setup_key(&machine, agent);
+        let busy = format!("{key}:run");
+        if self.setup_tabs.contains(&key) || !self.agy_busy.insert(busy.clone()) {
+            return;
+        }
+        self.setup_said.remove(&key);
+        self.setup_asked.remove(&key);
+        cx.notify();
+        let from = self.setup_version(&machine, agent);
+        let body = setup::body(&machine, agent, op, anyway);
+        #[cfg(test)]
+        self.test_setup.push(body.clone());
+        self.call(
+            cx,
+            move |core| core.agent_setup(&body),
+            move |st, res, cx| {
+                st.agy_busy.remove(&busy);
+                match res {
+                    Ok(Reply::Ticket(ticket)) => {
+                        st.setup_from.insert(key, from);
+                        cx.emit(AppEvent::OpenLogin {
+                            ticket,
+                            title: format!("{} {}", op.label(), agent.name()),
+                            account: if agent == Agent::Antigravity {
+                                talk::ANTIGRAVITY.into()
+                            } else {
+                                format!("{SETUP_TAB}{}", agent.key())
+                            },
+                            attempt: if op == Op::Install { 2 } else { 3 },
+                        })
+                    }
+                    Ok(Reply::Running(why)) => st.setup_question(SetupAsk { machine, agent, op, why }),
+                    Err(e) => {
+                        st.setup_refused(key, e.to_string());
+                        st.toast(e.to_string(), None, true, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// The question shows in Settings, and in the tab that tries again.
+    pub fn setup_question(&mut self, ask: SetupAsk) {
+        let key = setup_key(&ask.machine, ask.agent);
+        self.setup_refused(key.clone(), ask.why.clone());
+        self.setup_asked.insert(key, ask);
+    }
+
+    pub fn setup_checking(&self, machine: &str, agent: Agent) -> bool {
+        self.agy_busy.contains(&format!("{}:check", setup_key(machine, agent)))
+    }
+
+    /// Antigravity's own sign-in, or Google's installer, in a terminal tab. Only ever from a press. When it ends
+    /// nothing is asked by itself: a look at the sign-in can bring up a question on that computer.
+    pub fn agy_open(&mut self, machine: String, run: talk::AgyRun, cx: &mut Context<Self>) {
+        match run {
+            talk::AgyRun::Install => return self.setup_run(machine, Agent::Antigravity, Op::Install, false, cx),
+            talk::AgyRun::Update => return self.setup_run(machine, Agent::Antigravity, Op::Update, false, cx),
+            talk::AgyRun::SignIn => {}
+        }
+        if self.setup_tab(&machine, Agent::Antigravity) {
+            return; // (one tab for it)
+        }
+        let key = setup_key(&machine, Agent::Antigravity);
+        let busy = format!("{key}:run");
+        if !self.agy_busy.insert(busy.clone()) {
+            return;
+        }
+        self.setup_said.remove(&key);
+        cx.notify();
+        let body =
+            serde_json::json!({"op": "login", "machine": machine, "account": talk::ANTIGRAVITY, "method": "device"});
+        self.call(
+            cx,
+            move |core| core.account_login(&body),
+            move |st, res, cx| {
+                st.agy_busy.remove(&busy);
+                match res {
+                    Ok(ticket) => cx.emit(AppEvent::OpenLogin {
+                        ticket,
+                        title: "Sign in, Antigravity".into(),
+                        account: talk::ANTIGRAVITY.into(),
+                        attempt: 1,
+                    }),
+                    Err(e) => {
+                        st.setup_refused(key, e.to_string());
+                        st.toast(e.to_string(), None, true, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Check again: that computer looks at this agent now. Only ever from a press.
+    pub fn setup_check(&mut self, machine: String, agent: Agent, cx: &mut Context<Self>) {
+        let busy = format!("{}:check", setup_key(&machine, agent));
+        if !self.agy_busy.insert(busy.clone()) {
+            return;
+        }
+        cx.notify();
+        let body = setup::look(&machine, agent);
+        self.call(
+            cx,
+            move |core| core.account_op(&body),
+            move |st, res, cx| {
+                st.agy_busy.remove(&busy);
+                if let Err(e) = res {
+                    st.toast(e.to_string(), None, true, cx);
+                }
+                st.refresh(cx);
                 cx.notify();
             },
         );
@@ -2510,6 +2938,28 @@ impl AppState {
         sb_core::accounts::build(&src, Self::now())
     }
 
+    /// The accounts with what each computer said itself about its default one: for Accounts and setup, which ask the
+    /// computers when they open. Not for the top bar: it never asks, so it would go on saying what was true once.
+    pub fn accounts_told(&self) -> Vec<sb_core::accounts::Account> {
+        let mut all = self.accounts();
+        let listed = |m: &str| self.accounts_list.as_ref()?.machines.iter().find(|l| l.machine == m)?.can;
+        let said = |m: &sb_core::Machine| {
+            let s = self.told_state(&m.name);
+            let s = s.or_else(|| (listed(&m.name) == Some(true)).then_some(sb_core::accounts::State::Unknown))?;
+            Some((m.name.clone(), m.label.clone(), s))
+        };
+        sb_core::accounts::fill_told(&mut all, self.snap.machines.iter().filter_map(said).collect());
+        all
+    }
+
+    /// How a computer's default account is, as that computer said.
+    pub fn told_state(&self, machine: &str) -> Option<sb_core::accounts::State> {
+        match self.told.get(machine) {
+            Some(Told::Is(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
     /// Reads GET /api/accounts (what the server learned on its last poll; nothing is asked of the machines).
     pub fn load_accounts(&mut self, cx: &mut Context<Self>) {
         if self.accounts_loading {
@@ -2525,6 +2975,7 @@ impl AppState {
                 match res {
                     Ok(a) => {
                         st.accounts_list = Some(a);
+                        st.settle_sign_ins();
                         st.accounts_err = None;
                     }
                     // An older server has no accounts: the machines' own rows (or the default alone) stand.
@@ -2559,7 +3010,39 @@ impl AppState {
             self.snap.machines.iter().filter(|m| !m.is_offline()).map(|m| m.name.clone()).collect();
         for m in machines {
             let body = serde_json::json!({"op": "status", "machine": m, "refresh": true});
-            self.call(cx, move |core| core.account_op(&body), |st, _res, cx| st.reload_accounts(cx));
+            self.told
+                .entry(m.clone())
+                .and_modify(|t| {
+                    if *t == Told::Unsure {
+                        *t = Told::Asking
+                    }
+                })
+                .or_insert(Told::Asking);
+            self.call(
+                cx,
+                move |core| core.account_op(&body),
+                move |st, res, cx| {
+                    st.heard_accounts(&m, res.as_ref().ok());
+                    st.reload_accounts(cx);
+                    cx.notify();
+                },
+            );
+        }
+    }
+
+    /// A computer answered op status with its accounts, or didn't. What it said before stays when it doesn't know now.
+    pub fn heard_accounts(&mut self, machine: &str, said: Option<&sb_core::accounts::ApiAccountReply>) {
+        use sb_core::accounts::State;
+        let row = said.and_then(|r| r.accounts.iter().find(|a| a.default == Some(true)));
+        match row.map(sb_core::accounts::state_of) {
+            Some(s) if s != State::Unknown => {
+                self.told.insert(machine.to_string(), Told::Is(s));
+                self.settle_sign_ins();
+            }
+            _ if matches!(self.told.get(machine), Some(Told::Is(_))) => {}
+            _ => {
+                self.told.insert(machine.to_string(), Told::Unsure);
+            }
         }
     }
 
@@ -2707,13 +3190,15 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let (account, name, agent) = (a.id.clone(), a.name.clone(), a.agent);
-        // One try at a time per account: a second click while it waits would open a second tab and poll.
-        if self.sign_in_waiting(&account) {
+        // One try at a time for an account on a computer: a second click while it waits would open a second tab and
+        // poll. The same account on another computer is a sign-in of its own.
+        if self.sign_in_waiting(&machine, &account) {
             return;
         }
+        self.sign_ins.retain(|s| s.machine != machine || s.account != account);
         self.sign_in_tries += 1;
         let attempt = self.sign_in_tries;
-        self.sign_in = Some(SignIn {
+        self.sign_ins.push(SignIn {
             account: account.clone(),
             machine: machine.clone(),
             name: name.clone(),
@@ -2739,7 +3224,7 @@ impl AppState {
                         st.poll_sign_in(attempt, Self::now(), cx);
                     }
                     Err(e) => {
-                        if let Some(si) = st.sign_in.as_mut().filter(|s| s.attempt == attempt) {
+                        if let Some(si) = st.sign_in_try(attempt) {
                             si.state = SignInState::Failed(e.to_string());
                         }
                     }
@@ -2749,9 +3234,23 @@ impl AppState {
         );
     }
 
-    /// A sign-in for this account is waiting for its login to finish.
-    pub fn sign_in_waiting(&self, account: &str) -> bool {
-        self.sign_in.as_ref().is_some_and(|s| s.account == account && s.state == SignInState::Waiting && !s.over)
+    /// A sign-in is open on this computer, for any account.
+    pub fn sign_in_open(&self, machine: &str) -> bool {
+        self.sign_ins.iter().any(|s| s.machine == machine && s.state == SignInState::Waiting && !s.over)
+    }
+
+    /// The last try at signing this account in on this computer.
+    pub fn sign_in_of(&self, machine: &str, account: &str) -> Option<&SignIn> {
+        self.sign_ins.iter().find(|s| s.machine == machine && s.account == account)
+    }
+
+    fn sign_in_try(&mut self, attempt: u64) -> Option<&mut SignIn> {
+        self.sign_ins.iter_mut().find(|s| s.attempt == attempt)
+    }
+
+    /// A sign-in for this account is waiting for its login to finish on this computer.
+    pub fn sign_in_waiting(&self, machine: &str, account: &str) -> bool {
+        self.sign_in_of(machine, account).is_some_and(|s| s.state == SignInState::Waiting && !s.over)
     }
 
     /// Asks the sign-in's machine again (op status, refresh) every 5 seconds while that try waits.
@@ -2761,7 +3260,7 @@ impl AppState {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
                 let go = this
                     .update(cx, |st, cx| {
-                        let Some(si) = st.sign_in.clone().filter(|s| s.attempt == attempt) else { return false };
+                        let Some(si) = st.sign_in_try(attempt).cloned() else { return false };
                         if si.state != SignInState::Waiting {
                             return false;
                         }
@@ -2785,20 +3284,18 @@ impl AppState {
     /// the account is only read again). `last`: that try's login has ended, so no is a failure.
     fn check_sign_in(&mut self, machine: String, account: String, attempt: u64, last: bool, cx: &mut Context<Self>) {
         let body = serde_json::json!({"op": "status", "machine": machine, "refresh": true});
+        let asked = machine;
         self.call(
             cx,
             move |core| core.account_op(&body),
             move |st, res, cx| {
+                st.heard_accounts(&asked, res.as_ref().ok());
                 let signed = res
                     .as_ref()
                     .ok()
                     .and_then(|r| r.accounts.iter().find(|a| a.id == account))
                     .is_some_and(|a| a.signed_in == Some(true) && a.method.as_deref() != Some("none"));
-                if let Some(si) = st
-                    .sign_in
-                    .as_mut()
-                    .filter(|s| s.attempt == attempt && s.account == account && s.state == SignInState::Waiting)
-                {
+                if let Some(si) = st.sign_in_try(attempt).filter(|s| s.state == SignInState::Waiting) {
                     if signed {
                         si.state = SignInState::Done;
                     } else if last {
@@ -2811,9 +3308,24 @@ impl AppState {
         );
     }
 
+    /// A sign-in that failed, on an account that is signed in there now: its reason is old news and never comes back.
+    pub(crate) fn settle_sign_ins(&mut self) {
+        let failed = |s: &SignIn| matches!(s.state, SignInState::Failed(_));
+        if !self.sign_ins.iter().any(failed) {
+            return;
+        }
+        let all = self.accounts_told();
+        for s in self.sign_ins.iter_mut().filter(|s| failed(s)) {
+            let on = all.iter().filter(|a| a.id == s.account).flat_map(|a| &a.machines);
+            if on.filter(|m| m.machine == s.machine).any(|m| m.state == sb_core::accounts::State::SignedIn) {
+                s.state = SignInState::Done;
+            }
+        }
+    }
+
     fn sign_in_failed(&mut self, attempt: u64, cx: &mut Context<Self>) {
-        if let Some(si) = self.sign_in.as_mut().filter(|s| s.attempt == attempt) {
-            si.state = SignInState::Failed("Sign-in didn't finish".into());
+        if let Some(si) = self.sign_in_try(attempt) {
+            si.state = SignInState::Failed(UNFINISHED.into());
             cx.notify();
         }
     }
@@ -2821,17 +3333,34 @@ impl AppState {
     /// A sign-in or sign-out tab ended: the account is read again now. Only the try that opened the tab can fail
     /// by it; a tab from an earlier try (or a sign-out, attempt 0) leaves a newer one waiting.
     pub fn login_closed(&mut self, machine: &str, account: &str, attempt: u64, cx: &mut Context<Self>) {
-        if let Some(si) = self.sign_in.as_mut().filter(|s| s.attempt == attempt) {
+        if let Some(agent) = setup_agent(account) {
+            self.setup_tabs.remove(&setup_key(machine, agent));
+            if agent != Agent::Antigravity {
+                self.check_sign_in(machine.to_string(), String::new(), 0, false, cx); // (its accounts can work now)
+            }
+            return self.refresh(cx); // (never a status call for Antigravity: see `agy_open`)
+        }
+        if let Some(si) = self.sign_in_try(attempt) {
             si.over = true;
         }
         self.check_sign_in(machine.to_string(), account.to_string(), attempt, true, cx);
     }
 
     /// Try again on a sign-in or sign-out tab whose link dropped: the same thing from the start, in a new tab.
-    /// `attempt` is that tab's (0: a sign-out). False when another try for the account is already waiting.
+    /// `attempt` is that tab's (0: a sign-out). False when another try for it is already waiting.
     pub fn login_again(&mut self, machine: String, account: &str, attempt: u64, cx: &mut Context<Self>) -> bool {
-        use sb_core::accounts::{Account, Agent};
-        let si = self.sign_in.clone().filter(|s| s.account == account);
+        use sb_core::accounts::Account;
+        if let Some(agent) = setup_agent(account) {
+            if self.setup_opening(&machine, agent) || self.setup_tab(&machine, agent) {
+                return false;
+            }
+            match setup_op(attempt) {
+                Some(op) => self.setup_again(machine, agent, op, cx),
+                None => self.agy_open(machine, talk::AgyRun::SignIn, cx),
+            }
+            return true;
+        }
+        let si = self.sign_in_of(&machine, account).cloned();
         let a = self.accounts().into_iter().find(|a| a.id == account).unwrap_or_else(|| {
             let mut a: Account = crate::accounts::blank(account);
             if let Some(si) = &si {
@@ -2843,7 +3372,7 @@ impl AppState {
             self.sign_out(machine, &a, cx);
             return true;
         }
-        if self.sign_in_waiting(account) {
+        if self.sign_in_waiting(&machine, account) {
             return false;
         }
         let method = si.and_then(|s| s.method).or((a.agent == Agent::Codex).then_some("chatgpt"));
@@ -2852,13 +3381,33 @@ impl AppState {
     }
 
     /// Why the last sign-in (or, with `attempt` 0, sign-out) of this account wouldn't start, if it wouldn't.
-    pub fn login_refused(&self, account: &str, attempt: u64) -> Option<String> {
-        if attempt == 0 {
-            return self.acct_err.clone();
+    pub fn login_refused(&self, machine: &str, account: &str, attempt: u64) -> Option<Refused> {
+        if let Some(agent) = setup_agent(account) {
+            return self.setup_said.get(&setup_key(machine, agent)).cloned();
         }
-        match self.sign_in.as_ref().filter(|s| s.account == account).map(|s| &s.state) {
+        let why = if attempt == 0 { self.acct_err.clone() } else { self.sign_in_error(machine, account) };
+        why.map(|why| Refused { why, again: true })
+    }
+
+    /// Why the last sign-in of this account on this computer came to nothing.
+    pub fn sign_in_error(&self, machine: &str, account: &str) -> Option<String> {
+        match self.sign_in_of(machine, account).map(|s| &s.state) {
             Some(SignInState::Failed(why)) => Some(why.clone()),
             _ => None,
+        }
+    }
+
+    /// Whether the sign-in whose program just ended took. None: nobody knows yet, or it wasn't a sign-in.
+    pub fn sign_in_took(&self, machine: &str, account: &str, attempt: u64) -> Option<bool> {
+        if account == talk::ANTIGRAVITY {
+            let a = self.snap.machine(machine)?.antigravity.as_ref()?;
+            // (the list may be older than the sign-in, so its "signed out" says nothing)
+            return (a.signed_in == Some(true)).then_some(true);
+        }
+        match self.sign_ins.iter().find(|s| s.attempt == attempt)?.state {
+            SignInState::Waiting => None,
+            SignInState::Done => Some(true),
+            SignInState::Failed(_) => Some(false),
         }
     }
 
@@ -3102,6 +3651,62 @@ impl AppState {
                 cx.notify();
             },
         );
+    }
+
+    /// Google Antigravity chats, on or off for every computer. None: the prefs aren't read yet, or the server has no
+    /// such setting.
+    pub fn agy_chats(&self) -> Option<bool> {
+        self.prefs.as_ref().and_then(|p| p.antigravity)
+    }
+
+    /// Turns them on or off. The switch moves at once; a save that fails puts it back and says why.
+    pub fn set_agy_chats(&mut self, on: bool, cx: &mut Context<Self>) {
+        const BUSY: &str = "chats:save";
+        if self.agy_chats().is_none() || !self.agy_busy.insert(BUSY.into()) {
+            return;
+        }
+        self.agy_chats_err = None;
+        let was = self.agy_chats();
+        let put = |st: &mut Self, v| {
+            if let Some(p) = st.prefs.as_mut() {
+                p.antigravity = v;
+            }
+        };
+        put(self, Some(on));
+        cx.notify();
+        self.call(
+            cx,
+            move |core| core.set_prefs(&serde_json::json!({ "antigravity": on })),
+            move |st, res, cx| {
+                st.agy_busy.remove(BUSY);
+                match res {
+                    Ok(()) => {
+                        st.load_prefs(|_, _| {}, cx);
+                        st.refresh_in(Duration::from_millis(200), cx);
+                    }
+                    Err(e) => {
+                        put(st, was);
+                        st.agy_chats_err = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// The Antigravity chats listed, how many of them are in the middle of an answer, how many wait for
+    /// yours, and whether messages wait in any of them.
+    pub fn agy_chat_count(&self) -> (usize, usize, usize, bool) {
+        use sb_core::model::Activity::{Held, Needs, Quiet};
+        let all = self.snap.machines.iter().flat_map(|m| &m.sessions).filter(|s| s.is_antigravity());
+        all.fold((0, 0, 0, false), |(n, at, asks, waits), s| {
+            let waits = waits || s.queued > 0;
+            match s.activity {
+                Quiet | Held => (n + 1, at, asks, waits),
+                Needs => (n + 1, at, asks + 1, waits),
+                _ => (n + 1, at + 1, asks, waits),
+            }
+        })
     }
 
     /// One chat's own Chrome machine (None clears it). Only that chat: there is no Chrome machine for all.
@@ -3661,21 +4266,30 @@ impl AppState {
     }
 
     /// New session. `done` hears whether the server took it (the sheet stays open on an error), and the job's id.
+    /// `once`: the id this start goes out under, so the server starts it once however often it is sent.
     pub fn start_new(
         &mut self,
         req: NewRequest,
         label: String,
         name: String,
+        once: Option<String>,
         done: impl FnOnce(Result<Option<String>, CoreError>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
+        let talks = req.agent.as_deref() == Some(talk::ANTIGRAVITY);
         let kind = if req.machine == "auto" { JobKind::Auto } else { JobKind::Start };
         self.call(
             cx,
-            move |core| core.start_new(req),
+            move |core| match once {
+                Some(id) => core.start_once(req, &id),
+                None => core.start_new(req),
+            },
             move |st, res, cx| {
                 match res {
                     Ok(Some(jid)) => {
+                        if talks {
+                            st.talk_jobs.insert(jid.clone());
+                        }
                         st.start_job(&jid, kind, None, &label, &label, None, Some(name), cx);
                         cx.defer(move |cx| done(Ok(Some(jid)), cx));
                     }
@@ -3782,7 +4396,12 @@ impl AppState {
         let job = self.jobs.iter_mut().find(|j| j.id == id)?;
         let was = job.state;
         match res {
-            Ok(j) => job.update(&j, now),
+            Ok(j) => {
+                job.update(&j, now);
+                if let (Some(why), true) = (&job.error, self.talk_jobs.contains(id)) {
+                    job.error = Some(talk::start_failed(why, j.maybe_sent == Some(true)));
+                }
+            }
             // The job carries on at the server; look again.
             Err(CoreError::Unreachable | CoreError::Timeout) => return Some(Duration::from_secs(3)),
             Err(CoreError::Server { status: 404, .. }) => {

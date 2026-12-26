@@ -3,6 +3,9 @@
 //! `Switchboard/term`; `SB_TERM_REC=<folder>` picks another): each frame both ways with its time, so a glitch can be
 //! replayed through the same parser at the same sizes (`cargo run -p sb-core --features grid --example term_replay`).
 //!
+//! Only the tabs Switchboard opens to sign in, sign out, install or update are left out. A sign-in you run yourself
+//! in another tab is recorded, with what you type or paste there.
+//!
 //! The format is plain enough to read in a hex viewer: a first line `SBREC1`, then per frame a header line
 //! `<ms since start> <kind> <length>`, the frame's bytes, and a newline. Kinds: `o` output from the hub (binary),
 //! `T` a text frame from the hub, `i` input to the hub (binary), `t` a text frame to the hub, `c` a note from the
@@ -88,8 +91,14 @@ impl Recorder {
     }
 
     /// Recording is on (`SB_TERM_REC`): a capture for this connection, or None.
-    pub fn from_env(label: &str) -> Option<Recorder> {
-        let d = dir()?;
+    /// Never for a `private` one (a tab opened to sign in, sign out, install or update): it can show a link and a
+    /// code, and takes what is pasted there.
+    pub fn from_env(label: &str, private: bool) -> Option<Recorder> {
+        Recorder::unless(private, dir(), label)
+    }
+
+    fn unless(private: bool, dir: Option<PathBuf>, label: &str) -> Option<Recorder> {
+        let d = dir.filter(|_| !private)?;
         match Recorder::create(&d, label) {
             Ok(r) => Some(r),
             Err(e) => {
@@ -133,6 +142,15 @@ pub fn read(data: &[u8]) -> Result<Vec<Frame>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sign_in_is_never_recorded() {
+        let dir = crate::testdir::path("sbrec-private");
+        assert!(Recorder::unless(true, Some(dir.clone()), "term").is_none());
+        assert!(!dir.exists(), "not even an empty capture");
+        assert!(Recorder::unless(false, Some(dir.clone()), "term").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn writes_and_reads_back() {

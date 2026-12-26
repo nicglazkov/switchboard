@@ -434,6 +434,16 @@ usage that will expire unused protects nothing.
   program that writes the log. A change to the hub alone wouldn't have covered the other two. If that program ends on its
   own, the part writes the log itself from then on (`SWITCHBOARD_LOG` says where). Nothing stops because a line can't be
   written.
+- 2026-12-24: One command makes a release (`native/scripts/release.py`), and without `--real` it is a practice. The
+  practice never gets the signing and publishing settings, so it can't use them by mistake. A real release needs
+  the owner's approval, given in a terminal for named versions, until a day, or for exactly what was built. It's a guard
+  against mistakes, not against someone who controls the account.
+- 2026-12-25: A release signs the programs that were built and approved, and doesn't build again for it. The download page
+  goes out last, after the public source and the GitHub release, and `publish.sh --undo VERSION` takes it back (#216).
+- 2026-12-25: A release never writes a password to a file. signtool takes one only on its command line, where other
+  programs can see it, so the certificate is in the Windows account's store for as long as the signing takes (#216).
+- 2026-12-25: Nothing a release publishes has the private repository's commit id: not `parts.json`, and not the server
+  kit's `VERSION`, where servers can do without it (#216).
 - 2026-12-24: A Codex run's record holds the session bus address (`DBUS_SESSION_BUS_ADDRESS`), and the run wrapper sets it
   before it reads the key (#300). tmux passes on only what its server started with, so its environment can't be used, and
   the address isn't secret. The key itself still goes only from the Secret Service into Codex.
@@ -588,3 +598,18 @@ usage that will expire unused protects nothing.
   `~/.config/Switchboard` and `~/.local/share/Switchboard` are the server's own folders. The uninstall asks the disk and then
   removes only the files it knows. Whatever asks for it, a folder that holds `home-backup`, or has the server's settings or
   history in it, is never removed whole, and one that can't be told apart is kept and named.
+- 2026-12-25: A server takes a tool off a computer only when someone disconnected or deleted it on this server, and it
+  writes that down (`drops` in `library.json`) until it's done. It used to take off whatever its library didn't list, so a
+  server with a new data folder emptied every computer its hub still had (#591). With no `prefs.json` it also tells the
+  computers only the optional settings someone chose there (`options_unsent` names the others), and finishing setup chooses
+  all it showed. Computers keep the rest as they had it, and Settings says so. A helper from before this would turn off what
+  isn't named, so it hears nothing until all of them are chosen.
+  A disconnect that waited for a computer that was off before this update is forgotten, because an old library can't tell
+  it from a tool it never knew.
+- 2026-12-25: The same goes for **Anywhere in home** (#597). `fleet.json` keeps `roam` for a computer only once somebody
+  chose it on this server, on or off, and only then does the poll carry it. Until then the computer keeps its own, reports
+  it, and Settings shows that. In a list from before this a missing `roam` meant on. It now means nobody chose, too: the
+  computers were told on already and keep that. One where it was turned on while the computer was off stays limited until
+  someone does it again. A `fleet.json` that comes back from its copy, or won't open, limits only the computers with a
+  choice in it, because the others would never be told otherwise. If a computer's own settings file is damaged while nobody
+  chose here, it stays limited until someone does.

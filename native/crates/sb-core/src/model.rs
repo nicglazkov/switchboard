@@ -311,9 +311,12 @@ pub struct Session {
     /// The account it runs on (None: the default one).
     #[serde(default)]
     pub account: Option<String>,
-    /// The agent it runs: "codex", or None for Claude Code.
+    /// The agent it runs: "codex", "antigravity", or None for Claude Code.
     #[serde(default)]
     pub agent: Option<String>,
+    /// Antigravity: messages that wait on its computer until its answer is done.
+    #[serde(default)]
+    pub queued: u32,
     /// The tab group its thread is in (an id of `Snapshot::groups`). Kept in step with `groups` by `Snapshot::regroup`.
     #[serde(default)]
     pub group: Option<String>,
@@ -464,9 +467,26 @@ impl Reaped {
 }
 
 impl Session {
-    /// Who answers in it, for a sentence: "Claude" or "Codex".
+    /// Who answers in it, for a sentence: "Claude", "Codex" or "Antigravity".
     pub fn who(&self) -> &'static str {
-        if self.is_codex() { "Codex" } else { "Claude" }
+        if self.is_codex() {
+            "Codex"
+        } else if self.is_antigravity() {
+            "Antigravity"
+        } else {
+            "Claude"
+        }
+    }
+
+    /// An Antigravity chat: no terminal, so opening it shows its messages (talk.rs). Of the actions it has only
+    /// Stop (its answer), Rename and Dismiss, and nobody sees it start or stop.
+    pub fn is_antigravity(&self) -> bool {
+        self.agent.as_deref() == Some(crate::talk::ANTIGRAVITY)
+    }
+
+    /// A Claude Code chat: the only kind with a cache, its flags, Switchboard's tools, handoffs and fresh starts.
+    pub fn is_claude(&self) -> bool {
+        !self.is_codex() && !self.is_antigravity()
     }
 
     /// A Codex chat: no fresh start, handoff, compact, summary or Continue on.
@@ -639,12 +659,12 @@ impl Session {
         self.background() && self.alive
     }
     pub fn needs_fresh(&self, now: f64) -> bool {
-        !self.is_codex() && !self.held && !self.busy() && self.is_cold(now) && self.ctx >= GUARD
+        self.is_claude() && !self.held && !self.busy() && self.is_cold(now) && self.ctx >= GUARD
     }
     /// What to recommend first: a fresh start instead of going back.
     pub fn recommend_fresh(&self, now: f64) -> bool {
-        // (a Codex chat has no Start fresh: going back is all it does)
-        !self.is_codex() && (self.held || self.lamp(now) == Lamp::Cold || self.needs_fresh(now))
+        // (a Codex or Antigravity chat has no Start fresh: going back is all it does)
+        self.is_claude() && (self.held || self.lamp(now) == Lamp::Cold || self.needs_fresh(now))
     }
 
     /// Waiting for an answer for more than a day (PARKED): out of Needs you, with the quiet chats, and it no longer
@@ -766,7 +786,8 @@ impl Session {
     /// What to answer while it waits (not held): the agent's ask, else an open reply about its need. None otherwise.
     /// A parked chat can still be answered, so this does not go by the lamp.
     pub fn ask_now(&self, _now: f64) -> Option<crate::ask::Ask> {
-        if self.held || !self.asked() {
+        // (Antigravity's questions are answered on its own page, with its own answers)
+        if self.held || !self.asked() || self.is_antigravity() {
             return None;
         }
         Some(self.ask.clone().unwrap_or_else(|| crate::ask::Ask::open(self.needs.as_deref())))
@@ -810,7 +831,8 @@ impl Session {
         let codex = self.is_codex();
         let who = self.who();
         let mut r = Runs::default();
-        if self.ctx == 0 && !self.asked() && matches!(l, Lamp::Run | Lamp::Warm | Lamp::Idle) {
+        if self.ctx == 0 && !self.asked() && !self.is_antigravity() && matches!(l, Lamp::Run | Lamp::Warm | Lamp::Idle)
+        {
             r.t(&if l == Lamp::Run {
                 format!("Starting. {who} is working on the first reply.")
             } else {
@@ -841,6 +863,12 @@ impl Session {
                 "It says it's working, but nothing's happened for {quiet}. It might be stuck, so open it to check{}.",
                 if self.background() && self.alive { ", or stop it" } else { "" }
             ));
+        } else if self.is_antigravity() {
+            r.t(if l == Lamp::Run {
+                "Working now. A message you send waits until it's done."
+            } else {
+                "Open it and write to go on."
+            });
         } else if codex && self.cache_now(now) == Cache::Unknown && l != Lamp::Run {
             r.t(&format!("Going back picks up where it left off, at {kk}."));
         } else if codex && self.cache_now(now) == Cache::Cold && l != Lamp::Run {
@@ -1114,6 +1142,12 @@ pub struct Machine {
     /// Computer use there, as its agent says; None from an older agent or server.
     #[serde(default)]
     pub computer_use: Option<crate::api::ApiComputerUse>,
+    /// Antigravity there, when the setting is on and its helper can do it.
+    #[serde(default)]
+    pub antigravity: Option<crate::talk::ApiAntigravity>,
+    /// Whether Claude Code and Codex can be installed or updated there from here.
+    #[serde(default)]
+    pub agent_setup: Option<crate::setup::ApiSetups>,
     /// v2: the machine Chrome sessions go to first.
     #[serde(default)]
     pub chrome_pref: bool,
@@ -1501,8 +1535,9 @@ pub fn session_at(
 ) -> Session {
     let local = |t: Option<f64>| t.filter(|t| *t > 0.0).map(|t| t + offset);
     let ctx = s.ctx.unwrap_or(0.0).max(0.0) as u64;
-    // a limit outside what Claude Code can have (100k to 1M) is not believed
-    let ctx_limit = s.limit.filter(|l| l.is_finite()).map(|l| l as u64).filter(|l| (100_000..=1_000_000).contains(l));
+    // a limit outside what Claude Code can have (100k to 1M) is not believed; Antigravity's models have a little more
+    let most = if s.agent.as_deref() == Some(crate::talk::ANTIGRAVITY) { 10_000_000 } else { 1_000_000 };
+    let ctx_limit = s.limit.filter(|l| l.is_finite()).map(|l| l as u64).filter(|l| (100_000..=most).contains(l));
     let mtime = local(s.mtime).unwrap_or(0.0);
     let active_raw = local(s.active).unwrap_or(0.0);
     let quiet = fetched_at - mtime.max(active_raw);
@@ -1629,6 +1664,7 @@ pub fn session_at(
         tools_mode: s.tools_mode.clone().filter(|m| m == "auto" || m == "pick"),
         account: s.account.clone().filter(|a| !a.trim().is_empty()),
         agent: s.agent.clone().filter(|a| !a.trim().is_empty() && a != "claude"),
+        queued: s.queued.unwrap_or(0),
         needs: text_field(s.needs.as_deref(), 300),
         suggested_reply: text_field(s.suggested_reply.as_deref(), 200),
         ask: s.ask.as_ref().map(|a| crate::ask::Ask::from_api(a, s.needs.as_deref())),
@@ -1737,6 +1773,8 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
                 features: m.features.clone(),
                 chrome: m.chrome.clone(),
                 computer_use: m.computer_use.clone(),
+                antigravity: m.antigravity.clone().filter(|_| !crate::talk::agy_held_back(m.os.as_deref())),
+                agent_setup: m.agent_setup.clone(),
                 chrome_pref: m.chrome_pref == Some(true),
                 setup: m.setup.clone(),
                 accounts: m.accounts.clone(),
@@ -1937,6 +1975,11 @@ impl Snapshot {
     /// Fork needs the machine's helper to know it (feature "fork"; "codex_fork" for a Codex chat).
     pub fn can_fork(&self, machine: &str) -> bool {
         self.machine(machine).is_some_and(|m| m.features.iter().any(|f| f == "fork"))
+    }
+
+    /// Antigravity is on: some computer says how it stands there.
+    pub fn antigravity_on(&self) -> bool {
+        self.machines.iter().any(|m| m.antigravity.is_some())
     }
 
     /// Fork for one chat: Codex chats need the helper to know `codex fork` too.
@@ -2172,6 +2215,53 @@ mod tests {
         assert!(ids.contains(&Resume) && ids.contains(&Dismiss));
         assert!(!ids.iter().any(|i| matches!(i, Fresh | Continue | Handoff | Attach | Keep | Open)));
         assert_eq!(crate::actions::suggest(s, NOW).pick, Some(crate::actions::Pick::Resume));
+    }
+
+    #[test]
+    fn an_antigravity_chat_offers_only_what_it_can_do() {
+        let row = |status: &str, extra: &str| {
+            let snap = fleet(
+                &format!(
+                    r#"{{"sid":"ag1","title":"Fix tests","kind":"background","status":"{status}","agent":"antigravity",
+                        "account":"antigravity","bg_id":"0123456789abcdef0123","ctx":250000,"active":{}{extra}}}"#,
+                    NOW - 7200.0
+                ),
+                true,
+            );
+            let s = snap.session("studio:ag1").unwrap().clone();
+            let ids: Vec<_> = crate::actions::for_session(&s, &snap, NOW).iter().map(|a| a.id).collect();
+            (s, ids)
+        };
+        use crate::actions::ActionId::*;
+        let (s, ids) = row("busy", "");
+        assert_eq!(ids, [Terminal, Stop, Rename, Dismiss]);
+        assert_eq!(s.who(), "Antigravity");
+        // stopped is a quiet chat like any other: the same way in, and nothing to resume
+        for status in ["idle", "stopped"] {
+            let (s, ids) = row(status, "");
+            assert_eq!(ids, [Terminal, Rename, Dismiss], "{status}");
+            assert!(!s.needs_fresh(NOW) && !s.recommend_fresh(NOW));
+            let live = crate::live::live(&s, NOW, true, None);
+            assert!(live.pill.is_none() && !live.detail.contains("cache"), "{live:?}");
+        }
+        // its question is not one to answer by typing
+        let (s, _) = row("waiting", r#","needs":"Run a command: ls","queued":2"#);
+        assert!(s.needs_you(NOW) && s.ask_now(NOW).is_none());
+        assert_eq!(s.queued, 2);
+    }
+
+    #[test]
+    fn without_the_field_no_computer_has_antigravity() {
+        assert!(!fleet(&format!(r#"{{"sid":"c1","title":"a","active":{NOW}}}"#), true).antigravity_on());
+    }
+
+    #[test]
+    fn a_windows_computer_has_antigravity_only_once_it_was_tried_there() {
+        for (os, there) in [("mac", true), ("linux", true), ("windows", crate::talk::AGY_ON_WINDOWS)] {
+            let raw = serde_json::json!({"machines": [{"name": "tower", "os": os, "antigravity": {"state": "ok"}}]});
+            let snap = normalize(&serde_json::from_value(raw).unwrap(), NOW);
+            assert_eq!(snap.antigravity_on(), there, "{os}");
+        }
     }
 
     #[test]

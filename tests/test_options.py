@@ -96,7 +96,8 @@ class ServerOptionsTest(unittest.TestCase):
 
     def test_every_poll_carries_them(self):
         app = app_at(Path(mkdtemp()))
-        self.assertEqual(app.fleet._list_req(app.fleet.machines['desk'])['options'], {k: False for k in KEYS})
+        app.post('/api/prefs', dict({k: False for k in KEYS}, antigravity=False))
+        self.assertEqual(app.fleet._list_req(app.fleet.machines['desk'])['options'], {k: False for k in (*KEYS, 'acp_chats', 'acp_cards')})
         app.post('/api/prefs', {'ai_chat_names': True})
         self.assertTrue(app.fleet._list_req(app.fleet.machines['desk'])['options']['ai_chat_names'])
 
@@ -164,6 +165,49 @@ class FirstStartTest(unittest.TestCase):
         (state / 'prefs.json').write_bytes(was)
         self.assertEqual(self.start(cfg, state).options(), {k: k == 'ai_chat_names' for k in KEYS})
         self.assertEqual((state / 'prefs.json').read_bytes(), was, 'not a byte of it changes, so it can still be asked')
+
+    def test_no_computer_is_told_until_someone_chooses_here(self):
+        def polled(app, features=('options_part',)):
+            app.fleet.state['lap'] = {'features': list(features)}
+            req = app.fleet._list_req({'name': 'lap', 'target': 'node:lap'})
+            self.assertEqual(req['verb'], 'list')
+            return {k: req[k] for k in ('options', 'options_part', 'compact_at', 'summary_model') if k in req}
+        nothing = {'options': {}, 'options_part': True}
+        for lose in ('new', 'prefs.json'):  # a new data folder, and one that lost only that file
+            with self.subTest(lose):
+                cfg, state = self.folders()
+                if lose != 'new':
+                    self.start(cfg, state).post('/api/prefs', {'ai_chat_names': True})
+                    (state / lose).unlink()
+                self.assertEqual(polled(self.start(cfg, state)), nothing)
+                app = self.start(cfg, state)
+                self.assertEqual(polled(app), nothing, 'nor after a restart')
+                app.post('/api/setup/options', {})
+                app.post('/api/prefs', {'hide_alert_text': True})
+                self.assertEqual(polled(app), nothing, 'nor when something else is saved')
+                self.assertEqual(polled(app, ()), {})
+                app.post('/api/prefs', {'ai_chat_names': True})
+                one = {'options': {'ai_chat_names': True}, 'options_part': True}
+                self.assertEqual(polled(app), one, 'only the one that was chosen')
+                self.assertEqual(polled(self.start(cfg, state)), one)
+                self.assertEqual(polled(app, ()), {}, 'an older helper would turn the others off')
+                rows = {o['key']: o for o in app.get('/api/prefs')['options']}
+                self.assertEqual({k for k, o in rows.items() if o['chosen']}, {'ai_chat_names'})
+                self.assertTrue(rows['ai_auto_machine']['explain'].startswith(options.NOT_CHOSEN))
+                self.assertFalse(rows['ai_chat_names']['explain'].startswith(options.NOT_CHOSEN))
+                app.post('/api/prefs', {'setup_compact_window': True})
+                self.assertEqual(polled(app)['compact_at'], options.COMPACT_DEFAULT, 'the switch shows its size')
+                app.post('/api/prefs', {'antigravity': True, 'summary_model': 'sonnet'})
+                self.assertEqual(polled(app)['options'], {'ai_chat_names': True, 'setup_compact_window': True, 'acp_chats': True, 'acp_cards': True})
+                self.assertEqual(polled(app)['summary_model'], 'sonnet')
+
+    def test_setup_chooses_all_it_showed(self):
+        app = self.start(*self.folders())
+        app.post('/api/setup/options', {'ai_chat_names': True, 'answered': True})
+        for features in (['options_part'], []):
+            app.fleet.state['lap'] = {'features': features}
+            self.assertEqual(app.fleet._list_req({'name': 'lap', 'target': 'node:lap'})['options'], {k: k == 'ai_chat_names' for k in KEYS})
+        self.assertTrue(all(o['chosen'] for o in app.get('/api/prefs')['options']))
 
     def test_a_missing_prefs_file_turns_nothing_on(self):
         def history(state):
@@ -433,6 +477,18 @@ class AgentOptionsTest(RpcBase):
         self.assertTrue(self.sb.option('ai_chat_names'))
         self.sb.remember_identity({'options': {'ai_chat_names': 'yes'}})  # only true counts
         self.assertFalse(self.sb.option('ai_chat_names'))
+
+    def test_what_nobody_chose_stays_as_it_is(self):
+        self.sb.remember_identity({'options': {'ai_ask_cards': True, 'setup_explore_agent': True, 'acp_chats': True}, 'compact_at': 400000})
+        self.sb.remember_identity({'options': {}, 'options_part': True})
+        self.sb.remember_identity({'options': {'ai_chat_names': True, 'ai_ask_cards': False}, 'options_part': True})
+        conf = self.sb.agent_conf()
+        self.assertEqual({k for k, v in conf['options'].items() if v}, {'ai_chat_names', 'setup_explore_agent', 'acp_chats'})
+        self.assertEqual(conf['compact_at'], 400000)
+        self.sb.remember_identity({'options': {}, 'options_part': True, 'compact_at': 500000})
+        self.assertEqual(self.sb.agent_conf()['compact_at'], 500000)
+        self.sb.remember_identity({'options': {'ai_chat_names': True}})  # all of them, as an older server says it
+        self.assertEqual({k for k, v in self.sb.agent_conf()['options'].items() if v}, {'ai_chat_names'})
 
     def test_names_fall_back_to_the_first_words(self):
         self.sb.run_claude_opus = self.no_claude

@@ -41,26 +41,51 @@ function Test-BuildFolder([string]$path, [string]$homeDir) {
 }
 $wrong = Test-BuildFolder $root $env:USERPROFILE
 if ($wrong) { Fail "$wrong. Nothing was changed." }
+# SB_SIGN_STEP (release.py): "build" also keeps the programs it built, "sign" signs and packs exactly those.
+$signOnly = $env:SB_SIGN_STEP -eq 'sign'
+$programs = 'Switchboard.exe', 'switchboard-install.exe', 'switchboard-node.exe', 'switchboard-hub.exe'
 New-Item -ItemType Directory -Force -Path $root | Out-Null
+if (-not $signOnly) {
 Set-Content -LiteralPath (Join-Path $root $mark) -Value "Switchboard's build scripts made this folder and empty it on every run."
 Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -notin 'target', 'dist', $mark } |
     Remove-Item -Recurse -Force
 tar -xzf $Tarball -C $root
 if ($LASTEXITCODE -ne 0) { Fail 'tar -xzf' }
 Remove-Item -LiteralPath $Tarball -Force
+}
 
 Set-Location $root
+. (Join-Path $root 'scripts\remote\built-list.ps1')
+. (Join-Path $root 'scripts\remote\left-certs.ps1')
+New-Item -ItemType Directory -Force -Path (Join-Path $root 'target') | Out-Null
+$leftCerts = Join-Path $root 'target\left-certs.txt'
+Clear-LeftCerts $leftCerts
 # The build id the app compares with the download page's latest.json ("Restart to update").
 if (-not $env:SB_BUILD) { $env:SB_BUILD = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') }
 $ver = (Select-String -LiteralPath (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 # Any strip on MSVC also drops the .pdb; the exe holds no debug info anyway (Cargo.toml's release profile).
 $env:CARGO_PROFILE_RELEASE_STRIP = 'none'
-# In two calls: in one, cargo would build setup's renderer (sb-scene's gpu feature) into the installer too.
-cargo build --release --locked -q -p sb-desktop
-if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-desktop' }
-cargo build --release --locked -q -p sb-install
-if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-install' }
+# No local folders in the programs (clean-paths.ps1). RUSTFLAGS would switch off the flags in .cargo\config.toml.
+. (Join-Path $root 'scripts\remote\clean-paths.ps1')
+Remove-Item Env:RUSTFLAGS, Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+$sysroot = (& rustc --print sysroot | Out-String).Trim()
+if (-not $sysroot) { Fail 'rustc --print sysroot' }
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$cleanPaths = Join-Path $root 'target\clean-paths.toml'
+try { Write-CleanPaths $root $env:USERPROFILE $cargoHome $sysroot $cleanPaths } catch { Fail "clean-paths: $_" }
+if ($signOnly) {
+    if (-not $env:SB_WIN_SIGN_CERT) { Fail 'SB_SIGN_STEP=sign needs SB_WIN_SIGN_CERT' }
+    if (-not (Restore-Built (Join-Path $root 'dist') (Join-Path $root 'target\release') $programs)) {
+        Fail 'SB_BUILT_GONE: the files that were built are not here any more, or they changed'
+    }
+} else {
+    # In two calls: in one, cargo would build setup's renderer (sb-scene's gpu feature) into the installer too.
+    cargo build --config $cleanPaths --release --locked -q -p sb-desktop
+    if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-desktop' }
+    cargo build --config $cleanPaths --release --locked -q -p sb-install
+    if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-install' }
+}
 $secs = [int]$sw.Elapsed.TotalSeconds
 
 $exe = Join-Path $root 'target\release\Switchboard.exe'
@@ -125,26 +150,29 @@ $instCheck = Check $inst 7
 # SB_WIN_SIGN_TIMESTAMP an RFC 3161 timestamp server URL (optional; without one the signature ends with the cert)
 # SB_WIN_SIGNTOOL       signtool.exe's path (optional; else the one on the PATH)
 # The app and the plain installer are signed before Setup is made from them, then Setup itself.
+# Nothing is signed that has a home folder path in it, and with or without signing such a build stops here.
 function Sign([string]$path) {
+    $n = Measure-HomePaths $path $env:USERPROFILE
+    if ($n) { Fail "$(Split-Path -Leaf $path) has $n home folder paths in it, so it was not signed" }
     if (-not $env:SB_WIN_SIGN_CERT) { return }
     $tool = if ($env:SB_WIN_SIGNTOOL) { $env:SB_WIN_SIGNTOOL } else { 'signtool.exe' }
     $a = @('sign', '/fd', 'sha256')
-    $added = $null
     if ($env:SB_WIN_SIGN_PASSWORD) {
         $pw = ConvertTo-SecureString $env:SB_WIN_SIGN_PASSWORD -AsPlainText -Force
         $had = @(Get-ChildItem Cert:\CurrentUser\My | ForEach-Object { $_.Thumbprint })
         try {
+            $pfx = Get-PfxData -FilePath $env:SB_WIN_SIGN_CERT -Password $pw -ErrorAction Stop
+            Save-LeftCerts $leftCerts @(@($pfx.EndEntityCertificates) + @($pfx.OtherCertificates) | Where-Object { $_ -and $had -notcontains $_.Thumbprint } | ForEach-Object { $_.Thumbprint })
             $certs = @(Import-PfxCertificate -FilePath $env:SB_WIN_SIGN_CERT -Password $pw -CertStoreLocation Cert:\CurrentUser\My -ErrorAction Stop)
-        } catch { Fail "the signing certificate could not be opened: $($_.Exception.Message)" }
-        $added = @($certs | Where-Object { $had -notcontains $_.Thumbprint })
+        } catch { $why = $_.Exception.Message; Clear-LeftCerts $leftCerts; Fail "the signing certificate could not be opened: $why" }
         $own = @($certs | Where-Object { $_.HasPrivateKey })[0]
-        if (-not $own) { $added | ForEach-Object { Remove-Item "Cert:\CurrentUser\My\$($_.Thumbprint)" }; Fail 'the signing certificate has no private key' }
+        if (-not $own) { Clear-LeftCerts $leftCerts; Fail 'the signing certificate has no private key' }
         $a += @('/s', 'My', '/sha1', $own.Thumbprint)
     } else { $a += @('/f', $env:SB_WIN_SIGN_CERT) }
     if ($env:SB_WIN_SIGN_TIMESTAMP) { $a += @('/tr', $env:SB_WIN_SIGN_TIMESTAMP, '/td', 'sha256') }
     $code = 1
     try { & $tool @a $path | Out-Null; $code = $LASTEXITCODE } catch { Write-Output "signtool: $($_.Exception.Message)" }
-    finally { foreach ($c in $added) { Remove-Item "Cert:\CurrentUser\My\$($c.Thumbprint)" -DeleteKey } }
+    finally { Clear-LeftCerts $leftCerts }
     if ($code -ne 0) { Fail "signtool could not sign $path" }
     Write-Output "signed: $(Split-Path -Leaf $path)"
 }
@@ -174,8 +202,14 @@ $exeSize = (Get-Item $exe).Length
 $zipSize = (Get-Item $zip).Length
 $setupSize = (Get-Item $setup).Length
 # switchboard-node for Add a machine, and the hub for a home computer on Windows.
-cargo build --release --locked -q -p sb-node -p sb-hub
-if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-node sb-hub' }
+if (-not $signOnly) {
+    cargo build --config $cleanPaths --release --locked -q -p sb-node -p sb-hub
+    if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-node sb-hub' }
+}
+if ($env:SB_SIGN_STEP -eq 'build') {
+    if ($env:SB_WIN_SIGN_CERT) { Fail 'SB_SIGN_STEP=build is for unsigned files, and SB_WIN_SIGN_CERT is set' }
+    try { Save-Built (Join-Path $root 'target\release') (Join-Path $root 'dist') $programs } catch { Fail "keeping the built files: $_" }
+}
 foreach ($b in 'switchboard-node', 'switchboard-hub') {
     $built = Join-Path $root "target\release\$b.exe"
     if (-not (Test-Path $built)) { Fail "missing $built" }

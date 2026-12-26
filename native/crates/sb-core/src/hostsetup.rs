@@ -31,6 +31,14 @@ pub fn app_dir(os: Os, home: &Path) -> PathBuf {
     }
 }
 
+/// Whether the `switchboard` command is where the installer puts it on a Mac or Linux. The desktop app was once saved
+/// under the same name, and that one isn't a script.
+pub fn has_command(home: &Path) -> bool {
+    let mut two = [0; 2];
+    let f = std::fs::File::open(home.join(".local/bin/switchboard"));
+    f.and_then(|mut f| std::io::Read::read_exact(&mut f, &mut two)).is_ok() && two == *b"#!"
+}
+
 /// Whether an earlier setup already put the server on this computer (it may not be running).
 pub fn server_installed(os: Os) -> bool {
     let home = match os {
@@ -773,6 +781,11 @@ impl Choices {
     /// Whether something is picked that isn't saved.
     pub fn unsaved(&self) -> bool {
         self.rows.iter().any(|o| o.on != self.saved.contains(&o.key))
+    }
+
+    /// The names of the settings that are picked and weren't on before.
+    pub fn turning_on(&self) -> Vec<String> {
+        self.rows.iter().filter(|o| o.on && !self.saved.contains(&o.key)).map(|o| o.label.clone()).collect()
     }
 
     /// What is picked has been saved, which also answers the question about these settings.

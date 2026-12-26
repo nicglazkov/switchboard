@@ -29,6 +29,7 @@ pub mod firstrun;
 pub mod flags;
 pub mod fmt;
 pub mod groups;
+pub mod harbor;
 pub mod hostsetup;
 pub mod jobs;
 pub mod keys;
@@ -42,6 +43,8 @@ pub mod places;
 pub mod quiet;
 pub mod search;
 pub mod servers;
+pub mod setup;
+pub mod talk;
 pub mod term;
 pub mod update;
 pub mod usage;
@@ -536,6 +539,11 @@ impl Core {
         self.client.account_login(body)
     }
 
+    /// Install or Update of an agent on a computer (POST /api/accounts op install or update).
+    pub fn agent_setup(&self, body: &serde_json::Value) -> Result<setup::Reply, CoreError> {
+        self.client.agent_setup(body)
+    }
+
     /// One account's budget (GET /api/budget?account=).
     pub fn account_budget(&self, account: &str) -> Result<api::ApiBudget, CoreError> {
         self.client.account_budget(account)
@@ -702,6 +710,36 @@ impl Core {
         self.client.pair()
     }
 
+    /// A chat's messages: what was written after `after`, what is before `before`, or (neither) the newest.
+    pub fn transcript(
+        &self,
+        machine: &str,
+        sid: &str,
+        after: Option<u64>,
+        before: Option<u64>,
+    ) -> Result<talk::ApiTranscript, CoreError> {
+        self.client.transcript(machine, sid, after, before)
+    }
+
+    /// What a chat asks, in full.
+    pub fn requests(&self, machine: &str, sid: &str) -> Result<talk::ApiRequests, CoreError> {
+        self.client.requests(machine, sid)
+    }
+
+    pub fn answer(&self, machine: &str, sid: &str, id: &str, choice: talk::Choice) -> Result<(), CoreError> {
+        self.client.answer(machine, sid, id, choice)
+    }
+
+    /// A message to a chat; the job that takes it there. The same `id` is one message, however often it is sent.
+    pub fn message(&self, machine: &str, sid: &str, text: &str, id: &str) -> Result<Option<String>, CoreError> {
+        Ok(self.client.message(machine, sid, text, id)?.job)
+    }
+
+    /// Ends the answer a chat is writing. The chat goes on.
+    pub fn interrupt(&self, machine: &str, sid: &str) -> Result<(), CoreError> {
+        self.client.interrupt(machine, sid)
+    }
+
     pub fn chat_summary(&self, machine: &str, sid: &str) -> Result<api::ApiChatSummary, CoreError> {
         self.client.chat_summary(machine, sid)
     }
@@ -725,6 +763,11 @@ impl Core {
 
     pub fn start_new(&self, req: NewRequest) -> Result<Option<String>, CoreError> {
         Ok(self.client.new_session(&req)?.job)
+    }
+
+    /// `start_new` with the request's own id: sent again with the same one, the server starts nothing twice.
+    pub fn start_once(&self, req: NewRequest, id: &str) -> Result<Option<String>, CoreError> {
+        Ok(self.client.new_session_once(&req, id)?.job)
     }
 
     pub fn continue_on(&self, req: ContinueRequest) -> Result<Option<String>, CoreError> {
@@ -751,8 +794,16 @@ impl Core {
 
     /// Opens a ticket's WebSocket at the given size. A ticket works once, within a minute. `history`: the hub's
     /// first snapshot brings the scrollback (false when this view kept its own, coming back after a drop).
-    pub fn term_connect(&self, ticket: &TermTicket, cols: u16, rows: u16, history: bool) -> term::ws::Conn {
-        term::ws::connect(term::ws_url(&ticket.ws, cols, rows, history), self.ua.clone())
+    /// `private`: a tab opened to sign in, sign out, install or update, which is never recorded.
+    pub fn term_connect(
+        &self,
+        ticket: &TermTicket,
+        cols: u16,
+        rows: u16,
+        history: bool,
+        private: bool,
+    ) -> term::ws::Conn {
+        term::ws::connect(term::ws_url(&ticket.ws, cols, rows, history), self.ua.clone(), private)
     }
 }
 

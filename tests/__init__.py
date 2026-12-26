@@ -3,6 +3,11 @@ import os
 # The tests never ask GitHub for releases (server/releases.py); a test that wants them says so.
 os.environ.setdefault('SWITCHBOARD_RELEASES', 'off')
 
+# A server that a test starts never talks to this computer's real hub: on a home computer it would take over the machines
+# linked there and change them. Nothing listens here. Set whatever the shell has, and first: server/nodes.py reads it once,
+# when it is imported. A test with a hub of its own says so.
+os.environ['SWITCHBOARD_HUB_URL'] = 'http://127.0.0.1:1'
+
 from . import temproot  # noqa: E402,F401  every temp folder of the run in one place, removed at exit
 from . import no_tasks  # noqa: E402,F401  and never this computer's real tasks and services
 
