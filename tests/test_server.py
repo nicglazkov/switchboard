@@ -335,6 +335,11 @@ class HttpTest(unittest.TestCase):
             for bad in ('?before=-1', '?after=abc', '?before=1e9', '?after=' + '9' * 16):
                 self.assertEqual(self.req(f'/api/transcript/desk/{sid}' + bad)[0], 400, bad)
             self.assertEqual(self.req('/api/transcript/desk/not-a-chat')[0], 404)
+            self.assertEqual(self.req(f'/api/transcript/desk/{sid}?find=x')[0], 409, 'an older helper would answer with everything')
+            st['features'] = ['transcript', 'transcript_find']
+            self.assertEqual(echo('?find=a%20b&before=9'), {'verb': 'transcript', 'sid': sid, 'find': 'a b', 'before': 9})
+            for bad in ('?find=%20', '?find=' + 'x' * 401):
+                self.assertEqual(self.req(f'/api/transcript/desk/{sid}' + bad)[0], 400, bad)
         finally:
             st['features'] = had
 

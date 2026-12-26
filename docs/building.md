@@ -185,6 +185,8 @@ folder and somebody's username. Release builds keep that out in two steps.
    `RUSTFLAGS` for this: it switches off the flags in `native/.cargo/config.toml`, and the Windows apps would then need
    the Visual C++ runtime. Apple's shader compiler has no such option, so on a Mac cargo is also given `target/` under a
    neutral name, a link in `/Users/Shared/switchboard-build/`. The Go gateway is built with `-trimpath`.
+   The iPhone library also has the C compiler's debug details in it, so `build-mobile-ios.sh` gives that compiler the
+   same names (`clean_c_paths`).
 2. **The finished files are checked.** `native/scripts/artifact_paths.py FILE...` looks for home folder paths in a file
    and in everything packed in it: ZIP, tar, the DMG and the files inside the Windows installer. It also looks for
    account names saved as file owners in a tar. The build scripts run it before they sign, `pack-server-kit.sh` runs it

@@ -1,5 +1,5 @@
 """The check of finished builds for home folder paths (native/scripts/artifact_paths.py), with made-up files."""
-import bz2, gzip, io, lzma, plistlib, struct, subprocess, sys, tarfile, unittest, zipfile, zlib
+import bz2, contextlib, gzip, io, lzma, plistlib, struct, subprocess, sys, tarfile, unittest, zipfile, zlib
 from pathlib import Path
 from shutil import rmtree
 from tempfile import mkdtemp
@@ -104,8 +104,9 @@ class ArtifactPathsTest(unittest.TestCase):
         # pack-server-kit.sh puts them in the kit, and one example path in a comment would stop every release.
         kit = [ROOT / p for p in ('native/scripts', 'native/crates', 'native/packaging', 'server', 'scripts/install', 'agent')]
         kit = [f for d in kit for f in d.rglob('*') if f.is_file() and '__pycache__' not in f.parts]
-        r = subprocess.run([sys.executable, ap.__file__, *map(str, kit)], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stdout)
+        with contextlib.redirect_stdout(io.StringIO()) as out:  # not as a command: Windows has no command line this long
+            r = ap.main([*map(str, kit)])
+        self.assertEqual(r, 0, out.getvalue())
 
     def test_the_command_fails_and_never_prints_the_path(self):
         d = Path(mkdtemp())

@@ -106,7 +106,7 @@ class TempRootTest(unittest.TestCase):
 
     @ENDS
     def test_one_test_ends_only_its_own(self):
-        mark = f'{os.getpid()}.1.{temproot._space()}.{"1" * 16}'
+        mark = f'{os.getpid()}.{temproot._stat("self")[19]}.{temproot._space()}.{"1" * 16}'
         named = self.names(Path(tempfile.mkdtemp()).resolve())
         mine, other = self.runs(mark, **{temproot.BOX: '/a'}), self.runs(mark, **{temproot.BOX: '/b'})
         temproot.stop(mark, '/a')
@@ -118,7 +118,7 @@ class TempRootTest(unittest.TestCase):
 
     @ENDS
     def test_a_python_without_the_calls_ends_the_same_ones(self):
-        mark = f'{os.getpid()}.1.{temproot._space()}.{"2" * 16}'
+        mark = f'{os.getpid()}.{temproot._stat("self")[19]}.{temproot._space()}.{"2" * 16}'
         mine, other = self.runs(mark), self.runs(f'{mark[:-1]}3')
         with mock.patch.object(os, 'pidfd_open', None, create=True), mock.patch.object(signal, 'pidfd_send_signal', None, create=True):
             self.assertEqual(temproot.cannot(), '')
@@ -127,7 +127,7 @@ class TempRootTest(unittest.TestCase):
 
     @ENDS
     def test_a_computer_without_handles_ends_nothing_and_says_why(self):
-        mark = f'{os.getpid()}.1.{temproot._space()}.{"4" * 16}'
+        mark = f'{os.getpid()}.{temproot._stat("self")[19]}.{temproot._space()}.{"4" * 16}'
         p = self.runs(mark)
         for call in ('_hold', '_signal'):
             with mock.patch.object(temproot, call, side_effect=OSError(errno.ENOSYS, 'Function not implemented')):

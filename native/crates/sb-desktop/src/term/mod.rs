@@ -1548,6 +1548,7 @@ impl TermTab {
                     self.pasting = self.pasting.saturating_sub(1);
                     self.box_taken(cx);
                 }
+                FromHub::CutOff => self.paste_stopped_note(cx),
                 FromHub::SnapshotBegin => {
                     // the screen follows, for a clean grid: this view's scrollback stays above it
                     self.rebuild();
@@ -5337,6 +5338,15 @@ mod held_paste_tests {
             t.uploads.clear();
             back(t, cx);
             assert_eq!(notes(t), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn a_paste_that_ctrl_c_stopped_is_said_at_once(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.on_hub(t.epoch, vec![FromHub::CutOff], cx);
+            assert_eq!(notes(t), 1);
         });
     }
 

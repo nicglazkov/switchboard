@@ -61,6 +61,9 @@ fn name_of(pid: u32) -> Option<String> {
 
 /// Input goes to the terminal in pieces of this much, so little is left to go in after a Close or a Ctrl+C.
 const PIECE: usize = 512;
+/// Input that has gone in after this long wasn't stuck: Ctrl+C then follows it as a key.
+#[cfg(unix)]
+const GOES_IN: Duration = Duration::from_millis(20);
 /// How long Ctrl+C waits to go in as a key before the program is interrupted directly.
 #[cfg(unix)]
 const CTRL_C_WAIT: Duration = Duration::from_millis(300);
@@ -186,7 +189,8 @@ fn signal_front(master: &Master, signal: i32) {
 /// Ctrl+C while input is stuck. Where the terminal turns the key into an interrupt, it also throws away what was
 /// typed before it, so that is done here for all of it: the rest of a paste must not run as commands once the
 /// program has ended. A program that reads Ctrl+C as a key like any other gets it in its turn.
-fn ctrl_c(keys: &Keys, master: &Master) {
+/// True when input was thrown away, which the tab then says.
+fn ctrl_c(keys: &Keys, master: &Master) -> bool {
     #[cfg(unix)]
     {
         let interrupts = master
@@ -194,7 +198,7 @@ fn ctrl_c(keys: &Keys, master: &Master) {
             .ok()
             .and_then(|m| m.get_termios())
             .is_some_and(|t| t.local_flags.bits() & libc::ISIG != 0 && t.control_chars[libc::VINTR] == CTRL_C);
-        if interrupts && !keys.sent(Duration::ZERO) {
+        if interrupts && !keys.sent(GOES_IN) {
             keys.call_off();
             flush_input(master);
             // the piece that was stuck goes in now: that goes too
@@ -206,12 +210,13 @@ fn ctrl_c(keys: &Keys, master: &Master) {
                 keys.call_off();
                 signal_front(master, libc::SIGINT);
             }
-            return;
+            return true;
         }
     }
     #[cfg(not(unix))]
     let _ = master;
     keys.push(vec![CTRL_C]);
+    false
 }
 
 const CTRL_C: u8 = 3;
@@ -313,11 +318,16 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
     std::thread::Builder::new().name("local-write".into()).spawn(move || k.write_to(&mut writer))?;
 
     // What the tab asks for. A close, or the tab dropping its end, ends the shell.
-    let (m, k) = (master.clone(), killer.clone());
+    let (m, k, tell) = (master.clone(), killer.clone(), out_tx.clone());
     std::thread::Builder::new().name("local-ask".into()).spawn(move || {
         while let Ok(msg) = in_rx.recv_blocking() {
             match msg {
-                ToHub::Input(b) if b == [CTRL_C] => ctrl_c(&keys, &m),
+                ToHub::Input(b) if b == [CTRL_C] => {
+                    if ctrl_c(&keys, &m) {
+                        // (it only fails once the tab is gone)
+                        let _ = tell.send_blocking(FromHub::CutOff);
+                    }
+                }
                 ToHub::Input(b) | ToHub::Paste(b) => keys.push(b),
                 ToHub::Resize { cols, rows } => {
                     if let Ok(m) = m.lock() {
@@ -386,8 +396,10 @@ mod tests {
         let (rx, out) = (conn.rx.clone(), shown.clone());
         std::thread::spawn(move || {
             while let Ok(ev) = rx.recv_blocking() {
-                if let FromHub::Data(b) = ev {
-                    out.lock().unwrap().extend(b);
+                match ev {
+                    FromHub::Data(b) => out.lock().unwrap().extend(b),
+                    FromHub::CutOff => out.lock().unwrap().extend(b"<cut off>"),
+                    _ => {}
                 }
             }
         });
@@ -417,6 +429,16 @@ mod tests {
         conn.tx.try_send(ToHub::Input(b"echo so-$((40+2))\n".to_vec())).unwrap();
         until("the shell answers", || String::from_utf8_lossy(&shown.lock().unwrap()).contains("so-42"));
         assert!(!ran.exists(), "the paste ran after Ctrl+C");
+        let text = || String::from_utf8_lossy(&shown.lock().unwrap()).into_owned();
+        until("the tab hears that the paste was cut off", || text().contains("<cut off>"));
+        // With nothing waiting, Ctrl+C throws nothing away and says nothing.
+        conn.tx.try_send(ToHub::Input(b"sleep 601\n".to_vec())).unwrap();
+        until("the next program is in front", || pty.busy().as_deref() == Some("sleep"));
+        conn.tx.try_send(ToHub::Input(vec![CTRL_C])).unwrap();
+        until("Ctrl+C ended that one too", || pty.busy().is_none());
+        conn.tx.try_send(ToHub::Input(b"echo and-$((40+3))\n".to_vec())).unwrap();
+        until("the shell answers again", || text().contains("and-43"));
+        assert_eq!(text().matches("<cut off>").count(), 1);
         conn.tx.try_send(ToHub::Close).unwrap();
         drop((conn, pty));
         #[cfg(target_os = "linux")]

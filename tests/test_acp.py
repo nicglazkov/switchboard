@@ -201,6 +201,7 @@ class AskTest(AcpBase):
             s = c.new_session(self.dir)
             self.assertEqual(self.later(c.prompt, s, 'ask badly')(), 'end_turn')
             self.assertEqual((self.said(), self.asked), (['-32602 -32602 -32602'], []))
+            self.assertEqual([a.get('garbled') for a in self.gone], [True] * 3, 'and whoever watches is told')
 
     def test_an_always_is_never_picked_for_a_plain_yes(self):
         opt = lambda *kinds: {'options': [{'id': f'{i}', 'name': 'n', 'kind': k} for i, k in enumerate(kinds)]}

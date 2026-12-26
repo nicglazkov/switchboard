@@ -137,8 +137,13 @@ On the page of an Antigravity or OpenCode chat, or of a chat that is asleep, the
 messages when it needs to. If a chat that is asleep asks whether to start it, the question goes away while you look.
 **Start** stays beside the message box.
 
-In a very long chat only the newest part is searched, about 4 million letters. The bar says so. A text
-with more than 10,000 matches shows the newest 10,000.
+The whole chat is searched, the newest messages first. In a very long one the bar says **Looking through older
+messages** until it's done, and you can already use the matches it has. A chat page shows very long output without its
+middle, and there only the part you see is searched. The bar says when some text was only partly searched. A text with
+more than 10,000 matches shows the newest 10,000.
+
+The computer the chat is on does the searching. If its Switchboard is older than 0.9.31, only the newest part of a very
+long chat is searched, about 4 million letters, and the bar says that.
 
 This is in the desktop app. The phone apps don't have it yet.
 

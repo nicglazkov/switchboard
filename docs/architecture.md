@@ -362,8 +362,8 @@ never on the board, only in the tab row, and it is not saved with the tabs for t
   Closing the tab ends the shell, and asks first when another program is in front (the PTY's foreground process
   group is not the shell's; Windows cannot tell, so it never asks). A dropped file types its path at the cursor.
 - **A program that isn't reading.** Typing waits on a thread of its own, so the tab stays usable and closing it still
-  ends the shell. On macOS and Linux, Ctrl+C then drops the rest of a paste that is still waiting and interrupts the
-  program.
+  ends the shell. On macOS and Linux, Ctrl+C then drops the rest of a paste that is still waiting, interrupts the
+  program, and the tab says that the paste was cut off.
 - **Opening one.** Cmd+T (Ctrl+Shift+T on Windows and Linux) opens the default shell. The command palette (Cmd+K)
   lists a "New terminal" row per shell first, so Cmd+K then Enter does the same, and the chevron beside "+" lists
   them too. Cmd+O (Ctrl+Shift+O) finds a chat to open in a terminal.

@@ -101,6 +101,9 @@ fn agy_note(agent: Agent, all: &[sb_core::Machine], m: &sb_core::Machine, on: bo
     if all.iter().any(held) {
         says += " Not on Windows yet.";
     }
+    if agent == Agent::Antigravity && m.features.iter().any(|f| f == "agy_asks") {
+        says += " They ask before changes and commands, even if you picked Auto in Antigravity. Your own Antigravity rules still count.";
+    }
     if on && m.acp(agent).is_none() && !held(m) {
         says += &if m.is_offline() {
             format!(" {} is offline, so what it needs isn't known.", m.label)
@@ -598,6 +601,12 @@ mod tests {
         assert!(!agy_note(AGY, &[], &none, false).contains("Studio"));
         let there = machine(serde_json::json!({"antigravity": {"state": "missing"}}));
         assert!(!agy_note(AGY, &[], &there, true).contains("Studio"), "its row says it isn't installed");
+        assert!(!agy_note(AGY, &[], &there, true).contains("Auto"), "an older one there doesn't see to it");
+        let asks = machine(serde_json::json!({"antigravity": {"state": "ok"}, "features": ["agy_asks"]}));
+        assert!(
+            agy_note(AGY, &[], &asks, true).contains("even if you picked Auto")
+                && !agy_note(Agent::OpenCode, &[], &asks, true).contains("Auto")
+        );
 
         let tower = machine(serde_json::json!({"os": "windows", "label": "Tower"}));
         assert!(!agy_note(AGY, std::slice::from_ref(&tower), &there, true).contains("Windows"));

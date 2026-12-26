@@ -129,6 +129,11 @@ proxy runs.
 An entry the server can't use is left out, and the log names it. If `bind` has no address the server can use, the
 server doesn't start, because it could end up open to more than you meant.
 
+The server announces itself on the home network, so the apps there find it. It doesn't when `bind` has only
+`127.0.0.1` and `origins` names no other address. If `origins` does name one, the server is still announced, because a
+proxy or Tailscale may pass that address on to it. So if you change `bind` to `127.0.0.1` and nothing passes requests
+on, take the network addresses out of `origins` too.
+
 !!! note ""
     With `"peers": ["any"]`, anyone who can reach port 8130 can see and run your chats, because Switchboard has
     no passwords. See [Privacy and security](privacy.md#no-passwords-on-purpose).

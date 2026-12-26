@@ -734,6 +734,18 @@ impl Core {
         self.client.transcript(machine, sid, after, before)
     }
 
+    /// The same, only what holds this text. `more`: ask on from `start`.
+    pub fn find_in_chat(
+        &self,
+        machine: &str,
+        sid: &str,
+        text: &str,
+        after: Option<u64>,
+        before: Option<u64>,
+    ) -> Result<talk::ApiTranscript, CoreError> {
+        self.client.find_in_chat(machine, sid, text, after, before)
+    }
+
     /// What a chat asks, in full.
     pub fn requests(&self, machine: &str, sid: &str) -> Result<talk::ApiRequests, CoreError> {
         self.client.requests(machine, sid)

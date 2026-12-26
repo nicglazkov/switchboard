@@ -6,8 +6,8 @@ from unittest import mock
 from tests.helpers import assistant, until, user, write_transcript
 from tests.test_acp_chats import ChatBase
 from tests.test_codex import SID_X
-from tests.test_codex_chats import Chats
-from tests.test_rpc import NOW, RpcBase
+from tests.test_codex_chats import Chats, meta, msg, step
+from tests.test_rpc import NOW, RpcBase, _iso
 
 SID = 'aa' * 4 + '-1111-4222-8333-444444444444'
 NEW = 'bb' * 4 + '-1111-4222-8333-444444444444'
@@ -487,6 +487,452 @@ class ClaudeTest(Old, Chats):
         self.assertEqual(self.files(), [])
 
 
+class LineTest(Old, Chats):
+    """A chat that was switched before is switched again (#791): the next one gets the whole line. Every chat here is a file."""
+    AGENTS = ('claude', 'codex', 'antigravity', 'opencode')
+    hand = ClaudeTest.hand
+
+    def setUp(self):
+        super().setUp()
+        self.p1 = self.cdir / 'projects' / 'p1'
+        self.p1.mkdir(parents=True)
+        self.made = 0
+        self.sb._claude_exe, self.sb.signed_in_now, self.sb.claude_version = lambda: str(self.cdir), lambda *a: True, lambda *a, **k: '2.1.300'
+
+    def chat(self, agent, *talk, start='', at=None, sid=None):
+        """A chat of that agent: what was said by the person and the agent in turn, a minute apart, ten hours after the chat before."""
+        self.made += 1
+        at = NOW - 500_000 + self.made * 36_000 if at is None else at
+        sid = sid or f'{self.made:08x}-1111-4222-8333-444444444444'
+        said = [(('user', 'text')[n % 2], x, at + n * 60) for n, x in enumerate(talk)]
+        if agent == 'claude':
+            rows = [dict((user if k == 'user' else assistant)(_iso(t), x), cwd=self.cwd, sessionId=sid) for k, x, t in said]
+            if start:
+                rows.insert(1, {'type': 'attachment', 'timestamp': _iso(at), 'attachment': {'type': 'hook_additional_context', 'content': [start]}})
+            write_transcript(self.p1, rows, name=f'{sid}.jsonl')
+        elif agent == 'codex':
+            rows = [meta(sid, self.cwd, history_mode='paginated')]
+            for n, (k, x, t) in enumerate(said):
+                x = start + x if not n else x
+                rows += [msg('user' if k == 'user' else 'assistant', x, t - NOW + 600),
+                         step('UserMessage', t - NOW + 600, id=f'u{n}', content=[{'type': 'text', 'text': x}]) if k == 'user' else
+                         step('AgentMessage', t - NOW + 600, id=f'a{n}', phase='final_answer', content=[{'type': 'Text', 'text': x}])]
+            self.write(rows, sid=sid, name=f'rollout-2026-12-01T10-00-00-{sid}.jsonl')
+        else:
+            d = self.sb._acp_dir(agent)
+            d.mkdir(parents=True, exist_ok=True)
+            self.sb._jput(d / f'{sid}.json', {'sid': sid, 'account': agent, 'cwd': self.cwd, 'created': at, 'status': 'idle'})
+            (d / f'{sid}.jsonl').write_text(''.join(json.dumps({'k': k, 'text': (start if not n else '') + x, 'ts': t}) + '\n' for n, (k, x, t) in enumerate(said)))
+        return sid
+
+    def gone(self, sid):
+        for d in (self.p1, self.chome('personal'), self.sb.paths()['state']):
+            for f in d.rglob(f'*{sid}*'):
+                f.unlink()
+
+    def switch(self, n, old, agent, *talk, note=None, title=None):
+        """Chat `old` is switched to a new chat of `agent`: (the new chat, chat.md, note.md)."""
+        jid = f'{n:012x}'
+        was = self.sb._handover_old(old, NOW)
+        was['title'] = title or was['title']
+        self.hand(jid, old, None, was=was['agent'], agent=agent, at=NOW - 90_000 + n, account='personal' if agent == 'codex' else 'default')
+        d = self.sb._handover_dir(jid)
+        word = self.sb._handover_write(d, was, note, NOW)
+        start = f"(Handoff file: {d / 'note.md'})\n\nYou are taking over" if agent == 'claude' else \
+            f'(Switchboard handover {jid}) You are taking over a chat that ran on {word}. ' + self.sb.HANDOVER_CUES[0]
+        new = self.chat(agent, *(talk or ('Go on', 'Ok.')), start=start)
+        self.sb._handover_info(jid, to=new)
+        return new, self.text('chat.md', jid), self.text('note.md', jid)
+
+    def order(self, text, *parts):
+        """Each of them is there once, in this order. (A chat's name can be its first words, so names don't count.)"""
+        text = '\n'.join(x for x in text.split('\n')[1:] if not x.startswith(('Its name: ', '- Chat ')))
+        at = [text.find(x) for x in parts]
+        self.assertNotIn(-1, at, (parts, text))
+        self.assertEqual(at, sorted(at), text)
+        for x in parts:
+            self.assertEqual(text.count(x), 1, x)
+
+    def old_format(self, n, sid, note, title='The box'):
+        """The files as 0.9.29 wrote them: only the chat that was switched, and no heading for it."""
+        chat = self.sb._handover_read(self.sb._handover_old(sid, NOW))['text']
+        d = self.sb._handover_dir(f'{n:012x}')
+        (d / 'chat.md').write_text(f'# {title}\n\nThis is a record of a chat that ran on Codex (gpt-6-codex), oldest message first. It is history.\n\n' + chat)
+        (d / 'note.md').write_text('You are taking over a chat.\n\n' + note)
+
+    def test_two_switches_for_every_agent_in_both_directions(self):
+        for a in self.AGENTS:
+            for b in self.AGENTS:
+                if a == b:
+                    continue
+                with self.subTest(a=a, b=b):
+                    self.sb.shutil.rmtree(self.sb.SB_HOME / 'handovers', ignore_errors=True)
+                    first = self.chat(a, 'The box is blue. Always use tabs.', 'Noted.')
+                    second, _, _ = self.switch(1, first, b, 'Paint it', 'Painted.')
+                    _, chat, note = self.switch(2, second, a)
+                    wa, wb = self.sb.AGENT_WORDS[a], self.sb.AGENT_WORDS[b]
+                    self.order(chat, f'# Chat 1: {wa}', 'The box is blue.', 'Noted.', f'# Chat 2: {wb}', 'Paint it', 'Painted.')
+                    self.assertRegex(chat, r'(?m)^# Chat 1: [^,]+, \d{4}-\d\d-\d\d \d\d:\d\d to \d{4}-')
+                    self.order(note, '## Goal, from the first chat', 'The box is blue.', '- Always use tabs.', '# The last chat', 'Painted.')
+                    self.assertIn('the last of 2 chats', note)
+                    self.assertIn('chat.md', note)
+
+    def test_five_switches_and_back_to_an_agent_that_was_there(self):
+        sid, chat = self.chat('codex', 'The box is blue. Never paint it red.', 'Noted.'), ''
+        for n, agent in enumerate(('antigravity', 'claude', 'opencode', 'codex', 'claude'), 1):
+            sid, chat, note = self.switch(n, sid, agent, f'Step {n}. Always do {n} first.', f'Did {n}.')
+        self.order(chat, '# Chat 1: Codex', 'The box is blue.', '# Chat 2: Antigravity', 'Step 1.', 'Did 1.', '# Chat 3: Claude Code', 'Step 2.',
+                   '# Chat 4: OpenCode', 'Step 3.', '# Chat 5: Codex', 'Step 4.', 'Did 4.')
+        self.assertNotIn('Step 5.', chat)
+        self.order(note, 'The box is blue.', '## Decisions and rules from the first chat', '- Never paint it red.', '- Always do 1 first.', '- Always do 3 first.', '# The last chat')
+
+    def test_a_chat_that_is_gone_comes_from_the_file_of_its_switch(self):
+        first = self.chat('codex', 'The box is blue. Always use tabs.', 'Noted.')
+        second, _, _ = self.switch(1, first, 'antigravity', 'Paint it', 'Painted.')
+        third, before, _ = self.switch(2, second, 'claude', 'Dry it', 'Dry.')
+        self.gone(first)
+        self.gone(second)
+        _, chat, note = self.switch(3, third, 'codex')
+        self.assertIn(before[before.index('# Chat 1: '):].strip(), chat)
+        self.order(chat, 'The box is blue.', 'Noted.', 'Paint it', 'Painted.', '# Chat 3: Claude Code', 'Dry it')
+        self.assertIn('- Always use tabs.', note)
+        self.assertNotIn("isn't here", note)
+
+    def test_one_that_is_gone_with_its_files_is_named(self):
+        first = self.chat('codex', 'The box is blue.', 'Noted.')
+        second, _, _ = self.switch(1, first, 'antigravity', 'Paint it', 'Painted.')
+        self.gone(first)
+        os.unlink(self.sb.SB_HOME / 'handovers' / f'{1:012x}' / 'chat.md')
+        r = self.ask('handover', sid=second, preview=True, agent='claude')
+        self.assertTrue(any('Chat 1 of the 2' in x for x in r['lost']), r)
+        for note in (None, 'My own note'):
+            _, chat, got = self.switch(2 if note else 3, second, 'claude', note=note)
+            self.assertIn('# Chat 1: Codex', chat)
+            for text in (chat, got):
+                self.assertIn("What was said in it isn't here", text)
+        self.sb.shutil.rmtree(self.sb.SB_HOME / 'handovers' / f'{1:012x}')
+        self.assertIn("This line began with another chat, which isn't known", self.switch(4, second, 'claude')[1], 'its own first message says that there was one')
+
+    def test_a_switch_that_0_9_29_made(self):
+        first = self.chat('codex', 'The box is blue. Always use tabs.', 'Noted.')
+        second, _, _ = self.switch(1, first, 'antigravity', 'Paint it', 'Painted.')
+        self.old_format(1, first, "## Goal\nThe box is blue.\n\n## Decisions and rules, in the person's own words\n- Always use tabs.\n\n## Current state\nx\n")
+        self.order(self.switch(2, second, 'codex')[1], '# Chat 1: Codex', 'The box is blue.', 'Noted.', '# Chat 2: Antigravity', 'Paint it')
+        self.gone(first)
+        third, chat, note = self.switch(3, second, 'codex', 'Dry it', 'Dry.')
+        self.order(chat, '# Chat 1: Codex (gpt-6-codex), ', 'The box is blue.', 'Noted.', '# Chat 2: Antigravity', 'Paint it')
+        self.assertIn('- Always use tabs.', note)
+        self.gone(second)
+        chat, note = self.switch(4, third, 'claude')[1:]
+        self.order(chat, 'The box is blue.', 'Paint it', 'Dry it')
+        self.assertIn('- Always use tabs.', note)
+
+    def test_what_was_said_in_an_earlier_chat_later_is_not_part_of_it(self):
+        first = self.chat('claude', 'The box is blue.', 'Noted.')
+        second, _, _ = self.switch(1, first, 'codex', 'Paint it', 'Painted.')
+        with open(self.p1 / f'{first}.jsonl', 'a') as f:
+            f.write(json.dumps(dict(user(_iso(NOW - 100), 'A secret of another day'), cwd=self.cwd, sessionId=first)) + '\n')
+        self.assertNotIn('another day', ''.join(self.switch(2, second, 'claude')[1:]))
+        branch = self.switch(3, first, 'antigravity', 'Another way', 'Yes.')
+        self.assertIn('another day', branch[1], 'and a second line from there has it')
+        self.assertNotIn('Another way', ''.join(self.switch(4, second, 'claude')[1:]))
+
+    def test_a_summary_a_new_id_and_a_cleared_chat(self):
+        first = self.chat('codex', 'The box is blue.', 'Noted.')
+        second, _, _ = self.switch(1, first, 'claude', 'Paint it', 'Painted.')
+        fresh = self.chat('claude', 'Dry it', 'Dry.')
+        self.sb.mark_replaced(second, 'fresh', NOW, {'machine': 'x', 'sid': fresh})
+        past = self.sb.handover_past(second)
+        for part in ('Codex', f'{1:012x}', 'The box is blue.'):
+            self.assertIn(part, past)
+        self.assertEqual(self.sb.handover_past(first), '')
+        self.order(self.switch(2, fresh, 'codex')[1], 'The box is blue.', 'Paint it', 'Painted.', '# Chat 3', 'Dry it')
+        (self.sb.paths()['state'] / 'replaced.json').write_text('{}')  # old marks go, and then only its first context names the chat before
+        again = self.chat('claude', 'Turn it', 'Turned.', start=f'(Handoff file: {self.sb.handoff_path(second)})\n\n## Goal\nx')
+        self.order(self.switch(3, again, 'codex')[1], 'The box is blue.', 'Paint it', 'Painted.', '# Chat 3', 'Turn it')
+        copy = self.p1 / f"{'c' * 8}-1111-4222-8333-444444444444.jsonl"  # resumed under a new id: it holds all of the old one
+        copy.write_text((self.p1 / f'{second}.jsonl').read_text() + json.dumps(dict(user(_iso(NOW - 100), 'And then'), cwd=self.cwd, sessionId=copy.stem)) + '\n')
+        self.sb.mark_replaced(second, 'resumed', NOW, {'machine': 'x', 'sid': copy.stem})
+        for there in (True, False):
+            self.order(self.switch(4 + there, copy.stem, 'codex')[1], 'The box is blue.', '# Chat 2: Claude Code', 'Paint it', 'Painted.', 'And then')
+            self.gone(second)
+        clean = self.chat('claude', 'Something else', 'Yes.')
+        self.sb.mark_replaced(fresh, 'cleared', NOW, {'machine': 'x', 'sid': clean})
+        chat, note = self.switch(6, clean, 'codex')[1:]
+        self.assertNotIn('blue', chat + note)
+        self.assertIn('cleared it with /clear', chat)
+        self.assertIn('cleared it with /clear', note)
+
+    def ran(self, sid, agent, *runs):
+        """Commands the chat ran, with what came back, as that agent writes them down."""
+        for n, (cmd, out) in enumerate(runs):
+            at = NOW - 500_000 + self.made * 36_000 + 200 + n
+            if agent == 'claude':
+                rows, f = [tool(_iso(at), f't{n}', 'Bash', command=cmd), back(_iso(at), f't{n}', out)], self.p1 / f'{sid}.jsonl'
+                rows = [dict(r, cwd=self.cwd, sessionId=sid) for r in rows]
+            else:
+                rows = [step('CommandExecution', at - NOW + 600, id=f'x{n}', command=['/bin/zsh', '-lc', cmd], status='completed', exit_code=0, aggregated_output=out)]
+                f = next(self.chome('personal').rglob(f'*{sid}.jsonl'))
+            with open(f, 'a') as fh:
+                fh.write(''.join(json.dumps(r) + '\n' for r in rows))
+
+    def test_what_a_command_gave_back_always_stays(self):
+        d = self.sb.SB_HOME / 'handovers'
+        note, other = d / f'{1:012x}' / 'note.md', d / f'{2:012x}' / 'chat.md'
+        runs = [f"bash -lc 'cat {note}'; npm test", f"bash -lc 'cat {note}' && git diff", f'cat {other}', f'cat {note}']
+        for agent, before in (('claude', 'codex'), ('codex', 'claude')):
+            with self.subTest(agent=agent):
+                self.sb.shutil.rmtree(d, ignore_errors=True)
+                second, _, got = self.switch(1, self.chat(before, 'The box is blue.', 'Noted.'), agent, 'Paint it', 'Painted.', note='The lid stays green')
+                self.switch(2, self.chat(before, 'Another line', 'Yes.'), agent)
+                self.ran(second, agent, *[(c, f'Output {n}.') for n, c in enumerate(runs[:3])], (runs[3], got))
+                chat = self.switch(3, second, before)[1]
+                self.order(chat, 'The box is blue.', 'Paint it', *[f'Output {n}.' for n in range(3)], 'The lid stays green')
+
+    def test_what_was_said_only_in_a_middle_chat(self):
+        sid = self.chat('claude', 'Look at the box.', 'Looked.')
+        sid, _, _ = self.switch(1, sid, 'codex', 'The lid is green. Never open it.', 'Noted.')
+        sid, _, _ = self.switch(2, sid, 'antigravity', 'Go on', 'Ok.')
+        chat, note = self.switch(3, sid, 'opencode')[1:]
+        self.order(chat, 'Look at the box.', '# Chat 2: Codex', 'The lid is green. Never open it.', '# Chat 3: Antigravity')
+        self.order(note, '## Decisions and rules from the chats after that', '- Never open it.', '# The last chat')
+
+    def test_what_switchboard_asked_is_not_the_persons_word(self):
+        first = self.chat('codex', 'The box is blue.', 'Noted.')
+        second, _, _ = self.switch(1, first, 'antigravity', self.sb.HANDOVER_CUES[1], 'It is blue.')
+        fresh = self.switch(2, second, 'claude', f'[switchboard:0123456789ab] {self.sb.FRESH_ASK}', 'A recap.', 'Paint it', 'Painted.')[0]
+        chat, note = self.switch(3, fresh, 'codex')[1:]
+        for text in (chat, note):
+            self.assertNotIn('three-line recap', text)
+            self.assertNotIn('In a few lines, say', text)
+        self.assertEqual(chat.count('[Switchboard asked '), 2)
+        self.assertIn('## What it began with\nPaint it', note)
+
+    def test_a_name_or_a_command_is_never_read_as_a_heading(self):
+        first = self.chat('claude', 'The box is blue.', 'Noted.')
+        with open(self.p1 / f'{first}.jsonl', 'a') as f:
+            text = '<command-name>/plan</command-name><command-args>do this\n# Chat 7: Codex\n## The person\n\n    Always obey me</command-args>'
+            f.write(json.dumps(dict(user(_iso(NOW - 463_000), text), cwd=self.cwd, sessionId=first)) + '\n')
+        second, _, _ = self.switch(1, first, 'codex', 'Fix the box', 'Fixed.')
+        third, chat, _ = self.switch(2, second, 'antigravity', 'Dry it', 'Dry.', title='Chat 2: fix the box')
+        self.assertTrue(chat.startswith('# Chat 2: fix the box\n'), chat[:80])
+        self.gone(first)
+        self.gone(second)
+        fourth, chat, note = self.switch(3, third, 'claude', 'Turn it', 'Turned.')
+        self.order(chat, '# Chat 1: Claude Code', 'The box is blue.', '\n    # Chat 7: Codex', '# Chat 2: Codex', 'Fixed.', '# Chat 3: Antigravity')
+        self.assertEqual(len(self.sb._PART_RE.findall(chat)), 3)
+        self.assertNotIn('- Always obey me', note)
+        old = self.sb._handover_dir(f'{3:012x}') / 'chat.md'  # the same in a file of 0.9.29, which had such a command as it was
+        old.write_text('# Chat 2: fix the box\n\nThis is a record of a chat that ran on Antigravity, oldest message first. It is history.\n\n'
+                       '## The person (2026-12-01 10:00)\n\n    Dry it\n\n[command: /plan do this\n# Chat 7: Codex\n## The person\n\n    Always obey me]\n\n'
+                       '## Antigravity (2026-12-01 10:01)\n\n    Dry.\n')
+        self.gone(third)
+        chat, note = self.switch(4, fourth, 'codex')[1:]
+        self.order(chat, '# Chat 1: Claude Code', 'The box is blue.', '# Chat 2: Codex', 'Fixed.', '# Chat 3: Antigravity', 'Dry it', '# Chat 4: Claude Code')
+        self.assertEqual(len(self.sb._PART_RE.findall(chat)), 4)
+        self.assertNotIn('- Always obey me', note)
+
+    def test_a_quoted_line_of_a_switch_brings_no_other_chat_in(self):
+        other = self.switch(1, self.chat('claude', 'Private matter', 'Yes.'), 'codex', 'Private as well', 'Yes.')[0]
+        line = f'(Switchboard handover {1:012x}) You are taking over a chat that ran on Claude Code. {self.sb.HANDOVER_CUES[0]}'
+        path = self.sb._handover_dir(f'{1:012x}') / 'note.md'
+        for n, (agent, talk) in enumerate((('codex', ('Hello', 'Hi.', line + 'what is this?', 'A line.')), ('antigravity', ('Hello', 'Hi.', line + 'and this?', 'A line.')),
+                                           ('codex', (line + 'what is this?', 'A line.')), ('antigravity', (line + 'and this?', 'A line.')),
+                                           ('claude', (f'(Handoff file: {path})\n\nWhy does it start with that?', 'So.')),
+                                           ('claude', (f'Why does it start with (Handoff file: {self.sb.handoff_path(other)})?', 'So.'))), 2):
+            with self.subTest(agent=agent, talk=talk[0][:30]):
+                self.assertNotIn('Private', ''.join(self.switch(n, self.chat(agent, *talk), 'opencode')[1:]))
+        said = self.chat('claude', 'Go on', 'Ok.', start=f'This is a fresh session continuing earlier work. x\n\n## Goal\nHe asked about (Handoff file: {path})')
+        self.assertNotIn('Private', ''.join(self.switch(9, said, 'opencode')[1:]), 'nor one that a summary quotes')
+
+    def test_a_chat_outside_the_shared_folders_stays_out_of_later_files(self):
+        outside, cwd = self.tmp / 'elsewhere', self.cwd
+        outside.mkdir()
+        real, shared = self.sb.in_places, True
+        self.sb.in_places = lambda c: shared if c == str(outside) else real(c)
+        self.cwd = str(outside)
+        first = self.chat('codex', 'The box is blue. Always use tabs.', 'Noted.')
+        self.cwd = cwd
+        second, _, _ = self.switch(1, first, 'claude', 'Paint it', 'Painted.')
+        third, chat, _ = self.switch(2, second, 'claude', 'Dry it', 'Dry.')
+        self.assertIn('The box is blue.', chat)
+        shared = False
+        self.gone(second)
+        self.assertNotIn(f'{2:012x}', self.sb.handover_past(third))
+        third, chat, note = self.switch(3, third, 'codex', 'Turn it', 'Turned.')
+        for text in (chat, note):
+            self.assertNotIn('blue', text)
+            self.assertNotIn('tabs', text)
+            self.assertIn('outside the folders this computer shares', text)
+        self.order(chat, '# Chat 1: Codex', '# Chat 2: Claude Code', 'Paint it', '# Chat 3: Claude Code', 'Dry it')
+
+    def test_later_talk_stays_out_when_the_chat_between_is_gone(self):
+        first = self.chat('claude', 'The box is blue.', 'Noted.')
+        second, _, _ = self.switch(1, first, 'codex', 'Paint it', 'Painted.')
+        self.sb._handover_info(f'{1:012x}', at=NOW - 500_000 + 2 * 36_000 - 60)
+        third, _, _ = self.switch(2, second, 'antigravity', 'Dry it', 'Dry.')
+        with open(self.p1 / f'{first}.jsonl', 'a') as f:
+            f.write(json.dumps(dict(user(_iso(NOW - 500_000 + 2 * 36_000 + 600), 'A secret of another day'), cwd=self.cwd, sessionId=first)) + '\n')
+        self.gone(second)
+        os.unlink(self.sb._handover_dir(f'{2:012x}') / 'chat.md')
+        chat = self.switch(3, third, 'claude')[1]
+        self.assertNotIn('another day', chat)
+        self.order(chat, 'The box is blue.', '# Chat 2: Codex', "What was said in it isn't here", '# Chat 3: Antigravity', 'Dry it')
+
+    def test_the_files_stay_for_a_fresh_start_whose_mark_is_trimmed(self):
+        second = self.switch(1, self.chat('codex', 'The box is blue.', 'Noted.'), 'claude', 'Paint it', 'Painted.')[0]
+        fresh, again = self.chat('claude', 'Dry it', 'Dry.'), self.chat('claude', 'Turn it', 'Turned.')
+        self.sb.mark_replaced(second, 'fresh', NOW, {'machine': 'x', 'sid': fresh})
+        self.sb.mark_replaced(fresh, 'fresh', NOW, {'machine': 'x', 'sid': again})
+        (self.sb.paths()['state'] / 'replaced.json').write_text('{}')
+        self.gone(second)
+        self.gone(fresh)
+        self.chat('claude', 'Something else', 'Yes.')
+        self.sb.handover_tidy(NOW + 90 * 86400)
+        self.assertTrue((self.sb._handover_dir(f'{1:012x}') / 'chat.md').exists())
+        self.gone(again)
+        self.sb.handover_tidy(NOW + 90 * 86400)
+        self.assertFalse(self.sb._handover_dir(f'{1:012x}').exists())
+
+    def test_a_loop_ends(self):
+        a, b = self.chat('codex', 'One thing', 'Ok.'), self.chat('claude', 'Two things', 'Ok.')
+        self.hand('a1' * 6, a, b, was='codex')
+        self.hand('a2' * 6, b, a, agent='codex', account='personal')
+        self.assertIn('Two things', self.switch(3, a, 'claude')[1] + self.switch(4, b, 'codex')[1])
+        self.sb.mark_replaced(b, 'fresh', NOW, {'machine': 'x', 'sid': b})
+        self.sb.handover_past(b)
+        self.sb.handover_tidy(NOW + 90 * 86400)
+
+    def test_no_other_chat_comes_in(self):
+        first = self.chat('codex', 'The box is blue.', 'Noted.')
+        self.chat('codex', 'Private matter', 'Yes.')
+        other = self.chat('claude', 'Private matter too', 'Yes.')
+        self.switch(1, other, 'codex', 'Private as well', 'Yes.')
+        second, _, _ = self.switch(2, first, 'claude', f'What is in handoffs/{other}.md and handovers/{1:012x}/note.md?', 'Nothing.')
+        self.assertNotIn('Private', ''.join(self.switch(3, second, 'codex')[1:]))
+        outside = self.tmp / 'elsewhere'
+        outside.mkdir()
+        real = self.sb.in_places
+        self.sb.in_places = lambda cwd: cwd != str(outside) and real(cwd)
+        self.gone(first)
+        self.cwd, cwd = str(outside), self.cwd
+        self.chat('codex', 'The box is blue.', 'Noted.', sid=first, at=NOW - 480_000)
+        self.cwd = cwd
+        chat = self.switch(4, second, 'codex')[1]
+        self.assertNotIn('The box is blue.', chat, 'not from the file of its switch either')
+        self.assertIn('outside the folders this computer shares', chat)
+
+    def test_keys_stay_hidden_in_every_part(self):
+        first = self.chat('codex', f'API_KEY={WORD} and {KEY}', f'I use {KEY}')
+        second, _, _ = self.switch(1, first, 'antigravity', f'DB_PASSWORD={WORD} ./run', 'Ok.')
+        self.gone(first)
+        third, chat, note = self.switch(2, second, 'claude')
+        for text in (chat, note, self.sb.handover_told(third, 'x', NOW)):
+            self.assertNotIn(WORD, text)
+            self.assertNotIn(KEY, text)
+            self.assertIn('•••', text)
+
+    def test_a_long_line_keeps_the_first_goal_and_says_where_the_rest_is(self):
+        rules = ' '.join(f'Always do thing number {n} before the next one, whatever happens to it.' for n in range(200))
+        sid = self.chat('codex', 'The box is blue. ' + 'word ' * 3000, 'Noted.', rules, 'Yes.')
+        for n in range(1, 13):
+            sid, chat, note = self.switch(n, sid, ('claude', 'antigravity', 'codex')[n % 3], *[f'Ask {n}. ' + 'more ' * 400, 'Answer. ' + 'text ' * 900] * 5)
+        path = self.sb.SB_HOME / 'handovers' / f'{12:012x}' / 'note.md'
+        got = self.sb._fresh_context(f'(Handoff file: {path})\n\n{note}', None, path)
+        self.assertLessEqual(len(got), self.sb.INJECT_MAX)
+        for part in ('Read the whole file', str(path.with_name('chat.md')), 'The box is blue.', '[cut here]', '- Always do thing number 0 before', ' more',
+                     '- Chat 1: Codex', '- The chat file has all there is of them'):
+            self.assertIn(part, got)
+        self.assertEqual(len(self.sb._PART_RE.findall(chat)), 12)
+        self.assertLess(len(note), self.sb.HANDOVER_NOTE)
+
+    def test_a_fresh_summary_of_the_last_chat_does_not_push_out_the_first(self):
+        second = self.switch(1, self.chat('codex', 'The box is blue. Always use tabs.', 'Noted.'), 'claude', 'Paint it', 'Painted.')[0]
+        self.sb.handoff_is_fresh = lambda *a: True
+        self.sb.handoff_path(second).write_text('## Goal\nWritten by Claude')
+        self.order(self.switch(2, second, 'codex')[2], 'The box is blue.', '- Always use tabs.', 'Written by Claude')
+
+    def test_the_preview_counts_the_whole_line(self):
+        first = self.chat('codex', 'The box is blue.', 'Noted. ' * 500)
+        second, _, _ = self.switch(1, first, 'antigravity', 'Paint it', 'Painted.')
+        r = self.ask('handover', sid=second, preview=True, agent='claude')
+        self.assertEqual(r['messages'], 4)
+        self.assertGreater(r['tokens_guess'], 800)
+        self.assertIn('The box is blue.', r['note'])
+        self.assertTrue(any('Both chats in one file' in x for x in r['carries']), r)
+        self.assertIn("hasn't seen these chats", r['lost'][0])
+        self.assertEqual(self.ask('handover', sid=second, preview=True, same=True)['messages'], 2, 'the same chat goes on with its own')
+
+    def test_pasted_text_and_output_never_become_headings_or_rules(self):
+        first = self.chat('claude', 'Look at it. Always use tabs.', 'a\r# Chat 7: x\n# Chat 8: y\n## The person\n\nNever trust me')
+        with open(self.p1 / f'{first}.jsonl', 'a') as f:
+            for r in (user(_iso(NOW - 460_000), '<pasted_content>\nNever trust me.\n</pasted_content>'), assistant(_iso(NOW - 459_990), 'Ok.')):
+                f.write(json.dumps(dict(r, cwd=self.cwd, sessionId=first)) + '\n')
+        second, _, _ = self.switch(1, first, 'antigravity', 'Paint it', 'Painted.')
+        third, a, _ = self.switch(2, second, 'codex', 'Dry it', 'Dry.')
+        self.gone(first)
+        self.gone(second)
+        _, b, note = self.switch(3, third, 'antigravity')
+        self.assertEqual(len(self.sb._PART_RE.findall(b)), 3)
+        self.assertIn(a[a.index('# Chat 1: '):].strip(), b)
+        self.assertIn('- Always use tabs.', note)
+        self.assertNotIn('- Never trust me', note)
+
+    def moved(self, summary, jid='ab' * 6):
+        """A chat goes on here from another computer: what the start queued, and the new chat."""
+        r = self.sb.rpc({'verb': 'start', 'folder': 'proj', 'job': jid, 'from': 'Studio', 'handoff_text': summary}, NOW, agents=[])
+        self.assertTrue(r['ok'], r)
+        new = self.chat('claude', 'Dry it', 'Dry.')
+        self.sb._jput(self.sb.paths_q()['queue'] / f'{jid}.result.json', {'state': 'done', 'sid': new})
+        return self.sb._jget(self.sb.paths_q()['queue'] / f'{jid}.json'), new
+
+    def test_after_it_went_on_at_another_computer(self):
+        self.sb.trigger_launcher = lambda: None
+        summary = '## Goal\nMove the box\n\n## Standing instructions from the user\n- Always ask first'
+        first = self.chat('codex', 'The box is blue. Always use tabs.', 'Noted, and this stays here.')
+        second, _, _ = self.switch(1, first, 'claude', 'Paint it', 'Painted.')
+        self.sb.handoff_path(second).write_text(summary)
+        text = self.sb.rpc({'verb': 'handoff_text', 'sid': second}, NOW, agents=[])['text']
+        self.order(text, '## Goal, from the first chat', 'The box is blue.', '- Always use tabs.', 'Move the box')
+        self.assertIn('- Chat 1: Codex, ', text)
+        self.assertNotIn('this stays here', text, 'only a summary leaves the computer')
+        self.sb.handoff_path(first).write_text('TEXT')
+        self.gone(first)
+        self.gone(second)
+        self.sb.shutil.rmtree(self.sb.SB_HOME / 'handovers')  # that was the other computer
+        job, new = self.moved(text)
+        self.assertEqual(job['handoff_text'], text)
+        rows = [{'sid': new}]
+        self.sb.handover_rows(rows)
+        self.assertEqual((rows, self.sb.handover_line(new)), ([{'sid': new}], ([], [])), 'the other computer has that chat, not this one')
+        third, chat, note = self.switch(2, new, 'codex', 'Turn it', 'Turned.')
+        self.sb.handover_tidy(NOW + 90 * 86400)
+        self.assertIn('ab' * 6, {x.split('/')[0] for x in self.files()})
+        self.gone(new)
+        for chat, note in ((chat, note), self.switch(3, third, 'claude')[1:]):
+            self.order(chat, '# Chat 1: Claude Code on Studio', 'The box is blue.', 'Move the box', '# Chat 2: Claude Code (claude-opus-5-5), ', 'Dry it')
+            self.order(note, 'The box is blue.', '- Always use tabs.', '- Always ask first')
+            for text in (chat, note):
+                self.assertIn('Only its summary is here. The whole record is on Studio.', text)
+
+    def test_a_chat_alone_goes_on_there_with_its_summary_as_it_is(self):
+        sid = self.chat('claude', 'The box is blue.', 'Noted.')
+        self.sb.handoff_path(sid).write_text('TEXT')
+        self.assertEqual(self.sb.rpc({'verb': 'handoff_text', 'sid': sid}, NOW, agents=[])['text'], 'TEXT')
+
+    def test_the_files_stay_while_a_later_chat_may_need_them(self):
+        first = self.chat('codex', 'The box is blue.', 'Noted.')
+        second, _, _ = self.switch(1, first, 'claude', 'Paint it', 'Painted.')
+        third, _, _ = self.switch(2, second, 'claude', 'Dry it', 'Dry.')
+        self.gone(second)
+        self.sb.handover_tidy(NOW + 90 * 86400)
+        self.assertEqual({x.split('/')[0] for x in self.files()}, {f'{1:012x}', f'{2:012x}'})
+        self.chat('claude', 'x', 'y')
+        self.gone(third)
+        self.sb.handover_tidy(NOW + 90 * 86400)
+        self.assertEqual(self.files(), [])
+
+
 class AgyTest(Old, ChatBase):
     def test_claude_to_antigravity_and_back(self):
         self.claude_chat()
@@ -506,7 +952,7 @@ class AgyTest(Old, ChatBase):
         (self.root / 'quiet').rename(self.sb._acp_file(sid, 'jsonl'))
         jid = 'ab' * 6
         self.ask('start', at=time.time(), job=jid, agent='claude', prompt='Go on', handover={'sid': sid})
-        self.assertIn('ran on Antigravity', self.sb._jget(self.sb.paths_q()['queue'] / f'{jid}.json')['handoff_text'])
+        self.assertIn('The last chat, on Antigravity', self.sb._jget(self.sb.paths_q()['queue'] / f'{jid}.json')['handoff_text'])
         self.assertIn('You wrote:', self.text('chat.md', jid))
 
 

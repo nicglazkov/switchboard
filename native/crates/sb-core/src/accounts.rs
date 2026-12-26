@@ -901,15 +901,14 @@ impl Account {
 fn norm_folder(f: &str) -> String {
     let f = f.trim().replace('\\', "/");
     let f = f.trim_end_matches('/');
-    let lower = f.to_ascii_lowercase();
-    for home in ["/users/", "/home/", "c:/users/"] {
-        if lower.starts_with(home) {
-            let rest = &f[home.len()..];
-            return match rest.split_once('/') {
-                Some((_, tail)) => format!("~/{tail}"),
-                None => "~".into(),
-            };
-        }
+    // /Users/<name>, /home/<name> or C:/Users/<name>, a folder name at a time. Written as one text with its slashes,
+    // the next text in the program can follow straight after, and artifact_paths.py takes that for somebody's folder.
+    let path = f.strip_prefix("c:").or_else(|| f.strip_prefix("C:")).unwrap_or(f);
+    let mut parts = path.splitn(4, '/');
+    if let (Some(""), Some(top), Some(_)) = (parts.next(), parts.next(), parts.next())
+        && (top.eq_ignore_ascii_case("users") || (path == f && top.eq_ignore_ascii_case("home")))
+    {
+        return parts.next().map_or("~".into(), |tail| format!("~/{tail}"));
     }
     f.to_string()
 }
@@ -1538,6 +1537,27 @@ mod tests {
     fn build_from(ms: &[Machine], usage: Option<&ApiAccount>) -> Vec<Account> {
         let p = plan();
         build(&Sources { machines: ms, listed: None, plan: &p, default_usage: usage }, NOW)
+    }
+
+    #[test]
+    fn a_home_folder_is_compared_as_a_tilde() {
+        for (from, to) in [
+            ("/Users/you/web", "~/web"),
+            ("/users/you", "~"),
+            ("/home/you/web/app/", "~/web/app"),
+            ("C:\\Users\\you\\web", "~/web"),
+            ("c:/users/you", "~"),
+            // Not a home folder: left as they are.
+            ("/Users", "/Users"),
+            ("/srv/users/you", "/srv/users/you"),
+            ("/usersold/you/web", "/usersold/you/web"),
+            ("C:/home/you", "C:/home/you"),
+            ("D:/Users/you", "D:/Users/you"),
+            ("~/web", "~/web"),
+            ("", ""),
+        ] {
+            assert_eq!(norm_folder(from), to, "{from}");
+        }
     }
 
     #[test]

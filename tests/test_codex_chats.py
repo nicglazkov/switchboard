@@ -83,6 +83,8 @@ class Chats(CodexBase):
 class ChatView(Chats):
     def test_a_chat_as_codex_writes_it_now(self):
         self.write(self.items_chat())
+        found = lambda q: [i['k'] for i in self.rpc('transcript', find=q)['items']]  # noqa: E731
+        self.assertEqual((found('FIX the total'), found('npm test'), found('1 failed'), found('no such words')), (['user'], ['tool'], ['result'], []))
         r = self.rpc('transcript')
         it = r['items']
         self.assertEqual([i['k'] for i in it], ['user', 'think', 'tool', 'result', 'tool', 'tool', 'result', 'result', 'tool', 'result', 'tool', 'note', 'text', 'note'])

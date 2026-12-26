@@ -46,6 +46,23 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.31",
+        &[
+            Changed(&[
+                "Before every message, Switchboard sets Antigravity to the mode that asks, and stops the chat if it switches to one that doesn't. Your allow rules in Antigravity still count. Its Auto mode itself wasn't tried.",
+                "Find in a chat searches the whole chat now, also long tool output, and says when some was only partly searched. Update the home computer and the chat's computer too. Not tried with real chats.",
+            ]),
+            Fixed(&[
+                "Switching a chat to another agent more than once keeps what was said since the first chat. Before, only the last chat came along. Tried on Linux with real Claude, Codex and Antigravity chats.",
+                "When a permission question in an Antigravity or OpenCode chat ends without you, the chat always shows in Needs you and says why. Before, some looked finished. Not yet tried with real chats.",
+                "If you delete Switchboard's folder by hand, its leftover hooks no longer block your messages in Claude Code and Codex. Not yet tried with real chats.",
+                "On macOS and Linux, a terminal on your own computer tells you when Ctrl+C cut off a paste.",
+                "Server: a server that only its own computer can reach no longer announces itself on the home network, where other devices listed it but couldn't connect.",
+                "iPhone: in app 1.13, a message that waited for an offline computer goes out when it's back, and a late card answer no longer goes to the next question. Tried in the simulator only.",
+            ]),
+        ],
+    ),
+    (
         "0.9.30",
         &[
             Added(&[

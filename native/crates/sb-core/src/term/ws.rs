@@ -96,6 +96,8 @@ pub enum FromHub {
     Data(Vec<u8>),
     /// The hub has taken all of one `Paste` (one each, in order).
     Pasted,
+    /// Ctrl+C threw away input that was still waiting to go in (a terminal on this computer only).
+    CutOff,
     /// The terminal's size from here on: output after this is drawn at it.
     Size {
         cols: u16,

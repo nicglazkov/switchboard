@@ -653,6 +653,7 @@ class ChatsTest(CodexBase):
             self.start()
         self.assertIn('npm i -g @openai/codex', str(e.exception))
 
+    @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
     def test_a_start_that_codex_refuses_is_told_at_once_in_its_words(self):
         self.add()
         ended = lambda rc: lambda *a, **kw: type('R', (), {'returncode': rc, 'stdout': '', 'stderr': ''})()

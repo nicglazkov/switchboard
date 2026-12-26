@@ -18,7 +18,8 @@ Continue is [Start fresh](resume-or-start-fresh.md) with a different destination
 2. It sends the summary to the other computer and starts a new chat there with it.
 3. The old chat is marked **Continued on** with the other computer's name, and moves to **Replaced**.
 
-Only the summary is sent. The chat's history and your files stay on the first computer, because each chat
+Only the summary is sent. If the chat took over from other chats, the summary also names those, with the goal and
+the decisions of the first one. The chat's history and your files stay on the first computer, because each chat
 works with the files of the computer it runs on.
 
 The new chat starts in the other computer's Claude folder, the folder Switchboard keeps chats in by default.

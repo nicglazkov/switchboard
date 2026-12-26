@@ -18,11 +18,36 @@ def _lan(origin):
     return ip.version == 4 and ip.is_private and ip not in ipaddress.ip_network('100.64.0.0/10')
 
 
+def _here_only(origin):
+    """True for an address that means the computer that uses it (127.0.0.1, localhost, 0.0.0.0), or no computer."""
+    try:
+        host = (urlsplit(origin).hostname or '').rstrip('.')
+    except ValueError:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host in ('', 'localhost')
+    ip = getattr(ip, 'ipv4_mapped', None) or ip
+    return ip.is_loopback or ip.is_unspecified
+
+
+def _origins(cfg):
+    """The configured origins another device can use."""
+    return [o.rstrip('/') for o in (getattr(cfg, 'origins', None) or [])
+            if isinstance(o, str) and o.startswith(('http://', 'https://')) and not _here_only(o)]
+
+
+def reachable(cfg):
+    """Whether another device can reach this server by address: it listens on more than this computer's own 127.0.0.1,
+    or server.json names an address that something else passes on to it (a proxy, `tailscale serve`)."""
+    return any(not ipaddress.ip_address(b).is_loopback for b in cfg.bind) or bool(_origins(cfg))
+
+
 def _url(port, cfg):
     """The address the phone should use: the first configured origin on the local network (this is only heard
     there), else the first configured origin, else this machine's .local name."""
-    origins = [o.rstrip('/') for o in (getattr(cfg, 'origins', None) or [])
-               if isinstance(o, str) and o.startswith(('http://', 'https://'))]
+    origins = _origins(cfg)
     if origins:
         return next((o for o in origins if _lan(o)), origins[0])
     return f'http://{socket.gethostname().split(".")[0].lower()}.local:{port}'

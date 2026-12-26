@@ -31,6 +31,10 @@ const POLL: Duration = Duration::from_secs(3);
 const DEEPEST: usize = 4_000_000;
 /// And in at most this many pieces.
 const PIECES: u32 = 400;
+/// A computer isn't asked for each letter of a word that is being typed.
+const TYPING: Duration = Duration::from_millis(150);
+/// The longest text a computer is asked to look for. For a longer one the messages are read.
+const SENT: usize = 400;
 /// The bar's size: its own row, the line under it, and one older match.
 pub const WIDTH: f32 = 380.;
 const BAR: f32 = 42.;
@@ -85,6 +89,14 @@ pub struct Source {
     pub agent: &'static str,
     /// A page shows everything from here on (None: all of it). A terminal shows only its screen.
     pub page: Option<Option<u64>>,
+    /// The computer looks through the whole chat itself and sends what holds the text. An older one sends the
+    /// messages, and the bar looks through the newest of them.
+    pub whole: bool,
+}
+
+/// Whether a computer takes this to look for: something, and not too long.
+fn can_ask(text: &str) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= SENT
 }
 
 /// One background search. Dropped, it stops.
@@ -105,6 +117,18 @@ struct Piece {
     hits: Option<(u64, Arc<Hits>)>,
 }
 
+/// A piece of the transcript as it came.
+struct Answer {
+    start: u64,
+    end: u64,
+    more: bool,
+    reset: bool,
+    /// More was written after it.
+    again: bool,
+    left_out: bool,
+    slab: Slab,
+}
+
 /// How far the transcript is read.
 #[derive(Default)]
 struct Reading {
@@ -113,6 +137,8 @@ struct Reading {
     /// Nothing older is left, or enough was read.
     done: bool,
     deep: bool,
+    /// Some of a very long text wasn't looked through.
+    left_out: bool,
     letters: usize,
     pieces: u32,
     task: Option<Task<()>>,
@@ -139,6 +165,8 @@ pub struct FindBar {
     pieces: Vec<Piece>,
     reading: Reading,
     pub found: Found,
+    /// The page shows some long text without its middle.
+    pub cut: bool,
     /// The person opened or folded the older ones. Otherwise they show while the current match is one of them.
     unfolded: Option<bool>,
     scroll: UniformListScrollHandle,
@@ -166,6 +194,7 @@ impl FindBar {
             pieces: Vec::new(),
             reading: Reading::default(),
             found: Found::default(),
+            cut: false,
             unfolded: None,
             scroll: UniformListScrollHandle::new(),
             theme: None,
@@ -290,6 +319,10 @@ impl FindBar {
         self.turn += 1;
         (self.job, self.fresh) = (None, true);
         self.reading.error = None;
+        if self.source.as_ref().is_some_and(|s| s.whole) {
+            // (what was read is the last query's. Dropping it also stops asking for more)
+            self.forget();
+        }
         if self.query().is_none() {
             self.found.clear();
             self.fresh = false;
@@ -389,7 +422,9 @@ impl FindBar {
 
     /// Reads the next piece, if there is one to read: the newest first, then back, and what was written since.
     fn read(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.source.clone().filter(|_| self.wants() && self.query().is_some()) else { return };
+        let Some(mut s) = self.source.clone().filter(|_| self.wants() && self.query().is_some()) else { return };
+        let text = find::plain(&self.text);
+        s.whole &= can_ask(&text);
         let r = &mut self.reading;
         let newer = r.end.filter(|_| s.page.is_none() && r.owed > 0 && r.polled.is_none_or(|at| at.elapsed() >= POLL));
         let before = match (newer, r.start, s.page) {
@@ -407,49 +442,76 @@ impl FindBar {
         }
         let core = self.app.read(cx).core.clone();
         let of = s.clone();
+        let wait = (s.whole && self.reading.end.is_none()).then_some(TYPING);
         self.reading.task = Some(cx.spawn(async move |this, cx| {
+            if let Some(d) = wait {
+                cx.background_executor().timer(d).await;
+            }
             let work = async move {
-                let t = core.transcript(&s.machine, &s.sid, newer, before)?;
+                let t = if s.whole {
+                    core.find_in_chat(&s.machine, &s.sid, &text, newer, before)?
+                } else {
+                    core.transcript(&s.machine, &s.sid, newer, before)?
+                };
                 let slab = find::slab(&t.items, s.agent);
-                Ok::<_, sb_core::CoreError>((t.start, t.end, t.more, t.reset, t.newer == Some(true), slab))
+                Ok(Answer {
+                    start: t.start,
+                    end: t.end,
+                    more: t.more,
+                    reset: t.reset,
+                    again: t.newer == Some(true),
+                    left_out: t.left_out == Some(true) || slab.cut,
+                    slab,
+                })
             };
             let res = cx.background_executor().spawn(work).await;
-            let _ = this.update(cx, |b, cx| {
-                b.reading.task = None;
-                let same = |a: &Source| (&a.machine, &a.sid) == (&of.machine, &of.sid);
-                if !b.source.as_ref().is_some_and(same) {
-                    return b.read(cx);
-                }
-                match res {
-                    Err(e) => b.reading.error = Some(e.to_string()),
-                    Ok((.., true, _, _)) if newer.is_some() => b.forget(),
-                    Ok((start, end, more, _, again, slab)) => {
-                        let r = &mut b.reading;
-                        r.letters += slab.hay.len();
-                        r.pieces += 1;
-                        let at = if newer.is_some() { b.pieces.len() } else { 0 };
-                        if newer.is_some() {
-                            r.end = Some(end);
-                            if again {
-                                (r.owed, r.polled) = (r.owed.max(1), None);
-                            }
-                        } else {
-                            r.end = r.end.or(Some(end));
-                            r.deep = more && (r.letters >= DEEPEST || r.pieces >= PIECES);
-                            // (an answer that got nowhere is the last one)
-                            r.done = !more || r.deep || before.is_some_and(|b| start >= b);
-                            r.start = Some(start);
-                        }
-                        if !slab.blocks.is_empty() {
-                            b.pieces.insert(at, Piece { slab: Arc::new(slab), hits: None });
-                            b.look(cx);
-                        }
-                    }
-                }
-                b.read(cx);
-                cx.notify();
-            });
+            let _ = this.update(cx, |b, cx| b.took(&of, newer.is_some(), before, res, cx));
         }));
+        cx.notify();
+    }
+
+    /// The answer to one `read`: what was written since (`newer`), or the piece that ends at `before`.
+    fn took(
+        &mut self,
+        of: &Source,
+        newer: bool,
+        before: Option<u64>,
+        res: Result<Answer, sb_core::CoreError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reading.task = None;
+        let same = |a: &Source| (&a.machine, &a.sid) == (&of.machine, &of.sid);
+        if !self.source.as_ref().is_some_and(same) {
+            return self.read(cx);
+        }
+        match res {
+            Err(e) => self.reading.error = Some(e.to_string()),
+            Ok(a) if a.reset && newer => self.forget(),
+            Ok(a) => {
+                let r = &mut self.reading;
+                r.left_out |= a.left_out;
+                r.letters += a.slab.hay.len();
+                r.pieces += 1;
+                let at = if newer { self.pieces.len() } else { 0 };
+                if newer {
+                    r.end = Some(a.end);
+                    if a.again {
+                        (r.owed, r.polled) = (r.owed.max(1), None);
+                    }
+                } else {
+                    r.end = r.end.or(Some(a.end));
+                    r.deep = a.more && (r.letters >= DEEPEST || (r.pieces >= PIECES && !of.whole));
+                    // (an answer that got nowhere is the last one)
+                    r.done = !a.more || r.deep || before.is_some_and(|b| a.start >= b);
+                    r.start = Some(a.start);
+                }
+                if !a.slab.blocks.is_empty() {
+                    self.pieces.insert(at, Piece { slab: Arc::new(a.slab), hits: None });
+                    self.look(cx);
+                }
+            }
+        }
+        self.read(cx);
         cx.notify();
     }
 
@@ -510,9 +572,12 @@ impl FindBar {
             return Some(("Couldn't read the older messages.".into(), true));
         }
         if self.is_reading() {
-            return Some(("Reading older messages".into(), false));
+            return Some(("Looking through older messages".into(), false));
         }
-        self.reading.deep.then(|| ("Only the newest part of this chat was searched.".into(), false))
+        if self.reading.deep {
+            return Some(("Only the newest part of this chat was searched.".into(), false));
+        }
+        (self.reading.left_out || self.cut).then(|| ("Some very long texts were only partly searched.".into(), false))
     }
 
     /// How tall it is now, so what it lies on can keep the current match out from under it.
@@ -768,5 +833,86 @@ impl Render for FindBar {
             .children(note)
             .children(older)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn said(start: u64, more: bool, words: &[&str]) -> Result<Answer, sb_core::CoreError> {
+        let items: Vec<_> = words.iter().map(|w| serde_json::json!({"k": "text", "text": w, "o": start})).collect();
+        let slab = find::slab(&serde_json::from_value::<Vec<_>>(items.into()).unwrap(), "Claude");
+        let left_out = slab.cut;
+        Ok(Answer { start, end: 900, more, reset: false, again: false, left_out, slab })
+    }
+
+    /// A bar that looks for `text` in a chat. No server answers: the test does.
+    fn bar(whole: bool, text: &str, cx: &mut TestAppContext) -> (Entity<FindBar>, Source) {
+        let app = cx.update(crate::state::init_for_test);
+        let (machine, sid) = ("studio".to_string(), "a".to_string());
+        let s = Source { machine, sid, agent: "Claude", page: None, whole };
+        let b = cx.new(|cx| FindBar::new(app, cx));
+        b.update(cx, |b, cx| {
+            (b.open, b.text) = (true, text.into());
+            b.source(Some(s.clone()), cx);
+            b.asked(cx);
+        });
+        (b, s)
+    }
+
+    #[gpui::test]
+    fn what_the_computer_found_is_there_at_once_and_goes_with_the_word(cx: &mut TestAppContext) {
+        let (b, s) = bar(true, "walrus", cx);
+        let count = |cx: &TestAppContext| b.read_with(cx, |b, _| find::count(&b.found));
+        b.update(cx, |b, cx| {
+            b.took(&s, false, None, said(500, true, &["a walrus here"]), cx);
+            assert_eq!(b.note().unwrap().0, "Looking through older messages");
+        });
+        cx.run_until_parked();
+        assert_eq!(count(cx), "1 of 1", "it can be used while the rest is looked through");
+        // a step that found nothing is no end, however many there were
+        b.update(cx, |b, cx| {
+            b.reading.error = None;
+            for n in 0..PIECES as u64 + 10 {
+                let at = b.reading.start;
+                b.took(&s, false, at, said(499 - n, true, &[]), cx);
+            }
+            assert!(b.is_reading());
+            let at = b.reading.start;
+            b.took(&s, false, at, said(0, false, &["The Walrus"]), cx);
+            assert!(!b.is_reading() && b.note().is_none(), "all of the chat was looked through");
+        });
+        cx.run_until_parked();
+        assert_eq!(count(cx), "2 of 2");
+        // another word: what was found for the last one goes, and nobody asks on for it
+        b.update(cx, |b, cx| {
+            b.text = "zebra".into();
+            b.asked(cx);
+            assert!(b.pieces.is_empty() && b.reading.start.is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(count(cx), "No matches");
+    }
+
+    #[test]
+    fn a_pasted_page_is_looked_for_in_the_messages_themselves() {
+        assert!(can_ask("red box") && can_ask(&"\u{e4}".repeat(SENT)));
+        assert!(!can_ask(&"a".repeat(SENT + 1)) && !can_ask(&find::plain("`")));
+    }
+
+    #[gpui::test]
+    fn an_older_helper_sends_messages_and_they_are_kept_for_the_next_word(cx: &mut TestAppContext) {
+        let (b, s) = bar(false, "walrus", cx);
+        b.update(cx, |b, cx| {
+            b.took(&s, false, None, said(0, false, &["a walrus and a zebra", "one\n[...]\ntwo"]), cx);
+            b.text = "zebra".into();
+            b.asked(cx);
+            assert_eq!(b.pieces.len(), 1);
+            assert_eq!(b.note().unwrap().0, "Some very long texts were only partly searched.");
+        });
+        cx.run_until_parked();
+        b.read_with(cx, |b, _| assert_eq!(find::count(&b.found), "1 of 1"));
     }
 }

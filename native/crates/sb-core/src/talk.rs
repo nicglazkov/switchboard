@@ -185,6 +185,9 @@ pub struct ApiTranscript {
     /// There is more after `end`: read on right away.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub newer: Option<bool>,
+    /// Text was looked for, and a part of a very long one was not looked through.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub left_out: Option<bool>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub working: Option<bool>,
 }

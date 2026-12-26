@@ -157,6 +157,10 @@ and the chat says so. To turn it on:
 Then a question waits in the chat, and you can answer it in the desktop app on any of your computers. Anyone who can open your
 Switchboard can answer too. Unless it takes keys only, that's everyone on your home network. Phones can't answer yet.
 
+From 0.9.31 on, Switchboard puts an Antigravity chat in the mode that asks before every message, even if you picked Auto in
+Antigravity. If Antigravity doesn't confirm that, the message isn't sent. If it leaves that mode during an answer, the chat is
+stopped, and **Needs you** says why. What your own Antigravity rules or its **Tool Permission** setting allow still goes without a question.
+
 ## Turn the summary on or off
 
 1. Open **Settings**.

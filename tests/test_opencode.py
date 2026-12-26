@@ -108,7 +108,7 @@ class GuardTest(Base):
         """What the guard says of these updates, without a chat: did it stop?"""
         k = self.sb.AcpKeeper.__new__(self.sb.AcpKeeper)
         k.sid, k.rec, k.who, k.words = 'x', {'cwd': str(self.root / 'proj')}, self.sb.ACP_AGENTS['opencode'], str
-        k.calls, k.open_asks, k.asking, k.unread, k.asked, k.begun, k.owes, k.broke, k.late = {}, {}, threading.RLock(), False, set(), set(), {}, None, None
+        k.calls, k.open_asks, k.asking, k.unread, k.asked, k.begun, k.owes, k.broke, k.late, k.off = {}, {}, threading.RLock(), False, set(), set(), {}, None, None, False
         k.c = mock.Mock(lifts=list(lifts))
         for s in steps:
             k.on_unread() if s == 'unread' else k.on_call({'sessionUpdate': s[0], 'toolCallId': 'c', **s[1]})
@@ -128,6 +128,9 @@ class GuardTest(Base):
                 sid = self.run_(*self.did(call), ['wait', {}])
                 self.assertIn(self.sb.ACP_AGENTS['opencode'].words(self.sb.ACP_UNASKED), self.notes(sid))
                 self.assertFalse(self.sb.acp_running(sid))
+                row = self.row(sid)
+                self.assertEqual((row['status'], row['state'], row.get('needs')),
+                                 ('idle', 'blocked', 'OpenCode did something without asking first, so Switchboard stopped it.'))
 
     def test_what_needs_none_goes_on(self):
         proj = self.root / 'proj'
@@ -329,13 +332,14 @@ class SettingsTest(Base):
             self.told(options={k: k in on for k in ('acp_chats', 'acp_cards', 'opencode_chats')})
             self.assertEqual([self.sb.acp_cards_on(self.sb.ACP_AGENTS[a]) for a in ('antigravity', 'opencode')], want)
 
-    def test_a_refused_chat_needs_the_person_only_while_its_own_agent_is_on(self):
+    def test_a_refused_chat_needs_the_person_and_says_why_by_its_own_switches(self):
         self.on.clear()
         # (OpenCode first: both are the same made-up program, whose version is kept)
         both = {'opencode': (('opencode_chats',), 'opencode_answers', 'opencode'), 'antigravity': (('acp_chats', 'acp_cards'), 'agy_answers', '')}
         for agent, (mine, answers, be) in both.items():
             theirs = next(v[0] for k, v in both.items() if k != agent)
             line = self.sb.ACP_AGENTS[agent].words(self.sb.ACP_OFF_LINE)
+            other = self.sb.ACP_AGENTS[agent].words(self.sb.ACP_NO_LINES['no'])  # its questions can't be shown at all
             says = lambda on, **kw: self.told(options={k: k in on for v in both.values() for k in v[0]}, **kw)  # noqa: E731
             marked = lambda sid: (lambda r: (r['state'], r.get('needs')))(self.row(sid))  # noqa: E731
             with self.subTest(agent), mock.patch.dict(os.environ, FAKE_ACP_BE=be):
@@ -345,7 +349,7 @@ class SettingsTest(Base):
                 self.quiet(sid)
                 self.assertEqual(marked(sid), ('blocked', line), 'its own is the only one on')
                 last = None
-                for on, want in ((mine, ('blocked', line)), (theirs, (None, None))):  # what changes while the question waits
+                for on, want in ((mine, ('blocked', line)), (theirs, ('blocked', other))):  # what changes while the question waits
                     says(mine, **{answers: True})
                     self.ok('say', sid=sid, text='ask')
                     card = until(lambda: next((a for a in self.ok('asks', sid=sid)['asks'] if a['id'] != last), None), 'it asks', 20)

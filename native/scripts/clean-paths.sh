@@ -35,6 +35,23 @@ clean_paths() {
   mv "$cfg.new" "$cfg"
 }
 
+# The same for the C and assembly code in a few crates, for these targets: the C compiler writes the paths into its own
+# debug details. Only the iPhone library needs it. It is handed over as it is, with those details in it, where a
+# program is linked first and leaves them behind. The cc crate reads CFLAGS_<target>.
+clean_c_paths() {
+  local dir name map= t var
+  for dir in "$HOME=/build" "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$PWD=/switchboard"; do
+    name=${dir##*=}; dir=${dir%=*}
+    # (cc splits the flags at spaces)
+    case "$dir" in *[[:space:]]*) echo "clean-paths: a folder with a space in its name can't be used for this build" >&2; return 1 ;; esac
+    while IFS= read -r dir; do map="$map -ffile-prefix-map=$dir=$name"; done < <(_both "$dir" | sort -u)
+  done
+  for t in "$@"; do
+    var=CFLAGS_${t//-/_}
+    export "$var=${!var:-}$map"
+  done
+}
+
 # On a Mac, Apple's shader compiler writes the path of the build folder into the app and has no such option. So cargo
 # gets the build folder under another name, one with nobody's name in it: a link in /Users/Shared/ to the same target/.
 # Call it before clean_paths.

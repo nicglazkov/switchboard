@@ -332,6 +332,9 @@ since, that one stays. It makes a dated copy of `settings.json` and of `CLAUDE.m
 `~/.claude/switchboard` folder stays, without the search index. Anything it couldn't change or delete is named, and
 then it ends with 1.
 
+If you delete that folder by hand without this, the hooks that stay in the settings do nothing, and your messages still
+go through.
+
 ```sh
 python3 ~/.claude/switchboard/sb.py uninstall
 ```

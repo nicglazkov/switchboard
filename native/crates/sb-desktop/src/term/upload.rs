@@ -183,6 +183,12 @@ impl TermTab {
         self.note("Paste cut off", "The connection dropped, so the end may be missing. Check it before you send.", cx);
     }
 
+    /// Ctrl+C was pressed while the program wasn't reading, and the rest of a paste went with it (a terminal on this
+    /// computer).
+    pub(crate) fn paste_stopped_note(&mut self, cx: &mut Context<Self>) {
+        self.note("Paste cut off", "Ctrl+C stopped it, so the rest wasn't sent.", cx);
+    }
+
     /// A card with text the person wrote, over the terminal until they close it.
     pub(super) fn wrote_note(
         &mut self,

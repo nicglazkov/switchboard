@@ -690,7 +690,7 @@ class HookInstallTest(RpcBase):
             self.on.touch()
             s = merge(merge({'hooks': {'PermissionRequest': [mine]}}))
             self.assertEqual(s['hooks']['PermissionRequest'], [mine, {'hooks': [
-                {'type': 'command', 'command': 'python3 /h/sb.py hook-ask', 'timeout': self.sb.GATE_TIMEOUT}]}])
+                {'type': 'command', 'command': '[ ! -f /h/sb.py ] || exec python3 /h/sb.py hook-ask', 'timeout': self.sb.GATE_TIMEOUT}]}])
             self.on.unlink()  # turned off: the next install takes ours out, and only ours
             self.assertEqual(merge(s)['hooks']['PermissionRequest'], [mine])
 

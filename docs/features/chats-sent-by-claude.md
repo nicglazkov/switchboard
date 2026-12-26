@@ -146,8 +146,10 @@ Ask a Claude Code or Codex chat for a second opinion, or for another model, and 
 Code, Codex, Antigravity or OpenCode. For example: "have Codex review this diff". The new chat belongs to the one that started it.
 It isn't hidden like a sent task, and the apps can show it under its parent. Older apps show it as a normal chat.
 
-- **Permissions**: it gets no more than its parent has at that moment. An Antigravity or OpenCode chat always asks. An OpenCode chat
-  doesn't start where your own OpenCode settings allow things without a question. A Codex chat started
+- **Permissions**: it gets no more than its parent has at that moment. An OpenCode chat always asks, and doesn't start where your
+  own OpenCode settings allow things without a question. An Antigravity chat asks before it changes files or runs commands. From
+  0.9.31 on, Switchboard makes sure of that before each message, even if you picked Auto in Antigravity. What your own Antigravity
+  rules or its **Tool Permission** setting allow still goes without a question. A Codex chat started
   from a chat that accepts edits can only read until you allow more, because Codex can't allow edits and still ask about commands.
 - **Reading**: Codex can read any file you can read on that computer without asking. Claude asks before it reads outside its
   folder. A Codex chat started from Claude can do the same, and you get no extra question about it.

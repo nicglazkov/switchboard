@@ -32,6 +32,10 @@ class ModelBase(ChatBase):
     def change(self, sid, **kw):
         return self.rpc('resume', sid=sid, relaunch=True, **kw)
 
+    def sets(self):
+        """What was set, but for the mode, which is set before each message (tests/test_agy_mode.py)."""
+        return [d for d in self.got('session/set_config_option') if d['params']['configId'] != 'mode']
+
     def texts(self):
         return [d['params']['prompt'][0]['text'] for d in self.got('session/prompt')]
 
@@ -86,7 +90,7 @@ class ChatModelTest(ModelBase):
         self.ok('say', sid=sid, text='hello')
         self.quiet(sid)
         self.assertEqual(self.runs(sid), ('gemini-4-neon', 'high'))
-        self.assertEqual(self.got('session/set_config_option') + self.got('session/set_model'), [])
+        self.assertEqual(self.sets() + self.got('session/set_model'), [])
 
     def test_without_an_effort_agy_picks_that(self):
         sid = self.start('hello', model='gemini-helium')
@@ -126,10 +130,10 @@ class ChatModelTest(ModelBase):
         self.quiet(sid)
         self.assertEqual(self.lines(sid), ['user: hello', 'text: You wrote: hello', 'user: more', 'text: You wrote: more'])
         self.assertEqual((self.runs(sid), len(self.got('session/new')), len(self.got('initialize'))), (('gemini-helium', 'low'), 1, 1))
-        n = len(self.got('session/set_config_option'))
+        n = len(self.sets())
         self.ok('say', sid=sid, text='again')
         self.quiet(sid)
-        self.assertEqual(len(self.got('session/set_config_option')), n, 'said once')
+        self.assertEqual(len(self.sets()), n, 'said once')
 
     def test_changed_while_nothing_runs_with_a_message(self):
         sid = self.start('hello')

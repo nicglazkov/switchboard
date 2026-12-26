@@ -103,6 +103,15 @@ class RunTest(ChatBase):
         r = self.ok('transcript', sid=sid)
         self.assertEqual((r['agent'], r['working']), ('antigravity', False))
 
+    def test_text_is_found_in_all_of_it(self):
+        sid = self.start('Where is the walrus?')
+        self.quiet(sid)
+        self.ok('say', sid=sid, text='more')
+        self.quiet(sid)
+        r = self.ok('transcript', sid=sid, find='the WALRUS')
+        self.assertEqual([(i['k'], i['text']) for i in r['items']], [('user', 'Where is the walrus?'), ('text', 'You wrote: Where is the walrus?')])
+        self.assertFalse(r['more'])
+
     def test_after_the_keeper_is_gone_the_next_message_just_goes_on(self):
         sid = self.start('hello')
         self.quiet(sid)
@@ -957,6 +966,7 @@ class CardTest(ChatBase):
         self.quiet_card(sid)
         lines = self.lines(sid)
         self.assertEqual((self.said_now(sid), lines.count(f'note: {self.sb.ACP_TWICE}'), 'note: stopped' in lines), (None, 1, True))
+        self.refused(sid, 'no')
         self.assertEqual(self.ok('asks', sid=sid)['asks'], [])
         self.ok('say', sid=sid, text='hello')
         until(lambda: self.lines(sid)[-1] == 'text: You wrote: hello', 'it goes on', 30)
@@ -968,6 +978,7 @@ class CardTest(ChatBase):
             sid = self.start('ask with ' + json.dumps({'call': call, 'raw': raw}))
             self.assertEqual(self.said(sid), 'o-reject_once', raw)
             self.assertIn(f'note: {self.sb.ACP_NO_AGAIN}', self.lines(sid))
+            self.refused(sid, 'no')
         sid, card = self.ask(call=call, raw='a stray line')
         time.sleep(0.5)
         self.assertTrue(self.answer(sid, card, 'allow')['ok'])
@@ -1108,6 +1119,11 @@ class CardTest(ChatBase):
         self.assertEqual(marked(sid), yes)
         self.ok('dismiss', sid=sid)
         self.assertIsNone(self.row(sid))
+
+    def refused(self, sid, why):
+        r = self.row(sid)
+        self.assertEqual((r['status'], r['state'], r.get('needs')), ('idle', 'blocked', self.sb.ACP_NO_LINES[why]))
+        self.assertEqual(fleet.derive(r, time.time())['activity'], 'needs')
 
     def test_the_switch_in_settings_is_enough_and_claudes_stays_off(self):
         (self.sb.SB_HOME / 'answer.on').unlink()
@@ -1276,6 +1292,7 @@ class CardTest(ChatBase):
         card = self.card(sid)
         self.quiet_card(sid)
         self.assertEqual((self.said_now(sid), f'note: {self.sb.ACP_NOBODY}' in self.lines(sid)), (None, True))
+        self.refused(sid, 'nobody')
         self.assertFalse(self.answer(sid, card, 'allow')['ok'])
 
     def test_a_yes_that_lands_at_the_last_second_counts(self):
@@ -1303,6 +1320,7 @@ class CardTest(ChatBase):
         sid = self.start('ask')
         self.quiet(sid)
         self.assertIn(f'note: {self.sb.ACP_TOLD_NO}', self.lines(sid))
+        self.refused(sid, 'no')
         self.on.add('acp_cards')
         self.sb.remember_identity({'options': {'acp_cards': True}})
         (self.sb.SB_HOME / 'answer.on').unlink()
@@ -1314,6 +1332,12 @@ class CardTest(ChatBase):
         self.assertEqual(list(self.sb._gate_dir().iterdir()), [])
         with mock.patch.object(self.sb, 'option', lambda k: k == 'acp_chats'):
             self.assertFalse(self.sb.option('acp_cards'))
+
+    def test_a_question_that_cannot_be_read_is_refused_and_the_chat_says_so(self):
+        sid = self.start('ask badly')
+        self.quiet(sid)
+        self.assertIn(f'note: {self.sb.ACP_GARBLED}', self.lines(sid))
+        self.refused(sid, 'no')
 
     def test_two_refused_questions_in_one_turn_are_explained_once(self):
         k = self.sb.AcpKeeper(self.start(''), None)
@@ -1331,6 +1355,7 @@ class CardTest(ChatBase):
             sid = self.start('ask')
             self.assertEqual(self.said(sid), 'o-reject_once')
         self.assertIn("refused without you. This computer couldn't write it down.", ' '.join(self.lines(sid)))
+        self.refused(sid, 'no')
         new = self.sb._gate_dir().with_name('asks-2')
         new.mkdir()
         shut_dir(self, new)

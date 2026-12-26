@@ -672,6 +672,14 @@ class Asked(SentBase):
         self.turn(status='idle', state='blocked')
         self.assertEqual((self.check()['state'], self.check()['question']), ('asked', 'Tell me which icon to use.'))
 
+    def test_an_agent_that_was_refused_permission_is_not_done(self):
+        needs = 'Antigravity asked for permission and was refused without you. The chat says why.'
+        for report in ('', 'I will run the tests now.'):
+            self.f.report = report
+            self.turn(status='idle', state='blocked', agent='antigravity', needs=needs)
+            c = self.check()
+            self.assertEqual((c['state'], c['question']), ('asked', needs), report)
+
     def test_it_needs_the_person_once_it_is_passed_on(self):
         self.asks()
         self.check()

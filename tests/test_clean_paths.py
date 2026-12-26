@@ -55,6 +55,21 @@ class CleanPathsTest(unittest.TestCase):
         self.assertIn((target, '/switchboard/target'), self.flags())
         self.assertEqual(oct((self.tmp / 'neutral').stat().st_mode & 0o777), '0o700')
 
+    def test_the_c_compiler_gets_the_names_only_where_asked(self):
+        r = self.run_in_work('clean_paths; env | grep ^CFLAGS || echo none')
+        self.assertEqual(r.stdout, 'none\n', r.stderr)
+        r = self.run_in_work('export CFLAGS_aarch64_apple_ios=-O2; clean_c_paths aarch64-apple-ios aarch64-apple-ios-sim; '
+                             'echo "$CFLAGS_aarch64_apple_ios"; echo "$CFLAGS_aarch64_apple_ios_sim"')
+        names = [f'-ffile-prefix-map={p}={n}' for p, n in
+                 ((self.home, '/build'), (f'{self.home}/.cargo', '/cargo'), (self.work, '/switchboard'))]
+        self.assertEqual([x.split() for x in r.stdout.splitlines()], [['-O2', *names], names], r.stderr)
+        self.assertIn('\nclean_c_paths "${TARGETS[@]}"\n', (SCRIPTS / 'build-mobile-ios.sh').read_text())
+
+    def test_the_c_compiler_cannot_take_a_folder_with_a_space(self):
+        odd = self.home / 'two words'
+        odd.mkdir()
+        self.assertNotEqual(self.run_in_work('clean_c_paths aarch64-apple-ios; echo built', cwd=odd).stdout, 'built\n')
+
     def test_a_folder_it_cannot_write_down_stops_the_build(self):
         odd = self.home / "casey's"
         odd.mkdir()

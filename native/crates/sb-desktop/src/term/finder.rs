@@ -169,7 +169,9 @@ impl TermTab {
             _ => chat.and_then(|s| s.acp()).map_or("Claude", |a| a.name()),
         };
         let sid = chat.map(|s| s.sid.clone()).or_else(|| self.sid.clone())?;
-        Some(Source { machine: self.machine.clone(), sid, agent, page: None })
+        let on = self.app.read(cx).snap.machine(&self.machine);
+        let whole = on.is_some_and(|m| m.features.iter().any(|f| f == "transcript_find"));
+        Some(Source { machine: self.machine.clone(), sid, agent, page: None, whole })
     }
 
     /// On each frame of a terminal: gives the bar what it has to look through, and takes the marks.
@@ -203,7 +205,7 @@ impl TermTab {
         let home = self.focus.clone();
         let (source, view, hay) = (self.find_source(cx), view(&self.term), self.finding.hay.clone());
         self.find.update(cx, |b, cx| {
-            (b.hidden, b.theme, b.home) = (false, Some(theme), Some(home));
+            (b.hidden, b.theme, b.home, b.cut) = (false, Some(theme), Some(home), false);
             b.source(source, cx);
             if wrote {
                 b.wrote();

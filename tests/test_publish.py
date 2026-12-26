@@ -161,7 +161,7 @@ class RenderTest(unittest.TestCase):
 
     def tool(self, *args):
         return subprocess.run([sys.executable, str(SCRIPTS / 'publish_render.py'), *args], capture_output=True, text=True,
-                              env=dict(os.environ, HOME=str(self.home)))
+                              env=dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)))
 
     def node(self, name, version):
         (self.home / name).mkdir()

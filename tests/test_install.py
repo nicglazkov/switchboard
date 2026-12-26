@@ -1,4 +1,4 @@
-import json, os, re, tempfile, unittest
+import json, os, re, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 from tests.helpers import fresh_sb, sb_options
@@ -23,7 +23,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(s['statusLine']['command'], 'python3 /h/.claude/switchboard/sb.py statusline')
         for ev in ('UserPromptSubmit', 'SessionStart', 'SessionEnd'):
             cmds = [h['command'] for g in s['hooks'][ev] for h in g['hooks']]
-            self.assertIn('python3 /h/.claude/switchboard/sb.py hook', cmds)
+            self.assertIn(self.sb._hook_cmd('python3', '/h/.claude/switchboard/sb.py', 'hook'), cmds)
         self.assertIn('other-tool start', [h['command'] for g in s['hooks']['SessionStart'] for h in g['hooks']])
         ss = [h for g in s['hooks']['SessionStart'] for h in g['hooks'] if 'sb.py' in h['command']][0]
         self.assertGreaterEqual(ss['timeout'], 120)
@@ -81,7 +81,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(s['statusLine']['command'], f'{own.as_posix()} {home}/.claude/switchboard/sb.py statusline')
         for ev in ('UserPromptSubmit', 'SessionStart', 'SessionEnd'):
             cmds = [h['command'] for g in s['hooks'][ev] for h in g['hooks'] if 'sb.py' in h['command']]
-            self.assertEqual(cmds, [f'{own.as_posix()} {home}/.claude/switchboard/sb.py hook'], ev)
+            self.assertEqual(cmds, [self.sb._hook_cmd(own.as_posix(), f'{home}/.claude/switchboard/sb.py', 'hook')], ev)
         mcp = json.loads((self.home / '.claude.json').read_text())['mcpServers']['switchboard']
         self.assertEqual(mcp['command'], own.as_posix())
         # and uninstall still knows its own hooks when they are written that way
@@ -93,8 +93,53 @@ class InstallTest(unittest.TestCase):
     def test_a_home_folder_with_a_space_quotes_the_python_too(self):
         s = self.sb.merge_settings({}, '/Users/Example User/.claude/switchboard/sb.py', '/Users/Example User/.local/share/switchboard/python/bin/python3')
         cmd = s['hooks']['SessionStart'][0]['hooks'][0]['command']
-        self.assertEqual(cmd, '"/Users/Example User/.local/share/switchboard/python/bin/python3" "/Users/Example User/.claude/switchboard/sb.py" hook')
+        self.assertTrue(cmd.endswith(' "/Users/Example User/.claude/switchboard/sb.py" hook'), cmd)
+        self.assertIn('"/Users/Example User/.local/share/switchboard/python/bin/python3" ', cmd)
         self.assertTrue(self.sb._sb_hook(cmd))
+
+    def test_a_hook_whose_file_is_gone_lets_the_message_through(self):
+        d, chat = Path(self.tmp) / 'a folder', Path(self.tmp) / 'chat'
+        d.mkdir(), chat.mkdir()
+        for name in ('os', 'runpy', 'json'):  # what lies in the chat's folder is never run
+            (chat / f'{name}.py').write_text('raise SystemExit(9)\n')
+        f = d / 'sb.py'
+        exe = Path(sys.executable).as_posix()
+        shells = [lambda c: {'args': c, 'shell': True}]
+        if os.name == 'nt':  # Claude Code takes Git Bash or PowerShell there, and Codex cmd
+            shells += [lambda c, s=s: {'args': [s, a, c]} for s, a in ((shutil.which('powershell'), '-Command'), (shutil.which('bash', path='C:/Program Files/Git/bin'), '-c')) if s]
+        for win in (False, True) if os.name != 'nt' else (True,):
+            with mock.patch.object(self.sb, 'IS_WIN', win):
+                cmds = {v: self.sb._hook_cmd(exe, str(f), v) for v in ('hook', 'hook-ask', 'codex-hook')}
+            for shell in shells:
+                for verb, cmd in cmds.items():
+                    if ' ' in exe and shell is not shells[0]:
+                        continue
+                    run = lambda: subprocess.run(**shell(cmd), cwd=chat, input='said', capture_output=True, text=True, timeout=60)  # noqa: E731
+                    f.unlink(missing_ok=True)
+                    r = run()
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''), cmd)
+                    f.write_text('import json, os, sys\nif __name__ == "__main__":\n    print(sys.argv[1:], os.path.basename(__file__), sys.stdin.read())\n    sys.exit(3)\n')
+                    r = run()
+                    self.assertEqual((r.stdout.strip(), r.returncode if shell is shells[0] else 3), (f"['{verb}'] sb.py said", 3), (cmd, r.stderr))
+
+    def test_an_update_writes_the_new_hooks_once_and_uninstall_knows_both(self):
+        self.sb.install(home=self.home)
+        s = json.loads(self.settings.read_text())
+        new = s['hooks']['Stop'][0]['hooks'][0]['command']
+        old = 'python3 /h/.claude/switchboard/sb.py hook'
+        s['hooks']['Stop'][0]['hooks'][0]['command'] = old
+        self.settings.write_text(json.dumps(s))
+        self.sb.install(home=self.home)
+        first = self.settings.read_text()
+        self.assertEqual([h['command'] for g in json.loads(first)['hooks']['Stop'] for h in g['hooks']], [new])
+        self.sb.install(home=self.home)
+        self.assertEqual(self.settings.read_text(), first)
+        self.assertTrue(self.sb._is_sb_codex_hook(new.replace(' hook', ' codex-hook')) and self.sb._is_sb_codex_hook('python3 /h/sb.py codex-hook'))
+        for cmd in (new, old):
+            s['hooks']['Stop'][0]['hooks'][0]['command'] = cmd
+            self.settings.write_text(json.dumps(s))
+            self.sb.uninstall(home=self.home)
+            self.assertNotIn('sb.py', self.settings.read_text())
 
     def test_dry_run_changes_nothing(self):
         before = self.settings.read_text()

@@ -3,7 +3,6 @@ are stand-ins that write down what they were given. ssh and gh are stand-ins too
 import importlib.util
 import json
 import os
-import pty
 import re
 import shutil
 import signal
@@ -146,7 +145,7 @@ def openssl3():
                           capture_output=True).returncode == 0
 
 
-@unittest.skipUnless(shutil.which('git') and shutil.which('bash') and openssl3(), 'needs git, bash and OpenSSL 3')
+@unittest.skipUnless(os.name != 'nt' and shutil.which('git') and shutil.which('bash') and openssl3(), 'needs macOS or Linux, git, bash and OpenSSL 3')
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
@@ -244,6 +243,7 @@ class ReleaseTest(unittest.TestCase):
 
     def approve(self, typed, *args, **env):
         """In a terminal, the way a person does it."""
+        import pty  # (Windows has none)
         master, slave = pty.openpty()
         p = subprocess.Popen(self.cmd('approve', *args), env={**self.env, **env}, stdin=slave, stdout=slave, stderr=subprocess.PIPE, cwd=self.tmp)
         os.close(slave)

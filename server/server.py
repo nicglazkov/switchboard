@@ -21,6 +21,7 @@ import notes as notes_mod  # noqa: E402
 import notesfeed as notesfeed_mod  # noqa: E402
 import options as options_mod  # noqa: E402
 import addresses as addresses_mod  # noqa: E402
+import bonjour as bonjour_mod  # noqa: E402
 import keys as keys_mod  # noqa: E402
 import homestate  # noqa: E402
 import logfile  # noqa: E402
@@ -339,9 +340,9 @@ class ServerConfig:
         # Whether another computer can reach this server by address at all. Not in "only", and not when server.json
         # was lost (bind is 127.0.0.1 then, see above).
         self.local_only = self.keys == keys_mod.ONLY or self.status == durable.BROKEN
-        self.announce = not self.local_only  # Bonjour (main): nothing to find when nothing answers by address
         self.bind = ['127.0.0.1'] if self.keys == keys_mod.ONLY else self._bind(d['bind'], raw)
         self.origins = d['origins']
+        self.announce = not self.local_only and bonjour_mod.reachable(self)  # Bonjour (main): nothing to find when nothing answers by address
         self.hosts = set(h.lower() for h in d['hosts']) | set(LOCAL_HOSTS)
         self.allow = set(ALLOW_DEFAULT if d.get('allow') is None else d['allow']) & ALLOW_KINDS
         self.any_peer = PEER_ANY in [p.strip().lower() for p in d['peers']]
@@ -3570,6 +3571,13 @@ class App:
             around = [k for k in ('at', 'from') if (query or {}).get(k, [''])[0]]  # a search result's place, and on from there
             if around and 'search' not in (self.fleet.state.get(name, {}).get('features') or []):
                 raise HttpError(409, f'Update Switchboard on {self._label(name)} to open a chat at one message.')
+            find = (query or {}).get('find', [''])[0]  # only what holds this text, out of the whole chat, a step at a time
+            if find:
+                if 'transcript_find' not in (self.fleet.state.get(name, {}).get('features') or []):
+                    raise HttpError(409, f'Update Switchboard on {self._label(name)} to find text in all of a long chat.')
+                if len(find) > 400 or not find.strip():
+                    raise HttpError(400, 'bad text to find')
+                req['find'] = find
             for k in ('before', 'after', *around):
                 v = (query or {}).get(k, [''])[0]
                 if v:
@@ -4438,15 +4446,14 @@ def load_push(cfg, recipient=None):
 
 
 def announce(server_cfg, how=None):
-    """Announces the server on the local network (bonjour.py), unless nothing there could reach it: keys only, or
-    a server.json that was lost. How it was announced, or None."""
+    """Announces the server on the local network (bonjour.py), unless nothing there could reach it: keys only,
+    a server.json that was lost, or one that listens on 127.0.0.1 and names no other address. How it was announced, or None."""
     if not server_cfg.announce:
         log('bonjour: not announced, because this server answers this computer only'
             + (' (keys only)' if server_cfg.keys == keys_mod.ONLY else ''))
         return None
     if how is None:
-        import bonjour  # noqa: E402  the iPhone app finds the server on the network
-        how = bonjour.announce
+        how = bonjour_mod.announce  # the iPhone app finds the server on the network
     return how(PORT, server_cfg, log)
 
 

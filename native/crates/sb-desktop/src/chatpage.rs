@@ -15,7 +15,7 @@ use gpui::{
 use gpui_base::input::{InputEvent, TextareaState};
 use sb_core::CoreError;
 use sb_core::accounts::Agent;
-use sb_core::find::{Hay, Hit, Hits};
+use sb_core::find::{Hay, Hit, Hits, is_cut};
 use sb_core::model::Lamp;
 use sb_core::talk::{self, ApiRequest, Choice, Outcome, Page, Row, SendState, ToolState};
 
@@ -54,6 +54,8 @@ struct Finding {
     /// What the page held when its text was copied.
     span: Option<(u64, u64, usize)>,
     hay: Option<Arc<Hay>>,
+    /// Some of it is shown without its middle.
+    cut: bool,
     /// The search the marks are of, and where the page began then: older messages move every row.
     of: Option<(Arc<Hits>, Option<usize>, u64)>,
     /// For each part of a row: the first and last letter of its matches, and which is the current one.
@@ -487,6 +489,7 @@ impl ChatPage {
         let span = self.page.span();
         if self.finding.span.replace(span) != Some(span) {
             let mut hay = Hay::default();
+            self.finding.cut = false;
             for (n, row) in self.page.rows().iter().enumerate() {
                 let n = n as i64 * PARTS;
                 match row {
@@ -496,6 +499,7 @@ impl ChatPage {
                         // (the command is often the line itself)
                         for (part, t) in [(CMD, cmd.filter(|c| c != what)), (OUT, *out)] {
                             if let Some(t) = t {
+                                self.finding.cut |= is_cut(t);
                                 hay.text(n + part, t);
                             }
                         }
@@ -508,7 +512,7 @@ impl ChatPage {
         let source = source.map(|s| Source { page: Some(self.page.before()), ..s });
         let hay = self.finding.hay.clone();
         bar.update(cx, |b, cx| {
-            (b.hidden, b.theme) = (false, None);
+            (b.hidden, b.theme, b.cut) = (false, None, self.finding.cut);
             b.source(source, cx);
             if let Some(h) = hay {
                 b.text(h, None, cx);
@@ -1411,7 +1415,8 @@ mod tests {
             );
             let bar = cx.new(|cx| FindBar::new(p.app.clone(), cx));
             let (machine, sid) = (p.machine.clone(), p.sid.clone());
-            p.find = Some((bar.clone(), Some(Source { machine, sid, agent: "Antigravity", page: None }), 0.));
+            p.find =
+                Some((bar.clone(), Some(Source { machine, sid, agent: "Antigravity", page: None, whole: false }), 0.));
             cx.subscribe(&bar, |p, _, ev: &crate::find::FindEvent, cx| {
                 if let crate::find::FindEvent::Go { asked } = ev {
                     p.find_go(*asked, cx);

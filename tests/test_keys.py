@@ -6,7 +6,7 @@ from tempfile import mkdtemp
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-import downloads, fleet, keys, nodes, server  # noqa: E402
+import bonjour, downloads, fleet, keys, nodes, server  # noqa: E402
 
 DAY = 86400
 NOW = 1_800_000_000.0
@@ -147,6 +147,35 @@ class ModeTest(unittest.TestCase):
         self.assertIsNone(r)
         self.assertEqual(len(told), 2, 'keys only: nothing is announced')
         self.assertIn('not announced', said)
+
+    def test_a_server_that_listens_on_this_computer_only_starts_no_announcing_program(self):
+        ran = []
+
+        def how(port, cfg, log):  # the real code, with a stand-in for the program that announces
+            return bonjour.announce(port, cfg, log, which=lambda t: '/x/' + t if t == 'dns-sd' else None,
+                                    popen=lambda args, **kw: ran.append(args[-1]) or mock.Mock(poll=lambda: 0), zeroconf=lambda: (None, None))
+        self.addCleanup(bonjour.stop)
+
+        def said(**kw):
+            ran.clear()
+            c, _ = config(**kw)
+            r, text = quiet(server.announce, c, how)
+            self.assertEqual((c.announce, bool(ran)), (r is not None, r is not None), kw)
+            return ran[0] if ran else text
+        here = ['http://127.0.0.1:8130', 'http://localhost:8130', 'http://[::1]:8130', 'http://0.0.0.0:8130']
+        for bind in (['127.0.0.1'], 'localhost', ['::1'], ['127.0.0.1', '::1'], ['::ffff:127.0.0.1']):
+            for origins in ([], here, ['studio', 'http://[bad']):
+                self.assertIn('answers this computer only', said(bind=bind, origins=origins))
+        # an address named on purpose is one something passes on: a proxy, or Tailscale
+        for o in ('https://studio.tail1234.ts.net', 'http://100.64.0.5:8130', 'https://home.example.org', 'http://192.0.2.10:8130'):
+            self.assertEqual(said(bind=['127.0.0.1'], origins=here + [o]), 'url=' + o)
+        # and one that listens on the network is announced as before
+        for bind in (['0.0.0.0'], ['::'], ['192.0.2.10'], ['127.0.0.1', '192.0.2.10'], ['100.64.0.5'], []):
+            self.assertEqual(said(bind=bind), 'url=http://10.0.0.5:8130')
+            self.assertRegex(said(bind=bind, origins=here), r'^url=http://[^/]+\.local:8130$')
+        d = Path(mkdtemp())
+        first, _ = quiet(server.ServerConfig, d / 'cfg', d / 'state', local=lambda: ['10.0.0.9'])
+        self.assertTrue(first.announce, 'what every installer starts with')
 
 
 class HelperServersTest(unittest.TestCase):

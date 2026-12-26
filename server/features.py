@@ -3279,7 +3279,8 @@ class Dispatch:
             rec.update(seen_use=last_use(row), note='It was stopped before it finished. The report is the last thing it wrote.')
         elif (closing_question(last) or (live and state == 'blocked')  # blocked: Claude Code's own word for it
               or (rec['state'] == 'asked' and rec.get('question') and last.strip().endswith(rec['question']))):
-            words = closing_question(last) or last.strip().rsplit('\n\n', 1)[-1][-QUESTION_MAX:]
+            told = row.get('needs') if row.get('agent') in fleet_mod.ACP and state == 'blocked' else None  # it was refused something
+            words = closing_question(last) or told or last.strip().rsplit('\n\n', 1)[-1][-QUESTION_MAX:]
             self._ask(rec, now, 'report', words, last_use(row))
         else:
             self._over(rec, 'done', now)

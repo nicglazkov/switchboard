@@ -139,6 +139,13 @@ def turn(rid, sid, text):
         (DIR / f'{sid}.model').write_text('gemini-helium-low')
         update(sid, 'config_option_update', configOptions=settings(sid))
         say(sid, 'On another one')
+    elif text.startswith('mode '):  # it goes into that one by itself, and says so in one of the two ways
+        mode(sid, text.split()[1])
+        update(sid, *(['current_mode_update'] if text.endswith('alone') else ['config_option_update']),
+               **({'currentModeId': mode(sid)} if text.endswith('alone') else {'configOptions': settings(sid)}))
+        if not text.startswith(('mode plan', 'mode default')):
+            stop.wait()
+            end = 'cancelled'
     elif text.startswith('updates '):  # these, as JSON: [[kind, fields]]
         for kind, kw in json.loads(text[8:]):
             update(sid, kind, **kw)
@@ -213,14 +220,25 @@ def settings(sid):
     base, effort = split(runs(sid))
     pick = lambda i, now, vals: {'id': i, 'category': i, 'type': 'select', 'currentValue': now, 'options': [{'value': v, 'name': v} for v in vals]}
     levels = [e for b, e in (split(i) for i, _ in offered()) if b == base and e]
-    return [pick('model', base, dict.fromkeys(split(i)[0] for i, _ in offered()))] + ([pick('thought_level', effort, levels)] if levels else [])
+    modes = [] if (DIR / 'no-modes').exists() else [pick('mode', mode(sid), ['default', 'accept-edits', 'auto', 'plan'])]
+    if BE in ('no models', 'old models'):
+        return modes
+    return modes + [pick('model', base, dict.fromkeys(split(i)[0] for i, _ in offered()))] + ([pick('thought_level', effort, levels)] if levels else [])
+
+
+def mode(sid, new=None):
+    """The mode that chat is in. It starts in auto, as Google says of agy, and keeps it when it is opened again, which is worse than agy."""
+    f = DIR / f'{sid}.mode'
+    if new:
+        f.write_text(new)
+    return f.read_text() if f.exists() else 'auto'
 
 
 def opened(sid):
     if BE == 'no models':
-        return {}
+        return {'configOptions': settings(sid)}
     return {'models': {'currentModelId': runs(sid), 'availableModels': [{'modelId': i, 'name': n} for i, n in offered()]},
-            **({'configOptions': settings(sid)} if BE != 'old models' else {})}
+            'configOptions': settings(sid)}
 
 
 def choose(rid, sid, full, reply):
@@ -231,6 +249,7 @@ def choose(rid, sid, full, reply):
     if full not in [i for i, _ in offered()]:
         return send(id=rid, error={'code': -32602, 'message': 'Unknown model ID'})
     (DIR / f'{sid}.model').write_text(full)
+    mode(sid, 'auto')  # (the worst that a change of model could do)
     if BE != 'old models':
         update(sid, 'config_option_update', configOptions=settings(sid))
     send(id=rid, result={'configOptions': settings(sid)} if reply else {})
@@ -291,6 +310,10 @@ def handle(d):
         send(id=rid, result=opened(sid))
     elif m == 'session/set_model' and BE != 'no models':
         choose(rid, sid, p['modelId'], False)
+    elif m == 'session/set_config_option' and p['configId'] == 'mode':
+        if not (DIR / 'mode-stuck').exists():
+            mode(sid, p['value'])
+        send(id=rid, result={'configOptions': settings(sid)})
     elif m == 'session/set_config_option' and BE not in ('no models', 'old models'):
         base, effort = split(runs(sid))
         if p['configId'] == 'thought_level':

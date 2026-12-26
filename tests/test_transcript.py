@@ -343,6 +343,77 @@ class TranscriptTest(RpcBase):
         self.assertEqual([round(x) for x in wrote], [0, 60, 80, 140, 90020])
         self.assertEqual(self.sb._jget(p)['sids'], [SID])
 
+    def find(self, q, **kw):
+        """All of it, step by step: [(kind, text)], how many answers it took, the last one."""
+        got, n, r = [], 0, None
+        while r is None or r['more']:
+            r = self.read(find=q, **(kw if r is None else dict(kw, before=r['start'])))
+            got, n = [(i['k'], i.get('text') or i.get('out') or i.get('cmd')) for i in r['items']] + got, n + 1
+            self.assertLess(n, 500)
+        return got, n, r
+
+    def test_find_reaches_the_first_message_and_what_an_answer_shortens(self):
+        rows = [user('2026-10-01T00:00:01Z', 'The Walrus came first', uuid='u0')]
+        rows += [entry('assistant', '2026-10-01T00:00:02Z', uuid=f't{n}', message={'content': [{'type': 'text', 'text': f'{n} ' + 'x' * 4000}]})
+                 for n in range(600)]
+        rows += [tool('2026-10-01T00:00:03Z', 'Bash', {'command': 'cat log'}, 'tu1'),
+                 result('2026-10-01T00:00:04Z', 'tu1', 'a\n' * 20_000 + 'one walrus\n' + 'b\n' * 20_000)]
+        self.write(rows)
+        with mock.patch.object(self.sb, 'CHAT_FIND_S', 0):  # a window an answer
+            got, n, _ = self.find('waLRus')
+        self.assertEqual([k for k, _ in got], ['user', 'result'])
+        self.assertEqual(got[0][1], 'The Walrus came first')
+        self.assertIn('\none walrus\n', got[1][1])
+        self.assertLess(len(got[1][1]), 1000)
+        self.assertGreater(n, 3)
+        self.assertNotIn('walrus', self.read()['items'][-1]['out'])
+        self.assertIn('[...]', self.read()['items'][-1]['out'], 'only looking reads texts whole')
+
+    def test_find_sees_text_as_the_app_does(self):
+        self.write([user('2026-10-01T00:00:01Z', 'ÄPFEL and two\nlines, 你好 world', uuid='u1'),
+                    entry('assistant', '2026-10-01T00:00:02Z', uuid='t1', message={'content': [{'type': 'text', 'text': 'Run **car**go `te`st, 2 ** 3, ΟΔΟΣ'}]}),
+                    tool('2026-10-01T00:00:03Z', 'Bash', {'command': 'cargo test'}, 'tu1')])
+        for q, kinds in (('äpfel', ['user']), ('two lines', ['user']), ('你好', ['user']), ('cargo test', ['text', 'tool']), ('2 ** 3', ['text']),
+                         ('οδοσ', ['text']), ('nothing like it', []), ('timestamp', [])):
+            self.assertEqual([k for k, _ in self.find(q)[0]], kinds, q)
+        self.assertEqual(self.find('cargo test')[0][1][1], 'cargo test')
+        said = ['take the red\nbox away', '- take the red\n  box away', 'take the red \nbox away', 'a red [...] box (red.box)']
+        self.write([user('2026-10-01T00:00:01Z', t, uuid=f'u{n}') for n, t in enumerate(said)])
+        for q, want in (('red box', said[:3]), ('red box away', said[:3]), ('RED.box', said[3:]), ('red [...]', said[3:])):
+            got, _, r = self.find(q)
+            self.assertEqual([t for _, t in got], want, q)
+            self.assertNotIn('left_out', r, q)
+
+    def test_find_says_when_a_text_was_too_long_to_read_whole(self):
+        for name, end in (('the last', []), ('not the last', [user('2026-10-01T00:00:05Z', 'more', uuid='u5')])):
+            self.write([user('2026-10-01T00:00:01Z', 'hi', uuid='u1'), tool('2026-10-01T00:00:03Z', 'Bash', {'command': 'cat log'}, 'tu1'),
+                        result('2026-10-01T00:00:04Z', 'tu1', 'a b\n' * 350_000 + 'walrus\n' + 'a b\n' * 350_000)] + end)
+            r = self.read(find='walrus')
+            self.assertEqual((r['items'], r.get('left_out')), ([], True), name)
+        # a picture has no text to miss
+        pic = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'iVBORw0K' * 300_000}}
+        self.write([user('2026-10-01T00:00:01Z', 'hi', uuid='u1'), result('2026-10-01T00:00:04Z', 'tu1', [pic])])
+        self.assertNotIn('left_out', self.read(find='walrus'))
+
+    def test_find_reads_on_from_what_it_has_seen(self):
+        rows = [user('2026-10-01T00:00:01Z', 'one walrus', uuid='u1')]
+        self.write(rows)
+        end = self.read(find='walrus')['end']
+        self.assertEqual(self.read(find='walrus', after=end)['items'], [])
+        p = self.write(rows + [user('2026-10-01T00:00:02Z', 'two walrus', uuid='u2')])
+        r = self.read(find='walrus', after=end)
+        self.assertEqual(([i['text'] for i in r['items']], r['end']), (['two walrus'], p.stat().st_size))
+        self.assertTrue(self.read(find='walrus', after=end + 1).get('reset'))
+
+    def test_find_keeps_an_answer_small_and_says_what_it_left_out(self):
+        self.write([user('2026-10-01T00:00:01Z', 'e' * 100_000, uuid='u1')])
+        r = self.read(find='e')
+        self.assertTrue(r['left_out'])
+        self.assertLess(len(r['items'][0]['text']), 30_000)
+        for bad in ('', '  ', 'x' * 401, 5):
+            r = self.sb.rpc({'verb': 'transcript', 'sid': SID, 'find': bad}, NOW, agents=[])
+            self.assertFalse(r.get('ok'), bad)
+
     def test_bad_requests_are_refused(self):
         self.write([user('2026-10-01T00:00:01Z', 'hi')])
         for bad in ({'sid': 'nope'}, {'before': -1}, {'after': '5'}, {'before': True}, {'sid': '9' * 8 + '-1111-2222-3333-' + '4' * 12}):

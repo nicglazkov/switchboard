@@ -551,7 +551,7 @@ class WindowsScripts(unittest.TestCase):
 
     def test_the_command_has_the_same_words_as_on_a_mac_or_linux(self):
         ctl = self.text('switchboard.ps1')
-        sh = (INSTALL / 'switchboard').read_text()
+        sh = self.text('switchboard')
         for said in ('  downloads  not served (keys only)',
                      '  keys       on: computers connect with a key or by address',
                      '  keys       only: computers connect with a key, and the ports are closed to the network',
@@ -593,13 +593,13 @@ class WindowsScripts(unittest.TestCase):
         # it listens for the computers linked to it, as on a Mac or Linux
         self.assertIn('if (-not $listen) { $listen = "0.0.0.0:$HubPort" }', inst)
         self.assertIn('Task \'SwitchboardHub\' """$HubExe""" (Join-Path $Logs \'hub.log\') "set ""SWITCHBOARD_HUB_LISTEN=$listen"" && "', inst)
-        self.assertIn('listen=${listen:-0.0.0.0:8132}', (INSTALL / 'install-server.sh').read_text())
+        self.assertIn('listen=${listen:-0.0.0.0:8132}', self.text('install-server.sh'))
         # stopped by where its program is, so another hub on this PC is left alone; a node it did not start too
         self.assertIn("Where-Object { $_.ExecutablePath -and ($exes -contains $_.ExecutablePath) }", ctl)
         self.assertIn('$exes = @($HubExe); if ($ByHand) { $exes += $NodeExe }', ctl)
         self.assertIn('if (Test-Path $HubExe) { Write-Host "  hub        http://127.0.0.1:$HubPort  $(Up "http://127.0.0.1:$HubPort/healthz")" }', ctl)
         self.assertIn("else { Write-Host '  hub        not installed (terminals and linked computers are off)' }", ctl)
-        self.assertIn('echo "  hub        not installed (terminals and linked computers are off)"', (INSTALL / 'switchboard').read_text())
+        self.assertIn('echo "  hub        not installed (terminals and linked computers are off)"', self.text('switchboard'))
         # the firewall line names the hub's port when there is a hub
         self.assertIn('$fw = if ($HasHub) { "$Port,$DlPort,$HubPort" } else { "$Port,$DlPort" }', inst)
 
@@ -609,7 +609,7 @@ class WindowsScripts(unittest.TestCase):
         self.assertLess(inst.index('foreach ($l in Get-Content $EnvFile)'), inst.index('$Port = if'))
         self.assertLess(inst.index("(Join-Path $Base 'SwitchboardHub.vbs') -ErrorAction SilentlyContinue)\" -match"), inst.index("Task 'SwitchboardHub'"))
         self.assertIn("if (-not $only) { $said = @(Ctl-Out @('keys', 'on')) }", inst)
-        for text in (inst, (INSTALL / 'install-server.sh').read_text()):
+        for text in (inst, self.text('install-server.sh')):
             self.assertIn('Keys only is on here and stays on.', text)
 
     def test_the_node_builds_go_in_the_downloads_and_this_pc_links_itself(self):
@@ -618,7 +618,7 @@ class WindowsScripts(unittest.TestCase):
         self.assertIn("foreach ($d in @($NodeDir, (Join-Path $Repo 'native\\dist'))) {", inst)
         self.assertIn("$said = @(Ctl-Out @('link', '--first'))", inst)
         self.assertIn('if ($HasHub -and -not $NoLink) {', inst)
-        sh, unix_ctl = (INSTALL / 'install-server.sh').read_text(), (INSTALL / 'switchboard').read_text()
+        sh, unix_ctl = self.text('install-server.sh'), self.text('switchboard')
         for said in ('This computer is linked to its own server, so its chats show on the board.',
                      'This server has other computers already, so this one was not linked. To link it too, run: ',
                      'This computer could not be linked to its own server:',
@@ -675,14 +675,14 @@ class WindowsScripts(unittest.TestCase):
         self.assertIn('cargo build --config $cleanPaths --release --locked -q -p sb-node -p sb-hub', build)
         self.assertIn("foreach ($b in 'switchboard-node', 'switchboard-hub') {", build)
         self.assertIn("foreach ($b in 'Switchboard', 'switchboard-node', 'switchboard-hub', 'switchboard-install') {", build)
-        self.assertIn('scp -q "$H:$D/dist/switchboard-hub.exe" dist/switchboard-hub.exe', (native / 'build-windows.sh').read_text())
-        self.assertIn("'switchboard-hub.exe'", (INSTALL / 'pack-server-kit.sh').read_text())
+        self.assertIn('scp -q "$H:$D/dist/switchboard-hub.exe" dist/switchboard-hub.exe', (native / 'build-windows.sh').read_text(encoding='utf-8'))
+        self.assertIn("'switchboard-hub.exe'", self.text('pack-server-kit.sh'))
         for text in (self.text('install-server.ps1'), self.text('switchboard.ps1'), build):
             for bad in (chr(0x2014), '!\n'):
                 self.assertNotIn(bad, text)
 
     def test_the_agent_installer_pairs_with_a_code_or_a_link(self):
-        ps, sh = self.text('install-agent.ps1'), (INSTALL / 'install-agent.sh').read_text()
+        ps, sh = self.text('install-agent.ps1'), self.text('install-agent.sh')
         self.assertIn("$pairArgs = @('pair', $Pair)", ps)
         self.assertIn('& $exe relay $Relay', ps)
         for flag, said in (('-Pair', "takes the code or the link that \"switchboard code\" printed on the home computer"),

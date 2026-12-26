@@ -655,7 +655,8 @@ class HookCommandQuotingTest(AgentCase):
         sb_path = 'C:\\Users\\you two\\.claude\\switchboard\\sb.py'
         s = self.sb.merge_settings({}, sb_path, 'C:/Program Files/Python313/python.exe')
         cmd = s['hooks']['Stop'][0]['hooks'][0]['command']
-        self.assertEqual(cmd, '"C:/Program Files/Python313/python.exe" "C:/Users/you two/.claude/switchboard/sb.py" hook')
+        run = '"C:/Program Files/Python313/python.exe"', '"C:/Users/you two/.claude/switchboard/sb.py"'
+        self.assertEqual(cmd, f'{run[0]} -c "{self.sb.HOOK_BOOT}" {run[1]} hook' if self.sb.IS_WIN else f'[ ! -f {run[1]} ] || exec {run[0]} {run[1]} hook')
         again = self.sb.merge_settings(s, sb_path, 'C:/Program Files/Python313/python.exe')
         self.assertEqual(len(again['hooks']['Stop']), 1, 'installing again replaces it')
         self.assertEqual(self.sb.merge_settings({}, '/h/sb.py', 'python3')['statusLine']['command'], 'python3 /h/sb.py statusline')
@@ -738,6 +739,7 @@ class InstallLineTempFileTest(unittest.TestCase):
             self.assertTrue(line.startswith('n=$(mktemp) && '), line)
             self.assertNotIn('/tmp/switchboard-node', line)
 
+    @unittest.skipIf(os.name == 'nt', 'the line for macOS and Linux')
     def test_the_line_runs_in_sh(self):
         import subprocess
         (self.cfg / 'downloads.json').write_text('{"url": "http://127.0.0.1:9/app"}')  # nothing listens: curl fails first

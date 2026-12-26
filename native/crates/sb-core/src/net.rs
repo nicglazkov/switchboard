@@ -1591,6 +1591,23 @@ impl Client {
         self.get_json(&format!("/api/transcript/{}/{}{at}", enc(machine), enc(sid)))
     }
 
+    /// The same, only what holds this text, out of the whole chat (a computer with `transcript_find`).
+    pub fn find_in_chat(
+        &self,
+        machine: &str,
+        sid: &str,
+        text: &str,
+        after: Option<u64>,
+        before: Option<u64>,
+    ) -> Result<crate::talk::ApiTranscript, CoreError> {
+        let at = match (after, before) {
+            (Some(n), _) => format!("&after={n}"),
+            (None, Some(n)) => format!("&before={n}"),
+            (None, None) => String::new(),
+        };
+        self.get_json(&format!("/api/transcript/{}/{}?find={}{at}", enc(machine), enc(sid), enc(text)))
+    }
+
     /// GET /api/todo/<machine>/<sid>
     pub fn todo(&self, machine: &str, sid: &str) -> Result<crate::todo::ApiList, CoreError> {
         self.get_json(&format!("/api/todo/{}/{}", enc(machine), enc(sid)))

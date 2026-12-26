@@ -46,6 +46,7 @@ done
 
 start=$(date +%s)
 . scripts/clean-paths.sh; clean_paths  # no local folders in the library
+clean_c_paths "${TARGETS[@]}"
 for t in "${TARGETS[@]}"; do
   cargo build --config target/clean-paths.toml --locked --profile "$PROFILE" -p sb-mobile --lib --target "$t"
 done

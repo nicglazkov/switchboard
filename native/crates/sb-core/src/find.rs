@@ -282,6 +282,13 @@ pub struct Block {
 pub struct Slab {
     pub blocks: Vec<Block>,
     pub hay: Hay,
+    /// One of its texts is here without its middle.
+    pub cut: bool,
+}
+
+/// The computer left out the middle of this text (sb.py, CHAT_CUT).
+pub fn is_cut(text: &str) -> bool {
+    text.contains("\n[...]\n")
 }
 
 /// Text as the agents show it: the marks for bold and code don't show.
@@ -323,6 +330,7 @@ pub fn slab(items: &[ApiItem], agent: &str) -> Slab {
             "result" => [&i.out, &None, &None, &None, &None, &None],
             _ => [&i.text, &i.paste, &None, &None, &None, &None],
         };
+        s.cut |= parts.iter().any(|p| p.as_deref().is_some_and(is_cut));
         let mut text = String::new();
         for p in parts.into_iter().flatten().map(|p| plain(p.trim())) {
             // (a tool's line often says its command again)
