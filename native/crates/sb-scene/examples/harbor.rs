@@ -9,6 +9,7 @@ use sb_scene::camera::Camera;
 use sb_scene::gpu::Gpu;
 use sb_scene::harbor::{self, Agent, Chat, Computer, Doing, Hand, Harbor, Kind, Season, What};
 use sb_scene::live::Live;
+use sb_scene::scene::Scene;
 use sb_scene::stage::{Draw, Pass, Play, SOFT};
 use sb_scene::{News, View};
 
@@ -26,8 +27,39 @@ fn made(computers: usize, chats: usize) -> Harbor {
         agent: agents[i % 3],
         computer: id((i * 7 + i / 5) % computers),
         doing: doing[i % 10],
+        under: None,
     };
-    Harbor { computers: (0..computers).map(one).collect(), chats: (0..chats).map(chat).collect(), ..Default::default() }
+    // Every other ship has boats, up to three. The last one of a ship with three needs you now and then.
+    let boat = |i: usize, j: usize| Chat {
+        id: format!("chat {i}, {j}"),
+        under: Some(format!("chat {i}")),
+        doing: if j == 2 && i % 4 == 1 { NeedsYou } else { doing[(i + j) % 3 + 1] },
+        ..chat(i)
+    };
+    let boats = (0..chats).step_by(2).flat_map(|i| (0..=i / 2 % 3).map(move |j| (i + 1, j))).filter(|b| b.0 < chats);
+    let all = (0..chats).map(chat).chain(boats.map(|(i, j)| boat(i, j))).collect();
+    Harbor { computers: (0..computers).map(one).collect(), chats: all, ..Default::default() }
+}
+
+/// Three ships at sea, in front and at the jetty, with 1, 3 and 9 sub-chats. One of the 9 needs you.
+fn subs() -> Harbor {
+    use Doing::*;
+    let mut h = made(2, 0);
+    let chat = |id: String, doing, under| Chat {
+        title: id.clone(),
+        id,
+        agent: Agent::Claude,
+        computer: "computer 1".into(),
+        doing,
+        under,
+    };
+    for (n, doing) in [(1usize, Working), (3, Idle), (9, Working)] {
+        let ship = format!("ship {n}");
+        h.chats.push(chat(ship.clone(), doing, None));
+        let does = |i: usize| if n == 9 && i == 0 { NeedsYou } else { [Working, Idle, Finished][i % 3] };
+        h.chats.extend((0..n).map(|i| chat(format!("{ship}, {i}"), does(i), Some(ship.clone()))));
+    }
+    h
 }
 
 fn pictures(dir: &str, view: View) {
@@ -35,6 +67,8 @@ fn pictures(dir: &str, view: View) {
     let hot = Some(What::Computer("computer 1".into()));
     let far = [Hand::Hold, Hand::Turn([-150., 60.]), Hand::Zoom { by: 1.5, at: [560., 300.] }, Hand::LetGo];
     let low = [Hand::Hold, Hand::Turn([260., -400.]), Hand::Zoom { by: 3., at: [560., 380.] }, Hand::LetGo];
+    let near = [Hand::Hold, Hand::Zoom { by: 2.6, at: [700., 420.] }, Hand::LetGo];
+    let behind = [Hand::Hold, Hand::Turn([330., 60.]), Hand::Zoom { by: 2.2, at: [980., 166.] }, Hand::LetGo];
     let narrow = View::full(420., 700., view.scale);
     let shots: Vec<(&str, Harbor, View, &[Hand])> = vec![
         ("day", made(4, 20), view, &[]),
@@ -45,16 +79,29 @@ fn pictures(dir: &str, view: View) {
         ("none", Harbor::default(), view, &[]),
         ("narrow", Harbor { hour: 1., hot, ..made(4, 20) }, narrow, &[]),
         ("turned", Harbor { hour: 0.6, ..made(4, 20) }, view, &far),
+        ("subs", subs(), view, &[]),
+        ("subs dusk", Harbor { hour: 1., ..subs() }, view, &[]),
+        ("subs side", subs(), view, &near),
+        ("subs side dusk", Harbor { hour: 1., ..subs() }, view, &near),
+        ("subs one", subs(), view, &[]),
+        ("subs one dusk", Harbor { hour: 1., ..subs() }, view, &[]),
+        ("subs behind", subs(), view, &behind),
+        ("subs behind dusk", Harbor { hour: 1., ..subs() }, view, &behind),
         ("low", Harbor { hour: 1., ..made(4, 20) }, view, &low),
     ];
+    // Without lines around what can be clicked: `HARBOR_CLEAN=1`.
+    let marks = std::env::var_os("HARBOR_CLEAN").is_none();
     let mut scene = Live::default();
     let mut gpu = Gpu::new(&scene, false).expect("a graphics chip");
     println!("{}", gpu.name);
     for (name, h, view, hands) in shots {
         scene.apply(&h, true);
+        scene.awake();
         // A while later, so that some are on their way.
         let mut late = h.clone();
-        late.chats.iter_mut().step_by(4).for_each(|c| c.doing = Doing::NeedsYou);
+        if !name.starts_with("subs") {
+            late.chats.iter_mut().step_by(4).for_each(|c| c.doing = Doing::NeedsYou);
+        }
         scene.apply(&late, false);
         for _ in 0..600 {
             scene.step(1. / 60.);
@@ -62,6 +109,19 @@ fn pictures(dir: &str, view: View) {
         let mut cam = Camera::default();
         scene.aim(&late, &view, &mut cam, true);
         hands.iter().for_each(|h| cam.grab(*h, Instant::now(), true));
+        // The ship with one sub-chat, close by, once it's left of the lighthouse and seen from the side.
+        for _ in 0..if name.starts_with("subs one") { 6000 } else { 0 } {
+            scene.step(1. / 60.);
+            let map = harbor::Map::new(scene.marks(&cam.shot([0.; 2], [0.; 2])));
+            let Some(m) = map.find(&What::Chat("ship 1".into())).filter(|m| m.at[0] < 0.62 && m.half[0] > 0.014) else {
+                continue;
+            };
+            let at = [m.at[0] * view.w, m.at[1] * view.h];
+            [Hand::Hold, Hand::Zoom { by: 4., at }, Hand::LetGo]
+                .into_iter()
+                .for_each(|h| cam.grab(h, Instant::now(), true));
+            break;
+        }
         gpu.draw(&scene, &cam, &view, Pass::Soft { from: 0, many: SOFT, mixed: 1. }).expect("a picture");
         let f = gpu.last().expect("a picture").expect("it was started");
         let mut rgb: Vec<u8> = f.bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
@@ -72,7 +132,7 @@ fn pictures(dir: &str, view: View) {
                 rgb[i..i + 3].copy_from_slice(&c);
             }
         };
-        for m in &f.map.marks {
+        for m in f.map.marks.iter().filter(|_| marks) {
             for i in 0..=60 {
                 let t = i as f32 / 30. - 1.;
                 for s in [-1., 1.] {

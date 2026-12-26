@@ -295,6 +295,22 @@ class NotesTest(unittest.TestCase):
         held = notes.pick([self.m(self.s())], {}, NOW, held=lambda m, sid: sid == 'a')
         self.assertEqual(held['text'], 'A message to Fix the lights is waiting for your OK.')
 
+    def test_the_count_is_the_red_number_with_the_offline_computers_chats(self):
+        ask = lambda sid, **kw: self.s(sid=sid, status='waiting', activity='needs', **kw)
+        calm = {'seven_day': 20, 'week_projected': 40}
+        tower = dict(self.m(ask('c', active=90, title='Sort the photos'), ask('d', active=80), ask('e', stale=True)), name='tower', label='Tower', online=False)
+        n = notes.pick([self.m(ask('a', active=5), ask('b', active=4)), tower], calm, NOW)
+        self.assertEqual((n['machine'], n['sid']), ('studio', 'a'), 'one that can be answered now leads')
+        self.assertEqual(n['text'], 'Fix the lights is waiting for you on Studio. 3 more need you too.')
+        sent = notes.pick([self.m(ask('a', sent={'machine': 'tower'})), tower], calm, NOW)
+        self.assertEqual(sent['text'], 'A task Claude sent is waiting on Studio: Fix the lights. 2 more need you too.')
+        # only there: the line says why it can wait, and what can be acted on goes first
+        off = notes.pick([self.m(self.s()), tower], calm, NOW)
+        self.assertEqual(off['text'], 'Sort the photos is waiting for you on Tower. Its computer is offline. 1 more needs you too.')
+        self.assertEqual((off['kind'], off['machine'], off['sid']), ('need', 'tower', 'c'))
+        self.assertEqual(notes.pick([tower], {'seven_day': 60, 'week_projected': 140, 'seven_day_reset': NOW + 3 * 86400}, NOW)['kind'], 'week')
+        self.assertEqual(notes.pick([tower], {'seven_day': 60, 'seven_day_reset': NOW - 1}, NOW)['kind'], 'need')
+
     def test_a_waiting_chat_needs_you_whatever_its_cache(self):
         sm = {'seven_day': 20, 'week_projected': 40}
         live = lambda **kw: self.s(status='waiting', activity='needs', **kw)

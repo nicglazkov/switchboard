@@ -10,9 +10,16 @@ that ships later shows up, and one that is retired goes, with no change here. Be
 the built-in aliases stand in. Each model's effort levels and default effort come from the catalog too.
 
 Codex accounts list their models the same way, from the machine's own Codex (app-server model/list), and API
-endpoint accounts (Silk Compute) from their API's GET /models: see account_view."""
+endpoint accounts (Silk Compute) from their API's GET /models: see account_view. Antigravity's are what its own
+`agy models` listed: see agy_view.
 
+A row carries `about`, what that model is good and bad at (model_notes.json, docs/model-notes.md), only when there
+is a note for exactly the model the row stands for."""
+
+import datetime
+import json
 import re
+from pathlib import Path
 
 from flags import MODEL_ALIASES, MODEL_ID_RE, REPORTED_MODEL_RE, CODEX_EFFORT_RE, model_word
 
@@ -22,6 +29,128 @@ EFFORTS_STANDIN = ('low', 'medium', 'high', 'xhigh', 'max')  # likewise, for the
 ALIAS_RE = re.compile(r'[a-z][a-z0-9]{1,23}')
 EFFORT_RE = CODEX_EFFORT_RE
 FALLBACK = [{'id': a, 'label': model_word(a), 'detail': ''} for a in BASE]
+
+
+NOTE_ID_RE = re.compile(r'[a-z0-9][a-z0-9._-]{1,63}')
+NOTE_DATE_RE = re.compile(r'\d{4}-\d\d-\d\d')
+NOTE_TIME_RE = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ')
+TOO_NEW = 'Too new to say'  # the whole note of a model nobody has tested enough yet
+# no links, no markup, no quotes and no long dashes in a card's words
+NOTE_NOT_PLAIN = re.compile('[<>*`_|\\[\\]{}"\u201c\u201d\u2013\u2014]|://|\\bwww\\.|\\b[\\w-]+\\.(?:com|net|org|ai|io|dev|app|co)\\b', re.I)
+
+
+def _note_text(t, words, chars):
+    """Plain short words for a card: no links, markup or line breaks."""
+    return (isinstance(t, str) and bool(t.strip()) and len(t) <= chars and len(t.split()) <= words and t.isprintable()
+            and not NOTE_NOT_PLAIN.search(t))
+
+
+def good_notes(data):
+    """The usable notes in a parsed notes file, as `about` sends them: {model id: {summary, strengths, weaknesses, checked,
+    sources: [url]}}. A note with anything wrong is left out, and a file of the wrong shape gives none. It reads no files
+    and knows no list of models, so a downloaded or generated file goes through the same checks."""
+    notes = data.get('models') if isinstance(data, dict) else None
+    out = {}
+    for mid, n in (notes.items() if isinstance(notes, dict) else ()):
+        if not (isinstance(mid, str) and NOTE_ID_RE.fullmatch(mid) and isinstance(n, dict)):
+            continue
+        summary, checked, sources = n.get('summary'), n.get('checked'), n.get('sources')
+        sides = [n.get('strengths'), n.get('weaknesses')]
+        young = summary == TOO_NEW and sides == [[], []] and isinstance(n.get('since'), str) and NOTE_DATE_RE.fullmatch(n['since'])
+        if not (_note_text(summary, 15, 140) and isinstance(checked, str) and NOTE_DATE_RE.fullmatch(checked)
+                and (young or all(isinstance(x, list) and least <= len(x) <= 4 and all(_note_text(p, 6, 60) for p in x)
+                                  for x, least in zip(sides, (2, 1))))  # a short true note is better than none
+                and isinstance(sources, list) and 1 <= len(sources) <= 40):
+            continue
+        urls = [s.get('url') if isinstance(s, dict) else None for s in sources]
+        if not all(isinstance(u, str) and len(u) <= 300 and u.startswith('https://') and u.isprintable() and ' ' not in u for u in urls):
+            continue
+        out[mid] = {'summary': summary, 'strengths': list(sides[0]), 'weaknesses': list(sides[1]), 'checked': checked, 'sources': urls}
+    return out
+
+
+def notes_time(data):
+    """When a parsed notes file was made, as seconds, or None when it doesn't say."""
+    t = data.get('updated') if isinstance(data, dict) else None
+    try:
+        return datetime.datetime.fromisoformat(t[:-1] + '+00:00').timestamp() if isinstance(t, str) and NOTE_TIME_RE.fullmatch(t) else None
+    except ValueError:
+        return None
+
+
+def held(data):
+    """{model id: date} of the notes that were taken back, as far as it is readable."""
+    h, out = data.get('held') if isinstance(data, dict) else None, {}
+    for mid, day in (h.items() if isinstance(h, dict) else ()):
+        if isinstance(mid, str) and NOTE_ID_RE.fullmatch(mid) and isinstance(day, str) and NOTE_DATE_RE.fullmatch(day):
+            out[mid] = day
+    return out
+
+
+def merged(*files):
+    """One notes file out of several, such as the published and the shipped one: for each model the note that was checked
+    last. A note that was taken back in one file stays away in every other, until one that was checked later replaces it."""
+    files = [(good_notes(d), held(d), d.get('updated') if notes_time(d) else '', d) for d in files if isinstance(d, dict)]
+    out = {'updated': max([f[2] for f in files], default=''), 'models': {}, 'held': {}}
+    for mid in dict.fromkeys(m for good, back, _, _ in files for m in [*good, *back]):
+        last = max(back.get(mid, '') for _, back, _, _ in files)
+        fits = [(good[mid]['checked'], made, i) for i, (good, back, made, _) in enumerate(files)
+                if mid in good and (back.get(mid, '') == last or good[mid]['checked'] > last)]
+        if fits:
+            out['models'][mid] = files[max(fits)[2]][3]['models'][mid]
+        if last and not (fits and max(fits)[0] > last):
+            out['held'][mid] = last
+    if not out['held']:
+        del out['held']
+    return out
+
+
+def problems(data, now):
+    """What is wrong with a parsed notes file that was downloaded or is about to be published, [] for nothing. Every note
+    has to pass good_notes, name a source for each point, and the file has to say when it was made."""
+    made, good, out = notes_time(data), good_notes(data), []
+    if made is None or made > now + 2 * 86400:
+        out.append('no usable "updated" time')
+    ahead = datetime.datetime.fromtimestamp(now + 2 * 86400, datetime.timezone.utc).date().isoformat()
+
+    def real(day):
+        try:
+            return day <= ahead and bool(datetime.date.fromisoformat(day))
+        except ValueError:
+            return False
+    back = data.get('held', {}) if isinstance(data, dict) else {}
+    if held(data) != back or not all(map(real, back.values())):
+        out.append('no usable "held" list')
+    if not good:
+        out.append('no usable notes')
+        return out
+    for mid, n in data['models'].items():
+        if mid not in good:
+            out.append(f'{mid if NOTE_ID_RE.fullmatch(mid) else "a model"}: the note is not in the right form')
+            continue
+        if not real(n['checked']):
+            out.append(f'{mid}: a date that is not there yet')
+        points = {f's{i + 1}' for i in range(len(n['strengths']))} | {f'w{i + 1}' for i in range(len(n['weaknesses']))}
+        named = [s.get('for') for s in n['sources']]
+        if not all(isinstance(x, list) and all(isinstance(p, str) for p in x) for x in named) or {p for x in named for p in x} != points:
+            out.append(f'{mid}: a point without a source, or a source without its point')
+    return out
+
+
+def _load_notes(path=Path(__file__).resolve().parent / 'model_notes.json'):
+    try:
+        return good_notes(json.loads(path.read_text(encoding='utf-8')))
+    except (OSError, ValueError, RecursionError):
+        return {}  # the picker works without them
+
+
+NOTES = _load_notes()
+
+
+def _about(mid):
+    """{'about': note} for exactly this model id, else {}: a newer or unknown version has none."""
+    note = NOTES.get(mid)
+    return {'about': note} if note else {}
 
 
 def _version(mid):
@@ -117,7 +246,7 @@ def view(machines):
             if isinstance(info.get('allowed'), list) and info['allowed']:
                 allowed_sets.append([a for a in info['allowed'] if isinstance(a, str)])
         for s in m.get('sessions') or []:
-            mid = s.get('model') if isinstance(s.get('model'), str) else ''
+            mid = s.get('model') if isinstance(s.get('model'), str) and s.get('agent') != 'antigravity' else ''  # (it has Claude models too, by its own names)
             fam, ver = _version(mid)
             if fam and (fam not in newest or ver > newest[fam][0]):
                 newest[fam] = (ver, re.sub(r'(-\d{8})?(-[a-z]+)?(\[1m\])?$', '', mid))
@@ -151,6 +280,9 @@ def view(machines):
             out['efforts'] = cat['efforts'][version]
         if cat['default_effort'].get(version):
             out['default_effort'] = cat['default_effort'][version]
+        # an alias gets the note of the model Claude Code says it stands for now, never of one guessed from the chats
+        if mid == version or cat['targets'].get(mid) == version:
+            out.update(_about(version))
         return out
     out = [row(a, model_word(a), word(newest[a][1]) if a in newest else '', newest[a][1] if a in newest else '') for a in aliases]
     for fam, (_, mid) in sorted(newest.items()):
@@ -236,12 +368,55 @@ def codex_view(machines, account=None):
     effort levels and default effort. Before any machine has listed them: no models (Codex then runs its own default)
     and the stand-in levels."""
     accts = list(_account_rows(machines, account) if account else _account_rows(machines, agent='codex'))
-    rows = _rows(accts)
+    rows = [dict(r, **_about(r['id'])) for r in _rows(accts)]
     efforts = []
     for r in rows:
         efforts += [e for e in r.get('efforts') or [] if e not in efforts]
     return {'ok': True, 'models': rows, 'more': [], 'efforts': efforts or list(CODEX_EFFORTS_STANDIN),
             'source': 'codex' if rows else 'fallback', 'agent': 'codex', **({'account': account} if account else {})}
+
+
+AGY_EFFORT_RE = re.compile(r'(.+)-(low|medium|high|xhigh)$')
+
+
+def agy_view(machines):
+    """The picker for Antigravity, in codex_view's shape: the models `agy models` listed on the machines. agy names one
+    model once per effort level (gemini-4-neon-high, "Gemini Neon (High)"); those are one row here, with its efforts,
+    and `id`-`effort` is the name agy takes. Before any machine has listed them: no models, and no list is made up."""
+    rows = {}
+    for m in machines or []:
+        d = m.get('antigravity')
+        for x in (d.get('models') if isinstance(d, dict) else None) or []:
+            mid, label = x['id'], x['label']
+            effort = AGY_EFFORT_RE.fullmatch(mid)
+            if effort:
+                mid, label = effort.group(1), re.sub(r'\s*\((Low|Medium|High|XHigh)\)$', '', label)
+            r = rows.setdefault(mid, {'id': mid, 'label': label, 'detail': '', 'description': '', 'version': mid, **_about(mid)})
+            if effort and effort.group(2) not in r.setdefault('efforts', []):
+                r['efforts'].append(effort.group(2))
+    for r in rows.values():
+        if r.get('efforts'):
+            r['efforts'].sort(key=EFFORTS_STANDIN.index)
+    return {'ok': True, 'models': list(rows.values()), 'more': [], 'efforts': [e for e in EFFORTS_STANDIN
+            if any(e in r.get('efforts', ()) for r in rows.values())], 'source': 'antigravity' if rows else 'fallback',
+            'agent': 'antigravity'}
+
+
+def agy_pick(d, model, effort=None):
+    """The model and effort somebody picked for an Antigravity chat, checked against what one computer's agy listed (d, clean_agy's
+    answer): {'model', 'effort'?}. ValueError says what is wrong. The helper checks again (agent/sb.py agy_pick); without an
+    effort agy picks one."""
+    if not isinstance(model, str) or not isinstance(effort, (str, type(None))):
+        raise ValueError('Pick a model too, not only an effort.' if model is None else 'unknown model or effort')
+    rows = {r['id']: r.get('efforts') or [] for r in agy_view([{'antigravity': d}])['models']}
+    full = AGY_EFFORT_RE.fullmatch(model)
+    if model not in rows and full and full.group(2) in rows.get(full.group(1), []) and effort in (None, '', full.group(2)):
+        model, effort = full.groups()  # a whole name, as agy lists it
+    if model not in rows:
+        raise ValueError(f"Antigravity has no model {model[:60]} on that computer. It has {', '.join(rows)}.")
+    if effort and effort not in rows[model]:
+        raise ValueError(f"{model} takes {' or '.join(rows[model])} as its effort." if rows[model] else f'{model} has no effort to pick.')
+    return {'model': model, **({'effort': effort} if effort else {})}
 
 
 def account_view(machines, account):

@@ -13,6 +13,7 @@ use sb_core::flags;
 
 use super::NewSheet;
 use crate::acct_ui as au;
+use crate::modelcard::with_card;
 use crate::theme::Theme;
 use crate::ui;
 
@@ -144,7 +145,8 @@ impl NewSheet {
             let i2 = id.clone();
             let res = cx.background_executor().spawn(async move { core.models_of(&i2) }).await;
             let _ = this.update(cx, |s, cx| {
-                if let Some(l) = res {
+                // (an older server answers with Claude's for an account it doesn't know)
+                if let Some(l) = res.filter(|l| sb_core::handover::is_of(l, Agent::Codex)) {
                     s.codex_list = Some((id, l));
                     cx.notify();
                 }
@@ -165,6 +167,7 @@ impl NewSheet {
                 v
             }),
             models: rows,
+            agent: None,
             more: Vec::new(),
         };
         sb_core::actions::effort_choices(Some(&list), &self.codex_model, &CODEX_EFFORTS, false)
@@ -341,7 +344,7 @@ impl NewSheet {
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(au::outline_mark(agent, 13., t.dim))
+                    .child(au::outline_mark(t, agent, 13., t.dim))
                     .child(
                         div()
                             .text_size(px(11.5))
@@ -389,41 +392,49 @@ impl NewSheet {
         let locked = self.locked() && !codex;
         let mut models = div().flex().flex_col();
         if codex {
+            let codex_about: Vec<(String, sb_core::api::ApiModelAbout)> =
+                self.codex_rows(shown).into_iter().filter_map(|m| Some((m.id, m.about?))).collect();
             for (m, label) in std::iter::once((String::new(), "Default".to_string())).chain(self.codex_models(cx)) {
                 let on = self.codex_model == m;
-                models = models.child(pane_item(t, format!("sw-cm-{m}"), label, on, false).on_click(cx.listener(
+                let (id, name) = (format!("sw-cm-{m}"), label.clone());
+                let about = codex_about.iter().find(|x| x.0 == m).map(|x| &x.1);
+                let row = pane_item(t, id.clone(), label, on, false).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.codex_model = m.clone();
                         cx.notify();
                     },
-                )));
+                ));
+                models = models.child(with_card(row, SharedString::from(id + "-card"), &name, Agent::Codex, about));
             }
         }
         let metered = shown.metered && !codex;
         if metered {
+            // One without a maker's icon keeps its room beside those that have one, so the names stay in line.
+            let makers = shown.models.iter().any(|m| crate::provider_icons::maker(&m.0, t.dark, 14.).is_some());
             let list = std::iter::once((String::new(), "Default".to_string())).chain(shown.models.iter().cloned());
             for (id, label) in list.take(9) {
                 let on = self.model == id;
-                models = models.child(pane_item(t, format!("sw-am-{id}"), label, on, false).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                let icon = crate::provider_icons::maker(&id, t.dark, 14.).map(|d| d.into_any_element());
+                let icon = icon.or_else(|| makers.then(|| div().flex_none().size(px(14.)).into_any_element()));
+                models = models.child(pane_row(t, format!("sw-am-{id}"), icon, label, on, false).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.model = id.clone();
                         cx.notify();
-                    },
-                )));
+                    }),
+                ));
             }
         }
         for c in menu.iter().filter(|c| !c.more && !codex && !metered) {
             let on = if locked { c.id == sb_core::actions::ULTRA_MODEL } else { c.id == self.model };
             let id = c.id.clone();
-            models = models.child(pane_item(t, format!("sw-m-{}", c.id), c.name.clone(), on, locked && !on).when(
-                !locked,
-                |d| {
-                    d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.model = id.clone();
-                        cx.notify();
-                    }))
-                },
-            ));
+            let row = pane_item(t, format!("sw-m-{}", c.id), c.name.clone(), on, locked && !on).when(!locked, |d| {
+                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.model = id.clone();
+                    cx.notify();
+                }))
+            });
+            let card = SharedString::from(format!("sw-m-{}-card", c.id));
+            models = models.child(with_card(row, card, &c.name, Agent::Claude, c.about.as_ref()));
         }
         let eff_locked = flags::effort_locked(self.mode) && !codex;
         let mut efforts = div().flex().flex_col();
@@ -626,6 +637,17 @@ fn pane_head(t: &Theme, text: String) -> impl IntoElement {
 }
 
 fn pane_item(t: &Theme, id: String, label: String, on: bool, off: bool) -> gpui::Stateful<gpui::Div> {
+    pane_row(t, id, None, label, on, off)
+}
+
+fn pane_row(
+    t: &Theme,
+    id: String,
+    icon: Option<AnyElement>,
+    label: String,
+    on: bool,
+    off: bool,
+) -> gpui::Stateful<gpui::Div> {
     let hover = t.hover;
     div()
         .id(SharedString::from(id))
@@ -645,6 +667,7 @@ fn pane_item(t: &Theme, id: String, label: String, on: bool, off: bool) -> gpui:
         })
         .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
         .when(!off, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
+        .children(icon)
         .child(ui::line(label).flex_1())
         .child(div().flex_none().w(px(13.)).when(on, |d| d.child(ui::icon("check", 12., t.accent))))
 }

@@ -270,15 +270,20 @@ impl Agent {
     }
 
     pub fn parse(s: Option<&str>) -> Agent {
-        match s.map(str::trim).unwrap_or("") {
+        Agent::known(s).unwrap_or(Agent::Claude)
+    }
+    /// None: one this app doesn't know, from a newer server. Not said is Claude, as before there were others.
+    pub fn known(s: Option<&str>) -> Option<Agent> {
+        Some(match s.map(str::trim).unwrap_or("") {
+            "" | "claude" => Agent::Claude,
             "codex" => Agent::Codex,
             "gemini" => Agent::Gemini,
             "silk" => Agent::Silk,
             crate::talk::ANTIGRAVITY => Agent::Antigravity,
-            _ => Agent::Claude,
-        }
+            _ => return None,
+        })
     }
-    pub fn key(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
@@ -621,9 +626,99 @@ pub struct Account {
     pub models_note: Option<String>,
     /// Why its limits or balance have never been read ("Silk Compute could not be reached."): None once a report came.
     pub usage_error: Option<String>,
+    /// False: a stand-in for one that isn't in the list (`unlisted`).
+    pub listed: bool,
+}
+
+/// Whose icon an account or a chat shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Runs {
+    Agent(Agent),
+    /// Claude Code on an API of the user's own choosing: it can be any server, so no provider is named.
+    OwnApi,
+    /// A provider this app doesn't know, by the server's name for it, or an account that's gone (no name).
+    Unknown(Option<String>),
+}
+
+impl From<Agent> for Runs {
+    fn from(a: Agent) -> Runs {
+        Runs::Agent(a)
+    }
+}
+
+impl Runs {
+    pub fn name(&self) -> &str {
+        match self {
+            Runs::Agent(a) => a.name(),
+            Runs::OwnApi => "Your own API",
+            Runs::Unknown(name) => name.as_deref().unwrap_or("Unknown provider"),
+        }
+    }
+    /// `agent`: the word a newer server has for it.
+    fn unknown(agent: Option<&str>) -> Runs {
+        Runs::Unknown(agent.map(|a| a.trim().chars().take(40).collect()))
+    }
+}
+
+impl ApiAccountRow {
+    /// A Claude Code account on another API. None: on Anthropic's own.
+    fn other_api(&self) -> Option<Runs> {
+        let preset = self.endpoint.as_ref()?.preset.as_deref()?;
+        Some(if preset == "silk" { Agent::Silk.into() } else { Runs::OwnApi })
+    }
+}
+
+/// What a chat runs on. `rows`: its computer's accounts.
+pub fn chat_runs(agent: Option<&str>, account: Option<&str>, rows: &[ApiAccountRow]) -> Runs {
+    let account = account.map(str::trim).filter(|a| !a.is_empty()).unwrap_or(DEFAULT_ID);
+    let row = rows.iter().find(|r| r.id == account);
+    let agent = agent.map(str::trim).filter(|a| !a.is_empty()).or(row.and_then(|r| r.agent.as_deref()));
+    match (Agent::known(agent), row) {
+        (None, _) => Runs::unknown(agent),
+        (Some(Agent::Claude), Some(r)) => r.other_api().unwrap_or(Agent::Claude.into()),
+        // An account that was removed can have been on any API.
+        (Some(Agent::Claude), None) if account != DEFAULT_ID => Runs::Unknown(None),
+        (Some(a), _) => a.into(),
+    }
+}
+
+/// The same for a chat in History, which doesn't always say its account. Another maker's model there means another API:
+/// the computer's only one, else no provider is named. With none there, its account is gone.
+pub fn past_runs(agent: Option<&str>, model: Option<&str>, rows: &[ApiAccountRow]) -> Runs {
+    let Some(known) = Agent::known(agent) else { return Runs::unknown(agent) };
+    match known {
+        Agent::Claude if model.and_then(maker).is_some() => {
+            let mut apis = rows.iter().filter_map(ApiAccountRow::other_api);
+            match (apis.next(), apis.next()) {
+                (Some(one), None) => one,
+                (None, _) => Runs::Unknown(None),
+                _ => Runs::OwnApi,
+            }
+        }
+        a => a.into(),
+    }
+}
+
+/// Who makes a model another API offers: how the model's name starts, and the name of the maker's icon file.
+pub const MAKERS: [(&str, &str); 5] =
+    [("deepseek", "deepseek"), ("kimi", "kimi"), ("glm", "zai"), ("qwen", "qwen"), ("hy", "hunyuan")];
+
+/// The maker of `model` (its id or its label) by its icon's name. None: not known, so none is shown.
+pub fn maker(model: &str) -> Option<&'static str> {
+    let m = model.trim().to_ascii_lowercase();
+    // (the whole first word: "hy4" is one of theirs, "hyper" isn't)
+    let starts = |s: &str| m.strip_prefix(s).is_some_and(|r| !r.starts_with(|c: char| c.is_alphabetic()));
+    MAKERS.iter().find(|(s, _)| starts(s)).map(|(_, icon)| *icon)
 }
 
 impl Account {
+    pub fn runs(&self) -> Runs {
+        match self.agent {
+            Agent::Claude if !self.listed => Runs::Unknown(None),
+            Agent::Claude if self.metered => Runs::OwnApi,
+            a => a.into(),
+        }
+    }
     /// "Max", "API key", or "plan unknown".
     pub fn plan_short(&self) -> String {
         if self.metered {
@@ -986,6 +1081,8 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
     let sessions: Vec<&Session> = src.machines.iter().flat_map(|m| m.sessions.iter()).collect();
     let mut out: Vec<Account> = rows
         .into_iter()
+        // (one of a provider this app doesn't know isn't Claude's, so it isn't listed)
+        .filter(|(r, _)| Agent::known(r.agent.as_deref()).is_some())
         .map(|(r, ms)| {
             let default = r.id == DEFAULT_ID || r.default == Some(true);
             // Silk Compute is a Claude Code account on Silk's API: its row says so by its endpoint.
@@ -1057,6 +1154,7 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
                     .map(str::trim)
                     .filter(|e| !e.is_empty())
                     .map(str::to_string),
+                listed: true,
             }
         })
         .filter(|a| a.agent.shown())
@@ -1233,6 +1331,7 @@ pub fn unlisted(id: &str) -> Account {
         model_rows: Vec::new(),
         models_note: None,
         usage_error: None,
+        listed: false,
     }
 }
 
@@ -1256,7 +1355,8 @@ pub enum ChipBody {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Other {
     pub id: String,
-    pub agent: Agent,
+    pub name: String,
+    pub runs: Runs,
     pub color: Color,
     pub value: String,
     pub limit: bool,
@@ -1274,7 +1374,7 @@ impl Chip {
     pub fn alarm(&self) -> bool {
         matches!(self.body, ChipBody::Limit(_) | ChipBody::Alarm(_))
     }
-    /// What a screen reader says for it.
+    /// What a screen reader says for it, and its tooltip: the providers' names are nowhere else in it.
     pub fn label(&self) -> String {
         if self.who.agent == Agent::Antigravity {
             return "This chat runs on Antigravity. Open usage".into();
@@ -1282,7 +1382,11 @@ impl Chip {
         if self.body == ChipBody::Unlisted {
             return format!("This chat runs on {}, an account not in the list. Open usage", self.who.name);
         }
-        format!("This chat runs on {}, {}. Open usage", self.who.name, self.who.plan_short())
+        let also: Vec<String> =
+            self.others.iter().map(|o| format!("{} ({}) {}", o.name, o.runs.name(), o.value)).collect();
+        let also = if also.is_empty() { String::new() } else { format!(" Also {}.", also.join(", ")) };
+        let (who, plan) = (&self.who, self.who.plan_short());
+        format!("This chat runs on {} ({}), {plan}.{also} Open usage", who.name, who.runs().name())
     }
 }
 
@@ -1325,7 +1429,8 @@ pub fn chip(accts: &[Account], focus: Option<&str>, now: f64) -> Option<Chip> {
             };
             Some(Other {
                 id: a.id.clone(),
-                agent: a.agent,
+                name: a.name.clone(),
+                runs: a.runs(),
                 color: a.color,
                 value,
                 limit,
@@ -1863,12 +1968,78 @@ mod tests {
             )];
             let a = build_from(&ms, None);
             let o = a.iter().find(|x| x.id == "own").unwrap();
-            assert_eq!(o.agent, Agent::Claude);
+            assert_eq!((o.agent, o.runs()), (Agent::Claude, Runs::OwnApi));
             assert!(o.reports_nothing());
             assert!(!o.checking());
             assert!(o.windows.is_empty());
             assert_eq!(o.usage_error, None);
             assert_eq!(chip(&a, Some("own"), NOW).unwrap().body, ChipBody::Windows);
+        }
+    }
+
+    #[test]
+    fn a_provider_nobody_knows_is_never_shown_as_claude() {
+        let ms =
+            [machine("desk", json!([{"id":"default","name":"Personal"},{"id":"new","name":"New","agent":"newagent"}]))];
+        let a = build_from(&ms, None);
+        assert!(a.iter().all(|x| x.id != "new"), "not in Claude Code's list");
+        for id in ["gone", "new"] {
+            let c = chip(&a, Some(id), NOW).unwrap();
+            assert_eq!((c.body, c.who.runs().name()), (ChipBody::Unlisted, "Unknown provider"));
+        }
+    }
+
+    #[test]
+    fn a_chat_shows_who_runs_it() {
+        let rows: Vec<ApiAccountRow> = serde_json::from_value(json!([
+            {"id":"default","name":"Personal"},
+            {"id":"silk","name":"Silk","metered":true,"endpoint":{"preset":"silk"}},
+            {"id":"own","name":"Own","metered":true,"endpoint":{"preset":"custom"}}]))
+        .unwrap();
+        let claude = || Runs::Agent(Agent::Claude);
+        let silk = || Runs::Agent(Agent::Silk);
+        for (agent, account, want) in [
+            (None, None, claude()),
+            (Some("claude"), Some("default"), claude()),
+            (None, Some("default"), claude()),
+            (Some("claude"), Some("gone"), Runs::Unknown(None)),
+            (None, Some("gone"), Runs::Unknown(None)),
+            (Some("newagent"), None, Runs::Unknown(Some("newagent".into()))),
+            (Some("newagent"), Some("silk"), Runs::Unknown(Some("newagent".into()))),
+            (Some("claude"), Some("silk"), silk()),
+            (Some("claude"), Some("own"), Runs::OwnApi),
+            (Some("codex"), Some("codex"), Agent::Codex.into()),
+            (Some("antigravity"), None, Agent::Antigravity.into()),
+        ] {
+            assert_eq!(chat_runs(agent, account, &rows), want, "{agent:?} {account:?}");
+        }
+        assert_eq!(chat_runs(None, None, &[]), claude(), "an older server lists no accounts");
+        assert_eq!(past_runs(None, Some("claude-opus-5-5"), &rows), claude());
+        assert_eq!(past_runs(None, Some("kimi-k3"), &rows[..1]), Runs::Unknown(None), "its account is gone");
+        assert_eq!(past_runs(Some("newagent"), None, &rows).name(), "newagent");
+        assert_eq!(Runs::Unknown(None).name(), "Unknown provider");
+        assert_eq!(past_runs(None, Some("kimi-k3"), &rows[..2]), silk(), "the only other API there");
+        assert_eq!(past_runs(None, Some("kimi-k3"), &rows), Runs::OwnApi, "one of two: no guess");
+        assert_eq!(past_runs(Some("codex"), Some("gpt-6.3-astra"), &rows), Agent::Codex.into());
+    }
+
+    #[test]
+    fn a_models_maker_is_known_by_its_first_word_or_not_at_all() {
+        for (model, want) in [
+            ("deepseek-v4.1-flash-1214-uncensored", Some("deepseek")),
+            ("Kimi K3", Some("kimi")),
+            ("glm-5.3-uncensored", Some("zai")),
+            ("GLM 5.4", Some("zai")),
+            ("qwen4-35b-a3b-uncensored", Some("qwen")),
+            ("Hy4", Some("hunyuan")),
+            ("hyper-1", None),
+            ("kimino", None),
+            ("Default", None),
+            ("claude-opus-5-5", None),
+            ("my-qwen-4", None),
+            ("", None),
+        ] {
+            assert_eq!(maker(model), want, "{model}");
         }
     }
 

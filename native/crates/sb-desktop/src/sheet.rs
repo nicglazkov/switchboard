@@ -1214,6 +1214,7 @@ impl NewSheet {
                 codex: None,
                 name: self.chat_name(cx).and_then(Result::ok),
                 computer: self.computer_to_send(cx),
+                parent: None,
             },
         };
         let once = agy.then(|| self.agy_once(&req, cx));

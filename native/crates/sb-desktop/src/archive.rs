@@ -57,7 +57,7 @@ impl BoardView {
         // short one.
         let hover = t.hover;
         let now = c.now;
-        let items: Vec<(String, Option<gpui::Hsla>, String, String)> = list
+        let items: Vec<(String, Option<gpui::Hsla>, sb_core::accounts::Runs, String, String)> = list
             .iter()
             .filter_map(|k| {
                 if let Some(s) = app.snap.session(k) {
@@ -65,13 +65,15 @@ impl BoardView {
                     Some((
                         k.clone(),
                         Some(t.lamp(l)),
+                        app.runs(s),
                         s.topic.clone(),
                         format!("{}, {}", s.machine_label, fmt::sago(s.active, now)),
                     ))
                 } else {
-                    app.snap
-                        .replaced_row(k)
-                        .map(|r| (k.clone(), None, r.topic.clone(), r.how_text(|m| app.snap.label_of(m))))
+                    app.snap.replaced_row(k).map(|r| {
+                        let how = r.how_text(|m| app.snap.label_of(m));
+                        (k.clone(), None, app.replaced_runs(r), r.topic.clone(), how)
+                    })
                 }
             })
             .collect();
@@ -99,7 +101,7 @@ impl BoardView {
                 cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
                     range
                         .filter_map(|i| items.get(i).cloned())
-                        .map(|(k, lamp, topic, meta)| {
+                        .map(|(k, lamp, runs, topic, meta)| {
                             let on = sel.as_deref() == Some(k.as_str());
                             let kk = k.clone();
                             div()
@@ -136,6 +138,7 @@ impl BoardView {
                                         .into_any_element(),
                                     None => ui::ring_lamp(&t, 8.).into_any_element(),
                                 })
+                                .child(crate::acct_ui::said_mark(&t, runs, 20.))
                                 .child(ui::line(topic).flex_1().text_size(px(13.)))
                                 .child(
                                     div()

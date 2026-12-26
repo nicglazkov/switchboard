@@ -1054,6 +1054,31 @@ pub fn ship() -> (Batch, Vec<Window>) {
     (b, windows)
 }
 
+/// Where a boat's lantern hangs, and the top of its mast.
+pub const LANTERN: [f32; 3] = [-0.3, 0.62, 0.];
+
+/// A sub-chat is the ship's boat: open, in the ship's colors, with a lantern on a short mast. One long.
+pub fn boat() -> Batch {
+    let h = Hull { long: 1., broad: 0.46, deep: 0.25, n: 4, stern: 0.72, sheer: 0.08 };
+    let mut b = Batch::default();
+    for (i, p) in h.planks().into_iter().enumerate() {
+        b.add([Navy, Cobalt, Cobalt, Cream][i], p, 0., 0., 0.);
+    }
+    let (inner, back) = h.inside();
+    b.add(Wood, inner, 0., 0., 0.).add(Cobalt, back, 0., 0., 0.).add(Wood, h.stem(), 0., 0., 0.);
+    for s in [-1., 1.] {
+        b.add(Snow, h.line(1., s, 0., 0.024), 0., 0.016, 0.);
+    }
+    for t in [0.36, 0.64] {
+        let p = h.at(t, 0.8, 1., 0.);
+        b.add(Plank, boxed(0.12, 0.03, p.z * 2. - 0.02, 0.008, 0.005), p.x, p.y, 0.);
+    }
+    let [x, top, _] = LANTERN;
+    b.add(Wood, rod(0.022, top - 0.08, 8, 0.018), x, top / 2. - 0.02, 0.);
+    crate_(&mut b, Plank, v3(0.02, 0.07, 0.), 0.16, 0.2, [0.012, 0.008], 0.018);
+    b
+}
+
 /// A crate with two bands around it. Its foot is at the place given.
 pub fn crate_(b: &mut Batch, m: Stuff, at: V3, s: f32, turn: f32, [r, bevel]: [f32; 2], band: f32) {
     let mid = at + v3(0., s / 2., 0.);

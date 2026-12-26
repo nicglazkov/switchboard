@@ -474,6 +474,10 @@ the hand does is added to where a step puts the camera, so the app only has to s
 A ship books its whole way, place and time, before it leaves, and waits where it is until that way is clear. When a
 harbor is full the ship waits out at sea. The numbers are constants at the top of the file.
 
+A chat with `under` set is a boat behind that chat's ship. A boat has a fixed place in the tow and keeps it until it's gone.
+In a bend the tow follows the ship's track. `traffic.rs` plans with the ship and its tow as two shapes, also for a ship
+without boats, so boats can come at any time and touch nothing either.
+
 After two minutes without the pointer or a key the ships come to rest and nothing is drawn, as in setup. The thread, the
 chip and the end of the program work as described above.
 

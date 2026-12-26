@@ -4,7 +4,7 @@ description: A chat can send a task to another computer, where a new chat does i
 
 # Chats sent by Claude
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+<p class="sb-meta">Last validated: Dec 25, 2026</p>
 
 A Claude Code chat can send a task to another of your computers, where a new chat does the work and reports
 back. Switchboard marks that new chat **Sent by Claude** and keeps it out of the columns of the board, the
@@ -139,6 +139,41 @@ If the server or the connection stops right as the task starts, Switchboard asks
 there. When it can't find out, it says so to the chat that sent the task and doesn't send it again.
 
 The apps don't list waiting tasks yet, so you can't cancel one there.
+
+## Chats a chat starts next to it
+
+Ask a Claude Code or Codex chat for a second opinion, or for another model, and it can start another chat with Claude
+Code, Codex or Antigravity. For example: "have Codex review this diff". The new chat belongs to the one that started it.
+It isn't hidden like a sent task, and the apps can show it under its parent. Older apps show it as a normal chat.
+
+- **Permissions**: it gets no more than its parent has at that moment. An Antigravity chat always asks. A Codex chat started
+  from a chat that accepts edits can only read until you allow more, because Codex can't allow edits and still ask about commands.
+- **Reading**: Codex can read any file you can read on that computer without asking. Claude asks before it reads outside its
+  folder. A Codex chat started from Claude can do the same, and you get no extra question about it.
+- **Rules**: Codex and Antigravity don't read Claude Code's settings, so they don't follow its deny rules, ask rules or
+  hooks. If the parent has any, or was started with blocked tools, you're asked first. The question in **Needs you** lists
+  the rules, and you pick **Start it anyway** or **Don't start**. Your answer counts for that chat and that agent until the
+  rules change. You're asked too when Switchboard can't read the rules.
+  You answer in the Switchboard app on a computer. The phone apps and older versions show the chat in **Needs you** with a
+  line that says so, and a reply you type there goes to the chat and doesn't answer the question.
+- **Folder**: it works in its parent's folder unless you ask for another. You're asked first when that one isn't inside the
+  parent's, or is on another computer. In the same folder both chats can change the same files, so the parent is told about it.
+- **Limits**: 5 of a chat's own chats can work at a time, and they can't start their own. Quiet ones don't count. Usage
+  counts as for any chat.
+- **Questions**: a question goes to **Needs you** with the parent's name. The parent can answer one at the end of a report.
+  Only you can answer a permission prompt, or a question that was put to you.
+- **Follow-ups**: the parent can send it another message once it has reported. If the parent may do less by then, the
+  message waits until you allow it. It can't write to your other chats.
+
+If macOS may ask before it opens the program on that Mac, nothing starts. The chat is told what to do there: run the program
+once in Terminal and choose Open.
+
+Ask the same chat for the same thing twice within an hour and it finds the chat that's already there. Antigravity has to be
+turned on in the settings, and on Windows it needs the Switchboard node. Antigravity chats can't start other chats.
+
+You can turn this off with the `chat_starts` setting. Chats then can't start or write to other chats, and Codex chats don't
+get Switchboard's tools. You can still start one under a chat yourself.
+It stays on that chat's account when the agent is the same, unless you pick another account.
 
 ## Troubleshooting
 

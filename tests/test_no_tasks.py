@@ -1,5 +1,5 @@
 """No test reaches this computer's real tasks and services (tests/no_tasks.py)."""
-import os, subprocess, sys, tempfile, unittest
+import os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 from tests import no_tasks
@@ -137,6 +137,34 @@ class NoTasksTest(unittest.TestCase):
 ''')
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertIn('after the last test', r.stderr)
+
+    def test_the_persons_own_agents_are_never_found_or_started(self):
+        end = '.exe' if os.name == 'nt' else ''
+        theirs = Path(tempfile.mkdtemp(dir=ROOT))  # outside the run's folder, as theirs are
+        self.addCleanup(shutil.rmtree, theirs)
+        ours = self.tmp / 'bin'
+        ours.mkdir()
+        for name in no_tasks.AGENTS:
+            for d in (theirs, ours):
+                shutil.copy(sys.executable, d / (name + end))
+            real, own = theirs / (name + end), ours / (name + end)
+            self.assertEqual([f(real) for f in (os.path.isfile, os.path.exists, Path.is_file, Path.exists)], [False] * 4, name)
+            self.assertEqual([f(own) for f in (os.path.isfile, os.path.exists, Path.is_file, Path.exists)], [True] * 4, name)
+            self.assertIsNone(shutil.which(name, path=str(theirs)))
+            self.assertEqual(os.path.normcase(shutil.which(name, path=str(ours))), os.path.normcase(str(own)))
+            env = dict(os.environ, PATH=str(theirs))
+            for first in (str(real), name):
+                for cwd in (None, self.tmp):
+                    with self.assertRaises(FileNotFoundError, msg=first):
+                        subprocess.run([first, '--version'], env=env, cwd=cwd, capture_output=True)
+            code = 'import subprocess, sys; subprocess.run([sys.argv[1], "--version"])'  # and from a Python that a test starts
+            p = subprocess.run([sys.executable, '-c', code, str(real)], capture_output=True, text=True)
+            self.assertIn('hidden from the tests', p.stderr)
+
+    def test_the_helper_finds_none_of_them_on_this_computer(self):
+        os.environ.pop('SB_CODEX_EXE', None)
+        sb = fresh_sb(self.tmp)
+        self.assertEqual((sb._agy_candidates(), sb._codex_candidates(), os.path.isfile(sb._claude_exe())), ([], [], False))
 
     @unittest.skipIf(os.name == 'nt', 'a shell script')
     def test_a_tests_own_stand_in_is_used(self):

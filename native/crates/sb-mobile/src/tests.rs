@@ -534,7 +534,9 @@ fn stop_closes_the_ports_and_start_brings_them_back() {
     let again = phone.start(info).unwrap();
     assert!(ok(again.api, &again.gate));
     let took = began.elapsed();
-    assert!(took < Duration::from_secs(5), "back in {took:?}");
+    // A Windows that turns the endpoint's WMI question down takes 5 seconds to say so. Phones have no such question.
+    let most = if cfg!(windows) { 10 } else { 5 };
+    assert!(took < Duration::from_secs(most), "back in {took:?}");
     assert_eq!(again.gate, ports.gate, "the secret is this launch's, not this start's");
     assert_eq!((again.api, again.hub), (ports.api, ports.hub), "the same ports, since nothing took them");
     until("connected again", || phone.status().state == LinkState::Connected);

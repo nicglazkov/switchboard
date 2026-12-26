@@ -583,7 +583,7 @@ class BigListTest(RpcBase):
         for i, sid in enumerate(sids):
             self.chat(sid, NOW - 60 - i, f'job number {i}')
         real, read = self.sb.condense, []
-        self.sb.condense = lambda p: read.append(str(p)) or real(p)
+        self.sb.condense = lambda p: read.append(str(p)) or time.sleep(0.03) or real(p)  # (Windows' clock goes in steps of 16 ms)
         self.sb.CONDENSE_POLL_S = 0  # the time is used up by the first row
         rows = self.sb.rpc({'verb': 'list'}, NOW, agents=[])['sessions']
         self.assertEqual(len(rows), 4)

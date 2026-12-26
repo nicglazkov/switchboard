@@ -26,6 +26,9 @@ pub struct ApiSetup {
     pub command: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub page: Option<String>,
+    /// With "unknown": what somebody has to do there first.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,7 +107,7 @@ impl ApiSetup {
     /// How it stands there, in a sentence.
     pub fn line(&self) -> String {
         if self.slow() {
-            return "Installed, but it didn't answer in time.".into();
+            return self.why.clone().unwrap_or_else(|| "Installed, but it didn't answer in time.".into());
         }
         match (&self.version, self.action.as_deref()) {
             (_, Some("install")) => "Not installed, or it doesn't start.".into(),
@@ -136,6 +139,8 @@ mod tests {
         let slow =
             s(serde_json::json!({"state": "unknown", "version": null, "action": "install", "command": "get it"}));
         assert!(slow.slow() && slow.line() == "Installed, but it didn't answer in time.", "{}", slow.line());
+        let held = s(serde_json::json!({"state": "unknown", "why": "Run claude once."}));
+        assert!(held.slow() && held.line() == "Run claude once." && held.action().is_none());
         let gone = s(serde_json::json!({"version": null, "action": "install", "command": "get it"}));
         assert!(!gone.slow() && gone.line().starts_with("Not installed"));
     }

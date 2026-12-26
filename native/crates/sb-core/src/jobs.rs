@@ -23,6 +23,8 @@ pub enum JobKind {
     Stop,
     /// A copy of a chat with the same history (POST /api/action resume with fork); the chat itself stays as it is.
     Fork,
+    /// The chat goes on with another provider's model in a new chat (POST /api/handover).
+    Switch,
 }
 
 impl JobKind {
@@ -38,6 +40,7 @@ impl JobKind {
             JobKind::Compact => "Compact the thread",
             JobKind::Stop => "Stop",
             JobKind::Fork => "Fork",
+            JobKind::Switch => "Switch model",
         }
     }
     /// The headline while it waits for the chat's own work to end.
@@ -48,6 +51,7 @@ impl JobKind {
             JobKind::Handoff => "Hands off when its work is done",
             JobKind::Continue => "Moves when its work is done",
             JobKind::Relaunch => "Relaunches when its work is done",
+            JobKind::Switch => "Switches when its work is done",
             _ => "Waiting for its work to finish",
         }
     }
@@ -59,6 +63,7 @@ impl JobKind {
             JobKind::Handoff => "Handoff queued",
             JobKind::Continue => "Move queued",
             JobKind::Relaunch => "Relaunch queued",
+            JobKind::Switch => "Switch queued",
             _ => "Queued",
         }
     }
@@ -74,6 +79,7 @@ impl JobKind {
             JobKind::Compact => "Compacting the thread",
             JobKind::Stop => "Stopping",
             JobKind::Fork => "Forking",
+            JobKind::Switch => "Switching",
         }
     }
     pub fn ready(self) -> &'static str {
@@ -88,6 +94,7 @@ impl JobKind {
             JobKind::Compact => "The new chat is ready.",
             JobKind::Stop => "Stopped.",
             JobKind::Fork => "The copy is ready. The chat it came from is as it was.",
+            JobKind::Switch => "The new model is reading the transcript.",
         }
     }
     /// The steps shown while it runs. `label` is the machine doing the work.
@@ -102,6 +109,12 @@ impl JobKind {
             JobKind::Start => vec![format!("Sent to {label}"), "Naming and starting it".into(), "Ready".into()],
             JobKind::Resume => vec![format!("Sent to {label}"), "Opening the chat".into(), "Ready".into()],
             JobKind::Fork => vec![format!("Sent to {label}"), "Opening a copy of the chat".into(), "Ready".into()],
+            JobKind::Switch => vec![
+                format!("Sent to {label}"),
+                "Writing out the transcript".into(),
+                "Opening the chat with the new model".into(),
+                "Ready".into(),
+            ],
             JobKind::Continue => {
                 vec!["Writing the handoff (about a minute)".into(), format!("Starting on {label}"), "Ready".into()]
             }
@@ -202,6 +215,12 @@ pub struct Job {
     /// Called off while it waited (Cancel, Keep running): nothing was changed, so the card is not an error.
     #[serde(default)]
     pub cancelled: bool,
+    /// A switch that is done, but where something is left to know ("The old chat is still open in a terminal.").
+    #[serde(default)]
+    pub note: Option<String>,
+    /// A failed switch that stopped the old chat's reply: that chat, to carry on there.
+    #[serde(default)]
+    pub stopped: Option<String>,
 }
 
 impl Job {
@@ -237,6 +256,8 @@ impl Job {
             by: None,
             waiting: None,
             cancelled: false,
+            note: None,
+            stopped: None,
         }
     }
 
@@ -295,6 +316,11 @@ impl Job {
             if self.error.as_deref().is_some_and(|e| e.starts_with("Cancelled")) {
                 self.cancelled = true;
             }
+        }
+        if self.kind == JobKind::Switch {
+            let said = j.note.clone().filter(|n| !n.trim().is_empty());
+            self.note = said.filter(|_| self.state == JobState::Done);
+            self.stopped = j.stopped.as_ref().and_then(|c| c.key()).filter(|_| self.state == JobState::Error);
         }
         if self.state.finished() && self.ended.is_none() {
             self.ended = Some(now);
@@ -415,6 +441,7 @@ impl Job {
                 Some(t) => format!("{t}, on {}. It wakes up when you open it.", self.label),
                 None => format!("On {}. It wakes up when you open it.", self.label),
             },
+            JobState::Done if self.note.is_some() => self.note.clone().unwrap_or_default(),
             JobState::Done => {
                 let topic = self.name.as_deref().map(|n| names::split(n).0);
                 match topic {
@@ -458,6 +485,21 @@ mod tests {
         assert!(!off.stop_waits_for("studio:a"));
         let fresh = Job::new("s-2", JobKind::Fresh, Some("studio:a".into()), "Studio", "Studio", None, None, 1000.0);
         assert!(!fresh.stop_waits_for("studio:a"), "only stops");
+    }
+
+    #[test]
+    fn a_switch_says_what_is_left_to_know_and_which_chat_it_stopped() {
+        let job = || Job::new("j1", JobKind::Switch, None, "Studio", "Studio", None, None, 1000.0);
+        let mut j = job();
+        let done =
+            ApiJob { state: Some("done".into()), note: Some("Still open in a terminal.".into()), ..Default::default() };
+        j.update(&done, 1001.0);
+        assert_eq!(j.detail(1001.0), "Still open in a terminal.");
+        let mut j = job();
+        let v =
+            serde_json::json!({"state": "error", "error": "It broke.", "stopped": {"machine": "studio", "sid": "a1"}});
+        j.update(&serde_json::from_value(v).unwrap(), 1001.0);
+        assert_eq!((j.detail(1001.0).as_str(), j.stopped.as_deref()), ("It broke.", Some("studio:a1")));
     }
 
     #[test]

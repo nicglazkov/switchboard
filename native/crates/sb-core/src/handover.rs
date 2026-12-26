@@ -1,0 +1,674 @@
+//! Switching a chat to another model (#628). A model of the same provider keeps the chat as it is; another
+//! provider's model gets the chat handed over: the transcript to read and a short note. This is what the panel at a
+//! chat's top right lists, and what it sends.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::accounts::{Account, Agent, Runs, State, chat_runs};
+use crate::actions::{ModelChoice, model_menu};
+use crate::api::{ApiModel, ApiModels, lenient_f64, lenient_strings};
+use crate::model::{Machine, Session};
+use crate::{fmt, setup, talk};
+
+/// What a computer's helper lists when it can hand a chat over.
+pub const FEATURE: &str = "handover";
+
+/// The server's and the helper's word for: a chat can start under another one (#627).
+pub const SUB_FEATURE: &str = "sub_chats";
+/// A computer (and its server) that take a model for Antigravity.
+pub const AGY_MODEL: &str = "agy_model";
+/// The most the server takes, in characters.
+pub const SAY_MAX: usize = 18_000;
+pub const NOTE_MAX: usize = 100_000;
+
+/// POST /api/handover
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct HandoverRequest {
+    pub machine: String,
+    pub sid: String,
+    /// claude | codex | antigravity
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// For Antigravity only where the computer takes one (`AGY_MODEL`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub say: String,
+    /// The note as the person edited it. Left out, the server's own goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// "idle": once the reply going on now has ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// The person said yes to the new agent working in this folder (after a need "trust").
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trust: bool,
+    /// Only what would go over. Nothing starts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+}
+
+/// What `preview` answers.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Preview {
+    #[serde(default)]
+    pub note: String,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub messages: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub tokens_guess: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub carries: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub lost: Vec<String>,
+}
+
+impl Preview {
+    /// "GPT-5.5 starts by reading the full transcript (84 messages, about 31k tokens) and this note." It never says
+    /// the model remembers the chat.
+    pub fn line(&self, model: &str) -> String {
+        let n = self.messages.map(|n| n.max(0.) as u64).filter(|n| *n > 0);
+        let messages = n.map(|n| if n == 1 { "1 message".to_string() } else { format!("{n} messages") });
+        let tokens = self.tokens_guess.filter(|t| *t >= 1.).map(|t| {
+            let n = if t >= 1000. { format!("{}k", (t / 1000.).round()) } else { t.round().to_string() };
+            format!("about {n} tokens")
+        });
+        let size: Vec<String> = messages.into_iter().chain(tokens).collect();
+        let size = if size.is_empty() { String::new() } else { format!(" ({})", size.join(", ")) };
+        format!("{model} starts by reading the full transcript{size} and this note.")
+    }
+}
+
+/// What makes an agent usable on that computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fix {
+    Install,
+    Update,
+    SignIn,
+}
+
+impl Fix {
+    pub fn label(self) -> &'static str {
+        match self {
+            Fix::Install => "Install",
+            Fix::Update => "Update",
+            Fix::SignIn => "Sign in",
+        }
+    }
+}
+
+/// One provider in the panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub agent: Agent,
+    /// The chat runs on this provider, on whichever account. Never when that isn't certain.
+    pub own: bool,
+    /// The chat runs on it and on this account now: its models keep the whole chat.
+    pub same: bool,
+    /// The account a chat would run on. None: that computer's own choice.
+    pub account: Option<String>,
+    /// The accounts signed in there, the default one first.
+    pub accounts: Vec<Login>,
+    /// Why nothing can run on it there. None: it can.
+    pub why: Option<String>,
+    pub fix: Option<Fix>,
+    pub models: Vec<ModelChoice>,
+    /// Its models are on their way. There are none until then.
+    pub loading: bool,
+    /// They couldn't be read, so nobody knows what it has.
+    pub failed: bool,
+}
+
+impl Group {
+    pub fn login(&self) -> Option<&Login> {
+        self.accounts.iter().find(|a| Some(&a.id) == self.account.as_ref())
+    }
+}
+
+/// An account a chat could run on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub id: String,
+    pub name: String,
+    /// "Plan used up, back Fri 2pm", while it is.
+    pub spent: Option<String>,
+}
+
+/// The agent a chat runs on, as the panel groups them. `Silk` stands for any other API: `name_of` says which.
+pub fn agent_of(s: &Session, accts: &[Account]) -> Agent {
+    if s.is_codex() {
+        Agent::Codex
+    } else if s.is_antigravity() {
+        Agent::Antigravity
+    } else if accts.iter().any(|a| a.metered && s.account.as_deref() == Some(a.id.as_str())) {
+        Agent::Silk
+    } else {
+        Agent::Claude
+    }
+}
+
+/// Whether it's certain what the chat runs on: a provider this app knows, on an account the computer still has.
+pub fn is_known(m: &Machine, s: &Session) -> bool {
+    let account = s.account.as_deref().map(str::trim).filter(|a| !a.is_empty()).unwrap_or("default");
+    !matches!(chat_runs(s.agent.as_deref(), Some(account), &m.accounts), Runs::Unknown(_))
+        && (account == "default" || m.accounts.iter().any(|a| a.id == account))
+}
+
+/// How the panel names a provider.
+pub fn provider(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "Claude",
+        Agent::Codex => "Codex",
+        a => a.name(),
+    }
+}
+
+/// How the panel names what this chat runs on. An API of the person's own has no name but its account's.
+/// `runs`: what `chat_runs` says for it.
+pub fn name_of(s: &Session, runs: &Runs, accts: &[Account]) -> String {
+    match runs {
+        Runs::Agent(a) => provider(*a).to_string(),
+        Runs::OwnApi => {
+            let own = accts.iter().find(|a| s.account.as_ref() == Some(&a.id));
+            own.map_or(runs.name(), |a| &a.name).to_string()
+        }
+        Runs::Unknown(_) => runs.name().to_string(),
+    }
+}
+
+/// What the button and the panel call the chat's model. Until it's known there's only the provider.
+pub fn model_name(s: &Session, runs: &Runs, accts: &[Account]) -> String {
+    if known(&s.model) { s.model.clone() } else { name_of(s, runs, accts) }
+}
+
+/// Whether the board's name for a model names one.
+fn known(running: &str) -> bool {
+    !running.trim().is_empty() && running != fmt::model("")
+}
+
+/// Whether `m` is the model the chat runs on. `running` is the board's name for it ("Opus 5.5").
+pub fn is_running(m: &ModelChoice, running: &str) -> bool {
+    let same = |v: &str| !v.is_empty() && v.eq_ignore_ascii_case(running);
+    known(running) && !m.id.is_empty() && (same(&m.name) || same(&fmt::model(&m.version)) || same(&fmt::model(&m.id)))
+}
+
+/// Every provider this chat could go on with, by name (no favorites). One that is switched off, or that the
+/// computer's helper is too old for, isn't there at all. One that needs an install or a sign-in says so.
+pub fn groups(
+    m: &Machine,
+    s: &Session,
+    accts: &[Account],
+    lists: &Lists,
+    picked: &HashMap<Agent, String>,
+    at: f64,
+) -> Vec<Group> {
+    list_groups(m, s, accts, lists, picked, at, false)
+}
+
+/// The same for a sub-chat of it: on this chat's account, and with another provider on that one's default account,
+/// also when its plan is used up.
+pub fn sub_groups(
+    m: &Machine,
+    s: &Session,
+    accts: &[Account],
+    lists: &Lists,
+    picked: &HashMap<Agent, String>,
+    at: f64,
+) -> Vec<Group> {
+    list_groups(m, s, accts, lists, picked, at, true)
+}
+
+/// Whether a sub-chat can start under a chat on this computer: the server and the computer's helper have to know how.
+pub fn takes_subs(server: &[String], m: &Machine) -> bool {
+    let has = |l: &[String]| l.iter().any(|f| f == SUB_FEATURE);
+    has(server) && has(&m.features)
+}
+
+fn list_groups(
+    m: &Machine,
+    s: &Session,
+    accts: &[Account],
+    lists: &Lists,
+    picked: &HashMap<Agent, String>,
+    at: f64,
+    sub: bool,
+) -> Vec<Group> {
+    let now = agent_of(s, accts);
+    let known = is_known(m, s);
+    let mine = s.account.as_deref().unwrap_or("default");
+    let mut out = Vec::new();
+    for agent in [Agent::Antigravity, Agent::Claude, Agent::Codex, Agent::Silk] {
+        let own = known && agent == now;
+        let state = match agent {
+            Agent::Antigravity => antigravity(m),
+            Agent::Codex => codex(m, accts),
+            Agent::Claude => claude(m, accts),
+            _ => None, // (Silk Compute only for a chat that is on it)
+        };
+        let (why, fix) = match state {
+            // the chat runs there, so its own agent works, whatever the last look said
+            _ if own => (None, None),
+            Some(v) => v,
+            None => continue,
+        };
+        let accounts: Vec<Login> = if agent == Agent::Antigravity {
+            Vec::new() // (it has one sign-in, and names no account)
+        } else {
+            there(m, accts, agent).into_iter().filter(|(_, s)| s.ok()).map(|(a, _)| login(a, at)).collect()
+        };
+        let has = |id: &str| accounts.iter().find(|a| a.id == id);
+        // the one picked here, else the chat's own, else one with something left of its plan
+        let account = (picked.get(&agent).and_then(|id| has(id)))
+            .or_else(|| has(mine).filter(|_| own))
+            .or_else(|| accounts.iter().find(|a| a.spent.is_none() && !own && !sub))
+            .or_else(|| accounts.first().filter(|_| !own))
+            .map(|a| a.id.clone())
+            // From a chat paid per use, or on an account that's gone, Claude is always said by name: left out, the
+            // server would stay on that account.
+            .or_else(|| (agent == Agent::Claude && (now == Agent::Silk || !known)).then(|| "default".to_string()));
+        let same = own && account.as_deref().is_none_or(|a| a == mine);
+        let list = if takes_model(m, agent) { lists.get(&list_key(agent, account.as_deref())) } else { Some(&None) };
+        let loading = why.is_none() && list.is_none() && agent != Agent::Silk;
+        let failed = why.is_none() && matches!(list, Some(None)) && takes_model(m, agent) && agent != Agent::Silk;
+        let list = list.and_then(|l| l.as_ref());
+        let models = if why.is_some() || loading { Vec::new() } else { models(agent, s, accts, list) };
+        out.push(Group { agent, own, same, account, accounts, why, fix, loading, failed, models });
+    }
+    out
+}
+
+/// What the agents list, by `list_key`. Not there: on its way. None: it failed.
+pub type Lists = HashMap<(Agent, String), Option<ApiModels>>;
+
+/// Whose list a group shows. Each Codex account has its own, the others have one for all.
+pub fn list_key(agent: Agent, account: Option<&str>) -> (Agent, String) {
+    (agent, account.filter(|_| agent == Agent::Codex).unwrap_or_default().to_string())
+}
+
+/// Whether a list is really this agent's. A server that doesn't know the account or the agent answers with Claude's.
+pub fn is_of(l: &ApiModels, agent: Agent) -> bool {
+    match (agent, l.agent.as_deref()) {
+        (Agent::Claude, None) => true,
+        (_, a) => a == Some(agent.key()),
+    }
+}
+
+fn login(a: &Account, at: f64) -> Login {
+    let spent = a.limit(at).map(|w| match w.reset.filter(|r| *r > at) {
+        Some(r) => format!("Plan used up, back {}", fmt::when_exact(r, at)),
+        None => "Plan used up".into(),
+    });
+    Login { id: a.id.clone(), name: a.name.clone(), spent }
+}
+
+/// Why no chat can be handed over on this computer. None: one can.
+pub fn too_old(m: &Machine) -> Option<String> {
+    (!m.features.iter().any(|f| f == FEATURE))
+        .then(|| format!("Update Switchboard on {} to switch between providers.", m.label))
+}
+
+/// Whether a chat of `agent` on `m` can be given a model. Antigravity's only where the computer says so.
+pub fn takes_model(m: &Machine, agent: Agent) -> bool {
+    agent != Agent::Antigravity || m.features.iter().any(|f| f == AGY_MODEL)
+}
+
+/// Why it can't be used there, and what helps.
+type Usable = (Option<String>, Option<Fix>);
+
+fn antigravity(m: &Machine) -> Option<Usable> {
+    let a = m.antigravity.as_ref().filter(|_| !talk::agy_held_back(m.os.as_deref()))?;
+    let fix = a.fix().map(|(run, _, _)| match run {
+        talk::AgyRun::SignIn => Fix::SignIn,
+        talk::AgyRun::Install => Fix::Install,
+        talk::AgyRun::Update => Fix::Update,
+    });
+    let why = a.why_not(&m.label);
+    let fix = fix.filter(|_| why.is_some());
+    Some((why, fix))
+}
+
+/// The accounts of `agent` on `m`, the default one first, with how each is there.
+fn there<'a>(m: &Machine, accts: &'a [Account], agent: Agent) -> Vec<(&'a Account, &'a State)> {
+    let on = |a: &'a Account| a.machines.iter().find(|x| x.machine == m.name).map(|x| (a, &x.state));
+    let mut v: Vec<_> = accts.iter().filter(|a| a.agent == agent && !a.metered).filter_map(on).collect();
+    v.sort_by_key(|(a, _)| !a.default);
+    v
+}
+
+fn codex(m: &Machine, accts: &[Account]) -> Option<Usable> {
+    if !m.features.iter().any(|f| f == "codex") {
+        return None;
+    }
+    let all = there(m, accts, Agent::Codex);
+    if all.iter().any(|(_, s)| s.ok()) {
+        return Some((None, None));
+    }
+    let missing = m.agent_setup.as_ref().and_then(|s| s.get(Agent::Codex.key())).and_then(|c| c.action());
+    let installs = matches!(missing, Some((setup::Op::Install, _)));
+    if installs || all.iter().any(|(_, s)| **s == State::NotInstalled) {
+        let fix = installs.then_some(Fix::Install);
+        return Some((Some(format!("Codex isn't installed on {}.", m.label)), fix));
+    }
+    Some((Some(format!("Codex isn't signed in on {}.", m.label)), Some(Fix::SignIn)))
+}
+
+fn claude(m: &Machine, accts: &[Account]) -> Option<Usable> {
+    let all = there(m, accts, Agent::Claude);
+    // (nothing said about it: the computer's own login)
+    if all.is_empty() || all.iter().any(|(_, s)| s.ok()) {
+        return Some((None, None));
+    }
+    Some((Some(format!("Claude isn't signed in on {}.", m.label)), Some(Fix::SignIn)))
+}
+
+/// An agent's models for the panel. With no list there is one: whatever the agent itself starts with.
+fn models(agent: Agent, s: &Session, accts: &[Account], list: Option<&ApiModels>) -> Vec<ModelChoice> {
+    let plain = |v: &ApiModel| ModelChoice {
+        id: v.id.clone(),
+        name: if v.label.is_empty() || v.label == v.id { fmt::model(&v.id) } else { v.label.clone() },
+        desc: v.description.clone(),
+        version: v.version.clone(),
+        more: false,
+        about: v.about.clone(),
+    };
+    let list = list.filter(|l| is_of(l, agent));
+    let rows: Vec<ModelChoice> = match agent {
+        // (without a list the menu has built-in names, which may be wrong)
+        Agent::Claude if list.is_some_and(|l| !l.models.is_empty()) => {
+            model_menu(list).into_iter().filter(|c| !c.id.is_empty()).collect()
+        }
+        Agent::Silk => accts
+            .iter()
+            .filter(|a| s.account.as_deref() == Some(a.id.as_str()))
+            .flat_map(|a| &a.models)
+            .map(|(id, name)| ModelChoice { id: id.clone(), name: name.clone(), ..Default::default() })
+            .collect(),
+        Agent::Codex | Agent::Antigravity => {
+            list.map(|l| l.models.iter().filter(|v| !v.id.is_empty()).map(plain).collect()).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    if rows.is_empty() { vec![ModelChoice { name: "Default".into(), ..Default::default() }] } else { rows }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn studio(extra: serde_json::Value) -> crate::model::Snapshot {
+        let mut m = serde_json::json!({"name": "studio", "label": "Studio", "online": true, "features": ["codex"],
+            "sessions": [{"sid": "a1", "title": "Fix the search", "model": "claude-opus-5-5", "status": "idle"},
+                         {"sid": "b1", "title": "Tidy", "agent": "codex", "model": "gpt-5.5", "status": "idle"}]});
+        m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let raw = serde_json::json!({"machines": [m]});
+        crate::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.)
+    }
+
+    fn on(s: &crate::model::Snapshot, sid: &str) -> Vec<Group> {
+        let m = s.machine("studio").unwrap();
+        let chat = m.sessions.iter().find(|x| x.sid == sid).unwrap();
+        let src = crate::accounts::Sources { machines: &s.machines, listed: None, plan: &s.plan, default_usage: None };
+        groups(m, chat, &crate::accounts::build(&src, 1791782400.), &HashMap::new(), &HashMap::new(), 1791782400.)
+    }
+
+    #[test]
+    fn providers_come_by_name_and_only_the_chats_own_keeps_the_chat() {
+        let s = studio(serde_json::json!({"antigravity": {"state": "ok", "signed_in": true},
+            "accounts": [{"id": "codex", "name": "Codex", "agent": "codex", "signed_in": true, "default": true}]}));
+        let g = on(&s, "a1");
+        let names: Vec<_> = g.iter().map(|g| (provider(g.agent), g.same)).collect();
+        assert_eq!(names, [("Antigravity", false), ("Claude", true), ("Codex", false)]);
+        assert!(g.iter().all(|g| g.why.is_none()), "{g:?}");
+        assert_eq!(g[0].models[0].name, "Default", "takes no model: what the agent starts with");
+        assert_eq!(g[2].account.as_deref(), Some("codex"));
+        let g = on(&s, "b1");
+        assert!(g.iter().find(|g| g.agent == Agent::Codex).unwrap().same);
+    }
+
+    #[test]
+    fn a_chat_is_kept_whole_only_when_its_provider_and_account_are_known() {
+        let row = |id: &str, agent: &str| serde_json::json!({"id": id, "name": id, "agent": agent, "signed_in": true});
+        let chat = |sid: &str, agent: &str, account: &str| serde_json::json!({"sid": sid, "title": sid, "agent": agent, "account": account, "status": "idle"});
+        let s = studio(serde_json::json!({"accounts": [row("work", "claude"), row("codex", "codex")], "sessions": [
+            {"sid": "plain", "title": "plain", "status": "idle"},
+            chat("work", "claude", "work"), chat("codex", "codex", "codex"), chat("gone", "claude", "gone"),
+            chat("codex-gone", "codex", "codex-9"), chat("new", "newagent", "default")]}));
+        let kept = |sid: &str| on(&s, sid).into_iter().filter(|g| g.same).map(|g| g.agent).collect::<Vec<_>>();
+        assert_eq!(kept("plain"), [Agent::Claude]);
+        assert_eq!(kept("work"), [Agent::Claude]);
+        assert_eq!(kept("codex"), [Agent::Codex]);
+        for sid in ["gone", "codex-gone", "new"] {
+            assert_eq!(kept(sid), [], "{sid}");
+            for g in on(&s, sid) {
+                assert!(!g.own && g.account.as_deref().is_some_and(|a| a != "gone" && a != "codex-9"), "{sid}: {g:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_chat_is_named_after_what_it_runs_on() {
+        let api = |id: &str, name: &str, preset: &str| {
+            serde_json::json!({"id": id, "name": name, "agent": "claude", "signed_in": true, "metered": true,
+                "endpoint": {"preset": preset}})
+        };
+        let s = studio(serde_json::json!({"accounts": [api("own", "Lab", "custom"), api("silk", "Work", "silk")],
+            "sessions": [
+                {"sid": "agy", "title": "A", "agent": "antigravity", "status": "idle"},
+                {"sid": "own", "title": "B", "account": "own", "status": "idle"},
+                {"sid": "house", "title": "C", "account": "own", "model": "house-1", "status": "idle"},
+                {"sid": "gone", "title": "F", "account": "gone", "status": "idle"},
+                {"sid": "new", "title": "G", "agent": "newagent", "status": "idle"},
+                {"sid": "silk", "title": "D", "account": "silk", "status": "idle"},
+                {"sid": "claude", "title": "E", "model": "<synthetic>", "status": "idle"}]}));
+        let src = crate::accounts::Sources { machines: &s.machines, listed: None, plan: &s.plan, default_usage: None };
+        let accts = crate::accounts::build(&src, 1791782400.);
+        let said = |sid: &str| {
+            let chat = s.session(&format!("studio:{sid}")).unwrap();
+            let rows = &s.machine("studio").unwrap().accounts;
+            let runs = crate::accounts::chat_runs(chat.agent.as_deref(), chat.account.as_deref(), rows);
+            (name_of(chat, &runs, &accts), model_name(chat, &runs, &accts))
+        };
+        let both = |n: &str| (n.to_string(), n.to_string());
+        assert_eq!(said("agy"), both("Antigravity"), "never Unknown");
+        assert_eq!(said("own"), both("Lab"), "an API of one's own by its account");
+        assert_eq!(said("house"), ("Lab".into(), "house-1".into()));
+        assert_eq!(said("silk"), both("Silk Compute"));
+        assert_eq!(said("claude"), both("Claude"));
+        assert_eq!(said("gone"), both("Unknown provider"), "its account was removed");
+        assert_eq!(said("new"), both("newagent"), "from a newer server");
+    }
+
+    #[test]
+    fn a_sub_chat_needs_a_server_and_a_helper_that_know_it() {
+        let all = ["sub_chats".to_string()];
+        let (old, new) = (studio(serde_json::json!({})), studio(serde_json::json!({"features": ["sub_chats"]})));
+        let m = |s: &crate::model::Snapshot| s.machine("studio").unwrap().clone();
+        assert!(takes_subs(&all, &m(&new)));
+        assert!(!takes_subs(&[], &m(&new)) && !takes_subs(&all, &m(&old)));
+        let raw: crate::api::ApiSessions =
+            serde_json::from_str(r#"{"machines": [], "features": ["sub_chats"]}"#).unwrap();
+        assert_eq!(crate::model::normalize(&raw, 0.).features, all);
+    }
+
+    #[test]
+    fn what_cannot_run_there_says_what_to_do_or_is_not_there() {
+        let s = studio(serde_json::json!({"features": [], "antigravity": {"state": "signed_out", "signed_in": false}}));
+        let g = on(&s, "a1");
+        assert_eq!(g.iter().map(|g| g.agent).collect::<Vec<_>>(), [Agent::Antigravity, Agent::Claude]);
+        assert_eq!((g[0].fix, g[0].models.len()), (Some(Fix::SignIn), 0));
+        assert_eq!(g[0].why.as_deref(), Some("Antigravity is signed out on Studio."));
+        let s = studio(serde_json::json!({
+            "accounts": [{"id": "codex", "name": "Codex", "agent": "codex", "signed_in": false}]}));
+        let g = on(&s, "a1");
+        assert_eq!(g[1].fix, Some(Fix::SignIn), "{g:?}");
+    }
+
+    #[test]
+    fn an_account_with_plan_left_comes_first_and_another_one_starts_a_new_chat() {
+        let s = studio(serde_json::json!({}));
+        let at = 1791782400.;
+        let mk = |id: &str, agent, default, pct| {
+            let mut a = crate::accounts::unlisted(id);
+            (a.agent, a.default, a.state) = (agent, default, State::SignedIn);
+            a.machines = vec![crate::accounts::OnMachine {
+                machine: "studio".into(),
+                label: "Studio".into(),
+                state: State::SignedIn,
+                folders: vec![],
+            }];
+            a.windows = vec![crate::accounts::Win {
+                kind: crate::accounts::WinKind::Week,
+                pct: Some(pct),
+                reset: Some(at + 7200.),
+                absent: false,
+                pace: None,
+                sub: None,
+            }];
+            a
+        };
+        let accts = [
+            mk("default", Agent::Claude, true, 100.),
+            mk("work", Agent::Claude, false, 20.),
+            mk("codex", Agent::Codex, true, 100.),
+            mk("codex-2", Agent::Codex, false, 5.),
+        ];
+        let on = |picked: &[(Agent, &str)]| {
+            let picked = picked.iter().map(|(a, id)| (*a, id.to_string())).collect();
+            groups(s.machine("studio").unwrap(), s.session("studio:a1").unwrap(), &accts, &HashMap::new(), &picked, at)
+        };
+        let g = on(&[]);
+        assert_eq!((g[0].same, g[0].account.as_deref()), (true, Some("default")), "its own, even used up");
+        assert!(g[0].login().unwrap().spent.as_deref().unwrap().starts_with("Plan used up, back "));
+        assert_eq!((g[1].account.as_deref(), g[1].login().unwrap().spent.as_deref()), (Some("codex-2"), None));
+        let g = on(&[(Agent::Claude, "work"), (Agent::Codex, "codex")]);
+        assert_eq!((g[0].same, g[0].account.as_deref()), (false, Some("work")), "another account reads the transcript");
+        // a sub-chat: on this chat's account, or the other provider's default one, used up or not
+        let subs = |picked: &HashMap<Agent, String>| {
+            let (m, chat) = (s.machine("studio").unwrap(), s.session("studio:a1").unwrap());
+            let g = sub_groups(m, chat, &accts, &HashMap::new(), picked, at);
+            g.iter().map(|g| g.account.clone().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(subs(&HashMap::new()), ["default", "codex"]);
+        assert_eq!(subs(&HashMap::from([(Agent::Codex, "codex-2".to_string())])), ["default", "codex-2"]);
+        assert_eq!(g[1].account.as_deref(), Some("codex"), "the pick counts, even used up");
+    }
+
+    fn list(v: serde_json::Value) -> ApiModels {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn a_provider_shows_only_its_own_models() {
+        let acct = |id: &str| serde_json::json!({"id": id, "name": id, "agent": "codex", "signed_in": true});
+        let s = studio(serde_json::json!({"accounts": [acct("codex"), acct("codex-2")]}));
+        let src = crate::accounts::Sources { machines: &s.machines, listed: None, plan: &s.plan, default_usage: None };
+        let accts = crate::accounts::build(&src, 1791782400.);
+        let codex = |lists: &Lists, on: &str| {
+            let picked = HashMap::from([(Agent::Codex, on.to_string())]);
+            let (m, chat) = (s.machine("studio").unwrap(), s.session("studio:a1").unwrap());
+            let g = groups(m, chat, &accts, lists, &picked, 1791782400.);
+            let g = g.into_iter().find(|g| g.agent == Agent::Codex).unwrap();
+            (g.loading, g.models.into_iter().map(|m| m.id).collect::<Vec<_>>())
+        };
+        let one = |id: &str| list(serde_json::json!({"models": [{"id": id}], "agent": "codex"}));
+        let claude = list(serde_json::json!({"models": [{"id": "opus"}, {"id": "haiku"}]}));
+        let key = |id: &str| list_key(Agent::Codex, Some(id));
+        let ids = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // two accounts, two lists; the other one's never stands in while its own is on the way
+        let mut lists = HashMap::from([(key("codex"), Some(one("gpt-6.3-astra")))]);
+        lists.insert(list_key(Agent::Claude, None), Some(claude.clone()));
+        assert_eq!(codex(&lists, "codex"), (false, ids(&["gpt-6.3-astra"])));
+        assert_eq!(codex(&lists, "codex-2"), (true, vec![]), "late");
+        lists.insert(key("codex-2"), Some(one("gpt-6-luna")));
+        assert_eq!(codex(&lists, "codex-2"), (false, ids(&["gpt-6-luna"])));
+        // failed, empty, and Claude's list under a Codex account: only its own default
+        for bad in [None, Some(list(serde_json::json!({"models": [], "agent": "codex"}))), Some(claude)] {
+            lists.insert(key("codex-2"), bad);
+            assert_eq!(codex(&lists, "codex-2"), (false, ids(&[""])));
+        }
+    }
+
+    #[test]
+    fn claude_has_no_made_up_models_either() {
+        let s = studio(serde_json::json!({}));
+        let g = |lists: &Lists| {
+            let (m, chat) = (s.machine("studio").unwrap(), s.session("studio:a1").unwrap());
+            groups(m, chat, &[], lists, &HashMap::new(), 1791782400.).remove(0)
+        };
+        assert!(g(&HashMap::new()).loading);
+        let failed = g(&HashMap::from([(list_key(Agent::Claude, None), None)]));
+        assert_eq!(failed.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Default"]);
+    }
+
+    #[test]
+    fn antigravity_models_show_only_where_it_takes_one() {
+        let lists = HashMap::from([(
+            list_key(Agent::Antigravity, None),
+            Some(list(
+                serde_json::json!({"models": [{"id": "gemini-3-pro", "label": "Gemini 3 Pro"}], "agent": "antigravity"}),
+            )),
+        )]);
+        for (features, want) in [(vec![], "Default"), (vec![AGY_MODEL], "Gemini 3 Pro")] {
+            let s =
+                studio(serde_json::json!({"features": features, "antigravity": {"state": "ok", "signed_in": true}}));
+            let g = groups(
+                s.machine("studio").unwrap(),
+                s.session("studio:a1").unwrap(),
+                &[],
+                &lists,
+                &HashMap::new(),
+                1791782400.,
+            );
+            assert_eq!(g[0].models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), [want], "{features:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_helper_is_named_before_anything_is_tried() {
+        let s = studio(serde_json::json!({}));
+        assert!(too_old(s.machine("studio").unwrap()).unwrap().contains("Studio"));
+        let s = studio(serde_json::json!({"features": ["handover"]}));
+        assert_eq!(too_old(s.machine("studio").unwrap()), None);
+    }
+
+    #[test]
+    fn the_running_model_is_known_by_any_of_its_names() {
+        let c = ModelChoice {
+            id: "opus".into(),
+            name: "Opus 5.5".into(),
+            version: "claude-opus-5-5".into(),
+            ..Default::default()
+        };
+        assert!(is_running(&c, "Opus 5.5"));
+        assert!(!is_running(&c, "Opus 5") && !is_running(&c, ""));
+        let x = ModelChoice { id: "gpt-5.5".into(), ..Default::default() };
+        assert!(is_running(&x, "GPT-5.5"));
+        let gemini = ModelChoice { id: "gemini-4".into(), name: "Gemini 4".into(), ..Default::default() };
+        assert!(!is_running(&gemini, &fmt::model("")), "a model nobody knows is none of the list");
+    }
+
+    #[test]
+    fn the_line_says_what_the_new_model_reads() {
+        let raw = r#"{"ok": true, "note": "n", "messages": 84, "tokens_guess": 31000}"#;
+        let p: Preview = serde_json::from_str(raw).unwrap();
+        let line = "GPT-5.5 starts by reading the full transcript (84 messages, about 31k tokens) and this note.";
+        assert_eq!(p.line("GPT-5.5"), line);
+        assert_eq!(Preview::default().line("Codex"), "Codex starts by reading the full transcript and this note.");
+    }
+
+    #[test]
+    fn a_request_sends_only_what_was_picked() {
+        let r = HandoverRequest {
+            machine: "studio".into(),
+            sid: "a1".into(),
+            agent: "codex".into(),
+            preview: true,
+            ..Default::default()
+        };
+        let want = serde_json::json!({"machine": "studio", "sid": "a1", "agent": "codex", "preview": true});
+        assert_eq!(serde_json::to_value(&r).unwrap(), want);
+    }
+}

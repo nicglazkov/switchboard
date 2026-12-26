@@ -101,7 +101,7 @@ impl NewSheet {
             let name = if a == Agent::Claude { "Claude" } else { a.name() };
             row.child(
                 ui::seg_btn(t, gpui::SharedString::from(format!("nw-agent-{name}")), on, false)
-                    .child(au::outline_mark(a, 14., if on { t.ink } else { t.dim }))
+                    .child(au::outline_mark(t, a, 14., if on { t.ink } else { t.dim }))
                     .child(name)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_agent(a, cx))),
             )

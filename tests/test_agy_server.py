@@ -1,5 +1,5 @@
 """Antigravity through the server: the setting, what the apps get, starting, sending, installing and signing in. The computer is made up."""
-import unittest
+import threading, time, unittest
 from tests.test_server import sess
 from tests import test_server_jobs as jobs
 from tests.test_server_jobs import Machine, SID
@@ -104,19 +104,220 @@ class AgyServerTest(unittest.TestCase):
         self.m.agy = {'state': 'odd'}
         self.assertNotIn(ME, self.desk(app))
 
+    def test_the_models_agy_listed(self):
+        app = self.app()
+        self.m.agy = dict(OK, models=[{'id': 'gemini-4-neon-high', 'label': 'Gemini Neon (High)'}])
+        app.fleet.poll()
+        r = app.get('/api/models', {'agent': [ME]})
+        self.assertEqual(([m['id'] for m in r['models']], r['source']), (['gemini-4-neon'], 'antigravity'))
+        self.assertNotIn('models', self.desk(app)[ME])
+        app.post('/api/prefs', {'antigravity': False})
+        self.assertEqual(app.get('/api/models', {'agent': [ME]})['models'], [])
+
     def test_a_new_chat(self):
         app = self.app()
         self.wait(app, app.post('/api/new', {'machine': 'desk', 'agent': ME, 'folder': 'p', 'prompt': 'hi', 'name': 'N', 'trust': True})['job'])
         r = self.m.got('start')[-1]
         self.assertEqual({k: r.get(k) for k in ('agent', 'folder', 'prompt', 'name', 'trust')},
                          {'agent': ME, 'folder': 'p', 'prompt': 'hi', 'name': 'N', 'trust': True})
-        for more in ({'model': 'm'}, {'mode': 'plan'}, {'flags': ['--dangerously-skip-permissions']}, {'chrome': True}, {'machine': 'auto'},
+        for more in ({'mode': 'plan'}, {'flags': ['--dangerously-skip-permissions']}, {'chrome': True}, {'machine': 'auto'},
                      {'account': 'work'}, {'prompt': 5}):
             self.fails(app, 400, '/api/new', **dict({'machine': 'desk', 'agent': ME, 'folder': 'p', 'prompt': 'hi'}, **more))
         self.assertEqual(len(self.m.got('start')), 1)
         self.m.features = ['answer']
         app.fleet.poll()
         self.assertIn('Update Switchboard', str(self.fails(app, 409, '/api/new', machine='desk', agent=ME, folder='p', prompt='hi')))
+
+    MODELS = [{'id': i, 'label': i} for i in ('gemini-4-neon-high', 'gemini-4-neon-low', 'gemini-pro-orchestrator', 'claude-opus-5-5-low')]
+
+    def pickable(self):
+        app = self.app()
+        self.m.features, self.m.agy = self.m.features + ['agy_pick', 'relaunch', 'busy'], dict(OK, models=self.MODELS)
+        app.fleet.poll()
+        return app
+
+    def test_a_new_chat_with_a_model(self):
+        app = self.pickable()
+        new = {'machine': 'desk', 'agent': ME, 'folder': 'p', 'prompt': 'hi'}
+        for more, want in (({'model': 'gemini-4-neon', 'effort': 'low'}, ('gemini-4-neon', 'low')), ({'model': 'gemini-4-neon-high'}, ('gemini-4-neon', 'high')),
+                           ({'model': 'gemini-pro-orchestrator', 'effort': ''}, ('gemini-pro-orchestrator', None)), ({'model': '', 'effort': ''}, (None, None)), ({}, (None, None))):
+            self.wait(app, app.post('/api/new', dict(new, **more))['job'])
+            r = self.m.got('start')[-1]
+            self.assertEqual((r.get('model'), r.get('effort')), want, more)
+        n = len(self.m.got('start'))
+        for more in ({'model': 'gemini-9'}, {'model': 'gemini-4-neon', 'effort': 'max'}, {'effort': 'low'}, {'model': ['x']}, {'model': 'gemini-4-neon-high', 'effort': 'low'},
+                     {'model': 'gemini-pro-orchestrator', 'effort': 'low'}, {'model': 'gemini-4-neon', 'effort': 5}):
+            self.fails(app, 400, '/api/new', **dict(new, **more))
+        self.assertIn('gemini-4-neon, gemini-pro-orchestrator', str(self.fails(app, 400, '/api/new', **dict(new, model='gemini-9'))))
+        self.assertEqual(len(self.m.got('start')), n)
+
+    def test_the_apps_hear_when_a_model_can_be_picked(self):
+        app = self.pickable()
+        seen = lambda: [f for m in (self.desk(app), app.get('/api/machines', {})['machines'][0]) for f in m['features'] if f.startswith('agy_')]
+        self.assertEqual(seen(), ['agy_model'] * 2)
+        new = {'machine': 'desk', 'agent': ME, 'folder': 'p', 'prompt': 'hi', 'model': 'gemini-4-neon'}
+        feats = self.m.features
+        for features, agy, words in (([f for f in feats if f != 'agy_pick'], dict(OK, models=self.MODELS), 'Update Switchboard'), (feats, OK, 'Check again')):
+            self.m.features, self.m.agy = features, dict(agy)
+            self.assertEqual(seen(), [])
+            self.assertIn(words, str(self.fails(app, 409, '/api/new', **new)))
+        self.m.features, self.m.agy = ['agy_model', *feats], dict(OK, models=self.MODELS)
+        self.assertEqual(seen(), ['agy_model'] * 2)
+        app.post('/api/prefs', {'antigravity': False})
+        self.assertEqual(seen(), [])
+        self.assertEqual(self.m.got('start'), [])
+
+    def test_another_model_for_a_chat(self):
+        app = self.pickable()
+        self.m.row.update(status='busy', flags={'model': 'gemini-4-neon', 'effort': 'high'}, model='gemini-4-neon')
+        app.fleet.poll()
+        chat = {'machine': 'desk', 'sid': SID}
+        for path, body, want in (('/api/relaunch', {'model': 'claude-opus-5-5'}, ('claude-opus-5-5', None, None)),
+                                 ('/api/relaunch', {'effort': 'low', 'when': 'now', 'flags': []}, ('gemini-4-neon', 'low', True)),
+                                 ('/api/action', {'verb': 'relaunch', 'flags': {'model': ['gemini-4-neon'], 'effort': ['low']}}, ('gemini-4-neon', 'low', None))):
+            self.wait(app, app.post(path, dict(chat, **body))['job'])
+            r = self.m.got('resume')[-1]
+            self.assertEqual((r['sid'], r['relaunch'], r['model'], r['effort'], r.get('cut')), (SID, True, *want))
+            self.assertNotIn('prompt', r)
+        self.wait(app, app._agy_switch('desk', SID, 'gemini-4-neon', None, 'go on')['job'])
+        self.assertEqual({k: self.m.got('resume')[-1].get(k) for k in ('model', 'prompt', 'cut')}, {'model': 'gemini-4-neon', 'prompt': 'go on', 'cut': None})
+        self.assertEqual(self.m.got('busy'), [], 'it counts from the next message, so nothing is asked')
+        n = len(self.m.got('resume'))
+        for body in ({'model': 'opus'}, {'model': 'gemini-4-neon', 'flags': [['--chrome']]}, {'model': 'gemini-4-neon', 'computer': True}, {'model': 'gemini-4-neon', 'when': 'soon'}):
+            self.fails(app, 400, '/api/relaunch', **dict(chat, **body))
+        self.fails(app, 400, '/api/action', verb='relaunch', flags={'perm': ['plan']}, **chat)
+        self.fails(app, 400, '/api/action', verb='relaunch', flags={}, **chat)
+        self.assertEqual(len(self.m.got('resume')), n)
+        self.m.row.update(agent='claude')
+        app.fleet.poll()
+        self.fails(app, 400, '/api/relaunch', **dict(chat, model='gemini-4-neon'))
+
+    def test_a_message_never_overtakes_a_change_of_the_model(self):
+        app = self.pickable()
+        order, gate, real = [], threading.Event(), app._call
+        def call(name, req, timeout=40):
+            if req['verb'] in ('say', 'resume'):
+                order.append(req['verb'])
+                if order == ['resume']:  # the first try doesn't get there, and the next one only after the message was given
+                    raise server.HttpError(502, 'no route')
+            return real(name, req, timeout)
+        app._call, app.sleep = call, lambda s: gate.wait(10) if order == ['resume'] else time.sleep(0.01)
+        first = app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon', 'effort': 'low'})['job']
+        for _ in range(500):
+            if order:
+                break
+            time.sleep(0.01)
+        second = self.send(app)
+        time.sleep(0.2)
+        self.assertEqual(order, ['resume'])
+        gate.set()
+        self.assertEqual((self.wait(app, first)['state'], self.wait(app, second)['state'], order), ('done', 'done', ['resume', 'resume', 'say']))
+
+    def test_two_messages_behind_a_change_keep_their_order(self):
+        app = self.pickable()
+        order, gate, more, real = [], threading.Event(), threading.Event(), app._call
+        def call(name, req, timeout=40):
+            if req['verb'] in ('say', 'resume'):
+                if req['verb'] == 'resume':
+                    gate.wait(10)
+                elif req['text'] == 'one':  # the first one is slow to get there
+                    more.wait(1)
+                order.append(req.get('text') or req['verb'])
+            return real(name, req, timeout)
+        app._call = call
+        jobs = [app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon'})['job']]
+        jobs += [app.post('/api/message', {'machine': 'desk', 'sid': SID, 'text': t})['job'] for t in ('one', 'two')]
+        gate.set()
+        self.assertEqual(([self.wait(app, j)['state'] for j in jobs], order), (['done'] * 3, ['resume', 'one', 'two']))
+
+    def test_a_change_never_overtakes_a_message(self):
+        app = self.pickable()
+        order, gate, real = [], threading.Event(), app._call
+        def call(name, req, timeout=40):
+            if req['verb'] in ('say', 'resume'):
+                order.append(req['verb'])
+                if order == ['say']:
+                    raise server.HttpError(502, 'no route')
+            return real(name, req, timeout)
+        app._call, app.sleep = call, lambda s: gate.wait(10) if order == ['say'] else time.sleep(0.01)
+        first = self.send(app)
+        for _ in range(500):
+            if order:
+                break
+            time.sleep(0.01)
+        second = app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon'})['job']
+        time.sleep(0.2)
+        gate.set()
+        self.wait(app, first), self.wait(app, second)
+        self.assertEqual(order, ['say', 'say', 'resume'])
+
+    def test_a_change_that_failed_takes_the_message_behind_it_along(self):
+        app = self.pickable()
+        gate, real = threading.Event(), app._call
+        def call(name, req, timeout=40):
+            if req['verb'] == 'resume':
+                gate.wait(10)
+                raise server.HttpError(409, 'no')
+            return real(name, req, timeout)
+        app._call = call
+        first = app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon'})['job']
+        second = self.send(app)
+        gate.set()
+        self.assertEqual(self.wait(app, first)['state'], 'error')
+        j = self.wait(app, second)
+        self.assertEqual((j['state'], self.m.got('say')), ('error', []))
+        self.assertIn("wasn't sent", j['error'])
+        self.assertEqual(self.wait(app, self.send(app))['state'], 'done')  # sent again by the person, it goes
+
+    def test_a_message_with_a_new_model_waits_for_an_open_question(self):
+        app = self.pickable()
+        self.m.row.update(status='waiting')
+        app.fleet.poll()
+        with self.assertRaises(server.HttpError) as e:
+            app._agy_switch('desk', SID, 'gemini-4-neon', None, 'go on')
+        self.assertEqual((e.exception.code, 'Answer that first' in str(e.exception), self.m.got('resume')), (409, True, []))
+        self.wait(app, app._agy_switch('desk', SID, 'gemini-4-neon', None)['job'])
+        self.wait(app, app._agy_switch('desk', SID, 'gemini-4-neon', 'low', 'go on', 'now')['job'])
+        self.assertEqual(len(self.m.got('resume')), 2)
+
+    def test_one_that_macos_would_ask_about_says_what_to_do(self):
+        app = self.pickable()
+        self.m.agy = {'state': 'unknown', 'held': True}
+        a = self.desk(app)[ME]
+        self.assertEqual((a['state'], 'install' in a, 'held' in a), ('unknown', False, False))
+        self.assertIn('open Terminal on that Mac, run agy once', a['why'])
+        said = fleet.clean_setup({k: {'here': True, 'held': True, 'version': None, 'update': None} for k in ('claude', 'codex')})
+        for k, v in fleet.setup_view(said, 'mac').items():
+            self.assertEqual((v['state'], v['action'], v['command']), ('unknown', None, None))
+            self.assertIn(f'run {k} once and choose Open', v['why'])
+
+    def test_why_there_is_no_list(self):
+        app = self.pickable()
+        self.m.agy = dict(OK, models_why='prompt')
+        self.assertIn('password prompt', self.desk(app)[ME]['models_note'])
+        self.assertIn('password prompt', str(self.fails(app, 409, '/api/new', machine='desk', agent=ME, folder='p', prompt='hi', model='gemini-4-neon')))
+        self.m.agy = dict(OK, models_why='<b>')
+        self.assertNotIn('models_note', self.desk(app)[ME])
+
+    def test_a_claude_model_in_antigravity_is_not_one_of_claude_code(self):
+        app = self.pickable()
+        before = app.get('/api/models', {})
+        self.m.row.update(model='claude-opus-9-9')
+        app.fleet.poll()
+        self.assertEqual(app.get('/api/models', {}), before)
+
+    def test_a_windows_computer_over_ssh_is_refused_before_a_chat_starts(self):
+        app = self.app()
+        for said in ({'state': 'ok', 'signed_in': None}, {'state': 'signed_out', 'signed_in': None}):  # (as an older helper says it, and a new one)
+            self.m.agy = dict(OK, can_sign_in=False, **said)
+            self.assertEqual(self.desk(app)['antigravity']['state'], 'signed_out')
+            e = self.fails(app, 409, '/api/new', machine='desk', agent=ME, folder='', prompt='hi')
+            self.assertIn("can't start on", str(e))
+            self.assertIn('Link that computer with the Switchboard node', str(e))
+        self.assertEqual(self.m.got('start'), [])
+        self.m.agy = dict(OK, can_sign_in=False)  # somebody is signed in there all the same
+        self.assertEqual(self.desk(app)['antigravity']['state'], 'ok')
+        self.assertTrue(app.post('/api/new', {'machine': 'desk', 'agent': ME, 'folder': '', 'prompt': 'hi'})['ok'])
 
     def test_what_is_needed_first_reaches_the_app(self):
         app = self.app()

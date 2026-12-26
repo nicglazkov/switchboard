@@ -1,5 +1,5 @@
 """Switchboard: every Claude session on every machine, in one page. LAN + Tailscale only, no login."""
-import base64, hashlib, ipaddress, json, os, re, socket, socketserver, subprocess, sys, threading, time, traceback, uuid
+import base64, gzip, hashlib, ipaddress, json, os, re, socket, socketserver, subprocess, sys, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -18,6 +18,7 @@ import features as features_mod  # noqa: E402
 import flags as flags_mod  # noqa: E402
 import models as models_mod  # noqa: E402
 import notes as notes_mod  # noqa: E402
+import notesfeed as notesfeed_mod  # noqa: E402
 import options as options_mod  # noqa: E402
 import addresses as addresses_mod  # noqa: E402
 import keys as keys_mod  # noqa: E402
@@ -50,11 +51,15 @@ LIVE_END_RETRY = (3, 15)  # seconds before a Live Activity's last push is tried 
 COMPACT_MAX = 40  # the newest chats of a thread that compacting reads
 DONE_TITLES = {'fresh': 'Fresh chat ready', 'start': 'New chat ready', 'resume': 'Chat resumed',
                'continue': 'Continued on {where}', 'handoff': 'Handoff saved', 'relaunch': 'Relaunched with new flags',
-               'stop': 'Stopped once its work finished', 'message': 'Message sent', 'compact': 'Thread compacted into a fresh chat'}
+               'stop': 'Stopped once its work finished', 'message': 'Message sent', 'compact': 'Thread compacted into a fresh chat',
+               'handover': 'Switched to another model'}
 FAIL_TITLES = {'fresh': "Start fresh didn't finish", 'start': "New chat didn't start", 'resume': "Resume didn't finish",
                'continue': "Continue didn't finish", 'handoff': "Handoff didn't finish", 'relaunch': "Relaunch didn't finish",
-               'stop': "Stop didn't finish", 'message': "Message wasn't sent", 'compact': "Compacting the thread didn't finish"}
-ONE_JOB = {'relaunch': 'relaunched', 'message': 'sent a message', 'continue': 'moved', 'compact': 'compacted'}  # one of these per chat at a time (_submit)
+               'stop': "Stop didn't finish", 'message': "Message wasn't sent", 'compact': "Compacting the thread didn't finish",
+               'handover': "Switching didn't finish"}
+ONE_JOB = {'relaunch': 'relaunched', 'message': 'sent a message', 'continue': 'moved', 'compact': 'compacted', 'handover': 'switched'}  # one of these per chat at a time (_submit)
+HANDOVER_SAY, HANDOVER_NOTE = 18_000, 100_000  # = agent/sb.py
+HANDOVER_AGAIN = 60  # seconds in which the same switch asked for once more is the one that was just made
 SAY_MAX = 20_000  # characters in what one start of a chat can be told (agent/sb.py: "message too long")
 AGAIN_OK = {'mkdir', 'handoff_text', 'thread_pieces'}  # job steps that only read, or make what may already be there
 QUICK_FOR, QUICK_POLL = 20, 1  # a job's machine is asked every second for its first 20 s: most resumes end by then
@@ -69,12 +74,14 @@ BUSY_THEN = {'fresh': 'Start fresh when they finish, or now, which stops them.',
              'stop': 'Stop it when they finish, or now, which cuts them off.',
              'handoff': 'Close it when they finish, or now, which stops them.',
              'continue': 'Move it when they finish, or now, which leaves their results behind.',
-             'message': 'Send it when they finish, or now, which stops them.'}
+             'message': 'Send it when they finish, or now, which stops them.',
+             'handover': 'Switch when they finish, or now, which stops them.'}
 BUSY_REPLY = {BUSY_THEN['fresh']: 'Start fresh when Claude finishes, or now, which stops the reply.',  # only the reply is live
               BUSY_THEN['stop']: 'Stop it when Claude finishes, or now, which cuts the reply off.',
               BUSY_THEN['handoff']: 'Close it when Claude finishes, or now, which stops the reply.',
               BUSY_THEN['continue']: 'Move it when Claude finishes, or now, which stops the reply.',
               BUSY_THEN['message']: 'Send it when Claude finishes, or now, which stops the reply.',
+              BUSY_THEN['handover']: 'Switch when Claude finishes, or now, which stops the reply.',
               'Relaunch when they finish, or now, which stops them.': 'Relaunch when Claude finishes, or now, which stops the reply.'}
 SID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{1,64}')
 JOB_RE = re.compile(r'[0-9a-f]{12}|[a-z]-[0-9a-f]{12}')
@@ -738,10 +745,10 @@ class App:
         if not st.get('updated') and not st.get('features'):
             raise HttpError(409, f"Switchboard hasn't heard from {self._label(name)} yet, so it can't check {what}. Try again when it's on.")
 
-    def _new_codex(self, name, body, origin):
+    def _new_codex(self, name, body, origin, go=None):
         """POST /api/new for a Codex chat (agent: codex, or a Codex account): its own options (flags.parse_codex),
         no Claude flags, modes or tools. The machine picks the account the same way (asked, else the folder's, else its
-        only Codex account) and never by usage."""
+        only Codex account) and never by usage. go: what takes the finished plan instead of _start (subchats.py)."""
         if name == 'auto':
             raise HttpError(400, 'Pick a computer for a Codex chat.')
         self.sure_of(name, 'whether Codex can start there')
@@ -781,8 +788,8 @@ class App:
         if by not in features_mod.STARTED_BY:
             raise HttpError(400, 'by is "you" or "claude"')
         when = self.feat.later.parse(body.get('when'), name, req.get('account'))
-        return self._start(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
-                                  'tools': None, 'by': by}, when)
+        return (go or self._start)(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
+                                          'tools': None, 'by': by, **self.feat.subs.person(body)}, when)
 
     def _os(self, name):
         return next((m.get('os') for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
@@ -794,21 +801,79 @@ class App:
         if fleet_mod.AGY not in ((self.fleet.state.get(name) or {}).get('features') or []):
             raise HttpError(409, f'Update Switchboard on {self._label(name)} to use Antigravity there.')
 
-    def _new_agy(self, name, body, origin):
-        """POST /api/new with agent: antigravity. Its model, effort and mode can't be picked yet, so asking for one is refused."""
+    def _features(self, name, said):
+        """What a computer's helper can do, as the apps get it."""
+        return [f for f in said or [] if f not in ('agy_pick', 'agy_model')] + (['agy_model'] if self._agy_model(name) else [])
+
+    def _agy_model(self, name):
+        """The feature `agy_model`: this computer's helper takes a model for an Antigravity chat (its own word for that is agy_pick),
+        and its list of them is known. A server without this never passes agy_model on, so no app offers what can't be done."""
+        st = self.fleet.state.get(name) or {}
+        return self.prefs()['antigravity'] and 'agy_pick' in (st.get('features') or []) and bool((st.get('antigravity') or {}).get('models'))
+
+    def _agy_pick(self, name, model, effort):
+        """{} or {'model', 'effort'?} for the helper, checked against that computer's own list. The one check for every request."""
+        if not model and not effort:
+            return {}
+        self._sure_agy(name)
+        if self._os(name) == 'windows':
+            raise HttpError(409, "Antigravity's model can't be picked on Windows yet.")
+        st = self.fleet.state.get(name) or {}
+        if 'agy_pick' not in (st.get('features') or []):
+            raise HttpError(409, f"Update Switchboard on {self._label(name)} to pick Antigravity's model there.")
+        if (st.get('antigravity') or {}).get('models_why'):
+            raise HttpError(409, fleet_mod.AGY_NO_ASK)
+        if not self._agy_model(name):
+            raise HttpError(409, f"{self._label(name)} hasn't listed Antigravity's models yet. Press Check again beside Antigravity in Accounts.")
+        try:
+            return models_mod.agy_pick(st.get('antigravity'), model, effort)
+        except ValueError as e:
+            raise HttpError(400, str(e))
+
+    def _agy_switch(self, name, sid, model, effort, say=None, when=None, by=None):
+        """Another model for an Antigravity chat, which goes on. It counts from the next message, so a reply that is being written
+        is not cut off and nothing has to be asked first. say: that message. when "now": stop the reply."""
+        if when not in (None, 'idle', 'now'):
+            raise HttpError(400, 'when is "idle" or "now"')
+        if not model and not effort:
+            raise HttpError(400, 'Pick another model or effort.')
+        s = self._session(name, sid, look=True)[1]
+        if say and say.strip() and s.get('status') == 'waiting' and when != 'now':  # as in message()
+            raise HttpError(409, 'This chat is asking something. Answer that first, then send your message.')
+        model = model or (s.get('flags') or {}).get('model')  # the effort alone: for the model it has
+        pick = self._agy_pick(name, model, effort)
+        c = {'model': pick['model'], 'effort': pick.get('effort')}
+        plan = {'req': dict(c, verb='resume', sid=sid, relaunch=True, **({'cut': True} if when == 'now' else {})), 'changes': [c], 'in_turn': True}
+        if say and say.strip():
+            plan['req'].update(message=True, prompt=say)
+            plan['said'] = [{'text': say, 'id': None, 'by': by}]
+        return self._submit('message' if plan.get('said') else 'relaunch', name, plan, self._title(name, sid))
+
+    def _agy_starts(self, name):
+        """Before a new Antigravity chat there, also one that takes over from another: a Windows computer that is only
+        reached over SSH can't use a sign-in."""
+        self._sure_agy(name)
+        there = (self.fleet.state.get(name) or {}).get('antigravity') or {}
+        if there.get('state') == 'signed_out' and there.get('can_sign_in') is False:
+            raise HttpError(409, f"Antigravity can't start on {self._label(name)} yet. {fleet_mod.AGY_FAR}")
+
+    def _new_agy(self, name, body, origin, go=None):
+        """POST /api/new with agent: antigravity. A mode can't be picked yet, so asking for one is refused.
+        go: as in _new_codex."""
         if name == 'auto':
             raise HttpError(400, 'Pick a computer for an Antigravity chat.')
         for k in ('folder', 'prompt', 'name'):
             if not isinstance(body.get(k), (str, type(None))):
                 raise HttpError(400, f'{k} must be text')
-        extra = next((k for k in ('model', 'effort', 'flags', 'other', 'chrome', 'chrome_machine', 'computer', 'codex', 'tools') if body.get(k)), None)
+        extra = next((k for k in ('flags', 'other', 'chrome', 'chrome_machine', 'computer', 'codex', 'tools') if body.get(k)), None)
         if extra or body.get('mode') not in (None, '', 'normal'):
             raise HttpError(400, f'{extra or "mode"} is not for Antigravity chats.')
         if body.get('account') not in (None, '', fleet_mod.AGY):
             raise HttpError(400, 'That account is for another agent.')
-        self._sure_agy(name)
+        self._agy_starts(name)
         folder = body.get('folder') or ''
-        req = {'verb': 'start', 'agent': fleet_mod.AGY, 'folder': folder, 'prompt': body.get('prompt') or '', 'origin': origin}
+        req = {'verb': 'start', 'agent': fleet_mod.AGY, 'folder': folder, 'prompt': body.get('prompt') or '', 'origin': origin,
+               **self._agy_pick(name, body.get('model'), body.get('effort'))}
         if body.get('trust') is True:
             req['trust'] = True
         if body.get('name'):
@@ -817,11 +882,13 @@ class App:
         if by not in features_mod.STARTED_BY:
             raise HttpError(400, 'by is "you" or "claude"')
         when = self.feat.later.parse(body.get('when'), name, None)
-        return self._start(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
-                                  'tools': None, 'by': by}, when)
+        return (go or self._start)(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': None,
+                                          'tools': None, 'by': by, **self.feat.subs.person(body)}, when)
 
     def _start(self, name, plan, when=None):
         """A new chat, now or (`when`, a rule from later.parse) from the queue."""
+        if plan.get('parent'):
+            self.feat.subs.fits(name, plan['req'])
         if when:
             return self.feat.later.add('start', name, plan, 'New session', when)
         return self._submit('start', name, plan, 'New session')
@@ -852,8 +919,9 @@ class App:
             err.maybe_delivered = True
             raise err
         if not r.get('ok'):
-            extra = {'need': r['need'], **{k: r[k] for k in ('folder_shown', 'declined') if k in r}} \
-                if r.get('need') in ('trust', 'install', 'sign_in') else None
+            extra = {'need': r['need'], **{k: r[k] for k in ('folder_shown', 'declined') if k in r},
+                     **({'other': {'machine': name, 'sid': r['other']}} if isinstance(r.get('other'), str) else {})} \
+                if r.get('need') in ('trust', 'install', 'sign_in', 'other_chat') else None
             err = HttpError(409 if extra else 400, r.get('error') or 'request failed', extra)
             err.retry_s = r.get('retry_s')  # "do not ask again before": a check the machine makes once a day
             raise err
@@ -967,6 +1035,7 @@ class App:
             agy = m.pop('antigravity', None)
             if agy and prefs['antigravity']:
                 m['antigravity'] = fleet_mod.agy_view(agy, m.get('os'))
+            m['features'] = self._features(m['name'], m.get('features'))
             m['agent_setup'] = fleet_mod.setup_view(m.get('agent_setup'), m.get('os'))
         try:  # first: what is hidden is in nothing that follows (the counts, the top line, the cleanup card)
             self.feat.started.apply(snap, show=all or prefs['show_all_chats'])
@@ -981,7 +1050,8 @@ class App:
         snap['prefs'] = dict({'chrome_machine': prefs.get('chrome_machine'), 'appearance': prefs['appearance'],
                               'summary_model': prefs['summary_model'], 'auto_stop_h': prefs['auto_stop_h'],
                               'cmd_stop_h': prefs['cmd_stop_h'], 'show_claude_procs': prefs['show_claude_procs'],
-                              'show_all_chats': prefs['show_all_chats'], 'antigravity': prefs['antigravity'], 'compact_at': prefs['compact_at']},
+                              'show_all_chats': prefs['show_all_chats'], 'antigravity': prefs['antigravity'], 'compact_at': prefs['compact_at'],
+                              'chat_starts': prefs['chat_starts']},
                              **options_mod.clean(prefs))
         optional = options_mod.pending(self._prefs_raw())
         if optional:  # a question about the optional settings, or a new one to mention: gone on every device once dealt with
@@ -1077,6 +1147,28 @@ class App:
         self._release = (repo, rel['version'], set(rel['files']))
         return {'ok': True, 'latest': json.loads(rel['manifest']), 'set_up': True, 'source': 'github', 'via_server': True,
                 'feed': {'manifest': rel['manifest'], 'sig': rel['sig']}, 'page': releases_mod.page(repo, rel['version'])}
+
+    def models_view(self, query):
+        """GET /api/models. An agent or account it doesn't know, and an account of another agent, is a 404: a list is
+        never another agent's, so nobody starts a chat with a model it doesn't have."""
+        agent, acct = query.get('agent', [None])[0], query.get('account', [None])[0]
+        if agent not in (None, 'claude', 'codex', fleet_mod.AGY):
+            raise HttpError(404, 'No such agent.')
+        if agent == fleet_mod.AGY:  # what `agy models` listed; none while the switch is off
+            if acct not in (None, fleet_mod.AGY):
+                raise HttpError(404, 'That account is not an Antigravity account.')
+            return models_mod.agy_view(self.fleet.snapshot()['machines'] if self.prefs()['antigravity'] else [])
+        if agent == 'codex' and not acct:  # every machine's Codex models
+            return models_mod.codex_view(self.fleet.snapshot()['machines'])
+        if acct:
+            aid, machines = self.feat.account_arg(acct), self.fleet.snapshot()['machines']
+            v = models_mod.account_view(machines, aid) if aid != fleet_mod.ACCOUNT_DEFAULT else None
+            codex = bool(v) and v.get('agent') == 'codex'
+            if agent and codex != (agent == 'codex'):
+                raise HttpError(404, f'That account is not a {agent.title()} account.')
+            if v:  # a Codex account's or an endpoint account's own models (Silk Compute)
+                return v
+        return models_mod.view(self.fleet.snapshot()['machines'])
 
     def updates_view(self, query, host=''):
         """GET /api/updates?app=<version>&build=<id>&os=mac|windows|linux&device=<its own id>: every update that waits
@@ -1176,6 +1268,10 @@ class App:
         name, sid = self._machine(body), body.get('sid')
         if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
             raise HttpError(400, 'bad session id')
+        if (body.get('model') or body.get('effort')) and self._session(name, sid, look=True)[1].get('agent') == fleet_mod.AGY:
+            if body.get('flags') or body.get('other') or body.get('computer') is not None:
+                raise HttpError(400, "Only the model and the effort of an Antigravity chat can be changed.")
+            return self._agy_switch(name, sid, body.get('model'), body.get('effort'), when=body.get('when'))
         try:
             f = flags_mod.parse(body.get('flags') or [], body.get('other') or '', *self.reported())
         except flags_mod.FlagError as e:
@@ -1263,7 +1359,10 @@ class App:
 
     def answer(self, body, origin, peer):
         """POST /api/answer {machine, sid, id, choice, answers?, message?, device?}. The computer checks the id and
-        everything else itself, and its waiting process checks it again; nothing about the request is kept here."""
+        everything else itself, and its waiting process checks it again; nothing about the request is kept here. A question
+        that the server asked for a chat (subchats.py) is answered here and never reaches the chat."""
+        if self.feat.subs.asked(body.get('id')):
+            return self.feat.subs.answer(body)
         name, sid = self._answerable(body)
         if not isinstance(body.get('id'), str) or not body['id'] or not isinstance(body.get('choice'), str):
             raise HttpError(400, 'Say which request this answers, and the answer.')
@@ -1298,7 +1397,7 @@ class App:
         if s.get('agent') == fleet_mod.AGY:  # nothing is resumed there: that computer takes it, and it waits its turn
             return self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {})},
                                                   # the same message always goes under the same id there, and is taken once
-                                                  'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
+                                                  'in_turn': True, 'want': mid and hashlib.sha256(f'{sid}/{mid}'.encode()).hexdigest()[:12],
                                                   'said': [{'text': text, 'id': mid, 'by': self._who(body, origin, peer)}]}, self._title(name, sid))
         need = self.busy_need(name, sid, when, BUSY_THEN['message'])
         if need:
@@ -1400,6 +1499,10 @@ class App:
                 raise HttpError(400, f'{k}: give one value' if k != 'dirs' else 'dirs: give a list of folders')
             vals[k] = v
         _, s = self._session(name, sid, look=True)
+        if s.get('agent') == fleet_mod.AGY:
+            if keys - {'model', 'effort'}:
+                raise HttpError(400, "Only the model and the effort of an Antigravity chat can be changed.")
+            return self._agy_switch(name, sid, *((vals.get(k) or [None])[0] for k in ('model', 'effort')), when=body.get('when'))
         flags, *current = self._runs_with(s, keys, remove)
         for k, flag in self.EDIT_FLAGS.items():
             if k not in vals or k in remove:
@@ -1428,6 +1531,144 @@ class App:
         if 'computer' in keys:  # on or off for its folder; untouched, the folder keeps what it has
             out['computer'] = 'computer' not in remove and vals.get('computer', [''])[0].lower() not in ('', 'off', 'false', '0')
         return self.relaunch(out, message, keys)
+
+    # ---- switching a chat to any model (#628)
+    def handover(self, body, origin, peer):
+        """POST /api/handover {machine, sid, agent, account?, model?, effort?, say?, note?, when?, trust?, preview?}.
+        The same agent and account: a relaunch with the new model, and the chat keeps everything it knows. Any other:
+        a new chat takes over in the same folder (agent/sb.py handover_start), with the old chat as a file it can
+        read, a note, and what the person typed. preview answers what that would be, and starts nothing."""
+        name, sid, when = self._machine(body), body.get('sid'), body.get('when')
+        if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
+            raise HttpError(400, 'bad session id')
+        for k, most in (('agent', 20), ('account', 64), ('model', 200), ('effort', 40), ('say', HANDOVER_SAY), ('note', HANDOVER_NOTE)):
+            if not isinstance(body.get(k), (str, type(None))):
+                raise HttpError(400, f'{k} must be text')
+            if len(body.get(k) or '') > most:
+                raise HttpError(400, f'{k} can have up to {most:,} characters.')
+        if when not in (None, 'idle', 'now'):
+            raise HttpError(400, 'when is "idle" or "now"')
+        agent, model, effort, say = body.get('agent') or 'claude', body.get('model') or None, body.get('effort') or None, body.get('say') or ''
+        if agent not in ('claude', 'codex', fleet_mod.AGY):
+            raise HttpError(400, 'agent is claude, codex or antigravity')
+        self.sure_of(name, 'whether a chat can be switched there')
+        if 'handover' not in ((self.fleet.state.get(name) or {}).get('features') or []):
+            raise HttpError(409, f'Update Switchboard on {self._label(name)} to switch its chats to another model.')
+        _, s = self._session(name, sid, look=True)
+        was, mine = s.get('agent') or 'claude', s.get('account') or fleet_mod.ACCOUNT_DEFAULT
+        acct = body.get('account') or None
+        if agent == fleet_mod.AGY:
+            self._agy_starts(name)
+            if acct not in (None, fleet_mod.AGY):
+                raise HttpError(400, 'That account is for another agent.')
+            acct = None
+        elif acct:
+            acct = self.feat.account_arg(acct)
+            if acct not in self.fleet.accounts_of(name):
+                raise HttpError(400, f'{self._label(name)} does not have that account.')
+            if (self._account_agent(name, acct) or 'claude') != agent:
+                raise HttpError(400, 'That account is for another agent.')
+        same = agent == was and (acct is None or acct == mine)
+        opts = {}
+        if agent == fleet_mod.AGY:  # (the effort alone is for the model the chat has)
+            opts = self._agy_pick(name, model or (same and effort and (s.get('flags') or {}).get('model')) or None, effort)
+        elif agent == 'codex':
+            snap, a = self.fleet.snapshot()['machines'], acct or (mine if same else None)
+            try:
+                opts = flags_mod.parse_codex({'effort': effort}, model, models_mod.account_ids(snap, a) if a else models_mod.codex_ids(snap),
+                                             models_mod.account_efforts(snap, a) if a else models_mod.account_efforts(snap, agent='codex'))
+            except flags_mod.FlagError as e:
+                raise HttpError(400, str(e))
+        elif not self.model_ok(model, acct or (mine if same else None)) or not self.effort_ok(effort):
+            raise HttpError(400, 'unknown model or effort')
+        ask = {'verb': 'handover', 'sid': sid, 'agent': agent, **({'account': acct} if acct else {}), **({'same': True} if same else {}),
+               **({'trust': True} if body.get('trust') is True else {}), **(opts if agent == fleet_mod.AGY else {})}
+        if body.get('preview') is True:
+            r = self._call(name, dict(ask, preview=True), timeout=90)
+            return {'ok': True, **{k: r.get(k) for k in ('note', 'messages', 'tokens_guess', 'carries', 'lost')}}
+        self.need_jobs()
+        if same:
+            return self._other_model(name, sid, was, model, effort, say, when, self._who(body, origin, peer))
+        if s.get('status') == 'waiting' and when != 'now':
+            err = 'This chat is asking something. Answer that first, or switch now, which stops it.'
+            return {'ok': False, 'need': 'busy', 'busy': dict(self.busy(name, sid), live=True), 'error': err}
+        req = {'verb': 'start', 'agent': agent, 'sid': sid, 'prompt': say, 'origin': origin,
+               'handover': {'sid': sid, **({'note': body['note']} if body.get('note') is not None else {}), **({'cut': True} if when == 'now' else {})},
+               **{k: ask[k] for k in ('account', 'trust') if k in ask}}
+        title = self._title(name, sid)
+        if title:
+            req['topic'] = title
+        if agent == 'codex':
+            req.update({'codex': opts} if opts else {})
+        elif agent == fleet_mod.AGY:
+            req.update(opts)
+        else:
+            req.update({k: v for k, v in (('model', model), ('effort', effort)) if v})
+        plan = {'req': req, 'wait_idle': when == 'idle'}
+        with self.jobs_lock:
+            for jid, j in self.jobs.items():
+                if j.get('kind') != 'handover' or j.get('machine') != name or self._handed(j['plan']) != self._handed(plan):
+                    continue
+                if j.get('state') == 'done' and self.clock() - (j.get('finished') or 0) < HANDOVER_AGAIN:
+                    return {'ok': True, 'job': jid, 'machine': 'server'}
+                if j.get('state') == 'error' and j.get('unclear') and j.get('want'):
+                    plan['want'] = j['want']  # nobody knows if that one started: its computer does, by this id
+        if not self._switching(name, sid):  # (asked again, it is the same job)
+            self._call(name, ask, timeout=60)  # everything that can say no does so before the old chat is touched
+            need = self.busy_need(name, sid, when, BUSY_THEN['handover'], lasting_ok=True)
+            if need:
+                return need
+        return self._submit('handover', name, plan, title)
+
+    def _switching(self, name, sid):
+        with self.jobs_lock:
+            return any(j.get('kind') == 'handover' and j.get('state') not in ('done', 'error') and not j.get('cancel')
+                       and self._chat_of('handover', j.get('machine'), j.get('plan')) == (name, sid) for j in self.jobs.values())
+
+    @staticmethod
+    def _handed(plan):
+        """What a switch was asked to do, to tell the same one asked twice from another one."""
+        r = (plan or {}).get('req') or {}
+        return [r.get(k) for k in ('sid', 'agent', 'account', 'model', 'effort', 'codex', 'prompt')] + [(r.get('handover') or {}).get('note')]
+
+    def _other_model(self, name, sid, agent, model, effort, say, when, by):
+        """The same chat goes on with another model: its real transcript stays, and nothing is summarized."""
+        if agent == fleet_mod.AGY:
+            return self._agy_switch(name, sid, model, effort, say, when, by)
+        if not model and not effort:
+            raise HttpError(400, 'Pick another model or effort.')
+        need = self.busy_need(name, sid, when, BUSY_THEN['handover'])
+        if need:
+            return need
+        said = {'text': say, 'id': None, 'by': by} if say.strip() else None
+        c = {k: v for k, v in (('model', model), ('effort', effort)) if v}
+        if agent != 'codex':
+            return self.relaunch_edit({'machine': name, 'sid': sid, 'flags': {k: [v] for k, v in c.items()}, 'when': when or 'idle'}, said)
+        plan = {'req': dict(c, verb='resume', sid=sid, relaunch=True), 'wait_idle': when != 'now', 'changes': [c]}
+        if when == 'now':
+            plan['now'] = True
+        if said:
+            plan['req'].update(message=True, prompt=say, cut=when == 'now')
+            plan['said'] = [said]
+        return self._submit('message' if said else 'relaunch', name, plan, self._title(name, sid))
+
+    def _handed_over(self, j, name, res):
+        """The new chat is there. The old one is stopped if nothing runs in it, so it can't start work beside the new
+        one by itself. It stays on the list and can be resumed. When it stays open, the job's note says so."""
+        sid, say = j['plan']['req']['sid'], ''
+        try:
+            b = self.busy(name, sid)
+            if b.get('status') == 'stopped':
+                pass  # by the switch, or before it. Its files can look busy (live) for minutes after a reply was cut off
+            elif b['live'] or b.get('status') == 'waiting':
+                say = 'The old chat is still open, because something runs in it. When that ends, the old chat can go on by itself. Stop it if you no longer need it.'
+            else:
+                self._call(name, {'verb': 'stop', 'sid': sid}, timeout=60)
+        except Exception as e:
+            log(f'the old chat of a switch was left open: {e}')
+            say = "The old chat couldn't be stopped, so it's still open. Stop it if you no longer need it."
+        had = res.get('note') if isinstance(res.get('note'), str) else ''
+        return dict(res, note=had or say) if had or say else res  # (one from its computer says more: it is open in a terminal)
 
     # ---- what a relaunch, stop, move or fresh start would cut off (the agent's busy verb)
     def busy(self, name, sid):
@@ -1487,6 +1728,8 @@ class App:
             then = BUSY_REPLY.get(then, then)
             if b['summary'].startswith('Codex'):  # a Codex chat's reply (agent/sb.py rpc_codex busy)
                 then = then.replace('Claude', 'Codex')
+            elif b['summary'].startswith('Antigravity'):
+                then = then.replace('Claude', 'Antigravity')
         return {'ok': False, 'need': 'busy', 'busy': b, 'error': f"{b['summary']} {then}".strip()}
 
     def _wait_idle(self, jid, name, sid, lasting_ok=False):
@@ -1690,6 +1933,10 @@ class App:
                 self.feat.dispatch.surface(snap['machines'])
             except Exception:
                 log('sent questions failed: ' + traceback.format_exc(limit=2))
+            try:
+                self.feat.subs.surface(snap['machines'])
+            except Exception:
+                log('questions for a chat failed: ' + traceback.format_exc(limit=2))
             self.feat.reaper.asked(snap['machines'])
 
     def _poll_soon(self, name, delay):
@@ -1953,7 +2200,7 @@ class App:
                         'root': m.get('root'), 'online': s.get('online'), 'root_shown': self._root_shown(m, s),
                         'roam': m.get('roam', s.get('roam')),  # what was chosen here, else what the computer says. None: not known
                         'needs_root': not m.get('root') and s.get('root_set') is False, 'root_suggest': s.get('root_suggest'),
-                        'versions': s.get('versions'), 'features': s.get('features') or [], 'updated': s.get('updated'),
+                        'versions': s.get('versions'), 'features': self._features(m['name'], s.get('features')), 'updated': s.get('updated'),
                         'compact': s.get('compact'),  # its own compact window, as its Claude Code settings hold it
                         'auto': self.feat.auto.settings().get(m['name'], {}).get('on', False), 'can': self.feat.auto.view(m['name'])['can']})
         return {'ok': True, 'machines': out, 'max': fleet_mod.MACHINES_MAX}
@@ -2108,6 +2355,9 @@ class App:
                      'quiet_hours': options_mod.quiet_clean(d.get('quiet_hours')),
                      'hide_alert_text': d.get('hide_alert_text') is True,
                      'antigravity': d.get('antigravity') is True,  # Antigravity chats on this server (#95)
+                     'model_notes_updates': d.get('model_notes_updates') is not False,  # the daily look (notesfeed.py)
+                     # chats may start chats of their own (#627). Off while the file is lost: someone may have turned it off
+                     'chat_starts': d.get('chat_starts') is not False and not durable.broken(self.state_dir / 'prefs.json'),
                      'compact_at': options_mod.compact_at(d.get('compact_at'))}, **options_mod.clean(d))
 
     def _tell_helpers(self, raw):
@@ -2239,6 +2489,14 @@ class App:
             if not isinstance(body['antigravity'], bool):
                 raise HttpError(400, 'antigravity is true or false')
             d['antigravity'] = body['antigravity']
+        if 'model_notes_updates' in body:  # look for newer model notes once a day
+            if not isinstance(body['model_notes_updates'], bool):
+                raise HttpError(400, 'model_notes_updates is true or false')
+            d['model_notes_updates'] = body['model_notes_updates']
+        if 'chat_starts' in body:
+            if not isinstance(body['chat_starts'], bool):
+                raise HttpError(400, 'chat_starts is true or false')
+            d['chat_starts'] = body['chat_starts']
         if 'notify' in body:  # {kind: bool} for the kinds given; the others stay as they were
             n = body['notify']
             if not isinstance(n, dict) or any(k not in options_mod.NOTIFY_KEYS or not isinstance(v, bool) for k, v in n.items()):
@@ -2624,11 +2882,22 @@ class App:
             if j.get('kind') not in ONE_JOB or j.get('state') in ('done', 'error') or j.get('cancel') \
                     or self._chat_of(j['kind'], j['machine'], j.get('plan')) != chat:
                 continue
+            if (plan or {}).get('in_turn') and (j.get('plan') or {}).get('in_turn') and j['plan']['req']['verb'] == 'say':
+                continue  # an Antigravity chat takes both, one after the other (_in_turn)
             waits, out = (j.get('plan') or {}).get('wait_idle') and not j.get('started'), {'ok': True, 'job': jid, 'machine': 'server'}
             if 'compact' in (kind, j['kind']):  # it opens another chat from the whole thread: nothing adds to that
                 if kind != j['kind']:
                     raise HttpError(409, f"This chat is waiting to be {ONE_JOB[j['kind']]}. Try again when that's done, or cancel it." if waits
                                     else f"This chat is already being {ONE_JOB[j['kind']]}. Try again when that's done.")
+                return out
+            if 'handover' in (kind, j['kind']):  # nor to this: another agent takes over
+                if kind != j['kind'] or self._handed(plan) != self._handed(j['plan']):
+                    raise HttpError(409, f"This chat is waiting to be {ONE_JOB[j['kind']]}. Try again when that's done, or cancel it." if waits
+                                    else f"This chat is already being {ONE_JOB[j['kind']]}. Try again when that's done.")
+                if waits and not plan.get('wait_idle'):
+                    j['go'] = True
+                    j['plan']['req']['handover'].update({'cut': True} if plan['req']['handover'].get('cut') else {})
+                    self._jobs_save()
                 return out
             new = self._add_up(j, kind, machine, plan)
             if new:
@@ -2694,6 +2963,31 @@ class App:
                        prompt='\n\n'.join(x['text'].strip() for x in said) if len(said) > 1 else said[0]['text'])
         return 'message' if said else kind, machine, dict(old, req=req, changes=changes + more, said=said), None
 
+    def _in_turn(self, jid):
+        """An Antigravity chat takes its messages and the changes of its model in the order they were asked for, also when one of them
+        has to be tried again. A message whose change of the model didn't go through isn't sent: it was meant for that model."""
+        with self.jobs_lock:
+            me = self.jobs[jid]
+            chat = self._chat_of(me['kind'], me['machine'], me['plan'])
+            before = []
+            for k, j in self.jobs.items():
+                if k == jid:
+                    break
+                p = j.get('plan') or {}
+                if p.get('in_turn') and j.get('state') not in ('done', 'error') \
+                        and self._chat_of(j['kind'], j['machine'], p) == chat:
+                    before.append(k)
+        for k in before:
+            while True:
+                with self.jobs_lock:
+                    j = dict(self.jobs.get(k) or {'state': 'done'})
+                if j.get('state') == 'error' and me['plan']['req']['verb'] == 'say' and j['plan']['req']['verb'] == 'resume':
+                    raise HttpError(409, "The change of the model before this message didn't go through, so the message wasn't sent. "
+                                         "Check the chat's model, then send it again.")
+                if j.get('inner') or j.get('state') in ('done', 'error'):  # (its computer has it)
+                    break
+                self.sleep(min(self.poll_every, QUICK_POLL))
+
     def _reach(self, jid, name, req):
         """One machine call; an unreachable machine gets a few more tries before the job gives up. A call that went
         out and got no answer (a timeout, a hub link that dropped mid-call) is never sent again: the machine may have
@@ -2751,15 +3045,19 @@ class App:
             if j['machine'] == 'auto':
                 j = self.feat.resolve_auto(jid, j)
             if j['plan'].get('wait_idle'):
-                self._wait_idle(jid, *self._chat_of(j['kind'], j['machine'], j['plan']), lasting_ok=j['kind'] == 'fresh')
+                self._wait_idle(jid, *self._chat_of(j['kind'], j['machine'], j['plan']), lasting_ok=j['kind'] in ('fresh', 'handover'))
                 with self.jobs_lock:
                     j = json.loads(json.dumps(self.jobs[jid]))  # a newer request may have taken its place (_one_job)
             plan, name = j['plan'], j['machine']
+            if plan.get('said'):
+                self.feat.subs.still(name, plan)  # one from a chat: it may have waited since it was allowed
             if j['kind'] == 'continue':
                 name, inner = self._continue_steps(jid, plan)
             elif j['kind'] == 'compact':
                 name, inner = self._compact_steps(jid, plan)
             else:
+                if plan.get('in_turn'):
+                    self._in_turn(jid)
                 req = dict(plan['req'])
                 if plan.get('mkdir') is not None:
                     req['folder'] = self._reach(jid, name, {'verb': 'mkdir', 'folder': plan['mkdir']}).get('folder') or plan['mkdir']
@@ -2774,10 +3072,12 @@ class App:
                 self._superseded(plan, name, res)
                 if plan.get('left_out') and not res.get('note'):
                     res = dict(res, note=plan['left_out'])
+            if j['kind'] == 'handover' and res.get('state') == 'done':
+                res = self._handed_over(j, name, res)
         except HttpError as e:
             with self.jobs_lock:
                 j = self.jobs[jid]
-                ask = e.maybe_delivered and j.get('start_id') and j.get('want') and not j.get('inner')
+                ask = e.maybe_delivered and (j.get('start_id') or j['kind'] == 'handover') and j.get('want') and not j.get('inner')
                 if ask:
                     j['no_answer'] = True
             if ask:  # nobody looks at this one, so its computer is asked whether the start got there
@@ -2795,6 +3095,8 @@ class App:
             res = self._watch(jid, j['machine'], j.get('inner') or self._landed(jid, j))
             if j['kind'] == 'continue' and res.get('state') == 'done' and (j.get('plan') or {}).get('src'):
                 self._superseded(j['plan'], j['machine'], res)  # as _drive does: the old chat steps aside
+            if j['kind'] == 'handover' and res.get('state') == 'done':
+                res = self._handed_over(j, j['machine'], res)
         except HttpError as e:
             res = self._refused(e)
         except Exception as e:
@@ -2984,6 +3286,9 @@ class App:
         now = self.clock()
         keep = {k: res.get(k) for k in ('url', 'name', 'sid', 'bg_id', 'error', 'missing_tools', 'skipped_tools',
                                          'unclear', 'unsent', 'need') if res.get(k)}
+        if res.get('stopped') is True:  # a switch that failed after it stopped the old chat, which doesn't start again by itself
+            j = self.jobs[jid]
+            keep['stopped'] = {'machine': j['machine'], 'sid': j['plan']['req']['sid']}
         if isinstance(res.get('tools'), list):  # what the chat was started with (an auto chat: only tools with their keys)
             keep['tools'] = res['tools']
         if isinstance(res.get('dropped_flags'), list) and res['dropped_flags']:
@@ -3078,7 +3383,7 @@ class App:
             if not j:
                 raise HttpError(404, 'unknown job')
             return {'ok': True, **{k: j.get(k) for k in ('state', 'step', 'note', 'error', 'url', 'name', 'sid', 'bg_id', 'kind', 'picked', 'by',
-                                                          'missing_tools', 'dropped_flags', 'maybe_sent')},
+                                                          'missing_tools', 'dropped_flags', 'maybe_sent', 'need', 'stopped') if k not in ('need', 'stopped') or j.get(k)},
                     'machine': j['machine'], 'label': self._label(j['machine'])}
         r = self._call(self._machine(name), {'verb': 'job', 'id': jid})
         if r['state'] != 'queued':
@@ -3136,14 +3441,7 @@ class App:
         if path == '/api/updates':
             return self.updates_view(query or {}, host)
         if path == '/api/models':  # the New sheet's and flags drawer's model picker (models.py)
-            acct = (query or {}).get('account', [None])[0]
-            if (query or {}).get('agent', [None])[0] == 'codex' and not acct:  # every machine's Codex models
-                return models_mod.codex_view(self.fleet.snapshot()['machines'])
-            if acct and acct != fleet_mod.ACCOUNT_DEFAULT:  # an endpoint account's own models (Silk Compute)
-                v = models_mod.account_view(self.fleet.snapshot()['machines'], self.feat.account_arg(acct))
-                if v:
-                    return v
-            return models_mod.view(self.fleet.snapshot()['machines'])
+            return self.models_view(query or {})
         if path == '/api/server':  # Settings > Server (serverctl.py)
             return dict(serverctl.info(self.state_dir, keys=self.server_cfg.keys if self.server_cfg else None), stores=self.stores())
         if path == '/api/keys/readiness':  # would switching to keys only cut anything off (keys.py)
@@ -3200,8 +3498,15 @@ class App:
             return self._call(name, req)
         m = re.fullmatch(r'/api/asks/([a-z0-9]+)/([0-9a-f-]{36})', path)
         if m:  # what a chat asks now, in full, and what was answered before
-            name, sid = self._answerable({'machine': m.group(1), 'sid': m.group(2)})
-            return self._call(name, {'verb': 'asks', 'sid': sid}, timeout=30)
+            ours = self.feat.subs.asks(m.group(1), m.group(2))  # what the server asks for it (subchats.py)
+            try:
+                name, sid = self._answerable({'machine': m.group(1), 'sid': m.group(2)})
+                r = self._call(name, {'verb': 'asks', 'sid': sid}, timeout=30)
+            except HttpError:
+                if not ours:
+                    raise
+                r = {'ok': True, 'sid': m.group(2), 'past': []}  # a Codex chat, or an older helper: ours can be answered all the same
+            return dict(r, asks=(r.get('asks') or []) + ours, can=True, why=None, says=None) if ours else r
         m = re.fullmatch(r'/api/transcript/([a-z0-9]+)/([0-9a-f-]{36})', path)
         if m:  # a chat as its messages, a slice at a time: ?before=<start> pages back, ?after=<end> asks for what is new
             name = self._machine(m.group(1))
@@ -3406,12 +3711,14 @@ class App:
         if path == '/api/new':
             auto = body.get('machine') == 'auto'  # v2: Claude picks the machine when the job runs (features.Auto)
             name = 'auto' if auto else self._machine(body)
+            asked, body = body, self.feat.subs.under(name, body)  # a chat under another one (#627)
             if body.get('agent') == fleet_mod.AGY:
                 return self._new_agy(name, body, origin)
             if body.get('agent') == 'codex' or (not auto and self._account_agent(name, body.get('account')) == 'codex'):
                 return self._new_codex(name, body, origin)
             if body.get('agent') not in (None, 'claude'):
                 raise HttpError(400, 'agent is claude, codex or antigravity')
+            parent = self.feat.subs.person(body)
             folder, model, mode = body.get('folder') or '', body.get('model') or None, body.get('mode') or 'normal'
             effort = body.get('effort') or None
             for k, v in (('folder', folder), ('model', model), ('mode', mode), ('effort', effort), ('prompt', body.get('prompt')),
@@ -3485,11 +3792,11 @@ class App:
             if auto:
                 if not when and not self.feat.auto.candidates()[0] and not (req.get('chrome') and self.feat.auto.chrome_pick(want=cm)):
                     raise HttpError(400, self.feat.auto.none_reason())
-                r = self._start('auto', {'req': req, 'auto': {'folder': folder}, 'chrome_machine': cm, 'tools': tools, 'by': by}, when)
+                r = self._start('auto', {'req': req, 'auto': {'folder': folder}, 'chrome_machine': cm, 'tools': tools, 'by': by, **parent}, when)
             else:
                 r = self._start(name, {'req': req, 'mkdir': folder if body.get('create') else None, 'chrome_machine': cm,
-                                       'tools': tools, 'by': by}, when)
-            self._remember(body)
+                                       'tools': tools, 'by': by, **parent}, when)
+            self._remember(asked)
             return dict(r, note=note) if note else r
         if path == '/api/continue':
             src, dst = self._machine(body.get('machine')), self._machine(body.get('to'))
@@ -3515,6 +3822,8 @@ class App:
                                                   'create': bool(body.get('create')), 'model': model, 'topic': title,
                                                   'trust': body.get('trust') is True,
                                                   'wait_idle': body.get('when') == 'idle'}, title)
+        if path == '/api/handover':
+            return self.handover(body, origin, peer)
         if path == '/api/event':
             ev = body.get('event')
             if not isinstance(body.get('machine'), str) or body['machine'] not in self.fleet.machines \
@@ -3609,21 +3918,49 @@ class App:
         return (HOME_PAGE.replace('{{LINK}}', link)).encode()
 
 
+# Answers that are packed for a client that asks for it. A list by name, so that an answer with a key or a pairing code in it can't
+# get in by itself. Not the transcripts and browse either: they have what people wrote, and people paste keys into chats.
+PACKED = {'/api/sessions', '/api/machines', '/api/models', '/api/chats'}
+PACK_FROM = 8192
+
+
+def takes_gzip(accept):
+    """Whether an Accept-Encoding header asks for gzip. Python's own clients send "identity", and older apps send nothing."""
+    for part in (accept or '').lower().split(','):
+        name, _, q = part.partition(';')
+        if name.strip() == 'gzip':
+            return not re.fullmatch(r'\s*q\s*=\s*0(\.0*)?\s*', q)
+    return False
+
+
 def make_handler(app):
     class H(BaseHTTPRequestHandler):
         server_version = 'Switchboard'
         protocol_version = 'HTTP/1.1'
         timeout = 60  # a client that sends nothing for this long is dropped (slow or idle sockets never hold a thread)
 
+        def setup(self):
+            super().setup()
+            try:  # head and body are two writes: a small body waited 40 ms for the client's ACK of the head
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, True)
+            except OSError:  # the client already left (macOS says so here)
+                pass
+
         def log_message(self, fmt, *args):
             pass
 
-        def _send(self, code, data, ctype='application/json', cache='no-store'):
+        def _send(self, code, data, ctype='application/json', cache='no-store', pack=False):
             if not isinstance(data, bytes):
                 data = json.dumps(data).encode()
+            pack = pack and len(data) >= PACK_FROM and takes_gzip(self.headers.get('Accept-Encoding'))
+            if pack:
+                data = gzip.compress(data, 1, mtime=0)
             self.send_response(code)
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(data)))
+            if pack:
+                self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Vary', 'Accept-Encoding')
             self.send_header('Cache-Control', cache)
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
@@ -3691,7 +4028,7 @@ def make_handler(app):
                 raise HttpError(400, 'bad Content-Length')
             return int(v)
 
-        def _guarded(self, fn):
+        def _guarded(self, fn, pack=False):
             if self._refused():
                 return
             try:
@@ -3706,7 +4043,7 @@ def make_handler(app):
                 log('error: ' + traceback.format_exc())
                 code, data = 500, {'ok': False, 'error': 'server error'}
             try:
-                self._send(code, data)
+                self._send(code, data, pack=pack and code == 200)
             except OSError:  # the app went away: nobody is left to tell
                 self.close_connection = True
 
@@ -3789,7 +4126,7 @@ def make_handler(app):
             if path.startswith('/api/'):
                 return self._guarded(lambda: app.get(path, parse_qs(u.query, keep_blank_values=True),
                                                      self.headers.get('Host') or '',
-                                                     self.client_address[0] if self.client_address else ''))
+                                                     self.client_address[0] if self.client_address else ''), pack=path in PACKED)
             if self._refused():
                 return
             if path == '/':
@@ -4176,6 +4513,7 @@ def main():
             except Exception:
                 log('hub sync failed: ' + traceback.format_exc())
     threading.Thread(target=linker, daemon=True).start()
+    notesfeed_mod.Feed(state, on=lambda: app.prefs()['model_notes_updates'], log=log).start()
     def bind(host):  # Tailscale can come up after us: keep trying
         while True:
             try:

@@ -516,6 +516,8 @@ pub struct ModelChoice {
     pub desc: String,
     pub version: String,
     pub more: bool,
+    /// What it's good and bad at, when there's a note for exactly this model.
+    pub about: Option<crate::api::ApiModelAbout>,
 }
 
 /// The model menu from GET /api/models: Default, the main list with descriptions, then the older versions the
@@ -530,6 +532,7 @@ pub fn model_menu(list: Option<&crate::api::ApiModels>) -> Vec<ModelChoice> {
             ModelChoice {
                 desc: m.map(|m| m.description.clone()).unwrap_or_default(),
                 version: m.map(|m| m.version.clone()).unwrap_or_default(),
+                about: m.and_then(|m| m.about.clone()),
                 id,
                 name,
                 more: false,
@@ -547,6 +550,7 @@ pub fn model_menu(list: Option<&crate::api::ApiModels>) -> Vec<ModelChoice> {
             desc: m.description.clone(),
             version: m.version.clone(),
             more: true,
+            about: m.about.clone(),
         });
     }
     out
@@ -636,7 +640,7 @@ pub fn suggest(s: &Session, now: f64) -> Suggest {
         "Nothing to re-read yet".to_string()
     };
     let (pick, why) = match s.lamp(now) {
-        Lamp::Run => (None, "It's working right now. Open the terminal to watch or steer it.".to_string()),
+        _ if s.working(now) => (None, "It's working right now. Open the terminal to watch or steer it.".to_string()),
         // Codex chats only resume (no summary to start fresh from yet).
         _ if s.is_codex() && left > 0 => (
             Some(Pick::Resume),
@@ -701,6 +705,7 @@ mod live_models {
             models: vec![row("opus", &["low", "high", "turbo", "max"]), row("haiku", &[])],
             more: vec![],
             efforts: vec!["low".into(), "high".into(), "turbo".into(), "max".into()],
+            agent: None,
         };
         let words: Vec<String> = effort_choices(Some(&l), "opus", &[], true).into_iter().map(|e| e.1).collect();
         assert_eq!(words, ["Default", "Low", "High", "Turbo"]);

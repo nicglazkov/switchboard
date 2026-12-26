@@ -488,7 +488,7 @@ class Library:
             chats = self.d['chats']
             req = plan.get('req') or {}
             auto = list(dict.fromkeys(sorted(n for n, t in self.d['tools'].items() if t.get('auto') is not False) + defaults))
-            if kind == 'start':
+            if kind in ('start', 'handover'):
                 if plan.get('tools') == 'auto':  # picked now from the library as it is; the machine drops what lacks a key
                     plan['tools'], plan['tools_asked'], plan['tools_mode'] = auto, [], 'auto'
                 else:
@@ -523,7 +523,7 @@ class Library:
             self.app.sleep(wait)
         with self.lock:
             known, (kind, machine) = self.mem.open(), plan['tools_wait']
-            if known or kind in ('start', 'continue'):
+            if known or kind in ('start', 'continue', 'handover'):
                 self._pick(kind, machine, plan)
         if known:
             plan.pop('tools_wait')

@@ -56,7 +56,7 @@ class PrefsTest(unittest.TestCase):
         self.prefs.write_bytes(ZEROS)
         app, said = self.app()
         self.assertEqual(app.options(), {k: False for k in options.KEYS})
-        self.assertEqual(app.fleet.options, {k: False for k in (*options.KEYS, 'acp_chats', 'acp_cards')}, 'and no machine is told otherwise')
+        self.assertEqual(app.fleet.options, {k: False for k in (*options.KEYS, 'acp_chats', 'acp_cards', 'chat_starts')}, 'and no machine is told otherwise')
         self.assertFalse(self.prefs.exists(), 'nothing was written in its place')
         self.assertEqual((self.state / kept(self.prefs)[0]).read_bytes(), ZEROS)
         self.assertIn('prefs.json could not be read', said)

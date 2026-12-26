@@ -650,8 +650,9 @@ impl BoardView {
             Said::Line(l) => s.install.line(&l),
             Said::End(ok) => {
                 s.install.finish(ok);
-                // One that failed by itself says why instead.
-                let leave = s.leaving.take().filter(|_| ok || CAN_STOP);
+                // One that failed by itself says why instead, and so does one that couldn't put the old server back.
+                let stay = s.install.not_back() || !(ok || CAN_STOP);
+                let leave = s.leaving.take().filter(|_| !stay);
                 if ok {
                     let _ = self.app.update(cx, |a, cx| {
                         // Notifications here are optional too. On an app that never had a server they start off.
@@ -1341,8 +1342,15 @@ impl BoardView {
         let (title, sub) = if failed {
             // The last step is starting it.
             let start = s.install.steps.last().is_some_and(|x| x.state == StepState::Failed);
-            let title = if start { "The server didn't start" } else { "Setup didn't finish" };
-            (title.into(), "This is the last thing the installer said. Fix that, then try again.")
+            if s.install.not_back() {
+                (
+                    "Your old server isn't back yet".into(),
+                    "The installer couldn't put it back. Trying again does that first.",
+                )
+            } else {
+                let title = if start { "The server didn't start" } else { "Setup didn't finish" };
+                (title.into(), "This is the last thing the installer said. Fix that, then try again.")
+            }
         } else if s.leaving.is_some() && CAN_STOP {
             ("Stopping setup".into(), "Switchboard closes as soon as that's done.")
         } else if s.leaving.is_some() {
@@ -1978,6 +1986,12 @@ mod tests {
             v.app.update(cx, |a, cx| {
                 a.keys.node = Some(keys::NodeStatus { machine: Some("studio".into()), ..Default::default() });
                 a.accounts_list = Some(list);
+                // (its helper says that Claude Code is there)
+                let there = !all.iter().any(|x| x.3 == "not_installed");
+                let setups = serde_json::json!({"claude": {"version": "2.1.0"}});
+                if let Some(m) = a.snap.machines.iter_mut().find(|m| m.name == "studio") {
+                    m.agent_setup = there.then(|| serde_json::from_value(setups).unwrap());
+                }
                 if let Some(said) = said {
                     a.heard_accounts("studio", Some(&serde_json::from_value(said).unwrap()));
                 }
@@ -2110,15 +2124,38 @@ mod tests {
         ] {
             assert_eq!(press(more.clone(), Agent::Codex, cx), want, "{more}");
         }
-        // Claude Code that works is there, also where the helper is older and doesn't say so.
-        assert_eq!(press(old(), Agent::Claude, cx), Add);
-        assert_eq!(press(serde_json::json!({"agent_setup": {}}), Agent::Claude, cx), Add);
+        // A helper that can't ask Claude Code goes on saying what it knew, so signed in doesn't mean it's still there.
+        assert_eq!(press(old(), Agent::Claude, cx), Update);
+        assert_eq!(press(serde_json::json!({"agent_setup": {}}), Agent::Claude, cx), Ask(false));
+        assert_eq!(press(serde_json::json!({"agent_setup": {"claude": {"version": "2.1.0"}}}), Agent::Claude, cx), Add);
         let slow = serde_json::json!({"agent_setup": {"claude": {"state": "unknown"}}});
         assert_eq!(press(slow, Agent::Claude, cx), Ask(true));
         with_accounts(&v, &[("c1", "Personal", "codex", "signed_in")], cx);
         assert_eq!(press(old(), Agent::Codex, cx), Add, "one that's signed in works");
         v.update(cx, |v, cx| v.app.update(cx, |a, _| a.told.clear()));
         assert_eq!(press(old(), Agent::Claude, cx), Unsure);
+    }
+
+    #[gpui::test]
+    fn check_again_asks_a_computer_that_shows_as_offline(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        with_accounts(&v, &[], cx);
+        for features in [serde_json::json!([]), serde_json::json!(["accounts", "agent_setup"])] {
+            v.update(cx, |v, cx| {
+                let m = serde_json::json!({"name": "studio", "label": "Studio", "online": false, "sessions": [],
+                    "features": features});
+                let raw = serde_json::from_value(serde_json::json!({ "machines": [m] })).unwrap();
+                v.app.update(cx, |a, _| {
+                    a.snap = sb_core::model::normalize(&raw, 1791782400.);
+                    a.told.clear();
+                });
+                assert_eq!(BoardView::next_account(v.app.read(cx), Agent::Claude), lists::Next::Unsure);
+                v.setup_sign_in(Agent::Claude, cx);
+                // (read before the answer that never comes here)
+                assert_eq!(v.app.read(cx).told.get("studio"), Some(&Told::Asking), "{features}");
+            });
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]
@@ -2362,6 +2399,15 @@ mod tests {
             cx.simulate_keystrokes(key);
             v.read_with(cx, |v, _| assert!(v.confirm.is_none() && v.setup_installing() == Some(Installing::Leaving)));
         }
+        // The old server isn't back: the app stays and says so, though it was told to leave.
+        v.update(cx, |v, cx| {
+            let said = "install-server.sh: stopped before it finished. The server that was here before could not be put \
+                        back as a whole. Its files are kept in ~/.local/share/switchboard. Run this again to put it back.";
+            v.installer_said(Said::Line(said.into()), cx);
+            v.installer_said(Said::End(false), cx);
+            let s = v.setup.as_ref().unwrap();
+            assert!(s.page == Page::Failed && s.leaving.is_none() && s.install.not_back());
+        });
         // It ended while the question was up: there's nothing left to stop.
         go(&v, Page::Running, cx);
         v.update_in(cx, |v, window, cx| {

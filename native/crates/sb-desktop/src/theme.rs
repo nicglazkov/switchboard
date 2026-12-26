@@ -227,6 +227,11 @@ impl Theme {
         BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: true }
     }
 
+    /// The keyboard focus ring of something without a background: 2 px just inside it.
+    pub fn ring_in(accent: Hsla) -> Vec<BoxShadow> {
+        vec![BoxShadow { spread_radius: px(2.), inset: true, ..Self::focus_ring(accent).remove(0) }]
+    }
+
     /// The keyboard focus ring: 2 px of the accent just outside the control, so it never covers the label.
     pub fn focus_ring(accent: Hsla) -> Vec<BoxShadow> {
         vec![BoxShadow {

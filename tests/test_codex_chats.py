@@ -209,6 +209,7 @@ class HistoryTest(Chats):
         return {r['sid']: r for r in self.sb.rpc(dict({'verb': 'browse'}, **kw), NOW, agents=[])['rows']}
 
     def test_codex_chats_are_in_history(self):
+        before = len(_opened)  # what other tests in this process opened
         p = self.write(self.items_chat())
         (self.chome('personal') / 'session_index.jsonl').write_text(json.dumps({'id': SID_X, 'thread_name': 'Totals'}) + '\n')
         sb_options(self.sb, setup_own_codex=True)
@@ -224,7 +225,9 @@ class HistoryTest(Chats):
                          ('codex', 'personal', 'Totals', 'Fix the total', 'gpt-6-codex', 900, 'proj', None))
         self.assertEqual((y['account'], y['title'], y['archived']), (None, 'Mine', NOW - 60))
         self.assertEqual(self.browse(since=NOW), {})
-        self.assertFalse([f for f in _opened if f.endswith('auth.json')])
+        now = _opened[before:]
+        self.assertTrue(now)
+        self.assertFalse([f for f in now if f.endswith('auth.json')])  # in any folder, also the person's real one
         self.assertTrue(p.exists())
 
     def test_the_users_own_codex_is_left_out_unless_the_setting_is_on(self):

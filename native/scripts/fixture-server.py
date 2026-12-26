@@ -8,7 +8,7 @@ note from server/notes.py, and small canned replies for the other GETs. POSTs ar
     python3 native/scripts/fixture-server.py [port]          default port 8139
     SWITCHBOARD_URL=http://127.0.0.1:8139 target/shots/Switchboard
 """
-import copy, json, sys, time
+import copy, json, re, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -55,13 +55,54 @@ def with_efforts(v):
 
 
 # A Codex account's list (GET /api/models?account=codex), as its Codex reports it.
-CODEX_MODELS = {'models': [
+CODEX_MODELS = {'agent': 'codex', 'models': [
     {'id': 'gpt-5.5-codex', 'label': 'gpt-5.5-codex', 'description': 'Tuned for coding work', 'default': True,
      'efforts': ['low', 'medium', 'high', 'xhigh'], 'default_effort': 'medium'},
     {'id': 'gpt-5.5', 'label': 'gpt-5.5', 'description': 'For broad work', 'efforts': ['minimal', 'low', 'medium', 'high'],
      'default_effort': 'medium'},
     {'id': 'gpt-5.5-mini', 'label': 'gpt-5.5-mini', 'description': 'Faster and cheaper', 'efforts': ['medium', 'high'],
      'default_effort': 'medium'}], 'more': [], 'efforts': ['minimal', 'low', 'medium', 'high', 'xhigh']}
+
+
+# What a model is good and bad at (#629), from the server's own file, for the newest version of each alias.
+try:
+    NOTES = json.loads((ROOT / 'server/model_notes.json').read_text())['models']
+except OSError:
+    NOTES = {}
+
+
+# SB_FIXTURE_HANDOVER: the pictures show this month's models.
+NOW_MODELS = {'claude-opus-5-5': 'claude-opus-5-6', 'claude-sonnet-5-5': 'claude-sonnet-5-6', 'gpt-5.5-codex': 'gpt-6.3-astra',
+              'gemini-3-pro': 'gemini-4-neon'}
+
+
+def list_of(agent, *rows):
+    return {'agent': agent, 'models': [{'id': i, 'label': n, 'description': '', 'efforts': [], 'default': k == 0} for k, (i, n) in enumerate(rows)],
+            'more': [], 'efforts': []}
+
+
+CODEX_NOW = list_of('codex', ('gpt-6.3-astra', 'GPT-6.3 Astra'), ('gpt-6.2-sol', 'GPT-6.2 Sol'), ('gpt-6.1-terra', 'GPT-6.1 Terra'), ('gpt-6-luna', 'GPT-6 Luna'))
+AGY_NOW = list_of('antigravity', ('gemini-4-neon', 'Gemini 4 Neon'), ('gemini-4-carbon', 'Gemini 4 Carbon'), ('gemini-helium', 'Gemini Helium'))
+
+
+def with_about(v):
+    for r in (v.get('models') or []) + (v.get('more') or []):
+        newest = 'claude-' + re.sub(r'[ .]', '-', (r.get('detail') or '').lower())  # "Opus 5.5", behind an alias
+        about = NOTES.get(r['id']) or NOTES.get(newest)
+        if about:
+            r['about'] = about
+    return v
+
+
+# SB_FIXTURE_HANDOVER=1: every computer can hand a chat to another provider's model (#628), and the preview has a note.
+HANDOVER = bool(os.environ.get('SB_FIXTURE_HANDOVER'))
+HANDOVER_VIEW = {
+    'ok': True, 'messages': 84, 'tokens_guess': 31000,
+    'note': 'Goal: make the importer read last year\'s files without a second pass.\n\nDecided: keep the old date format for'
+            ' reading only. Write the new one everywhere.\n\nWhere it stands: the parser is done and its tests pass. The'
+            ' command line still uses the old reader.\n\nNext: switch the command line over, then remove the old reader.',
+    'carries': ['The full transcript, as a file it can read. It goes to OpenAI.', 'The folder and its files'],
+    'lost': ['Tools and connectors that were on in this chat', 'Permissions you gave in this chat']}
 
 
 # SB_FIXTURE_SERVER=ok|old|updating|failed|stopped: Settings > Server. "old" is a server from before 0.8.11 (no
@@ -116,7 +157,7 @@ START = time.time()
 # by a command and is not marked, so it stays. SB_FIXTURE_AUTOSTOP=all: every chat is marked, nothing is left.
 PREFS = {'chrome_machine': None, 'last': None, 'presets': [], 'summary_model': 'opus',
          'auto_stop_h': 0 if os.environ.get('SB_FIXTURE_AUTOSTOP') == 'off' else 6,
-         'cmd_stop_h': 24, 'show_claude_procs': False,
+         'cmd_stop_h': 24, 'show_claude_procs': False, 'model_notes_updates': True,
          'appearance': {'theme': 'system', 'term': {'scheme': 'converge-dark', 'size': None, 'size_phone': None,
                                                     'cursor': 'block', 'blink': True}}}
 VERSION = {'version': '0.1.0', 'build': 'fixture'}
@@ -271,6 +312,86 @@ def sent_tasks(d):
     d['origins'] = True
 
 
+# SB_FIXTURE_SUBS=1,3,9: sub-chats under the first chats that can have them (working first, then the others), that many
+# each, of all three agents and in every state; some with long names, some on another computer. 0 leaves one without.
+# "9d": nine that are all done. "20a": twenty that all ask.
+SUBS = [(int(n.strip('ad ')), n.strip()[-1]) for n in (os.environ.get('SB_FIXTURE_SUBS') or '').split(',') if n.strip('ad ').isdigit()]
+SUB_NAMES = ['Check the importer against last year\'s files', 'Write the tests', 'Find every place that still reads the old settings file and list them with line numbers',
+             'Compare three date libraries', 'Draw the empty states', 'Read the crash logs', 'Look for slow queries',
+             'Translate the new strings', 'Tidy the release notes']
+
+
+def sub_chats(d):
+    now, by = d['now'], {m['name']: m for m in d['machines']}
+    works = lambda s: s.get('status') == 'busy'
+    bosses = [(m, s) for m in d['machines'] for s in m['sessions'] if s.get('status') and not s.get('sent') and not s.get('stale')]
+    bosses = sorted(bosses, key=lambda x: not works(x[1]))
+    bosses = [next(b for b in bosses if b[0]['name'] == n) for n in ('studio',)] + [b for b in bosses[1:] if b[1].get('status') == 'idle']
+    kinds = [('codex', 'gpt-5.5-codex'), (None, 'claude-sonnet-5-5'), ('antigravity', 'gemini-3-pro')]
+    states = [('busy', 'working', 30), ('idle', None, 900), ('busy', 'working', 60), ('waiting', 'blocked', 200)] + [('idle', None, 3000 * k) for k in range(1, 9)]
+    for b, ((count, kind), (home, boss)) in enumerate(zip(SUBS, bosses)):
+        for i in range(count):
+            agent, model = kinds[(i + b) % 3]
+            # past the first nine: one in fifty asks, one in seven works, the rest are done
+            more = ('waiting', 'blocked', 400) if i % 50 == 40 else ('busy', 'working', 20 + i) if i % 7 == 2 else ('idle', None, 2000 * i)
+            status, state, ago = states[i] if i < 9 else more
+            if kind == 'a':
+                status, state, ago = 'waiting', 'blocked', 200 + 60 * i
+            if kind == 'd':
+                status, state, ago = 'idle', None, 4000 + 1500 * i
+            m = home if i % 4 != 2 or 'tower' not in by else by['tower']
+            row = {'sid': f'5b{b:02d}{i:04d}-0000-4000-8000-000000000000', 'title': SUB_NAMES[i % 9] + (f', part {i // 9 + 1}' if i > 8 else ''), 'cwd': boss.get('cwd'),
+                   'folder': boss.get('folder'), 'mtime': now - ago, 'active': now - ago, 'ctx': 21000 + 4000 * i, 'model': model,
+                   'cold': ago > 3600, 'cache_left': max(0, 3600 - ago), 'kind': 'background', 'status': status, 'state': state,
+                   'bg_id': f'5b{b:02d}{i:04d}', 'url': None, 'handoff': False, 'held': False, 'started_by': 'chat',
+                   'parent': {'machine': home['name'], 'sid': boss['sid']}}
+            if agent:
+                row['agent'] = agent
+            if status == 'waiting':
+                row['needs'] = 'Allow it to run npm install in parser/tools?'
+            m['sessions'].append(row)
+
+
+# SB_FIXTURE_START=long,tell: the server's question about a sub-chat (#627), on that many chats, working ones first.
+# long: many rules and a folder outside; short: two rules; tell: a message; two: a second question after the first.
+STARTS = [w for w in (os.environ.get('SB_FIXTURE_START') or '').split(',') if w]
+START_DONE = {}
+START_RULES = ['Bash(git push:*)', 'Bash(git reset --hard:*)', 'Bash(rm -rf:*)', 'Read(.env)', 'Read(config/production/**)',
+               'Edit(migrations/**)', 'Bash(npm publish:*)', 'WebFetch(domain:example.com)', 'Bash(kubectl delete:*)',
+               'Edit(.github/workflows/**)', 'Bash(terraform apply:*)', 'Read(~/Library/Keychains/**)']
+
+
+def start_asks(d):
+    now, n = d['now'], 0
+    rows = [(m, s) for st in ('busy', 'idle') for m in d['machines'] for s in m['sessions'] if s.get('status') == st and not s.get('parent')]
+    for what, (m, s) in zip(STARTS, rows):
+        asks = []
+        for k in range(2 if what == 'two' else 1):
+            n += 1
+            qid = f'q-{n:032x}'
+            if qid in START_DONE:
+                continue
+            tell = what == 'tell'
+            why = [{'text': "This chat has rules that Codex won't follow:", 'items': START_RULES if what == 'long' else START_RULES[:2]}]
+            if what == 'long':
+                why.append({'text': "It would work in site/checkout on Tower, outside this chat's folder.", 'items': []})
+            if tell:
+                why = [{'text': 'That chat may change files without asking. This one asks first.', 'items': []}]
+            hint = (('Wants to write to its chat “Write the tests”.' if tell else 'Wants to start a Codex chat.')
+                    + ' To answer, open the newest Switchboard app on a computer.')
+            asks.append({'id': qid, 'by': 'switchboard', 'kind': 'question', 'title': hint, 'line': hint, 'choices': ['answer'],
+                         'more': True, 'asked': now - 190, 'expires': now + 600000, 'agent': 'claude', 'hint': hint,
+                         'about': {'do': 'tell' if tell else 'start', 'agent': 'codex', 'model': None if tell else 'gpt-5.5',
+                                   'machine': 'tower', 'on': 'Tower', 'folder': 'site/checkout', 'name': 'Write the tests',
+                                   'task': 'Write tests for the new checkout page, the error states and the empty basket, and'
+                                           ' run them until they pass. Leave the page itself alone.',
+                                   'why': why, 'also': ['Review the diff'] if what == 'two' else [], 'lasts': not tell,
+                                   'yes': 'Send it anyway' if tell else 'Start it anyway',
+                                   'no': "Don't send" if tell else "Don't start"}})
+        if asks:
+            s.update(asks=asks, activity='needs', needs=asks[0]['hint'])
+
+
 def shifted():
     """The fixture as if it were fetched now: every timestamp moves by the time since the fixture was taken."""
     d = copy.deepcopy(FIX)
@@ -292,6 +413,14 @@ def shifted():
         sent_tasks(d)
     if BOARD:
         board_chats(d)
+    if SUBS:
+        sub_chats(d)
+    if STARTS:
+        start_asks(d)
+    if HANDOVER:
+        d['features'] = ['sub_chats']
+        for s in [s for m in d['machines'] for s in m['sessions']]:
+            s['model'] = NOW_MODELS.get(s.get('model'), s.get('model'))
     if REST:
         rest_chats(d)
     for m in d['machines']:
@@ -308,7 +437,7 @@ def shifted():
     items = []
     for m in d['machines']:
         m['features'] = ['files', 'upload', 'flags', 'summary', 'rename', 'browse', 'mcp', 'settings_flags', 'fork',
-                         'computer_use'] + (['places'] if PLACES and m['name'] in ROAM else [])
+                         'computer_use'] + (['places'] if PLACES and m['name'] in ROAM else []) + (['handover', 'codex', 'sub_chats'] + (['agy_model'] if AGY else []) if HANDOVER else [])
         if PLACES and m['name'] == 'studio' and len(m['sessions']) > 2:
             m['sessions'][1]['folder'], m['sessions'][2]['folder'] = '~/Documents/site', ICLOUD + '/Notes'
         alive = [s for s in m['sessions'] if s.get('status') == 'idle']
@@ -607,7 +736,7 @@ def account_usage(now, reset, pct, sm):
 # SB_FIXTURE_ACCOUNTS: accounts on the computers (docs/features/accounts.md). Unset or `one`: only the default
 # account (an older install). `several`: Personal (the default) on every computer plus Work and Client on Studio,
 # some chats on Work. `signedout`: as several, Client signed out. `error`: as several, Work's sign-in check failed.
-# `limit`: as several, Work at its 5-hour limit and the focused chat on Work. `added`: an account is added and its
+# `four`: as several, and a fourth one on Studio. `limit`: as several, Work at its 5-hour limit and the focused chat on Work. `added`: an account is added and its
 # sign-in waits (the add flow's last step stays waiting, nothing signs in).
 ACCT_MODE = os.environ.get('SB_FIXTURE_ACCOUNTS') or ''
 ACCT_ADDED = []
@@ -658,6 +787,13 @@ def acct_rows(machine):
                       usage={'at': now - 90, 'plan': 'Silk Compute', 'available': True, 'metered': True, 'no_session': True,
                              'limits': [], 'balance': 42.5, 'currency': 'USD', 'plan_active': True, 'plan_remaining': 3.75,
                              'plan_allowance': None, 'plan_used_pct': None, 'resets_at': now + 3 * 86400 + 7200})]
+        if HANDOVER:  # two Codex plans, one of them used up
+            side = copy.deepcopy(extra[0])
+            side.update(id='codex-2', name='Side projects', color='#7A5C1E', home='/Users/you/.codex-codex-2')
+            extra[0]['limits']['seven_day'] = extra[0]['usage']['limits'][0]['pct'] = 100
+            extra.insert(1, side)
+    if ACCT_MODE == 'four':
+        extra = [dict(client, id='school', name='School', color='#3F55C9', home='/Users/you/.claude-school')]
     return rows + [work, client] + extra + ACCT_ADDED
 
 
@@ -668,6 +804,8 @@ def acct_decorate(d):
         if ACCT_MODE == 'codex' and m['name'] == 'studio':
             m['features'] = list(m.get('features') or []) + ['codex', 'codex_fork']
         for i, x in enumerate(m['sessions']):
+            if x.get('parent'):  # a sub-chat says which agent it runs
+                continue
             x['agent'] = 'claude'
             x['account'] = 'work' if (m['name'] == 'studio' and ACCT_MODE not in ('', 'one') and i in (0, 1, 3)) else 'default'
             if ACCT_MODE == 'codex' and m['name'] == 'studio' and i == 4:
@@ -1344,6 +1482,7 @@ class H(BaseHTTPRequestHandler):
             acct_decorate(d)
             if AGY:
                 agy_decorate(d)
+                d['summary']['note'] = notes.pick(d['machines'], d['summary'], d['now'])  # its chats count in the top line too
             if SETUP:
                 setup_decorate(d)
             return self._json(d)
@@ -1387,11 +1526,13 @@ class H(BaseHTTPRequestHandler):
             return self._json(shifted()['summary'])
         if p == '/api/models':
             acct = (q.get('account') or [''])[0]
-            if acct in ('codex', 'codex-api') or (q.get('agent') or [''])[0] == 'codex':
-                return self._json(CODEX_MODELS)
+            if HANDOVER and (q.get('agent') or [''])[0] == 'antigravity':
+                return self._json(with_about(copy.deepcopy(AGY_NOW)))
+            if acct in ('codex', 'codex-2', 'codex-api') or (q.get('agent') or [''])[0] == 'codex':
+                return self._json(with_about(copy.deepcopy(CODEX_NOW if HANDOVER else CODEX_MODELS)))
             ms = [dict(m, models={'aliases': ['fable', 'opus', 'sonnet'], 'allowed': None, 'catalog': CATALOG})
                   for m in shifted().get('machines') or []]
-            return self._json(with_efforts(models_mod.view(ms)))
+            return self._json(with_about(with_efforts(models_mod.view(ms))))
         if p == '/api/prefs':
             return self._json(prefs_view())
         if PLACES and p.startswith('/api/places/'):
@@ -1473,6 +1614,10 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         p = urlsplit(self.path).path
+        if p == '/api/answer' and STARTS and str(body.get('id')).startswith('q-'):
+            if START_DONE.setdefault(body['id'], body.get('answers')) != body.get('answers'):
+                return self._json({'ok': False, 'error': 'This was answered already.'}, 409)
+            return self._json({'ok': True})
         if AGY and (p in ('/api/message', '/api/answer', '/api/interrupt') or p == '/api/new' and body.get('agent') == 'antigravity'):
             return self._json(agy_post(p, body))
         if SETUP and p == '/api/accounts' and body.get('op') in ('install', 'update'):
@@ -1544,6 +1689,8 @@ class H(BaseHTTPRequestHandler):
             if outside(f) and trust_of(f) != 'yes' and not body.get('trust'):
                 return self._json({'ok': False, 'error': f'Claude has not worked in {f} on this machine yet.', 'need': 'trust',
                                    'folder_shown': shown_of(f), 'declined': trust_of(f) == 'no'}, 409)
+        if HANDOVER and p == '/api/handover':
+            return self._json(HANDOVER_VIEW if body.get('preview') else {'ok': True, 'job': 'h1'})
         if p == '/api/flags':
             return self._json(flags_plan(body))
         if p.startswith('/api/keys/') or p == '/api/pair_device':

@@ -48,13 +48,16 @@ pub struct ApiAntigravity {
     /// False: a Windows computer reached over SSH, where Windows can't save a sign-in. A missing field is true.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub can_sign_in: Option<bool>,
+    /// With "unknown": what somebody has to do there first.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub why: Option<String>,
 }
 
-/// Whether Windows computers are offered for Antigravity. Off until the real one has been tried on Windows (#95): set
-/// this to true then, and the apps' words follow.
-pub const AGY_ON_WINDOWS: bool = false;
+/// Whether Windows computers are offered for Antigravity. The real one has been tried there (#603). With false the apps
+/// don't offer it, and their words follow.
+pub const AGY_ON_WINDOWS: bool = true;
 
-/// Antigravity isn't offered on a computer with this system yet.
+/// Antigravity isn't offered on a computer with this system.
 pub fn agy_held_back(os: Option<&str>) -> bool {
     os == Some("windows") && !AGY_ON_WINDOWS
 }
@@ -67,9 +70,9 @@ pub fn start_failed(why: &str, maybe: bool) -> String {
     if maybe { format!("{} {MAYBE_STARTED}", why.trim()).trim().to_string() } else { why.to_string() }
 }
 
-/// Said in place of Sign in where that can't work (`can_sign_in`).
+/// Said in place of Sign in, and before a chat starts, where that can't work (`can_sign_in`).
 pub const NO_SIGN_IN: &str =
-    "Windows can't save a sign-in over SSH. Sign in on that computer, or link it with the Switchboard node.";
+    "Windows doesn't let Antigravity use a sign-in over SSH. Link that computer with the Switchboard node first.";
 
 /// What runs in a terminal tab for Antigravity on one computer, only ever after a press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,6 +104,8 @@ pub enum AgyState {
 impl ApiAntigravity {
     pub fn state(&self) -> AgyState {
         match self.state.as_deref() {
+            // (over SSH on Windows nobody can tell, and an older server calls that ok)
+            Some("ok") if !self.may_sign_in() && self.signed_in != Some(true) => AgyState::SignedOut,
             Some("ok") => AgyState::Ready,
             Some("signed_out") => AgyState::SignedOut,
             Some("missing") => AgyState::Missing,
@@ -133,12 +138,14 @@ impl ApiAntigravity {
     pub fn why_not(&self, label: &str) -> Option<String> {
         Some(match self.state() {
             AgyState::Ready => return None,
+            AgyState::SignedOut if !self.may_sign_in() => format!("Antigravity can't start on {label} yet."),
             AgyState::SignedOut => format!("Antigravity is signed out on {label}."),
             AgyState::Missing => format!("Antigravity isn't installed on {label}."),
             AgyState::Old => match (&self.version, &self.need) {
                 (Some(v), Some(n)) => format!("Antigravity {v} on {label} is too old. It needs {n} or newer."),
                 _ => format!("Antigravity on {label} is too old."),
             },
+            AgyState::Unknown if self.why.is_some() => self.why.clone()?,
             AgyState::Unknown => format!("Switchboard doesn't know yet if Antigravity works on {label}."),
         })
     }
@@ -204,15 +211,20 @@ pub struct ApiItem {
 pub struct ApiRequests {
     #[serde(default, deserialize_with = "lenient_vec")]
     pub asks: Vec<ApiRequest>,
-    /// Why it can't be answered from here, when it can't.
+    /// Why it can't be answered from here, when it can't: a word, and a sentence for a person.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub why: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub says: Option<String>,
 }
 
 /// One thing an agent asked, in full (docs/specs/2026-12-24-feature-push/answering.md).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ApiRequest {
     pub id: String,
+    /// "switchboard": the server's own question about a sub-chat, which has its own card (startask.rs).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub by: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub title: Option<String>,
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -799,11 +811,25 @@ mod tests {
     }
 
     #[test]
+    fn a_question_that_cannot_be_shown_says_why_in_a_sentence() {
+        let r: ApiRequests =
+            serde_json::from_value(serde_json::json!({"why": "unshown", "says": "Its disk is full."})).unwrap();
+        assert_eq!((r.why.as_deref(), r.says.as_deref()), (Some("unshown"), Some("Its disk is full.")));
+    }
+
+    #[test]
     fn only_what_can_work_is_offered() {
         let a = |v: serde_json::Value| serde_json::from_value::<ApiAntigravity>(v).unwrap();
         let out = a(serde_json::json!({"state": "signed_out"}));
         assert_eq!(out.fix(), Some((AgyRun::SignIn, "Sign in", None)));
         assert_eq!(a(serde_json::json!({"state": "signed_out", "can_sign_in": false})).fix(), None);
+        let far = a(serde_json::json!({"state": "ok", "can_sign_in": false}));
+        assert_eq!((far.state(), far.fix()), (AgyState::SignedOut, None));
+        assert_eq!(far.why_not("Tower").as_deref(), Some("Antigravity can't start on Tower yet."));
+        assert_eq!(
+            a(serde_json::json!({"state": "ok", "can_sign_in": false, "signed_in": true})).state(),
+            AgyState::Ready
+        );
         let gone = a(serde_json::json!({"state": "missing", "can_sign_in": false, "install": {"command": "get it"}}));
         assert_eq!(gone.fix(), Some((AgyRun::Install, "Install", Some("get it"))));
         // without the command nobody could see what runs
@@ -831,6 +857,7 @@ mod tests {
             a(serde_json::json!({"state": "old", "version": "1.5.0", "need": "1.5.28"})).unwrap(),
             "Antigravity 1.5.0 on Studio is too old. It needs 1.5.28 or newer."
         );
+        assert_eq!(a(serde_json::json!({"state": "unknown", "why": "Run agy once."})).unwrap(), "Run agy once.");
         assert!(a(serde_json::json!({"state": "later"})).is_some() && a(serde_json::json!({})).is_some());
     }
 }

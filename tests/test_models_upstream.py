@@ -242,6 +242,32 @@ class CodexServerTest(unittest.TestCase):
                 self.app.post('/api/new', dict({'machine': 'desk', 'folder': 'proj', 'account': 'personal'}, **body))
 
 
+    def refused(self, **q):
+        with self.assertRaises(server.HttpError, msg=q) as e:
+            self.app.get('/api/models', {k: [v] for k, v in q.items()})
+        self.assertEqual(e.exception.code, 404, q)
+
+    def test_another_agents_account_never_gets_a_list(self):
+        for q in ({'agent': 'codex', 'account': 'default'}, {'agent': 'claude', 'account': 'personal'},
+                  {'agent': 'antigravity', 'account': 'personal'}, {'agent': 'gemini'}, {'agent': 'gemini', 'account': 'personal'},
+                  {'agent': 'codex', 'account': 'nobody'}, {'account': 'nobody'}):
+            self.refused(**q)
+
+    def test_an_account_that_fits_still_gets_its_list(self):
+        get = lambda **q: self.app.get('/api/models', {k: [v] for k, v in q.items()})
+        self.assertEqual(get(agent='codex', account='personal')['account'], 'personal')
+        for q in ({}, {'agent': 'claude'}, {'account': 'default'}, {'agent': 'claude', 'account': 'default'}):
+            self.assertEqual(get(**q)['models'][0]['id'], get()['models'][0]['id'], q)
+        for q in ({'agent': 'antigravity'}, {'agent': 'antigravity', 'account': 'antigravity'}):
+            self.assertEqual(get(**q)['agent'], 'antigravity', q)
+
+    def test_a_removed_account_is_refused(self):
+        self.app.fleet.state['desk']['accounts'] = [a for a in self.app.fleet.state['desk']['accounts'] if a['id'] != 'personal']
+        self.refused(account='personal')
+        self.refused(agent='codex', account='personal')
+        self.assertEqual(self.app.get('/api/models', {'agent': ['codex']})['models'], [])
+
+
 # ---------------------------------------------------------------- Silk Compute
 def listing(*ids):
     return {'object': 'list', 'data': [{'id': i, 'object': 'model', 'owned_by': 'silk'} for i in ids]}

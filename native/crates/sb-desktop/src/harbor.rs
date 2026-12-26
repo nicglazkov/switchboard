@@ -440,8 +440,9 @@ impl HarborView {
         for (i, (what, say)) in all {
             let focus =
                 self.keys.entry(what.clone()).or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true)).clone();
-            // One that isn't in the picture is still in the list.
-            let (at, half) = self.map.find(&what).map_or(([0.; 2], [0.; 2]), |m| (m.at, m.half));
+            // One that isn't in the picture is still in the list. A sub-chat with no boat is over its chat's ship.
+            let ship = || self.map.find(&self.parent(&what)?);
+            let (at, half) = self.map.find(&what).or_else(ship).map_or(([0.; 2], [0.; 2]), |m| (m.at, m.half));
             let [w, h] = [0, 1].map(|k| (half[k] * size[k] * 2.).max(24.));
             let (x, y) = (at[0] * size[0] - w / 2., at[1] * size[1] - h / 2.);
             let id = match &what {
@@ -496,7 +497,7 @@ impl HarborView {
         let (title, sub, body) = match self.pick.as_ref()? {
             What::Chat(k) => {
                 let s = self.model.ship(k)?;
-                (s.name.clone(), None, self.ship_card(t, s, cx))
+                (s.name.clone(), None, self.ship_card(t, s, h, cx))
             }
             What::Computer(m) => {
                 let tower = self.model.towers.iter().find(|x| x.machine == *m)?;
@@ -555,8 +556,27 @@ impl HarborView {
         )
     }
 
-    fn ship_card(&self, t: &Theme, s: &Ship, cx: &mut Context<Self>) -> AnyElement {
+    /// The ship of the chat that this one is a sub-chat of.
+    fn parent(&self, what: &What) -> Option<What> {
+        let What::Chat(k) = what else { return None };
+        self.model.ship(k)?.under.as_ref().map(|(k, _)| What::Chat(k.clone()))
+    }
+
+    fn ship_card(&self, t: &Theme, s: &Ship, h: f32, cx: &mut Context<Self>) -> AnyElement {
         let key = s.key.clone();
+        let parent = s.under.as_ref().map(|(k, name)| {
+            let k = k.clone();
+            ui::focusable(div().id("harbor-parent"), t)
+                .role(Role::Button)
+                .aria_label(format!("Sub-chat of {name}. Show it"))
+                .rounded(px(ui::R_ITEM))
+                .cursor_pointer()
+                .child(ui::line(format!("Sub-chat of {name}")).text_color(t.ink2))
+                .hover(|s| s.underline())
+                .on_click(cx.listener(move |h, _: &ClickEvent, _, cx| h.show(Some(What::Chat(k.clone())), cx)))
+        });
+        let subs: Vec<&Ship> =
+            self.model.ships.iter().filter(|x| x.under.as_ref().is_some_and(|(k, _)| *k == s.key)).collect();
         div()
             .flex()
             .flex_col()
@@ -576,8 +596,11 @@ impl HarborView {
                             .child(div().flex_none().size(px(8.)).rounded_full().bg(color(t, s.berth)))
                             .child(ui::line(format!("{} on {}", s.berth.word(), s.computer)).text_color(t.ink)),
                     )
-                    .when(!s.line.is_empty(), |d| d.child(ui::wrap(s.line.clone()).text_color(t.ink2).line_clamp(4))),
+                    .children(parent)
+                    .when(!s.line.is_empty(), |d| d.child(ui::wrap(s.line.clone()).text_color(t.ink2).line_clamp(4)))
+                    .when(!s.subs.is_empty(), |d| d.child(ui::wrap(s.subs.clone()).text_color(t.ink2))),
             )
+            .when(!subs.is_empty(), |d| d.child(self.rows(t, subs.into_iter().map(|s| (s, false)), h - 330., cx)))
             .child(
                 div().flex().child(
                     ui::primary_btn(t, "harbor-open", 32.)
@@ -590,10 +613,24 @@ impl HarborView {
             .into_any_element()
     }
 
-    /// A computer's chats. A click shows one, a double click opens it.
+    /// A computer's chats.
     fn tower_card(&self, t: &Theme, tower: &Tower, h: f32, cx: &mut Context<Self>) -> AnyElement {
+        let here = |k: &str| self.model.ship(k).is_some_and(|p| p.machine == tower.machine);
+        let ships = self.model.ships.iter().filter(|s| s.machine == tower.machine);
+        // A sub-chat is right under its chat, if that one is in this list too.
+        self.rows(t, ships.map(|s| (s, s.under.as_ref().is_some_and(|(k, _)| here(k)))), h - 260., cx)
+    }
+
+    /// A list of chats, set in a little if they're under the one above. A click shows one, a double click opens it.
+    fn rows<'a>(
+        &self,
+        t: &Theme,
+        ships: impl Iterator<Item = (&'a Ship, bool)>,
+        h: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (hover, press) = (t.hover, t.press);
-        let rows = self.model.ships.iter().filter(|s| s.machine == tower.machine).map(|s| {
+        let rows = ships.map(|(s, below)| {
             let key = s.key.clone();
             ui::focusable(div().id(SharedString::from(format!("harbor-row-{}", s.key))), t)
                 .role(Role::Button)
@@ -601,6 +638,7 @@ impl HarborView {
                 .flex_none()
                 .min_h(px(32.))
                 .px(px(8.))
+                .when(below, |d| d.pl(px(24.)))
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -619,7 +657,7 @@ impl HarborView {
         });
         div()
             .id("harbor-rows")
-            .max_h(px((h - 260.).max(120.)))
+            .max_h(px(h.max(120.)))
             .overflow_y_scroll()
             .mx(px(-8.))
             // Room for a focused row's ring.
@@ -827,9 +865,10 @@ fn for_scene(h: &Harbor, hot: Option<What>, dark: bool, month: u32) -> scene::Ha
         kind: kind(t),
         online: t.on,
     });
-    let mut ships: Vec<&Ship> = h.ships.iter().collect();
+    // The boats stay in the board's order: the first ones are the ones that show.
+    let (mut ships, boats): (Vec<&Ship>, Vec<&Ship>) = h.ships.iter().partition(|s| s.under.is_none());
     ships.sort_by(|a, b| a.active.total_cmp(&b.active));
-    let chats = ships.into_iter().map(|s| scene::Chat {
+    let chats = ships.into_iter().chain(boats).map(|s| scene::Chat {
         id: s.key.clone(),
         title: s.name.clone(),
         agent: if s.codex { Agent::Codex } else { Agent::Claude },
@@ -841,6 +880,7 @@ fn for_scene(h: &Harbor, hot: Option<What>, dark: bool, month: u32) -> scene::Ha
             Berth::Home if s.lit => Doing::Idle,
             Berth::Home => Doing::Finished,
         },
+        under: s.under.as_ref().map(|(k, _)| k.clone()),
     });
     let season = match month {
         11 | 0 | 1 => Season::Winter,
@@ -1424,6 +1464,7 @@ mod tests {
         assert_eq!((s.hour, s.season), (1., Season::Winter));
         let needs = s.chats.iter().filter(|c| c.doing == Doing::NeedsYou).count();
         assert_eq!(needs, h.count(Berth::Needs));
+        assert!(s.chats.iter().all(|c| c.under.is_none()));
         assert!(s.chats.iter().all(|c| s.computers.iter().any(|m| m.id == c.computer)));
     }
 }

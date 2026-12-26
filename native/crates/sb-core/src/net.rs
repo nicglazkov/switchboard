@@ -118,6 +118,9 @@ pub enum CoreError {
     /// "trust"). Ask, naming the folder, then send the same request again with `trust: true`. `declined`: the user
     /// once said no to it in Claude's own prompt.
     Trust { message: String, folder_shown: String, declined: bool },
+    /// Nothing was done: another chat of the same line of switches works in the folder (need "other_chat"). `key` is
+    /// that chat.
+    OtherChat { message: String, key: String },
 }
 
 /// What is still running in one chat (the server's need "busy" answer).
@@ -164,7 +167,7 @@ impl std::fmt::Display for CoreError {
             CoreError::Server { message, .. } => write!(f, "{message}"),
             CoreError::Bad(m) => write!(f, "{m}"),
             CoreError::Busy { message, .. } => write!(f, "{message}"),
-            CoreError::Trust { message, .. } => write!(f, "{message}"),
+            CoreError::Trust { message, .. } | CoreError::OtherChat { message, .. } => write!(f, "{message}"),
         }
     }
 }
@@ -389,6 +392,9 @@ pub struct NewRequest {
     /// Computer use for this chat's folder: Some(true) turns it on (the machine must have it). Sent only when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub computer: Option<bool>,
+    /// The chat this one belongs to: it starts as its sub-chat. Sent only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<crate::api::ApiChatRef>,
 }
 
 /// A Codex chat's start options (server/flags.py parse_codex). Only what is set is sent.
@@ -548,6 +554,23 @@ fn quick_path(path: &str) -> bool {
     OWN.contains(&p) || p == "/api/server" || p.starts_with("/api/server/")
 }
 
+/// The most an answer to a GET may be, as it comes and unpacked.
+const ANSWER_MAX: u64 = 64 * 1024 * 1024;
+
+/// An answer the server packed with gzip, read to `max` bytes and no further, however small it came.
+fn unpack(raw: &[u8], max: u64) -> Result<Vec<u8>, CoreError> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(raw)
+        .take(max + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| CoreError::Bad("The server's answer came damaged.".into()))?;
+    if out.len() as u64 > max {
+        return Err(CoreError::Bad("The server's answer was too big to read.".into()));
+    }
+    Ok(out)
+}
+
 /// The server ends a live stream after ten minutes; past this, a silent one counts as gone.
 const STREAM_FOR: Duration = Duration::from_secs(660);
 /// The server sends a beat every 15 seconds; a live stream silent for this long is a dead link (a sleep or a network
@@ -691,10 +714,15 @@ impl Client {
             .timeout_global(Some(self.patience(path)))
             .build()
             .header("X-Switchboard", "1")
+            .header("Accept-Encoding", "gzip")
             .call()
             .map_err(|e| failed(&e))?;
         let status = r.status().as_u16();
-        let body = r.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| failed(&e))?;
+        let packed = r.headers().get("Content-Encoding").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        let mut body = r.body_mut().with_config().limit(ANSWER_MAX).read_to_vec().map_err(|e| failed(&e))?;
+        if packed {
+            body = unpack(&body, ANSWER_MAX)?;
+        }
         check(status, &body)?;
         Ok(body)
     }
@@ -1152,6 +1180,11 @@ impl Client {
         self.get_json::<crate::api::ApiModels>(&format!("/api/models?account={}", enc(account)))
     }
 
+    /// GET /api/models?agent=<codex|antigravity>: what any computer's agent of that kind lists.
+    pub fn models_for(&self, agent: &str) -> Result<crate::api::ApiModels, CoreError> {
+        self.get_json::<crate::api::ApiModels>(&format!("/api/models?agent={}", enc(agent)))
+    }
+
     /// v2: POST /api/prefs with only the fields that change (chrome_machine, presets, last).
     /// POST /api/chrome: one chat's own Chrome machine, or None to clear it.
     pub fn set_chrome(&self, machine: &str, sid: &str, chrome_machine: Option<&str>) -> Result<(), CoreError> {
@@ -1494,6 +1527,27 @@ impl Client {
         })
     }
 
+    /// POST /api/handover with preview: what would go over. Nothing starts.
+    pub fn handover_preview(
+        &self,
+        req: &crate::handover::HandoverRequest,
+    ) -> Result<crate::handover::Preview, CoreError> {
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/handover", req, None)?;
+            check(status, &out)?;
+            serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
+        })
+    }
+
+    /// POST /api/handover under an id: sent again with the same one, it gets the first answer.
+    pub fn handover(&self, req: &crate::handover::HandoverRequest, id: &str) -> Result<ApiPostReply, CoreError> {
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/handover", req, Some(id))?;
+            check(status, &out)?;
+            parse_reply(&out)
+        })
+    }
+
     /// GET /api/transcript/<machine>/<sid>
     pub fn transcript(
         &self,
@@ -1519,6 +1573,17 @@ impl Client {
     pub fn answer(&self, machine: &str, sid: &str, id: &str, choice: crate::talk::Choice) -> Result<(), CoreError> {
         let body = serde_json::json!({"machine": machine, "sid": sid, "id": id, "choice": choice.key()});
         self.with_base(|base| self.post_json(base, "/api/answer", &body).map(|_| ()))
+    }
+
+    /// POST /api/answer to a question of the server's own: yes or no. What it gives back is why nothing started although
+    /// the person said yes.
+    pub fn answer_start(&self, machine: &str, sid: &str, id: &str, yes: bool) -> Result<Option<String>, CoreError> {
+        let pick = if yes { 0 } else { 1 };
+        let body = serde_json::json!({"machine": machine, "sid": sid, "id": id, "choice": "answer",
+            "answers": [{"pick": [pick]}]});
+        let out = self.with_base(|base| self.post_json(base, "/api/answer", &body))?;
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        Ok(v["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string))
     }
 
     /// POST /api/message: a job. `id` is the message's own.
@@ -1650,7 +1715,7 @@ fn parse_reply(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
 
 /// Turns a non-2xx status or `{ok: false}` into the server's own message.
 fn check(status: u16, body: &[u8]) -> Result<(), CoreError> {
-    if let Some(e) = busy_of(body).or_else(|| trust_of(body)) {
+    if let Some(e) = busy_of(body).or_else(|| trust_of(body)).or_else(|| other_chat_of(body)) {
         return Err(e);
     }
     let reply: Option<ApiPostReply> = serde_json::from_slice(body).ok();
@@ -1694,6 +1759,17 @@ fn trust_of(body: &[u8]) -> Option<CoreError> {
         folder_shown,
         declined: v.get("declined").and_then(|d| d.as_bool()) == Some(true),
     })
+}
+
+/// A need "other_chat" answer (a 409 of /api/handover): the chat that works in the folder now.
+fn other_chat_of(body: &[u8]) -> Option<CoreError> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if v.get("need").and_then(|n| n.as_str()) != Some("other_chat") {
+        return None;
+    }
+    let other: crate::api::ApiChatRef = serde_json::from_value(v.get("other")?.clone()).ok()?;
+    let message = v.get("error").and_then(|e| e.as_str()).unwrap_or("Another chat works in this folder now.").into();
+    Some(CoreError::OtherChat { message, key: other.key()? })
 }
 
 /// A body reader that counts what has been read (sent).
@@ -1934,6 +2010,48 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 3, "a GET is still asked again");
     }
 
+    fn gz(b: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(b).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn a_packed_answer_is_read_like_a_plain_one() {
+        use std::io::{Read, Write};
+        for packed in [true, false] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            let asked = thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut head = [0u8; 4096];
+                let n = s.read(&mut head).unwrap();
+                let plain = br#"{"ok":true,"n":7}"#;
+                let (body, more) =
+                    if packed { (gz(plain), "Content-Encoding: gzip\r\n") } else { (plain.to_vec(), "") };
+                let start =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{more}Connection: close\r\n\r\n", body.len());
+                s.write_all(start.as_bytes()).unwrap();
+                s.write_all(&body).unwrap();
+                String::from_utf8_lossy(&head[..n]).to_lowercase()
+            });
+            let got: serde_json::Value = client_at(&base).get_json("/api/sessions").unwrap();
+            assert_eq!(got["n"], 7);
+            assert!(asked.join().unwrap().contains("accept-encoding: gzip\r\n"));
+        }
+    }
+
+    #[test]
+    fn a_small_answer_that_unpacks_to_a_huge_one_is_refused() {
+        let zeros = gz(&vec![0u8; 3_000_000]);
+        assert!(zeros.len() < 20_000);
+        assert_eq!(unpack(&zeros, 3_000_000).unwrap().len(), 3_000_000);
+        assert_eq!(unpack(&zeros, 2_999_999), Err(CoreError::Bad("The server's answer was too big to read.".into())));
+        assert!(matches!(unpack(&zeros[..zeros.len() / 2], 3_000_000), Err(CoreError::Bad(_))), "cut off");
+        assert!(matches!(unpack(b"{}", 100), Err(CoreError::Bad(_))));
+    }
+
     #[test]
     fn a_silent_live_stream_is_dropped() {
         use std::io::{Read, Write};
@@ -2026,6 +2144,35 @@ mod tests {
             }
         });
         (base, n)
+    }
+
+    /// Yes is the first of the question's two options and no the second. A yes that started nothing says why.
+    #[test]
+    fn an_answer_about_a_sub_chat_goes_out_as_its_option() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut got = String::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    got.push_str(&String::from_utf8_lossy(&buf[..n]).split_whitespace().collect::<String>());
+                    if n == 0 || !got.starts_with("POST") || got.ends_with('}') {
+                        break;
+                    }
+                }
+                let yes = got.contains(r#""pick":[0]"#) && got.contains("/api/answer") && got.contains(r#""id":"q-1""#);
+                let body = if yes { r#"{"ok":true,"note":"Tower is off."}"# } else { r#"{"ok":true}"# };
+                let len = body.len();
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}");
+            }
+        });
+        let c = client_at(&base);
+        assert_eq!(c.answer_start("studio", "s1", "q-1", true), Ok(Some("Tower is off.".into())));
+        assert_eq!(c.answer_start("studio", "s1", "q-1", false), Ok(None));
     }
 
     #[test]
@@ -2140,6 +2287,17 @@ mod tests {
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["agent"], "codex");
         assert_eq!(v["codex"], serde_json::json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn another_chat_in_the_folder_is_named() {
+        let body = br#"{"ok": false, "error": "B works there.", "need": "other_chat", "other": {"machine": "studio", "sid": "b2"}}"#;
+        match check(409, body) {
+            Err(CoreError::OtherChat { message, key }) => {
+                assert_eq!((message.as_str(), key.as_str()), ("B works there.", "studio:b2"))
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

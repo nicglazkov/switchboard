@@ -5,7 +5,7 @@
 //! where it lies and tries again. A ship at rest is booked "here, for good", so nothing can be planned through it.
 //! That's why no two can ever meet.
 //!
-//! The places: each computer has a round out at sea with 8 places that all move at one speed, 3 anchorages in front,
+//! The places: each computer has a round out at sea with 7 places that all move at one speed, 3 anchorages in front,
 //! 3 berths at its jetty, and the open sea beyond the horizon, which always has room. Lanes are one way: out of the round
 //! at its left, down the channel on the left, in to an anchorage or a berth, up the channel on the right, and back into
 //! the round.
@@ -13,17 +13,23 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
-use crate::routes::{Place, Route, touch};
+use crate::routes::{Place, Route, touch, wrap};
 
 /// Between two computers.
 pub const GAP: f64 = 7.1;
 /// Plans are made on whole ticks, seconds.
 const TICK: f64 = 0.1;
-/// Half length and half width: what no two ships may ever share, and what a plan keeps free. The hull itself is
-/// 0.828 by 0.26.
+/// The water that's a ship's own: half its length and half its width, then how far its boats reach behind its stern and
+/// to each side. `SAFE` is what no two may ever share, and `ROOM` what a plan keeps free. The hull itself is 0.828 by
+/// 0.26. A ship has the room for boats also when it has none, so they can come at any time.
 #[cfg(test)]
-const SAFE: [f64; 2] = [0.90, 0.33];
-const ROOM: [f64; 2] = [0.95, 0.40];
+pub const SAFE: [f64; 4] = [0.90, 0.33, 0.92, 0.33];
+const ROOM: [f64; 4] = [0.95, 0.40, 0.96, 0.37];
+/// Where the boats' lines are tied, behind the ship's middle.
+pub const HITCH: f64 = 0.80;
+/// The boats still point where the ship pointed this many seconds ago, and never bend away from it by more than `BEND`.
+const LAGS: [f64; 2] = [0.5, 1.1];
+const BEND: f64 = 0.4;
 /// How fast the round goes, the speeds a ship tries on its way, stern first, and how quickly it gains or loses speed.
 const ROUND_SPEED: f64 = 0.5;
 const SAIL: [f64; 3] = [1.5, 1.1, 0.8];
@@ -31,19 +37,20 @@ const ASTERN: f64 = 0.8;
 const PULL: f64 = 0.45;
 /// How quickly the round of a computer that goes off comes to rest.
 const SLOW: f64 = 0.2;
-/// The round: half circles of this radius, straight lines of twice this, and its middle.
-const ROUND_X: f64 = 2.5;
-const ROUND_HALF: f64 = 0.95;
-const ROUND_Z: f64 = -8.6;
+/// The round: half circles of this radius, straight lines of twice this, and its middle. On the bends the boats swing
+/// out, and they have to stay clear of the lanes beside it (`MID`), or a round that lies still shuts them.
+const ROUND_X: f64 = 2.35;
+const ROUND_HALF: f64 = 1.9;
+const ROUND_Z: f64 = -9.9;
 const LAP: f64 = 2. * PI * ROUND_X + 4. * ROUND_HALF;
 /// The heading at anchor, and where: beside the computer's middle, and z.
 const ANCHOR_F: f64 = 0.14;
-const ANCHOR: [[f64; 2]; 3] = [[1., 7.7], [-1., 9.1], [1., 11.1]];
+const ANCHOR: [[f64; 2]; 3] = [[1.2, 8.7], [-0.5, 10.1], [1.2, 12.]];
 /// The heading at a berth, where they are, how far in front of the jetty, and the fairway in front of that.
 const BERTH_F: f64 = -1.15;
 const BERTH_X: [f64; 3] = [-0.7, 0.45, 1.6];
 const BERTH_OUT: f64 = 1.36;
-const FAIRWAY: f64 = 2.2;
+const FAIRWAY: f64 = 2.5;
 /// The lanes, measured from the computer's middle: at the island, at the round, and at sea. Then where ships cross
 /// between the round and the island, and the horizon.
 const SIDE: f64 = 3.13;
@@ -61,7 +68,9 @@ const READY: f64 = 5.;
 /// How many ways are tried in one tick.
 const TRIES: usize = 6;
 
-const PLACES: usize = 8;
+const PLACES: usize = 7;
+/// How many ships of one computer fit: on the round, in front and at the jetty.
+pub const COUNTS: [usize; 3] = [PLACES, ANCHOR.len(), BERTH_X.len()];
 
 pub fn island_z(i: usize) -> f64 {
     if i % 2 == 1 { -0.9 } else { 0.3 }
@@ -183,6 +192,8 @@ struct Ship {
     does: Does,
     place: At,
     trip: Option<Trip>,
+    /// The way that brought it here.
+    came: Option<Trip>,
     /// The tick of its last try, and its place in the order in which ships got something new to do.
     tried: i64,
     since: u32,
@@ -211,6 +222,9 @@ struct Round {
 impl Round {
     fn turned(&self, t: f64) -> f64 {
         let (d, a) = (t - self.from, if self.goal > self.v { SLOW } else { -SLOW });
+        if d < 0. {
+            return self.turned + self.v * d;
+        }
         let u = d.min((self.goal - self.v).abs() / SLOW);
         self.turned + self.v * u + a * u * u / 2. + self.goal * (d - u)
     }
@@ -221,11 +235,12 @@ impl Round {
     }
 }
 
-/// Where a ship is at a moment: its place, and its speed ahead (less than 0 is stern first).
+/// Where a ship is at a moment: its place, which way its boats point, and its speed ahead (less than 0 is stern first).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Seen {
     pub id: u32,
     pub at: Place,
+    pub tow: f64,
     pub speed: f64,
 }
 
@@ -239,7 +254,22 @@ pub struct Traffic {
     off: Vec<bool>,
     serial: u32,
     /// Everyone's place at a tick, until something new is booked.
-    booked: HashMap<i64, Vec<(u32, Place)>>,
+    booked: HashMap<i64, Vec<(u32, Tow)>>,
+}
+
+/// A ship's place, and which way its boats point.
+type Tow = (Place, f64);
+
+/// The boxes around a ship and around its boats, for `touch`.
+fn around((p, tow): Tow, [long, wide, far, broad]: [f64; 4]) -> [(Place, [f64; 2]); 2] {
+    let ((s, c), (ts, tc)) = (p.f.sin_cos(), tow.sin_cos());
+    let mid = Place { x: p.x - c * HITCH - tc * far / 2., z: p.z - s * HITCH - ts * far / 2., f: tow };
+    [(p, [long, wide]), (mid, [far / 2., broad])]
+}
+
+fn meet(a: Tow, b: Tow, room: [f64; 4]) -> bool {
+    let b = around(b, room);
+    around(a, room).iter().any(|a| b.iter().any(|b| touch(a.0, a.1, b.0, b.1)))
 }
 
 /// On a line through `a` with the heading `f`, where it gets to `x`.
@@ -264,8 +294,12 @@ impl Traffic {
 
     /// Down on the right, to the left in front, up on the left, to the right at the back.
     fn on_round(&self, c: usize, i: usize, t: f64) -> Place {
+        self.on_track(c, i, self.rounds[c].turned(t))
+    }
+
+    fn on_track(&self, c: usize, i: usize, turned: f64) -> Place {
         let (r, h, x) = (ROUND_X, ROUND_HALF, self.x[c]);
-        let mut s = (self.rounds[c].turned(t) + i as f64 * LAP / PLACES as f64).rem_euclid(LAP);
+        let mut s = (turned + i as f64 * LAP / PLACES as f64).rem_euclid(LAP);
         if s < 2. * h {
             return Place { x: x + r, z: ROUND_Z - h + s, f: PI / 2. };
         }
@@ -292,28 +326,51 @@ impl Traffic {
         }
     }
 
+    /// Where a ship is on its way, or else the place it's in.
+    fn on_way(&self, q: &Ship, trip: Option<&Trip>, t: f64) -> Result<(Place, f64), At> {
+        let came = || q.came.as_ref().filter(|m| (m.leaves..m.ends()).contains(&t));
+        let Some(trip) = trip.filter(|m| t >= m.leaves).or_else(came) else { return Err(q.place) };
+        let mut left = t - trip.leaves;
+        for l in &trip.legs {
+            if left <= l.time {
+                return Ok(l.at(left));
+            }
+            left -= l.time;
+        }
+        Err(trip.to)
+    }
+
     /// Where a ship is at any time from now on. None beyond the horizon.
     fn place(&self, q: &Ship, trip: Option<&Trip>, t: f64) -> Option<(Place, f64)> {
-        let mut place = q.place;
-        if let Some(trip) = trip.filter(|m| t >= m.leaves) {
-            let mut left = t - trip.leaves;
-            for l in &trip.legs {
-                if left <= l.time {
-                    return Some(l.at(left));
-                }
-                left -= l.time;
-            }
-            place = trip.to;
-        }
+        let place = match self.on_way(q, trip, t) {
+            Ok(at) => return Some(at),
+            Err(place) => place,
+        };
         let speed = if let At::Round(_) = place { self.rounds[q.computer].speed(t) } else { 0. };
         (place != At::Sea).then(|| (self.at(q.computer, place, t), speed))
+    }
+
+    /// The same with its boats. They follow where it went, so in a bend they swing behind it.
+    fn towing(&self, q: &Ship, trip: Option<&Trip>, t: f64) -> Option<(Tow, f64)> {
+        let (p, speed) = self.place(q, trip, t)?;
+        let c = q.computer;
+        let was = |lag: f64| {
+            let was = match self.on_way(q, trip, t - lag) {
+                // Also on a round that lies still they lie along it.
+                Err(At::Round(i)) => self.on_track(c, i, self.rounds[c].turned(t) - ROUND_SPEED * lag),
+                _ => self.place(q, trip, t - lag).map_or(p, |o| o.0),
+            };
+            wrap(was.f - p.f)
+        };
+        let bend = LAGS.map(was).iter().sum::<f64>() / LAGS.len() as f64;
+        Some(((p, p.f + BEND * (bend / BEND).tanh()), speed))
     }
 
     /// Every ship on this side of the horizon.
     pub fn seen(&self) -> impl Iterator<Item = Seen> + '_ {
         self.ships.iter().filter_map(|q| {
-            let (at, speed) = self.place(q, q.trip.as_ref(), self.now)?;
-            Some(Seen { id: q.id, at, speed })
+            let ((at, tow), speed) = self.towing(q, q.trip.as_ref(), self.now)?;
+            Some(Seen { id: q.id, at, tow, speed })
         })
     }
 
@@ -351,11 +408,11 @@ impl Traffic {
                 let ahead = |z: f64| p.x + (z - p.z) * c / s;
                 if to == At::Sea {
                     // From the left side, on its way back.
-                    let e = -13.4;
+                    let e = -15.35;
                     if s > -0.93 || p.x > x || p.z < e + 0.6 {
                         return None;
                     }
-                    vec![here, [ahead(e), e], [x - 1.95, -15.6], [x - 1.95, SEA]]
+                    vec![here, [ahead(e), e], [x - 1.95, -17.55], [x - 1.95, SEA]]
                 } else {
                     let out = (c < -0.5 && p.x > left + 0.9).then(|| reach(here, p.f, left));
                     match out.filter(|b| b[1] > -6. && b[1] < -3.6) {
@@ -372,7 +429,7 @@ impl Traffic {
                 if let At::Round(_) = to {
                     vec![[x - 0.6, SEA]]
                 } else {
-                    vec![[x - FAR, SEA], [x - FAR, -15.6], [x - MID, -13.4], [x - MID, -4.8], [x - SIDE, -3.2]]
+                    vec![[x - FAR, SEA], [x - FAR, -17.55], [x - MID, -15.35], [x - MID, -4.8], [x - SIDE, -3.2]]
                 }
             }
             At::Anchor(_) => vec![here, reach(here, p.f, x + SIDE)],
@@ -385,7 +442,7 @@ impl Traffic {
         };
         let home = |p: At| matches!(p, At::Anchor(_) | At::Berth(_));
         if home(q.place) && to == At::Sea {
-            way.extend([[x + SIDE, -3.2], [x + MID, -4.8], [x + MID, -13.4], [x + FAR, -15.6], [x + FAR, SEA]]);
+            way.extend([[x + SIDE, -3.2], [x + MID, -4.8], [x + MID, -15.35], [x + FAR, -17.55], [x + FAR, SEA]]);
         }
         if home(q.place) && home(to) {
             // A lap around the island.
@@ -433,15 +490,15 @@ impl Traffic {
         let mut k = (trip.leaves / TICK).ceil() as i64;
         while k as f64 * TICK <= last + TICK {
             let t = k as f64 * TICK;
-            match self.place(q, Some(trip), t) {
+            match self.towing(q, Some(trip), t) {
                 None if t > trip.ends() => break,
                 None => {}
                 Some((me, _)) => {
                     if t <= trip.ends() && self.aground(me, ROOM) {
                         return false;
                     }
-                    let close = |p: &Place| (p.x - me.x).powi(2) + (p.z - me.z).powi(2) <= 4.25;
-                    let hit = |(id, p): &(u32, Place)| *id != q.id && close(p) && touch(me, ROOM, *p, ROOM);
+                    let close = |p: &Place| (p.x - me.0.x).powi(2) + (p.z - me.0.z).powi(2) <= 13.;
+                    let hit = |(id, p): &(u32, Tow)| *id != q.id && close(&p.0) && meet(me, *p, ROOM);
                     if self.booked(k).iter().any(hit) {
                         return false;
                     }
@@ -452,17 +509,21 @@ impl Traffic {
         true
     }
 
-    fn booked(&mut self, k: i64) -> &[(u32, Place)] {
+    fn booked(&mut self, k: i64) -> &[(u32, Tow)] {
         if !self.booked.contains_key(&k) {
-            let at = |q: &Ship| Some((q.id, self.place(q, q.trip.as_ref(), k as f64 * TICK)?.0));
+            let at = |q: &Ship| Some((q.id, self.towing(q, q.trip.as_ref(), k as f64 * TICK)?.0));
             let row = self.ships.iter().filter_map(at).collect();
             self.booked.insert(k, row);
         }
         &self.booked[&k]
     }
 
-    /// Whether something this big touches a jetty or an island.
-    fn aground(&self, p: Place, half: [f64; 2]) -> bool {
+    /// Whether a ship or its boats touch a jetty or an island.
+    fn aground(&self, tow: Tow, room: [f64; 4]) -> bool {
+        around(tow, room).into_iter().any(|(p, half)| self.on_land(p, half))
+    }
+
+    fn on_land(&self, p: Place, half: [f64; 2]) -> bool {
         let (s, c) = p.f.sin_cos();
         (0..self.x.len()).any(|i| {
             let (x, z) = (self.x[i], island_z(i));
@@ -493,7 +554,17 @@ impl Traffic {
         for &(id, computer, does) in all {
             let i = self.ships.iter().position(|q| q.id == id).unwrap_or_else(|| {
                 let place = At::Sea;
-                self.ships.push(Ship { id, computer, does, place, trip: None, tried: -99, since: 0, gone: false });
+                self.ships.push(Ship {
+                    id,
+                    computer,
+                    does,
+                    place,
+                    trip: None,
+                    came: None,
+                    tried: -99,
+                    since: 0,
+                    gone: false,
+                });
                 self.ships.len() - 1
             });
             let q = &mut self.ships[i];
@@ -600,6 +671,7 @@ impl Traffic {
             for q in &mut self.ships {
                 if let Some(trip) = q.trip.take_if(|m| self.now >= m.ends()) {
                     q.place = trip.to;
+                    q.came = Some(trip);
                 }
             }
             self.ships.retain(|q| !q.gone || q.trip.is_some() || q.place != At::Sea);
@@ -619,6 +691,7 @@ impl Traffic {
         self.ships.retain(|q| !q.gone);
         for i in 0..self.ships.len() {
             let q = &mut self.ships[i];
+            q.came = None;
             if let Some(trip) = q.trip.take() {
                 q.place = trip.to;
             }
@@ -689,7 +762,7 @@ mod tests {
             t.settle();
         }
         let (mut now, mut next, mut count, mut longest) = (0., 0., 0, 0f64);
-        let mut last: HashMap<u32, (Place, f64)> = HashMap::new();
+        let mut last: HashMap<u32, (Tow, f64)> = HashMap::new();
         let mut since: HashMap<u32, (At, Sort, f64)> = HashMap::new();
         while now < minutes * 60. {
             if now >= next {
@@ -725,13 +798,16 @@ mod tests {
             let all: Vec<Seen> = t.seen().collect();
             for (i, a) in all.iter().enumerate() {
                 let at = format!("{chats} chats, {frames}, seed {seed}, {now:.1} s: {a:?}");
-                assert!(!t.aground(a.at, SAFE), "aground, {at}");
-                if let Some((p, then)) = last.insert(a.id, (a.at, now)).filter(|(p, _)| p.z.min(a.at.z) > -40.) {
+                assert!(!t.aground((a.at, a.tow), SAFE), "aground, {at}");
+                let was = last.insert(a.id, ((a.at, a.tow), now));
+                if let Some(((p, tow), then)) = was.filter(|((p, _), _)| p.z.min(a.at.z) > -40.) {
                     let far = (a.at.x - p.x).hypot(a.at.z - p.z);
                     assert!(now - then > 0.6 || far <= (now - then) * 1.7 + 0.05, "a jump of {far}, {at}");
+                    let swing = wrap(a.tow - tow).abs();
+                    assert!(now - then > 0.6 || swing <= (now - then) * 3. + 0.02, "the boats jump by {swing}, {at}");
                 }
                 for b in &all[i + 1..] {
-                    assert!(!touch(a.at, SAFE, b.at, SAFE), "touches {b:?}, {at}");
+                    assert!(!meet((a.at, a.tow), (b.at, b.tow), SAFE), "touches {b:?}, {at}");
                 }
             }
             if count % 30 == 0 {
@@ -787,6 +863,7 @@ mod tests {
             does: Does::Works,
             place,
             trip: None,
+            came: None,
             tried: 0,
             since: 1,
             gone: false,

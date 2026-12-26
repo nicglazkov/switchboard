@@ -28,6 +28,8 @@ mod link;
 mod logs;
 mod menu;
 mod menubar;
+mod modelcard;
+mod modelswitch;
 mod nav;
 mod notices;
 mod optional;
@@ -35,6 +37,7 @@ mod palette;
 mod panics;
 mod perf;
 mod place;
+mod provider_icons;
 mod qr;
 mod rename;
 mod save;
@@ -44,8 +47,11 @@ mod settings_context;
 mod setupscene;
 mod sheet;
 mod slider;
+mod startask;
 mod state;
 mod stop;
+mod sublist;
+mod subs;
 mod tabgroups;
 mod term;
 mod theme;
@@ -90,6 +96,7 @@ fn main() {
         gpui_base::init(cx);
 
         let app = AppState::init(cx);
+        provider_icons::look(cx);
         // Screenshots of setup show it without being the first start.
         let shot = cfg!(feature = "shots") && std::env::var("SB_SHOT").is_ok_and(|s| s.starts_with("setup="));
         if app.read(cx).core.needs_server() || shot {

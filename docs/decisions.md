@@ -307,7 +307,26 @@ usage that will expire unused protects nothing.
   outside the Claude folder. The Stop hook always prints a JSON object, which Codex requires. Codex fires
   SessionStart at the first message, so a chat with no message yet has no row.
 - 2026-12-16: Switchboard's MCP server is not added to Codex. Its tools (run_on, continue_on, check, usage) assume
-  a Claude Code chat: they find the calling chat by its Claude Code process and session files.
+  a Claude Code chat: they find the calling chat by its Claude Code process and session files. (Changed 2026-12-25.)
+- 2026-12-25: Codex chats that Switchboard starts get four of its tools: machines, start_chat, tell_chat and check (#627).
+  They come as `-c mcp_servers.switchboard...` options on that run, like Claude in Chrome, and not from config.toml.
+  The option names the run, so the server knows which chat calls, and nothing is left behind in a config file. The
+  other tools are about Claude Code: its handoffs, settings, plan and plugin library. run_on starts chats with the other
+  computer's own permissions, which can be wider than a Codex sandbox.
+- 2026-12-25: A sub-chat gets its parent's permissions of that moment, mapped to the other agent's closest mode that
+  allows no more. Codex can't let edits through and still ask before commands, so accept-edits becomes read-only there.
+  Before every message the server compares again: what runs without asking (now, and with the options it starts again
+  with), and each launch limit on its own.
+- 2026-12-25: Rules another agent can't follow are for the person to decide, as a question in Needs you (#627). Refusing
+  would have made "start a Codex chat" useless for anyone with a deny rule. The yes or no counts for that chat and that
+  agent until the rules change. The same question covers a folder outside the parent's. A message to a sub-chat that may do
+  more than its parent is asked about each time. The helper sends the rules' text, never a file's contents. What it can't
+  read counts as rules.
+- 2026-12-25: No deny rule is translated for Codex or Antigravity. Codex has permission profiles that can deny a path, but
+  its docs say they don't combine with `sandbox_mode` or `-s` (any config that sets it turns them off without a word),
+  can't extend full access, and look patterns up once at the start on Linux and Windows. They don't say if an approved command can still
+  read a denied path. So nothing we could write is certain to mean the same. `agy acp` takes no settings file, and its deny
+  rules live in the person's own one, which we don't change. Look again when Codex calls profiles stable.
 - 2026-12-16: Codex usage comes from two places. app-server's `account/rateLimits/read` (asked in the background,
   one account at a time, as for Claude Code) gives the report: `rateLimits` and `rateLimitsByLimitId`, each with
   `primary` and `secondary` windows of `usedPercent`, `windowDurationMins` and `resetsAt` (unix seconds), plus
@@ -352,6 +371,14 @@ usage that will expire unused protects nothing.
   Node can be too old for Codex's launcher, so the folder Codex was found in goes first on PATH. A Codex chat
   (start, resume or fork) on an account known to be signed out is refused with a message to sign in, after asking
   `codex login status` again so a fresh sign-in is never refused.
+- 2026-12-26: Before a chat starts, the agent's own status command (`claude auth status`, `codex login status`,
+  `agy login --status`) is asked right then, for at most 8 seconds. An answer that was kept is up to ten minutes old,
+  and a switch that trusted it stopped a working chat for one that said "Not logged in". Signed out refuses the start.
+  No answer refuses a switch, because the old chat would be stopped, but not a new chat, where nothing is lost. A "no"
+  from Claude Code on a Mac whose keychain is locked for the helper counts as no answer. Antigravity is only asked where
+  no password prompt can come up. Where it can't say, a switch opens an empty chat with it first, which it refuses
+  when signed out, and only then stops the old one. With a locked keychain or keyring it doesn't try, because a
+  window could come up with nobody there, and refuses the switch. For a new chat what was seen last counts, as before.
 - 2026-12-18: Shared context between Claude Code and Codex (`setup_shared_context`). Each chat's SessionStart hook
   adds the other agent's instructions, memory and skill list as additionalContext, read from disk at that moment.
   Linking or copying files into `$CODEX_HOME/skills` was tried first: Codex 0.179 skips a linked skill folder or a
@@ -571,6 +598,9 @@ usage that will expire unused protects nothing.
   is never sent later by itself. The setting, `acp_chats`, is off, and no server can turn it on yet.
 - 2026-12-25: An Antigravity question is an answer card only when someone can see it, and it has a yes only when all of it can be read
   (#95). The keeper compares folder, tool and input again at the moment it answers. After a day without an answer it stops the turn.
+- 2026-12-25: The model of an Antigravity chat is set over the protocol before a message goes out, and the message stays unsent when
+  agy doesn't take it (#638), so no answer ever comes from another model than the one picked. Without an effort agy picks it.
+  The list of models comes by itself for somebody who is signed in, but only where agy can read its sign-in without a prompt.
 - 2026-12-25: The server's updater checks that it belongs to the server installed here before it does anything: its state
   folder must be the default one, or the one named in `server.env` or `env`, and the services must run from its own home
   folder. systemd and launchd go by the user and not by `HOME`, so a made-up home alone doesn't keep a test away from the
@@ -613,3 +643,10 @@ usage that will expire unused protects nothing.
   someone does it again. A `fleet.json` that comes back from its copy, or won't open, limits only the computers with a
   choice in it, because the others would never be told otherwise. If a computer's own settings file is damaged while nobody
   chose here, it stays limited until someone does.
+- 2026-12-25: Model notes are published on their own branch of the public repository (`model-notes`), not on `main` (#637).
+  `export.py` makes `main` equal to this repository at each release, so a note published there would be lost. A file with
+  anything wrong in it is refused whole. The published and the shipped file are merged note by note, the one checked last
+  counts, and a note that was taken back stays away until one that was checked later replaces it. The branch is in
+  the repository the releases are in, because the owner wants no second one. GitHub's rules keep the key that publishes out
+  of every other branch and tag, and a push starts no workflow there. The AI steps get no file tool at all, not even for one
+  file: they give a structured answer, and a script without AI writes it. A point counts only if that script saw the checking agent open its sources.

@@ -1396,6 +1396,7 @@ def clean_accounts(rows):
 
 AGY = 'antigravity'
 OPTIONS_PART = 'options_part'  # a helper that leaves the opt-in settings a poll doesn't name as they are
+AGY_FAR = "Windows doesn't let Antigravity use a sign-in over SSH. Link that computer with the Switchboard node first."  # = talk.rs NO_SIGN_IN
 AGY_PAGE = 'https://antigravity.google/docs/getting-started?tab=cli'
 # Google's own commands, to show before Install or Update is pressed. The helper has its own copy of what it runs (agent/sb.py
 # setup_argv), so nothing sent to it is ever run.
@@ -1403,12 +1404,21 @@ AGY_INSTALL = {'windows': 'irm https://antigravity.google/cli/install.ps1 | iex'
 AGY_INSTALL_SH = 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
 
 
+AGY_NO_ASK = ("Asking for Antigravity's models could bring up a password prompt on that computer, so Switchboard didn't. "
+              "Press Check again beside Antigravity in Accounts while you're at that computer.")
+AGY_MODEL_RE = re.compile(r'[a-z0-9][a-z0-9._-]{1,63}')  # = agent/sb.py AGY_MODEL_LINE's id
+
+
 def clean_agy(d):
     """What a computer said of Antigravity on it (agent/sb.py agy_wire), checked. None: nothing, or nothing usable."""
     if not isinstance(d, dict) or d.get('state') not in ('ok', 'signed_out', 'missing', 'old', 'unknown'):
         return None
     ver = lambda v: v if isinstance(v, str) and re.fullmatch(r'\d{1,6}(\.\d{1,6}){1,3}', v) else None
-    return {'state': d['state'], 'signed_in': d['signed_in'] if isinstance(d.get('signed_in'), bool) else None, 'checked': _num(d.get('checked')),
+    models = [{'id': m['id'], 'label': m['label'][:60]} for m in d.get('models') if isinstance(m, dict)
+              and isinstance(m.get('id'), str) and AGY_MODEL_RE.fullmatch(m['id']) and isinstance(m.get('label'), str)][:100] \
+        if isinstance(d.get('models'), list) else []
+    far = d['state'] == 'ok' and d.get('can_sign_in') is False and d.get('signed_in') is not True  # (an older helper calls that ok)
+    return {**({'models': models} if models else {'models_why': 'prompt'} if d.get('models_why') == 'prompt' else {}), **({'held': True} if d['state'] == 'unknown' and d.get('held') is True else {}), 'state': 'signed_out' if far else d['state'], 'signed_in': d['signed_in'] if isinstance(d.get('signed_in'), bool) else None, 'checked': _num(d.get('checked')),
             'version': ver(d.get('version')), 'need': ver(d.get('need')),
             'brew': d['brew'] if isinstance(d.get('brew'), str) and re.fullmatch(r'brew upgrade --(cask|formula) [a-z0-9][a-z0-9@._+-]{0,80}', d['brew']) else None,
             'can_sign_in': d.get('can_sign_in') is not False}
@@ -1420,13 +1430,16 @@ SETUP_PS = {'claude': 'irm https://claude.ai/install.ps1 | iex'}
 SETUP_UPDATE_RE = re.compile(r'(claude|codex) update|brew upgrade --(cask|formula) [a-z0-9][a-z0-9@._+-]{0,80}|winget upgrade --exact --id Anthropic\.ClaudeCode')
 
 
+OPEN_ONCE = 'macOS may ask before it opens {name}: open Terminal on that Mac, run {cmd} once and choose Open, then press Check again.'  # = agent/sb.py
+
+
 def clean_setup(d):
     """What a computer said of Claude Code and Codex on it (agent/sb.py setup_or_nothing), checked."""
     out = {}
     for agent in SETUP_PAGES:
         x = d.get(agent) if isinstance(d, dict) else None
         if isinstance(x, dict) and isinstance(x.get('here'), bool):
-            out[agent] = {'here': x['here'], 'slow': x.get('slow') is True, 'version': x['version'] if isinstance(x.get('version'), str) and re.fullmatch(r'[0-9][0-9A-Za-z.+-]{0,31}', x['version']) else None,
+            out[agent] = {'here': x['here'], 'slow': x.get('slow') is True, 'held': x.get('held') is True, 'version': x['version'] if isinstance(x.get('version'), str) and re.fullmatch(r'[0-9][0-9A-Za-z.+-]{0,31}', x['version']) else None,
                           'update': x['update'] if isinstance(x.get('update'), str) and SETUP_UPDATE_RE.fullmatch(x['update']) else None}
     return out
 
@@ -1437,6 +1450,10 @@ def setup_view(d, os):
     or run its chats yet, and the helper doesn't look for it (Codex on Windows, #178)."""
     out = {'codex': {'version': None, 'action': None, 'command': None, 'page': SETUP_PAGES['codex'], 'state': 'unsupported'}} if d and os == 'windows' else {}
     for agent, x in (d or {}).items():
+        if x['here'] and not x['version'] and x.get('held'):  # nothing there starts it by itself, and installing it again is no help
+            out[agent] = {'version': None, 'action': None, 'command': None, 'page': SETUP_PAGES[agent], 'state': 'unknown',
+                          'why': OPEN_ONCE.format(name={'claude': 'Claude Code', 'codex': 'Codex'}[agent], cmd=agent)}
+            continue
         there = x['here'] and x['version']  # (one that doesn't run can be installed again)
         command = x['update'] if there else (SETUP_PS if os == 'windows' else SETUP_SH).get(agent)
         out[agent] = {'version': x['version'], 'action': ('update' if there else 'install') if command else None, 'command': command, 'page': SETUP_PAGES[agent],
@@ -1446,8 +1463,12 @@ def setup_view(d, os):
 
 def agy_view(d, os):
     """clean_agy's answer for the apps, with the command that Install or Update would run there."""
-    out = {k: v for k, v in (d or {}).items() if k != 'brew'}
-    if out.get('state') in ('missing', 'old', 'unknown'):
+    out = {k: v for k, v in (d or {}).items() if k not in ('brew', 'models', 'models_why', 'held')}  # (models: GET /api/models has them)
+    if (d or {}).get('models_why'):
+        out['models_note'] = AGY_NO_ASK
+    if (d or {}).get('held'):
+        out['why'] = OPEN_ONCE.format(name='Antigravity', cmd='agy')
+    elif out.get('state') in ('missing', 'old', 'unknown'):
         out['install'] = {'page': AGY_PAGE, 'command': AGY_INSTALL.get(os, AGY_INSTALL_SH) if out['state'] != 'old' else
                           d['brew'] or 'agy update'}
     return out

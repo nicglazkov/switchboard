@@ -88,7 +88,7 @@ impl NewSheet {
                 .items_center()
                 .gap(px(6.))
                 .text_color(t.dim)
-                .child(au::outline_mark(Agent::Antigravity, 14., t.dim))
+                .child(au::outline_mark(&t, Agent::Antigravity, 14., t.dim))
                 .child(Agent::Antigravity.name())
                 .into_any_element()
         });

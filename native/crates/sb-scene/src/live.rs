@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::camera::{Aim, Camera, Shot};
-use crate::harbor::{Agent, Chat, Computer, Doing, Harbor, Kind, Mark, Season, What};
+use crate::harbor::{Agent, BOATS, Chat, Computer, Doing, Harbor, Kind, Mark, Season, What};
 use crate::islands::{Basics, Built, Go, Light, flakes, island, land, mix, planks, sea, smooth, yes};
 use crate::look;
 use crate::math::{M4, V3, hex, v3};
@@ -20,7 +20,7 @@ use crate::shapes::{Mesh, beam, flat, hoop, plate, slab};
 use crate::spring::Spring;
 use crate::stage::Play;
 use crate::state::View;
-use crate::traffic::{Does, GAP, JETTY, SEA, Seen, Traffic, island_z};
+use crate::traffic::{Does, GAP, HITCH, JETTY, SEA, Seen, Traffic, island_z};
 
 /// Everything that sways repeats after this many seconds.
 const LOOP: f32 = 5.;
@@ -41,6 +41,12 @@ const MAST: f32 = 0.12;
 const SIGNAL: f32 = 1.98;
 const HOIST: f32 = 0.75;
 const GLINTS: usize = 6;
+/// A boat's length, and where each place is behind the ship's stern and to the side: one, and two behind it, with clear
+/// water between them. `traffic` keeps the water for them free behind every ship.
+const BOAT: f32 = 0.34;
+const PLACES: [[f32; 2]; BOATS] = [[0.39, 0.], [0.69, 0.225], [0.69, -0.225]];
+/// How far a boat's lantern goes up its mast when it needs you.
+const RAISED: f32 = 0.3;
 const PUFFS: usize = 4;
 /// How far the bloom of a lighthouse goes, next to its lamp.
 const BLOOM: f32 = 13.;
@@ -89,6 +95,10 @@ struct Shapes {
     panes: usize,
     cage: usize,
     pennants: [usize; 3],
+    boat: usize,
+    /// A line to a boat, 1 long, and the mast its lantern goes up on, 1 high.
+    line: usize,
+    pole: usize,
     wake: usize,
     flakes: usize,
 }
@@ -137,11 +147,28 @@ impl Shapes {
             panes: m.mesh(lit),
             cage: m.mesh(cage.0),
             pennants,
+            boat: m.mesh(parts::boat().0),
+            line: m.mesh({
+                let mut b = Batch::default();
+                let slack = [0., 0.25, 0.5, 0.75, 1.].map(|x: f32| [x, -0.32 * x * (1. - x), 0.]);
+                b.add(Rope, parts::tube(&slack, 0.012, 6), 0., 0., 0.);
+                b.0
+            }),
+            pole: m.mesh({
+                let mut b = Batch::default();
+                b.add(Wood, bar(0.022, 1., 8), 0., 0.5, 0.);
+                b.0
+            }),
             wake,
             // Last, so that it falls in front of the rest.
             flakes: m.mesh(flakes()),
         }
     }
+}
+
+/// Where the line to a boat is tied to its ship.
+fn stern(z: f32) -> V3 {
+    v3(-(HITCH as f32), 0.33, z * 0.7)
 }
 
 /// Out to the front, with a head along which the ships that are done lie side by side.
@@ -187,6 +214,38 @@ struct Ship {
     hot: Spring,
     glow: Spring,
     sign: Spring,
+    boats: Vec<Boat>,
+}
+
+/// A sub-chat's boat. It keeps its place behind the ship until it's gone, so no boat ever crosses another.
+struct Boat {
+    chat: String,
+    /// None: all places are taken, one of them by a boat that's just leaving.
+    place: Option<usize>,
+    gone: bool,
+    named: bool,
+    /// How much of it is there.
+    out: Spring,
+    hot: Spring,
+    glow: Spring,
+    sign: Spring,
+}
+
+impl Ship {
+    /// Lets go of the boats that have left, and gives their places to those that wait.
+    fn moor(&mut self, now: bool) {
+        self.boats.retain(|b| !b.gone || b.place.is_some() && !now && b.out.v > 0.02);
+        for i in 0..self.boats.len() {
+            if self.boats[i].place.is_none() {
+                let free = (0..BOATS).find(|p| self.boats.iter().all(|b| b.place != Some(*p)));
+                let b = &mut self.boats[i];
+                b.place = free;
+                if free.is_some() {
+                    Go { now, new: false }.to(&mut b.out, 1., 0.);
+                }
+            }
+        }
+    }
 }
 
 /// A ship as it's drawn: where it is, how much of it has come over the horizon, and how fast it goes ahead.
@@ -194,6 +253,8 @@ struct Afloat<'a> {
     ship: &'a Ship,
     at: V3,
     turn: f32,
+    /// How its boats turn.
+    tow: f32,
     out: f32,
     speed: f32,
 }
@@ -314,9 +375,11 @@ impl Live {
         self.model = k.m;
     }
 
-    /// What a chat's ship does. Every one of a computer that's off lies still where the working ones are.
-    fn does(&self, computer: usize, doing: Doing) -> Does {
+    /// What a chat's ship does. Every one of a computer that's off lies still where the working ones are. `asks`: one of
+    /// its boats needs you.
+    fn does(&self, computer: usize, doing: Doing, asks: bool) -> Does {
         match doing {
+            _ if asks && self.isles[computer].online => Does::Waits,
             Doing::Finished => Does::Done,
             _ if !self.isles[computer].online => Does::Works,
             Doing::Idle => Does::Done,
@@ -348,8 +411,9 @@ impl Live {
         g.to(&mut self.beam_on, yes(self.isles.get(self.from).is_some_and(|l| l.online)), 0.);
 
         let find: HashMap<&str, usize> = computers.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
-        let chats: Vec<(&Chat, usize)> =
-            h.chats.iter().filter_map(|c| Some((c, *find.get(c.computer.as_str())?))).collect();
+        let ships = h.chats.iter().filter(|c| c.under.is_none());
+        let chats: Vec<(&Chat, usize)> = ships.filter_map(|c| Some((c, *find.get(c.computer.as_str())?))).collect();
+        let hot = |c: &Chat| h.hot.as_ref() == Some(&What::Chat(c.id.clone()));
         let mut old: HashMap<String, Ship> =
             std::mem::take(&mut self.ships).into_iter().map(|q| (q.chat.clone(), q)).collect();
         let mut all = vec![];
@@ -360,17 +424,51 @@ impl Live {
                 g.new = true;
                 let new = |stiff, damp| Spring::new(0., stiff, damp);
                 let (hot, glow, sign) = (new(160., 1.), new(20., 1.), new(22., 0.8));
-                Ship { id: self.last, chat: c.id.clone(), agent: c.agent, named: false, hot, glow, sign }
+                Ship { id: self.last, chat: c.id.clone(), agent: c.agent, named: false, hot, glow, sign, boats: vec![] }
             });
-            let (does, online) = (self.does(*on, c.doing), self.isles[*on].online);
+            let boats: Vec<&Chat> = h.boats(&c.id).collect();
+            let online = self.isles[*on].online;
+            let does = self.does(*on, c.doing, boats.iter().any(|b| h.needs(b)));
+            let needs = online && c.doing == Doing::NeedsYou;
             let lit = online && !matches!(c.doing, Doing::Finished | Doing::Stopped);
-            g.to(&mut q.sign, yes(does == Does::Waits), 0.);
+            g.to(&mut q.sign, yes(needs), 0.);
             g.to(&mut q.glow, yes(lit), 0.);
-            g.to(&mut q.hot, yes(h.hot.as_ref() == Some(&What::Chat(c.id.clone()))), 0.);
+            g.to(&mut q.hot, yes(hot(c)), 0.);
             g.new |= q.agent != c.agent;
-            (q.agent, q.named) = (c.agent, does == Does::Waits);
-            self.works |= does == Does::Works && online;
-            if q.named && self.first.is_none() {
+            (q.agent, q.named) = (c.agent, needs);
+            self.works |= online && matches!(c.doing, Doing::Working | Doing::Stopped);
+            self.works |= boats.iter().any(|b| b.doing == Doing::Working);
+            for b in &boats {
+                if !q.boats.iter().any(|x| x.chat == b.id) {
+                    g.new = true;
+                    let new = |stiff, damp| Spring::new(0., stiff, damp);
+                    let (out, hot, glow, sign) = (new(30., 1.), new(160., 1.), new(20., 1.), new(22., 0.8));
+                    q.boats.push(Boat {
+                        chat: b.id.clone(),
+                        place: None,
+                        gone: false,
+                        named: false,
+                        out,
+                        hot,
+                        glow,
+                        sign,
+                    });
+                }
+            }
+            for x in &mut q.boats {
+                let b = boats.iter().find(|b| b.id == x.chat);
+                x.gone = b.is_none();
+                x.named = b.is_some_and(|b| h.needs(b));
+                let there = b.is_some_and(|b| h.computers.iter().all(|m| m.id != b.computer || m.online));
+                let lit = b.is_some_and(|b| there && !matches!(b.doing, Doing::Finished | Doing::Stopped));
+                g.to(&mut x.out, yes(b.is_some() && x.place.is_some()), 0.);
+                g.to(&mut x.sign, yes(x.named), 0.);
+                g.to(&mut x.glow, yes(lit), 0.);
+                // The ship and its boats stand out together.
+                g.to(&mut x.hot, yes(b.is_some_and(|b| hot(b)) || hot(c)), 0.);
+            }
+            q.moor(now || built);
+            if does == Does::Waits && self.first.is_none() {
                 self.first = Some(q.id);
             }
             all.push((q.id, *on, does));
@@ -382,6 +480,10 @@ impl Live {
             g.to(&mut q.glow, 0., 0.);
             g.to(&mut q.hot, 0., 0.);
             q.named = false;
+            for b in &mut q.boats {
+                (b.gone, b.named) = (true, false);
+                g.to(&mut b.out, 0., 0.);
+            }
             self.ships.push(q);
         }
         let off: Vec<bool> = self.isles.iter().map(|l| !l.online).collect();
@@ -393,12 +495,16 @@ impl Live {
 
         self.focus = match &h.hot {
             Some(What::Computer(id)) => Some(id.clone()),
-            Some(What::Chat(id)) => h.chats.iter().find(|c| c.id == *id).map(|c| c.computer.clone()),
+            Some(What::Chat(id)) => {
+                let find = |id: &str| h.chats.iter().find(|c| c.id == *id);
+                find(id).map(|c| c.under.as_deref().and_then(find).unwrap_or(c).computer.clone())
+            }
             None => self.focus.take(),
         }
         .filter(|id| find.contains_key(id.as_str()));
         if self.focus.is_none() {
-            let needs = chats.iter().find(|(c, _)| c.doing == Doing::NeedsYou).map(|(_, i)| *i);
+            let asks = |c: &Chat| c.doing == Doing::NeedsYou || h.boats(&c.id).any(|b| h.needs(b));
+            let needs = chats.iter().find(|(c, _)| asks(c)).map(|(_, i)| *i);
             self.focus = self.isles.get(needs.unwrap_or(self.from)).map(|l| l.id.clone());
         }
         if now {
@@ -425,7 +531,10 @@ impl Live {
             let panes = l.light.panes.iter_mut().map(|p| &mut p.on);
             [&mut l.light.lamp, &mut l.light.bulb.on, &mut l.hot].into_iter().chain(panes)
         });
-        let ships = self.ships.iter_mut().flat_map(|q| [&mut q.hot, &mut q.glow, &mut q.sign]);
+        let ships = self.ships.iter_mut().flat_map(|q| {
+            let boats = q.boats.iter_mut().flat_map(|b| [&mut b.out, &mut b.hot, &mut b.glow, &mut b.sign]);
+            [&mut q.hot, &mut q.glow, &mut q.sign].into_iter().chain(boats)
+        });
         sky.into_iter().chain(isles).chain(ships)
     }
 
@@ -444,9 +553,15 @@ impl Live {
         Look::at(self.hour.v, self.winter.v)
     }
 
+    /// How strong the big beam is: faint by day, so it doesn't bleach the water and the ships, and full when it's dark.
+    fn beam(&self) -> f32 {
+        let dark = self.hour.v.clamp(0., 1.);
+        self.beam_on.v.clamp(0., 1.) * (0.01 + 0.99 * dark * dark)
+    }
+
     /// Puts everything that isn't a ship where it is now.
     fn pose(&mut self) {
-        let (look, m) = (self.look(), &mut self.model);
+        let (look, beam, m) = (self.look(), self.beam(), &mut self.model);
         for l in &self.isles {
             l.light.bulb.pose(m);
             l.light.panes.iter().for_each(|p| p.pose(m, &look));
@@ -457,7 +572,7 @@ impl Live {
         if let Some(l) = self.isles.get(self.from) {
             m.set(self.shaft, M4::move_to(l.lamp) * M4::turn_y(self.yaw.v) * M4::turn_z(self.pitch.v));
         }
-        m.paints[self.air].alpha = on * (0.3 + 0.4 * look.beam);
+        m.paints[self.air].alpha = on * 0.25 + beam * 0.45;
     }
 
     /// The ships that can be seen, in the order they came.
@@ -466,9 +581,55 @@ impl Live {
         let put = |s: Seen| {
             let out = smooth((s.at.z - SEA) as f32 / 5.);
             let at = v3(s.at.x as f32, 0., s.at.z as f32);
-            Some(Afloat { ship: find.get(&s.id)?, at, turn: -s.at.f as f32, out, speed: s.speed as f32 })
+            let (turn, tow) = (-s.at.f as f32, -s.tow as f32);
+            Some(Afloat { ship: find.get(&s.id)?, at, turn, tow, out, speed: s.speed as f32 })
         };
         self.traffic.seen().filter_map(put).filter(|a| a.out > 0.).take(MANY).collect()
+    }
+
+    /// Where a boat is, and how big one of its units is there. None while it waits for a place.
+    fn boat_at(&self, a: &Afloat, b: &Boat) -> Option<M4> {
+        let [back, z] = PLACES[b.place?];
+        let w = self.time * TAU / LOOP + (a.ship.id * 7) as f32 + z * 9.;
+        let up = -0.02 + w.sin() * 0.01;
+        let hitch = (M4::move_to(a.at) * M4::turn_y(a.turn)).point(v3(-(HITCH as f32) * a.out, 0., 0.));
+        let at = (M4::move_to(hitch) * M4::turn_y(a.tow)).point(v3(-back * a.out, up, z * a.out));
+        let size = BOAT * a.out * b.out.v.max(0.) * (1. + b.hot.v * 0.1);
+        Some(stand(at, M4::turn_y(a.tow) * M4::turn_x((w * 1.3).sin() * 0.03), size))
+    }
+
+    /// The ship's boats, each on its line. What it says is what a ship says: lit or dark, and a light up its mast.
+    fn draw_boats(&self, a: &Afloat, look: &Look, out: &mut Vec<Drawn>) {
+        let s = &self.shapes;
+        let stuff = Paint::new(0xffffff, 1., 0., 0.).kind(model::Kind::Stuff, 1.);
+        let mut put = |mesh, at, paint, casts| out.push(Drawn { mesh, at, paint, casts });
+        for b in a.ship.boats.iter().filter(|b| b.out.v > 0.01) {
+            let (Some(at), Some(place)) = (self.boat_at(a, b), b.place) else { continue };
+            put(s.boat, at, stuff, true);
+            let ship = M4::move_to(a.at) * M4::turn_y(a.turn) * M4::scale(v3(a.out, a.out, a.out));
+            let tied = ship.point(stern(PLACES[place][1]));
+            let way = at.point(v3(0.47, 0.27, 0.)) - tied;
+            let (flat, long) = (way.x.hypot(way.z), way.len());
+            let line = M4::move_to(tied) * M4::turn_y((-way.z).atan2(way.x)) * M4::turn_z(way.y.atan2(flat));
+            put(s.line, line * M4::scale(v3(long, a.out, a.out)), stuff, true);
+            let [x, y, z] = parts::LANTERN;
+            let (glow, sign) = (b.glow.v.clamp(0., 1.), b.sign.v.max(0.));
+            // Lit like the ship's windows, and bigger and brighter when it needs you.
+            let (dark, warm, call) = (hex(0x31436a), hex(0xffc06a), hex(0xff9a2e));
+            let color = [0, 1, 2].map(|i| mix(dark[i], warm[i], glow));
+            let shine = [0, 1, 2].map(|i| mix(warm[i] * 0.7 * glow, call[i] * 1.2, sign.min(1.)));
+            let (r, up) = (0.08 + 0.05 * sign, RAISED * sign);
+            if sign > 0.01 {
+                put(s.pole, at * M4::move_to(v3(x, y, z)) * M4::scale(v3(1., up, 1.)), stuff, true);
+            }
+            let ball = at * M4::move_to(v3(x, y + up, z)) * M4::scale(v3(r, r, r));
+            put(s.basics.bulb, ball, Paint { color, glow: shine, ..Paint::new(0, 0.3, 0., 0.) }, false);
+            if sign > 0.01 {
+                let size = 0.6 * sign.min(1.) * (0.6 + 0.4 * look.lamps);
+                let halo = Paint::new(0xffb75e, 1., 0., 0.).kind(model::Kind::Halo, 0.3 + 0.35 * look.lamps);
+                put(s.basics.quad, stand(ball.point(V3::ZERO), M4::ONE, size * a.out), halo, false);
+            }
+        }
     }
 
     fn draw_ship(&self, a: &Afloat, look: &Look, out: &mut Vec<Drawn>) {
@@ -549,6 +710,7 @@ impl Play for Live {
     /// first.
     fn step(&mut self, dt: f32) -> bool {
         self.quiet += dt;
+        self.ships.iter_mut().for_each(|q| q.moor(false));
         let moves = self.springs().fold(false, |b, s| s.step(dt) | b);
         let on = self.runs_now() || self.traffic.busy();
         self.rate += (yes(on) - self.rate) * (dt * 2.2).min(1.);
@@ -581,7 +743,10 @@ impl Scene for Live {
 
     fn drawn(&self) -> Vec<Drawn> {
         let (mut all, look) = (self.model.drawn(), self.look());
-        self.afloat().iter().for_each(|a| self.draw_ship(a, &look, &mut all));
+        for a in &self.afloat() {
+            self.draw_ship(a, &look, &mut all);
+            self.draw_boats(a, &look, &mut all);
+        }
         all
     }
 
@@ -602,7 +767,7 @@ impl Scene for Live {
         let ray = Ray {
             from: self.isles.get(self.from).map_or(V3::ZERO, |l| l.lamp),
             to: v3(self.yaw.v.cos() * c, s, -self.yaw.v.sin() * c),
-            power: self.beam_on.v.clamp(0., 1.) * look.beam * 60.,
+            power: self.beam() * 60.,
         };
         let turn = (self.time / LOOP).fract();
         let posts = self.isles.iter().map(post).collect();
@@ -613,23 +778,33 @@ impl Scene for Live {
         let isle = |l: &Isle| {
             let mid = M4::move_to(v3(l.lamp.x, 0., l.lamp.z));
             let what = What::Computer(l.id.clone());
-            mark(shot, what, true, mid, [[-0.55, 0.3, -0.55], [0.55, l.top, 0.55]], l.top)
+            mark(shot, what, true, mid, [[-0.55, 0.3, -0.55], [0.55, l.top, 0.55]], v3(0., l.top + OVER, 0.))
         };
         let ship = |a: &Afloat| {
             let top = if a.ship.sign.v > 0.5 { SIGNAL + 0.22 } else { 1.45 };
             let at = stand(a.at, M4::turn_y(a.turn), SIZE);
             let what = What::Chat(a.ship.chat.clone());
-            mark(shot, what, a.ship.named, at, [[-1.15, 0., -0.36], [1.15, top, 0.36]], top)
+            // The name goes over the mast.
+            mark(shot, what, a.ship.named, at, [[-1.15, 0., -0.36], [1.15, top, 0.36]], v3(MAST, top + OVER, 0.))
+        };
+        let boat = |(a, b): (&Afloat, &Boat)| {
+            let top = parts::LANTERN[1] + 0.1 + if b.sign.v > 0.5 { RAISED + 0.05 } else { 0. };
+            let (at, what) = (self.boat_at(a, b)?, What::Chat(b.chat.clone()));
+            mark(shot, what, b.named, at, [[-0.5, 0., -0.23], [0.55, top, 0.23]], v3(0., top + OVER, 0.))
         };
         let ships = self.afloat();
         // One that sails off for good can't be opened any more.
-        let there = ships.iter().filter(|a| a.out > 0.5 && self.traffic.stays(a.ship.id));
-        self.isles.iter().filter_map(isle).chain(there.filter_map(ship)).collect()
+        let there: Vec<&Afloat> = ships.iter().filter(|a| a.out > 0.5 && self.traffic.stays(a.ship.id)).collect();
+        let boats =
+            there.iter().flat_map(|a| a.ship.boats.iter().filter(|b| !b.gone && b.out.v > 0.5).map(|b| (*a, b)));
+        let boats: Vec<Mark> = boats.filter_map(boat).collect();
+        self.isles.iter().filter_map(isle).chain(there.iter().filter_map(|a| ship(a))).chain(boats).collect()
     }
 }
 
 /// How a box looks in a picture. None when some of it is behind the camera.
-fn mark(shot: &Shot, what: What, named: bool, at: M4, [a, z]: [[f32; 3]; 2], top: f32) -> Option<Mark> {
+/// `over`: where its name goes.
+fn mark(shot: &Shot, what: What, named: bool, at: M4, [a, z]: [[f32; 3]; 2], over: V3) -> Option<Mark> {
     let front = shot.up.cross(shot.right);
     let see = |p: V3| ((p - shot.eye).dot(front) > 1.).then(|| shot.see(p));
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
@@ -639,9 +814,7 @@ fn mark(shot: &Shot, what: What, named: bool, at: M4, [a, z]: [[f32; 3]; 2], top
         lo = [0, 1].map(|k| lo[k].min(p[k]));
         hi = [0, 1].map(|k| hi[k].max(p[k]));
     }
-    // The name goes over the mast, or over the middle of a building.
-    let x = if matches!(what, What::Chat(_)) { MAST } else { 0. };
-    let name = see(at.point(v3(x, top + OVER, 0.)))?;
+    let name = see(at.point(over))?;
     let far = (at.point(V3::ZERO) - shot.eye).dot(front);
     let half = [0, 1].map(|k| (hi[k] - lo[k]) / 2.);
     Some(Mark { what, at: [0, 1].map(|k| (hi[k] + lo[k]) / 2.), half, name, far, named })
@@ -659,6 +832,7 @@ mod tests {
             agent: Agent::Claude,
             computer: (*on).into(),
             doing: *doing,
+            under: None,
         };
         Harbor {
             computers: [("studio", Kind::Home), ("laptop", Kind::Laptop)].map(computer).into(),
@@ -736,6 +910,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_beam_is_faint_by_day_and_strong_when_it_is_dark() {
+        let at = |hour: f32, season: Season| {
+            let (h, mut l) = (harbor(&[("a", "studio", Doing::NeedsYou)]), Live::default());
+            l.apply(&Harbor { hour, season, ..h }, true);
+            (l.air().ray.power, l.model.paints[l.air].alpha)
+        };
+        for season in [Season::Summer, Season::Winter] {
+            let [day, half, dark] = [0., 0.5, 1.].map(|h| at(h, season));
+            // Far less than the sun, which has 3 to 4: the water mirrors the beam, so more is a white patch.
+            assert!(day.0 > 0. && day.0 <= 0.61, "{day:?}");
+            assert!(day.0 < half.0 && half.0 < dark.0 && dark.0 >= 59., "{half:?} {dark:?}");
+            assert!(day.1 < 0.3 && dark.1 > 0.65, "{day:?} {dark:?}");
+        }
+    }
+
     /// The chip has the shapes from the start, so none may come later.
     #[test]
     fn other_computers_need_no_new_shapes() {
@@ -768,6 +958,79 @@ mod tests {
         assert_eq!((l.afloat().len(), m.find(&What::Chat("a".into()))), (2, None));
         assert!(rest(&mut l).is_some());
         assert_eq!((l.ships.len(), l.afloat().len()), (1, 1));
+    }
+
+    #[test]
+    fn a_sub_chat_is_a_boat_behind_its_ship_and_never_in_another_boats_place() {
+        let all = [("a", "studio", Doing::Idle), ("z", "studio", Doing::Working)];
+        let (mut h, mut l, view) = (harbor(&all), Live::default(), View::full(1200., 700., 1.));
+        let sub =
+            |id: &str, doing| Chat { under: Some("a".into()), ..harbor(&[(id, "laptop", doing)]).chats[0].clone() };
+        h.chats.extend(["s0", "s1", "s2", "s3"].map(|id| sub(id, Doing::Working)));
+        l.apply(&h, true);
+        assert_eq!(l.ships.len(), 2, "no ships of their own");
+        let is = |l: &Live| -> Vec<(String, usize)> {
+            let a = l.ships.iter().find(|q| q.chat == "a").unwrap();
+            a.boats.iter().filter_map(|b| Some((b.chat.clone(), b.place?))).collect()
+        };
+        assert_eq!(is(&l), [("s0".into(), 0), ("s1".into(), 1), ("s2".into(), 2)]);
+        // One ends: the fourth gets its place, once it's free.
+        h.chats.retain(|c| c.id != "s1");
+        assert!(l.apply(&h, false));
+        assert!(is(&l).iter().all(|b| b.0 != "s3"));
+        for _ in 0..60 * 20 {
+            l.step(1. / 60.);
+            let mut taken: Vec<usize> = is(&l).into_iter().map(|b| b.1).collect();
+            taken.sort();
+            taken.dedup();
+            assert_eq!(taken.len(), is(&l).len());
+        }
+        assert_eq!(is(&l), [("s0".into(), 0), ("s2".into(), 2), ("s3".into(), 1)]);
+        let m = map(&l, &h, &view);
+        let mark = |id: &str| m.find(&What::Chat(id.into())).cloned();
+        assert!(["s0", "s2", "s3"].iter().all(|id| mark(id).is_some_and(|m| !m.named)) && mark("s1").is_none());
+        // One needs you: the ship brings it to the front, and only the boat has the light and the name.
+        h.chats.iter_mut().filter(|c| c.id == "s2").for_each(|c| c.doing = Doing::NeedsYou);
+        l.apply(&h, true);
+        let m = map(&l, &h, &view);
+        let named = |id: &str| m.find(&What::Chat(id.into())).map(|m| m.named);
+        assert_eq!((named("a"), named("s2"), named("s0")), (Some(false), Some(true), Some(false)));
+        assert_eq!(l.first, l.ships.iter().find(|q| q.chat == "a").map(|q| q.id));
+        assert!(l.traffic.seen().any(|s| Some(s.id) == l.first && s.at.z > 5.), "in front");
+        // Its ship's chat ends: the boats leave with it.
+        h.chats.retain(|c| c.id == "z");
+        l.apply(&h, false);
+        assert!(map(&l, &h, &view).find(&What::Chat("s2".into())).is_none());
+        rest(&mut l);
+        assert_eq!(l.ships.len(), 1);
+    }
+
+    /// The boats are inside the water that `traffic` keeps free for their ship, with water between them and before it.
+    #[test]
+    fn the_boats_fit_behind_their_ship() {
+        let shape = parts::boat().0;
+        let [long, wide] =
+            [0, 2].map(|k| shape.verts.iter().map(|v| v.0.arr()[k].abs()).fold(0., f32::max) * BOAT * 1.1);
+        let [_, _, far, broad] = crate::traffic::SAFE.map(|v| v as f32);
+        for (i, [x, z]) in PLACES.into_iter().enumerate() {
+            assert!(x + long < far && z.abs() + wide < broad, "{i} is in its water");
+            assert!(x - long > 0.828 - HITCH as f32 + 0.1, "{i} is clear of the ship");
+            for [x2, z2] in &PLACES[i + 1..] {
+                let water = ((x - x2).abs() - 2. * long).max((z - z2).abs() - 2. * wide);
+                assert!(water > 0.03, "{water} between {i} and another");
+            }
+        }
+    }
+
+    /// What's behind a lighthouse doesn't take the pointer from it.
+    #[test]
+    fn a_boat_behind_a_lighthouse_is_not_what_is_pointed_at() {
+        let at =
+            |what, x: f32, half: [f32; 2], far| Mark { what, at: [x, 0.5], half, name: [x, 0.4], far, named: false };
+        let (boat, tower) = (What::Chat("s".into()), What::Computer("studio".into()));
+        let marks = vec![at(boat.clone(), 0.5, [0.01, 0.01], 30.), at(tower.clone(), 0.5, [0.03, 0.15], 20.)];
+        let m = crate::harbor::Map::new(marks);
+        assert_eq!(m.under([500., 350.], [1000., 700.]), Some(&tower));
     }
 
     #[test]

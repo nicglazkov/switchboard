@@ -27,12 +27,12 @@ smol.workspace = true
 portable-pty = "=0.9.0"
 # The pairing link as a QR code (Settings > Devices). Only the matrix: the app draws it itself (src/qr.rs).
 qrcode = { version = "=0.14.1", default-features = false }
-# GPUI's own image type, for setup's picture. The `shots` build (scripts/mac-shots.sh) also saves the frame as a PNG.
-image = { version = "=0.25.10", default-features = false }
+# GPUI's own image type, for setup's picture, and the PNG icons in `provider-icons` (GPUI's build of it reads PNG already).
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 
 [features]
 # Verification builds: SB_SHOT_OUT=<file.png> renders the frame through the GPU renderer, saves it and quits.
-shots = ["gpui/test-support", "gpui_platform/test-support", "image/png"]
+shots = ["gpui/test-support", "gpui_platform/test-support"]
 
 # Mac and Linux: a local terminal's Ctrl+C and Close while its program doesn't read (src/term/local.rs). Already in the
 # build through portable-pty.

@@ -23,6 +23,10 @@ Linux). It's also in the **View** menu and the command palette. The app remember
 | Is done | Lies at its computer's jetty |
 | Was working when its computer went out of reach | Waits at sea |
 
+A sub-chat is a small boat on a line behind the ship of the chat it belongs to, also when it runs on another computer. Its
+lantern is lit while the chat is in use. When a sub-chat needs you, its light goes up, its name shows, and the ship
+brings it in close. A ship has at most three boats. Click it for the full list of its sub-chats.
+
 A lighthouse goes dark while its computer is off. Tasks that Claude sent to another computer have no ship. They stay
 on the board, under **Sent by Claude**.
 
@@ -45,11 +49,11 @@ text. If the server doesn't answer, look for the new chat first. **Start again**
 | Move | ++shift++ and drag, drag with the right button, or two fingers | |
 | Zoom | Scroll wheel or pinch | ++plus++ and ++minus++ |
 | Go back to the start | Double click the water, or the button at the top left | ++0++ |
-| Go through the ships | | ++tab++, then ++enter++ to open one |
+| Go through the ships and their boats | | ++tab++, then ++enter++ to open one |
 
 ## Limitations
 
-- There's room for 14 ships at each computer, and for 12 computers. Click a lighthouse for the full list of its chats.
+- There's room for 13 ships at each computer, and for 12 computers. Click a lighthouse for the full list of its chats.
 - It needs a graphics chip. Without one, the app goes back to the board and says so. It does the same when the picture is
   too slow or didn't open twice in a row. Then **Try again** in the message, or **Harbor**, opens it again.
 - The iPhone, Android and web apps don't have it.

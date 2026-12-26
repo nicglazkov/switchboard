@@ -360,11 +360,20 @@ pub fn focusable(el: gpui::Stateful<Div>, t: &Theme) -> gpui::Stateful<Div> {
         .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.prevent_default())
 }
 
+/// `focusable` for something without a background of its own. The ring is drawn inside: drawn outside, its color
+/// would fill the whole box and hide the text.
+pub fn focusable_flat(el: gpui::Stateful<Div>, t: &Theme) -> gpui::Stateful<Div> {
+    let ring = Theme::ring_in(t.accent);
+    el.tab_index(0)
+        .focus_visible(move |s| s.shadow(ring))
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.prevent_default())
+}
+
 /// A quiet text button: 24 px, dim, hover wash.
 pub fn ghost(t: &Theme, id: impl Into<gpui::ElementId>, label: Option<&str>, ic: Option<&str>) -> gpui::Stateful<Div> {
     let hover = t.hover;
     let press = t.press;
-    focusable(div().id(id.into()), t)
+    focusable_flat(div().id(id.into()), t)
         .flex_none()
         .h(px(24.))
         .px(px(6.))
@@ -851,6 +860,10 @@ impl Drop {
         self.open.as_deref() == Some(id)
     }
 
+    pub fn any_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     pub fn toggle(&mut self, id: &str) {
         let just = self.closed.take().is_some_and(|(c, at)| c.as_ref() == id && at.elapsed().as_millis() < 400);
         self.open = if self.is_open(id) || just { None } else { Some(SharedString::from(id.to_string())) };
@@ -927,6 +940,8 @@ pub fn choice<V: 'static>(
                 })),
                 sub: None,
                 fold: None,
+                about: None,
+                icon: None,
             })
             .collect();
         drop_menu(
@@ -982,6 +997,8 @@ pub fn pick_owned<V: 'static>(
                 })),
                 sub: sub.filter(|s| !s.is_empty()).map(SharedString::from),
                 fold: None,
+                about: None,
+                icon: None,
             })
             .collect();
         drop_menu(
@@ -1044,6 +1061,8 @@ pub fn model_pick<V: 'static>(
                 })),
                 sub: (!c.desc.is_empty()).then(|| c.desc.clone().into()),
                 fold: None,
+                about: c.about.clone().map(|a| (sb_core::accounts::Agent::Claude.into(), a)),
+                icon: None,
             }
         };
         for c in menu.iter().filter(|c| !c.more) {
@@ -1061,6 +1080,8 @@ pub fn model_pick<V: 'static>(
                 })),
                 sub: None,
                 fold: Some(unfolded),
+                about: None,
+                icon: None,
             });
             if unfolded {
                 for c in menu.iter().filter(|c| c.more) {
@@ -1095,6 +1116,10 @@ pub struct DropItem {
     pub sub: Option<SharedString>,
     /// A row that folds a section open or shut, with its chevron: Some(open).
     pub fold: Option<bool>,
+    /// A model's card, beside the row while the pointer or the keyboard is on it, and who offers the model.
+    pub about: Option<(sb_core::accounts::Runs, sb_core::api::ApiModelAbout)>,
+    /// The icon before the label (a model's maker).
+    pub icon: Option<Div>,
 }
 
 /// A dropdown's menu, drawn above everything just under its trigger: put the trigger and this in one `relative()`
@@ -1123,6 +1148,7 @@ pub fn drop_menu(
         .flex()
         .flex_col();
     for (i, it) in items.into_iter().enumerate() {
+        let (about, name) = (it.about, it.label.clone());
         let row = div()
             .id(SharedString::from(format!("{id}-{i}")))
             .flex_none() // a long menu scrolls; its rows keep their height
@@ -1143,6 +1169,7 @@ pub fn drop_menu(
             })
             .when(it.on, |d| d.font_weight(FontWeight::SEMIBOLD))
             .when(it.fold.is_some(), |d| d.mt(px(2.)).text_size(px(12.)).text_color(t.dim))
+            .children(it.icon)
             .child(match it.sub {
                 Some(sub) => div()
                     .flex_1()
@@ -1166,14 +1193,19 @@ pub fn drop_menu(
                 None => d.when(it.on, |d| d.child(icon("check", 13., t.accent))),
             }));
         let pick = it.pick;
-        menu = menu.child(if it.off {
+        let row = if it.off {
             row
         } else {
-            focusable(row, t)
+            focusable_flat(row, t)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .active(move |s| s.bg(press))
                 .on_click(move |ev, window, cx| pick(ev, window, cx))
+        };
+        let card = SharedString::from(format!("{id}-{i}-card"));
+        menu = menu.child(match about {
+            Some((runs, a)) => crate::modelcard::with_card(row, card, &name, runs, Some(&a)),
+            None => row.into_any_element(),
         });
     }
     let menu = div()

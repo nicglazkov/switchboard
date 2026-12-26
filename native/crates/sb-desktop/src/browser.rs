@@ -575,6 +575,8 @@ impl BrowserView {
                     })),
                     sub: None,
                     fold: None,
+                    about: None,
+                    icon: None,
                 })
                 .collect();
             ui::drop_menu(
@@ -746,6 +748,17 @@ impl BrowserView {
         if let Some(p) = r.last_prompt.clone().or_else(|| r.first_prompt.clone()).filter(|p| !p.trim().is_empty()) {
             meta.push(p.lines().next().unwrap_or("").to_string());
         }
+        let app = self.app.read(cx);
+        if let Some(p) = app.snap.session(&k).and_then(|s| app.parent_name(s)) {
+            meta.insert(0, format!("Under {p}"));
+        }
+        let runs = match app.snap.session(&k) {
+            Some(s) => app.runs(s),
+            None => {
+                let rows = app.snap.machine(&r.machine).map(|m| m.accounts.as_slice()).unwrap_or_default();
+                sb_core::accounts::past_runs(r.agent.as_deref(), r.model.as_deref(), rows)
+            }
+        };
         let n_older = r.history_count.unwrap_or(r.history.len() as u64);
         let hover = t.hover;
         let r2 = r.clone();
@@ -781,28 +794,33 @@ impl BrowserView {
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .flex_wrap()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(crate::acct_ui::said_mark(t, runs, 13.5 * 1.35))
                             .child(
                                 div()
-                                    .max_w_full()
-                                    .text_size(px(13.5))
-                                    .line_height(relative(1.35))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if on { t.ink } else { t.ink2 })
-                                    // Two lines at most, so a narrow window keeps the list a list.
-                                    .line_clamp(2)
-                                    .text_ellipsis()
-                                    .child(topic.to_string()),
-                            )
-                            // a sent task's mark stands in for its "for Studio" name tag
-                            .when_some(tag.filter(|_| r.sent.is_none()), |d, tg| d.child(ui::tag(t, &tg)))
-                            .when(is_antigravity(r), |d| {
-                                d.child(crate::acct_ui::outline_mark(sb_core::accounts::Agent::Antigravity, 15., t.dim))
-                            })
-                            .when(r.sent.is_some(), |d| d.child(ui::sent_mark(t))),
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .max_w_full()
+                                            .text_size(px(13.5))
+                                            .line_height(relative(1.35))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if on { t.ink } else { t.ink2 })
+                                            // Two lines at most, so a narrow window keeps the list a list.
+                                            .line_clamp(2)
+                                            .text_ellipsis()
+                                            .child(topic.to_string()),
+                                    )
+                                    // a sent task's mark stands in for its "for Studio" name tag
+                                    .when_some(tag.filter(|_| r.sent.is_none()), |d, tg| d.child(ui::tag(t, &tg)))
+                                    .when(r.sent.is_some(), |d| d.child(ui::sent_mark(t))),
+                            ),
                     )
                     .child(
                         // The whole prompt is in the details beside the list: here it stops after two lines.

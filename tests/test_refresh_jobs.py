@@ -199,7 +199,7 @@ class BrokenConnectionTest(unittest.TestCase):
         self.assertTrue(got.endswith(b'\r\n\r\n' + b'x' * 10))
         Resp.parts = [b'x' * 60, b'x' * 40]
         s = self.ask('/api/app/files/Switchboard-mac.zip', timeout=1)
-        with self.assertRaises(TimeoutError):  # a whole one leaves it open for the next request
+        with self.assertRaises(socket.timeout):  # a whole one leaves it open for the next request
             self.read(s)
 
 

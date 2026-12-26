@@ -8,17 +8,27 @@ one folder of the run's own, and that one is removed at exit. Programs the tests
 A run that is killed (a timeout, Ctrl-C twice, a cancelled CI job) never reaches its exit, and its folder with
 everything in it stayed for good. So each run writes its process id into its folder, and the next run removes
 the folders of runs that are no longer there.
+
+The programs a run started can outlast it too: an installer that a test runs goes on when only the test is killed, and
+the server and hub it starts are on their own from the start. A run ends the ones it still has as it ends, and those of
+runs that are gone as it begins. The proof is a mark in the environment they were started with, which says what run it
+was. A folder's name in a command line proves nothing: a chat can have it in its prompt. What isn't proven is left alone
+and named. Only Linux shows a program's environment for sure, so elsewhere nothing is ended here.
 """
 import atexit
 import ctypes
 import io
 import os
+import re
 import shutil
+import signal
 import sys
 import tempfile
 import time
 
 KEY = 'SB_TESTS_TMP'
+MARK = 'SB_TESTS_RUN'  # the run a program belongs to: <its process id>.<when that started>.<its pid namespace>.<random>
+BOX = 'SB_TESTS_BOX'  # and the folder of the one test, where that ends its own
 PREFIX = 'sbt-'
 OWNER = '.sbt-pid'
 ORPHAN_AGE = 86400  # a folder that does not say whose it is, or whose owner cannot be asked about: a day
@@ -37,10 +47,135 @@ def _alive(pid):
     return True
 
 
+def _stat(pid):
+    """What /proc says of a process after its name: its parent is [1], its terminal [4] and when it started [19]."""
+    with open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace') as f:
+        return f.read().rpartition(')')[2].split()
+
+
+def _space(pid='self'):
+    """Its pid namespace. In another one (a container) the same number is another process."""
+    return re.sub(r'\D', '', os.readlink(f'/proc/{pid}/ns/pid'))
+
+
+def _env(pid):
+    """What it was started with. {} when that can't be read."""
+    try:
+        with open(f'/proc/{pid}/environ', 'rb') as f:
+            return dict(x.decode('utf-8', 'surrogateescape').split('=', 1) for x in f.read().split(b'\0') if b'=' in x)
+    except OSError:
+        return {}
+
+
+def _going(folder):
+    """Whether the run whose folder this is still goes, as far as anybody can see."""
+    try:
+        with open(os.path.join(folder, OWNER), encoding='ascii') as f:
+            return _alive(int(f.read().strip()))
+    except (OSError, ValueError):
+        return False
+
+
+def new_mark():
+    try:
+        return f'{os.getpid()}.{_stat("self")[19]}.{_space()}.{os.urandom(8).hex()}'
+    except (OSError, IndexError):
+        return ''
+
+
+def _gone(mark):
+    """Whether the run with this mark is over for sure: its process isn't there any more, in this same namespace."""
+    m = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)\.[0-9a-f]{16}', mark)
+    try:
+        return bool(m) and m[3] == _space() and _stat(m[1])[19] != m[2]
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (OSError, IndexError):
+        return False
+
+
+def _others():
+    """This user's processes, without this one and what it was started by."""
+    above, me = set(), os.getpid()
+    while me and me not in above:
+        above.add(me)
+        try:
+            me = int(_stat(me)[1])
+        except (OSError, IndexError, ValueError):
+            break
+    out = []
+    for n in os.listdir('/proc') if os.path.exists('/proc/self/environ') else ():
+        try:
+            if n.isdigit() and int(n) not in above and os.stat(f'/proc/{n}').st_uid == os.getuid():
+                out.append(int(n))
+        except OSError:
+            pass
+    return out
+
+
+def _end(ours):
+    """End every process that `ours` is sure of, and what they start meanwhile."""
+    if not hasattr(os, 'pidfd_open'):
+        return
+    for _ in range(100):
+        found = False
+        for pid in _others():
+            try:
+                if not ours(pid):
+                    continue
+                fd = os.pidfd_open(pid)
+            except OSError:
+                continue  # it's gone
+            try:
+                if ours(pid):  # still the same one, and from here on it can't become another
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    found = True
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        if not found:
+            return
+        time.sleep(0.05)
+
+
+def stop(mark, box=None):
+    """End what the run with this mark started, or only what one of its tests did."""
+    def ours(pid):
+        env = _env(pid)
+        return bool(mark) and env.get(MARK) == mark and box in (None, env.get(BOX)) and _space(pid) == _space()
+    _end(ours)
+
+
+def stop_gone(parent):
+    """End what runs that are gone left running, but nothing in a terminal: somebody may be using it. What only looks
+    like theirs is left alone and named. Returns the process ids of those."""
+    def ours(pid):
+        mark = _env(pid).get(MARK)
+        return bool(mark) and _gone(mark) and _space(pid) == _space() and _stat(pid)[4] == '0'
+    _end(ours)
+    left = {}
+    for pid in _others():
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                words = os.fsdecode(f.read()).split('\0')
+            mark = _env(pid).get(MARK)
+            named = set(re.findall(rf'{re.escape(parent)}/{PREFIX}[\w-]+', ' '.join(words)))
+            if not all(map(_going, named)) and not (mark and mark.split('.')[2:3] == [_space()] and not _gone(mark)):
+                left[pid] = os.path.basename(words[0])
+        except OSError:
+            pass
+    if left:
+        print('temproot: left running, because nothing proves that a test started them:',
+              ', '.join(f'{name} ({pid})' for pid, name in left.items()), file=sys.stderr)
+    return sorted(left)
+
+
 def sweep(parent, now=None, keep=None):
     """Remove the run folders in `parent` whose run is gone: its process no longer exists, or (where that cannot be
     asked, or the folder does not say) nothing in it changed for a day. Returns the names removed."""
     now, gone = time.time() if now is None else now, []
+    stop_gone(parent)
     try:
         names = [n for n in os.listdir(parent) if n.startswith(PREFIX)]
     except OSError:
@@ -90,7 +225,7 @@ def use():
         tempfile.tempdir = root
         return root
     root = os.path.realpath(tempfile.mkdtemp(prefix=PREFIX))
-    pid = os.getpid()
+    pid, mark = os.getpid(), new_mark()
     try:
         with open(os.path.join(root, OWNER), 'w', encoding='ascii') as f:
             f.write(str(pid))
@@ -99,11 +234,13 @@ def use():
         pass
     for k in (KEY, 'TMPDIR', 'TEMP', 'TMP'):
         os.environ[k] = root
+    os.environ[MARK] = mark
     tempfile.tempdir = root
 
     def remove():
         if os.getpid() == pid:  # not a forked child on its way out
             quiet()
+            stop(mark)
             shutil.rmtree(root, ignore_errors=True)
 
     atexit.register(remove)

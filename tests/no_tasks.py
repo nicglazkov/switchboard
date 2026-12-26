@@ -18,6 +18,10 @@ expect('systemctl').
 Tailscale has a stand-in too, which knows no addresses. Asking it changes nothing, and every server that a test starts asks
 it, so that fails no test. The real one is the person's own VPN, and on a Mac the command is the app itself.
 
+Claude Code, Codex and Antigravity are never found or started where the person has them (on PATH, in Homebrew's folder, in
+~/.local/bin, under nvm): they are signed in and cost money, and what a test finds would depend on the computer. Only one
+inside the run's temp folder is there. A shell script that a test runs still sees them, so it gets a PATH of its own.
+
 On Windows, os.kill(pid, 0) is no question: it's Ctrl+C to every program on the console, and 1 is Ctrl+Break. A test that
 runs the code of the other systems there asks one all the same, so here it gets the answer it would get on those. Code that
 knows it's on Windows (its IS_WIN is true) must not ask: that fails the test, also when the code swallows the error.
@@ -26,6 +30,7 @@ Not stopped: a compiled program, a PowerShell or a shell that starts one by its 
 """
 import ntpath
 import os
+import pathlib
 import shutil
 import subprocess
 import sys
@@ -34,6 +39,7 @@ KEY = 'SB_TESTS_NO_TASKS'  # the folder with the stand-ins, for the programs a t
 TOOLS = ('schtasks', 'wscript', 'launchctl', 'systemctl', 'systemd-run', 'loginctl', 'crontab', 'security', 'secret-tool',
          'open', 'dns-sd', 'avahi-publish-service', 'uv', 'winget', 'brew')
 ONLY_ASKED = ('tailscale',)  # a test may ask these
+AGENTS = ('claude', 'codex', 'agy')
 ASKED = 'asked.txt'
 KILL = 'os.kill'  # in there for a signal to the whole console (kill_there)
 SH = '#!/bin/sh\necho "{0} $*" >> "$(dirname "$0")/' + ASKED + '"\ncase "$*" in */[Qq]uery*) exit 1 ;; esac\n'
@@ -65,6 +71,51 @@ def of_a_test(first, env):
             return False  # Windows looks in its own folder before PATH
         first = shutil.which(first, path=os.pathsep.join(os.get_exec_path(env))) or ''  # (as Popen looks for it)
     return _in_run(first)
+
+
+def _agent(name):
+    name, end = ntpath.splitext(ntpath.basename(name).lower())
+    return name in AGENTS and end in ('', '.exe', '.cmd', '.bat', '.ps1')
+
+
+def hidden(path):
+    """Whether that is the person's own Claude Code, Codex or Antigravity: one of these names outside the run's folder. A link
+    in there counts as the test's, wherever it leads."""
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return False  # an open file's number
+    path = os.fsdecode(path)
+    if not _agent(path):
+        return False
+    top, at = os.path.realpath(os.path.dirname(folder)), os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    return not (at + os.sep).startswith(top + os.sep)
+
+
+def hide_agents():
+    """The ways the helper and the server look for a program say that those aren't there."""
+    def unless(real, gone):
+        def look(path, *a, **kw):
+            return gone if hidden(path) else real(path, *a, **kw)
+        return look
+
+    def which(cmd, *a, **kw):
+        got = real_which(cmd, *a, **kw)
+        return None if got and hidden(got) else got
+    real_which, shutil.which = shutil.which, which
+    os.path.isfile, os.path.exists = unless(os.path.isfile, False), unless(os.path.exists, False)
+    pathlib.Path.is_file, pathlib.Path.exists = unless(pathlib.Path.is_file, False), unless(pathlib.Path.exists, False)
+
+
+def agent_there(args, env, cwd):
+    """The person's own agent that this command would start, or None."""
+    first = args if isinstance(args, (str, bytes, os.PathLike)) else next(iter(args), '')
+    first = os.fsdecode(first)
+    if isinstance(args, str) and os.name == 'nt':
+        first = first[1:].split('"')[0] if first.startswith('"') else first.split(' ')[0]
+    if not _agent(first):
+        return None
+    if os.path.dirname(first):
+        return first if hidden(os.path.join(os.fsdecode(cwd or ''), first)) else None
+    return None if shutil.which(first, path=os.pathsep.join(os.get_exec_path(env))) else first
 
 
 def guarded(env):
@@ -118,11 +169,15 @@ def guard():
     real = subprocess.Popen.__init__
     if getattr(real, 'no_tasks', False):
         return  # imported under a second name
+    hide_agents()
 
     def init(self, args, *a, **kw):
         env = guarded(os.environ if kw.get('env') is None else kw['env'])
         if kw.get('env') is not None or env != dict(os.environ):
             kw['env'] = env
+        mine = None if kw.get('shell') else agent_there(kw.get('executable') or args, env, kw.get('cwd'))
+        if mine:
+            raise FileNotFoundError(2, 'No such file or directory (hidden from the tests, tests/no_tasks.py)', mine)
         found = None if kw.get('shell') else tool(kw.get('executable') or args)
         if found and not of_a_test(found[1], env):
             if isinstance(args, str):

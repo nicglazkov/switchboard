@@ -46,6 +46,35 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.26",
+        &[
+            Added(&[
+                "You can switch a chat to another model from its top right corner, between Claude Code, Codex and Antigravity too. With the same agent and account, it keeps its transcript. On Windows, Codex isn't offered.",
+                "A chat you switch to another agent or account starts new and reads the old transcript from a file, plus a note you can edit. Pictures don't come along.",
+                "Chats can have sub-chats with any of the three agents. They sit under their chat on the board as a tree. You can start one yourself, or ask a Claude Code or Codex chat to.",
+                "You're asked first if a sub-chat that a chat starts wouldn't follow the same rules, or would work in a folder outside its chat's.",
+                "Codex can read all of your files on that computer without asking, even in read-only. That's also true for a Codex sub-chat that Claude starts, and you don't get an extra question about it.",
+                "A chat shows up to three of its sub-chats, the ones that need you first. Show all opens a list beside the board that you can search.",
+                "Models show what they're good and bad at, and when that was checked. Point at one in New chat, in Settings or when you switch.",
+                "The model notes keep themselves up to date: your server looks for newer ones once a day. You can turn that off in Settings.",
+                "Windows: you can start Google Antigravity chats on Windows computers too. The computer has to be linked with the Switchboard node, SSH alone isn't enough.",
+                "On Mac and Linux, you can pick the Gemini model and effort of a Google Antigravity chat, also in a chat you already have.",
+                "In the harbor, a sub-chat is a small boat behind the ship of the chat that started it.",
+            ]),
+            Changed(&[
+                "Server: update the home computer first and then your other computers. Switching to another agent, sub-chats and picking a Gemini model need this version on both.",
+                "Every chat shows a small shape before its title for the agent it runs on. An account's color is now a dot beside it.",
+                "The app loads the chat list with much less data, which helps on slow connections.",
+            ]),
+            Fixed(&[
+                "Enter or Space on a button beside a terminal was also typed into the terminal, where it could have answered a question. It now only presses the button.",
+                "The line at the top of the board now counts chats on offline computers too, like the red number.",
+                "Setup no longer moves on while your old server is still down.",
+                "Check again in setup works for a computer that shows as offline.",
+            ]),
+        ],
+    ),
+    (
         "0.9.25",
         &[
             Added(&[

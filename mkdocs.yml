@@ -22,6 +22,7 @@ exclude_docs: |
   /HANDOFF.md
   /STATUS.md
   /measurements.md
+  /model-notes.md
   /rebuild.md
   /requirements.txt
   /overrides/

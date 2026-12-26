@@ -169,8 +169,8 @@ pub fn quiet_rows<'a>(
     keys: &[String],
     all: bool,
 ) -> (Vec<&'a Session>, usize) {
+    // (the board has them in order already: newest first, a chat as new as its newest sub-chat)
     let mut rows: Vec<&Session> = keys.iter().filter_map(|k| snap.session(k)).collect();
-    rows.sort_by(|a, b| b.active.total_cmp(&a.active));
     let rest = if all { 0 } else { rows.len().saturating_sub(QUIET_CAP) };
     if !all {
         rows.truncate(QUIET_CAP);
@@ -252,7 +252,7 @@ impl BoardView {
             .iter()
             .map(|lane| {
                 let shut = self.solo.is_none() && app.is_shut(&lane.machine);
-                self.machine_row(c, lane, g, shut)
+                self.machine_row(c, &b, lane, g, shut)
             })
             .collect();
         let head = crate::view::grid_row((g.label > 0.).then(|| self.show_all_cell(c, g)), heads)
@@ -694,7 +694,7 @@ impl BoardView {
     }
 
     /// One machine: its column on the left (name, OS and chats, memory, New terminal), then its five cells.
-    fn machine_row(&self, c: &Ctx, lane: &board::Lane, g: Geo, shut: bool) -> AnyElement {
+    fn machine_row(&self, c: &Ctx, b: &board::Board, lane: &board::Lane, g: Geo, shut: bool) -> AnyElement {
         let t = c.t;
         let m = c.app.snap.machine(&lane.machine);
         let offline = m.is_some_and(|m| m.is_offline());
@@ -716,6 +716,7 @@ impl BoardView {
                     } else {
                         format!("{name} is offline.")
                     })
+                    .children(self.waiting_line(c, lane))
                     .into_any_element(),
             ]
         } else if shut {
@@ -723,21 +724,28 @@ impl BoardView {
                 .iter()
                 .enumerate()
                 .map(|(i, keys)| {
+                    let more = lane.more.iter().map(|x| x.1).sum::<u32>() + lane.rows_asking;
+                    let more = if i == Column::Need.index() { more as usize } else { 0 };
+                    let n = keys.len() + more;
                     div()
                         .h(px(44.))
                         .px(px(10.))
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .when(!keys.is_empty(), |d| {
+                        .when(n > 0, |d| {
                             d.child(ui::lamp(&t, Column::ALL[i].lamp(), 7.))
-                                .child(div().text_size(px(13.)).text_color(t.dim).child(keys.len().to_string()))
+                                .child(div().text_size(px(13.)).text_color(t.dim).child(n.to_string()))
                         })
                         .into_any_element()
                 })
                 .collect()
         } else {
-            lane.cells.iter().enumerate().map(|(i, keys)| self.cell(c, &lane.machine, Column::ALL[i], keys)).collect()
+            lane.cells
+                .iter()
+                .enumerate()
+                .map(|(i, keys)| self.cell(c, b, &lane.machine, Column::ALL[i], keys))
+                .collect()
         };
         let row = if offline {
             let mut r = div().flex().flex_row().items_start().gap(px(10.));
@@ -855,6 +863,7 @@ impl BoardView {
                 }),
             )
             .child(ui::lamp(&t, lamp, 7.))
+            .child(crate::acct_ui::said_mark(&t, c.app.runs(s), 20.))
             .child(
                 div()
                     .id(SharedString::from(format!("sent-n-{}", s.key)))
@@ -1054,7 +1063,42 @@ impl BoardView {
             .into_any_element()
     }
 
-    fn cell(&self, c: &Ctx, machine: &str, col: Column, keys: &[String]) -> AnyElement {
+    /// "2 need you", under an offline computer's sentence: a click shows one of them, the next click the next.
+    fn waiting_line(&self, c: &Ctx, lane: &board::Lane) -> Option<AnyElement> {
+        let t = c.t;
+        let keys = lane.waiting.clone();
+        let text = match keys.len() {
+            0 => return None,
+            1 => "1 needs you".to_string(),
+            n => format!("{n} need you"),
+        };
+        let ink = t.ink;
+        Some(
+            ui::focusable_flat(div().id(SharedString::from(format!("waiting-{}", lane.machine))), &t)
+                .mt(px(4.))
+                .h(px(26.))
+                .rounded(px(ui::R_ITEM))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.need)
+                .cursor_pointer()
+                .hover(move |s| s.text_color(ink))
+                .role(gpui::Role::Button)
+                .aria_label(text.clone())
+                .child(text)
+                .child(ui::icon("chev", 11., t.need).flex_none())
+                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let at = this.sel.as_ref().and_then(|k| keys.iter().position(|x| x == k));
+                    this.select(Some(keys[at.map_or(0, |i| (i + 1) % keys.len())].clone()), cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn cell(&self, c: &Ctx, b: &board::Board, machine: &str, col: Column, keys: &[String]) -> AnyElement {
         let t = c.t;
         let mut cell = div()
             .py(px(10.))
@@ -1067,7 +1111,7 @@ impl BoardView {
             // Quiet keeps a computer's newest idle chats (QUIET_CAP), however old, one line each; the rest are in History.
             let (rows, rest) = quiet_rows(&c.app.snap, c.now, keys, self.solo.is_some());
             for s in rows {
-                cell = cell.child(self.quiet_row(c, s));
+                cell = cell.child(self.with_subs(c, b, s, self.quiet_row(c, s)));
             }
             if rest > 0 && self.solo.is_none() {
                 let hover = t.ink;
@@ -1093,8 +1137,11 @@ impl BoardView {
         } else {
             for k in keys {
                 if let Some(s) = c.app.snap.session(k) {
-                    cell = cell.child(self.card(c, s, col));
+                    cell = cell.child(self.with_subs(c, b, s, self.card(c, s, col)));
                 }
+            }
+            if let Some(lane) = b.lane(machine).filter(|_| col == Column::Need) {
+                cell = cell.children(lane.more.iter().filter_map(|(p, n)| self.asks_more(c, machine, p, *n)));
             }
         }
         cell.into_any_element()
@@ -1119,8 +1166,8 @@ impl BoardView {
         } else {
             match col {
                 Column::Need if s.held => ("Message on hold".into(), t.need),
-                Column::Need if ask.is_some() => {
-                    (format!("Waiting {}", fmt::mins((now - s.active).max(60.) as u64)), t.need)
+                Column::Need if ask.is_some() || s.starts_only => {
+                    (format!("Waiting {}", fmt::mins((now - s.waits_since()).max(60.) as u64)), t.need)
                 }
                 Column::Need => match s.wait_line(now, Some(sb_core::model::NEEDS_CARD)) {
                     Some(line) => (line, t.need),
@@ -1169,7 +1216,7 @@ impl BoardView {
         let state = if state_cut { state_short(&state).unwrap_or(state) } else { state };
         // A sent task's own mark says more than its "for Studio" name tag.
         let tag = s.tag.as_ref().filter(|_| s.tag_kind.is_some_and(|k| k.on_card()) && !s.is_sent());
-        let from = s.sent.as_ref().map(|x| cap(&x.from_line()));
+        let from = s.sent.as_ref().map(|x| cap(&x.from_line())).or_else(|| crate::subs::from_line(c.app, s));
         let line2 = t.line2;
         let accent = t.accent;
         let need = t.need;
@@ -1250,6 +1297,7 @@ impl BoardView {
                     .flex()
                     .items_start()
                     .gap_x(px(8.))
+                    .child(crate::acct_ui::said_mark(&t, c.app.runs(s), 13.5 * 1.38))
                     .child(
                         div()
                             .flex_1()
@@ -1269,9 +1317,6 @@ impl BoardView {
                                     .child(s.topic.clone()),
                             )
                             .when_some(tag, |d, tg| d.child(ui::name_tag(&t, tg, s.tag_kind)))
-                            .when(s.is_antigravity(), |d| {
-                                d.child(crate::acct_ui::outline_mark(sb_core::accounts::Agent::Antigravity, 15., t.dim))
-                            })
                             .when(s.is_sent(), |d| d.child(ui::sent_mark(&t))),
                     )
                     // In a tab group: a small dot in its color, apart from the star and the pill.
@@ -1283,7 +1328,27 @@ impl BoardView {
                     .when_some(pill, |d, (w, pc)| d.child(ui::state_pill(&t, w, pc).mt(px(1.)))),
             )
             // who sent it, right under its name and mark, so the state and the ask below stay together
-            .when_some(from, |d, f| d.child(ui::line(f).text_size(px(12.)).text_color(t.faint)))
+            .when_some(from, |d, f| {
+                let up = s.parent.clone().filter(|p| c.app.snap.session(p).is_some());
+                let ink = t.ink2;
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("from-{}", s.key)))
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(t.faint)
+                        .child(ui::line(f))
+                        // A sub-chat's line goes to the chat it belongs to, not to this card.
+                        .when_some(up, |d, p| {
+                            d.cursor_pointer().hover(move |st| st.text_color(ink)).on_click(c.cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.select(Some(p.clone()), cx);
+                                },
+                            ))
+                        }),
+                )
+            })
             // its daily look at a scheduled task found something for you: one quiet line, cut short, no badge
             .when_some(s.check_line().map(check_text), |d, line| {
                 d.child(ui::line(line).text_size(px(12.)).text_color(t.dim))
@@ -1318,6 +1383,15 @@ impl BoardView {
                     .child(div().flex_none().child(self.flags_btn(c, s))),
             )
             .when_some(quick, |d, q| d.child(div().mt(px(2.)).child(q)))
+            // What the server asks about a chat this one wants to start. It shows once: in the details while they're open.
+            // (the list of sub-chats takes their place, and has no buttons for it)
+            .when(needs, |d| {
+                d.children(if on && !self.sub_list_shows() {
+                    c.app.open_starts(s).first().map(|a| crate::startask::start_line(&t, a))
+                } else {
+                    crate::startask::start_card(&t, &self.app, c.app, s, crate::startask::At::Board)
+                })
+            })
             .into_any_element()
     }
 
@@ -1361,7 +1435,9 @@ impl BoardView {
         let full = fmt::when(s.active, c.now);
         let check = s.check_line().map(check_text);
         let said = s.parked(c.now).then(|| s.phrase(c.now)).or_else(|| check.clone());
-        let tip = quiet_tip(said, &full);
+        // (the row's tooltip names the provider: its icon can't have one of its own there)
+        let runs = c.app.runs(s);
+        let tip = format!("{}. {}", runs.name(), quiet_tip(said, &full));
         let live = c.app.live_of(s, c.now, None);
         let (pill, pill_c) = (live.pill, crate::chrome::pill_color(&t, &live));
         div()
@@ -1392,9 +1468,12 @@ impl BoardView {
                     this.select(Some(key.clone()), cx);
                 }
             }))
-            .when(s.is_antigravity(), |d| {
-                d.child(crate::acct_ui::outline_mark(sb_core::accounts::Agent::Antigravity, 14., t.dim))
-            })
+            .child(
+                crate::acct_ui::chat_mark(&t, runs.clone(), 26.)
+                    .id("runs-on")
+                    .role(gpui::Role::Image)
+                    .aria_label(runs.name().to_string()),
+            )
             .child(ui::line(s.topic.clone()).flex_1())
             // No cold pill here: nearly every quiet chat is cold, so a pill on each row said nothing and cut the
             // names short. A pill that says something else stays (`quiet_pill`), and a scheduled-task check with

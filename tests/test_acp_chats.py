@@ -3,7 +3,7 @@ Most of it runs the keeper as people do, as a process of its own; `here` runs it
 import errno, json, os, signal, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
-from tests.helpers import fresh_sb, until
+from tests.helpers import fresh_sb, shut_dir, until
 from tests.test_rpc import RpcBase, NOW
 
 FAKE = str(Path(__file__).with_name('fake_acp.py'))
@@ -24,10 +24,13 @@ class ChatBase(RpcBase):
         exe.chmod(0o755)
         p = mock.patch.dict(os.environ, SB_AGY_EXE=str(exe), FAKE_ACP_DIR=str(self.fake), PYTHONDONTWRITEBYTECODE='1')
         p.start()
+        for k in ('SSH_CONNECTION', 'SSH_CLIENT'):  # the tests themselves may run over ssh
+            os.environ.pop(k, None)
         self.addCleanup(p.stop)
         real = self.sb.option
         self.on = {'acp_chats'}
         self.sb.option = lambda key: key in self.on or real(key)
+        self.agy_now, self.sb.agy_now = self.sb.agy_now, lambda: (None, False)  # whatever keyring this computer has
         self.sids, self.keepers = [], []
         self.addCleanup(self.end_all)
 
@@ -656,6 +659,13 @@ AGENT_ONE_CONSOLE = AGENT.replace(', creationflags=0x08000000', '').replace('sys
 SLEEP = 'print(1, flush=True); import time; time.sleep(60)'
 
 
+def no_desktop():
+    """Windows: whether this runs in session 0, as over ssh, where no program's window is ever on a screen."""
+    import ctypes
+    n = ctypes.c_ulong(1)
+    return bool(ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(n))) and n.value == 0
+
+
 @unittest.skipUnless(os.name == 'nt', 'looks at real processes of Windows')
 class WinJobTest(unittest.TestCase):
     def keeper(self, *agent, above=(), without=''):
@@ -689,6 +699,8 @@ class WinJobTest(unittest.TestCase):
         self.assertEqual(self.keeper(AGENT, SLEEP, above=above), (True, False, False))
 
     def test_a_program_with_a_window_stays(self):
+        if no_desktop():
+            self.skipTest('needs somebody signed in at the screen')
         self.assertEqual(self.keeper(AGENT, WINDOW + SLEEP), (True, True, True))
         time.sleep(1)
         self.assertTrue(self.sb._pid_alive(self.pid), 'also once the keeper is gone')
@@ -1249,10 +1261,42 @@ class CardTest(ChatBase):
         with mock.patch.object(self.sb, 'option', lambda k: k == 'acp_chats'):
             self.assertFalse(self.sb.option('acp_cards'))
 
-    def test_a_card_that_cannot_be_written_is_told_no(self):
+    def test_a_card_that_cannot_be_written_is_told_no_and_nobody_else_said_it(self):
         with mock.patch.object(self.sb, '_gate_put', return_value=False):
             sid = self.start('ask')
             self.assertEqual(self.said(sid), 'o-reject_once')
+        self.assertIn("refused without you. This computer couldn't write it down.", ' '.join(self.lines(sid)))
+        new = self.sb._gate_dir().with_name('asks-2')
+        new.mkdir()
+        shut_dir(self, new)
+        sid = self.start('ask')
+        self.assertEqual(self.said(sid), 'o-reject_once')
+        self.assertIn(f"refused without you. This computer can't write in {new}.", ' '.join(self.lines(sid)))
+        self.assertNotIn(self.sb.ACP_SAID_NO, ' '.join(self.lines(sid)))
+
+    def test_a_folder_an_administrator_made_does_not_answer_for_you(self):
+        shut_dir(self, self.sb._gate_dir())
+        sid = self.start('ask')
+        card = self.card(sid)
+        self.assertTrue(self.answer(sid, card, 'allow')['ok'])
+        self.assertEqual(self.said(sid), 'o-allow_once')
+
+    def test_a_question_in_the_first_folder_is_brought_over(self):
+        sid = self.start('ask')
+        card = self.card(sid)
+        new = self.sb._gate_dir().with_name('asks-2')
+        new.mkdir()
+        until(lambda: (new / f"{sid}.{card['id']}.open").exists(), 'it is in the second one')
+        self.assertTrue(self.answer(sid, self.card(sid), 'allow')['ok'])
+        self.assertEqual(self.said(sid), 'o-allow_once')
+
+    def test_a_chat_that_cannot_be_written_down_says_so(self):
+        self.quiet(self.start('hello'))
+        d = self.sb.paths()['state'] / 'acp'
+        shut_dir(self, d)
+        r = self.rpc('start', agent='antigravity', folder='proj', prompt='hello')
+        self.assertIn(f"The chat couldn't start. This computer can't write in {d}.", r.get('error') or '')
+        self.assertIn('An administrator of that computer has to give your user full access', r['error'])
 
 
 class BusyRecordTest(ChatBase):

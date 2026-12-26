@@ -17,6 +17,9 @@ use crate::theme::{NUM, UI};
 use crate::ui;
 use crate::view::{BoardView, Ctx};
 
+/// How high a line of the chat's name is.
+const TITLE: f32 = 23.4;
+
 /// The state in a few words, at the top of the sheet: the shared live words (sb_core::live), with the wait in days.
 /// A chat that is not running reads as the quiet chat it is.
 fn state_text(s: &Session, l: &Live, now: f64) -> String {
@@ -30,7 +33,7 @@ fn state_text(s: &Session, l: &Live, now: f64) -> String {
             let d = s.wait_days(now);
             format!("Waiting {d} {}", if d == 1 { "day" } else { "days" })
         }
-        LiveKind::Wait => format!("Needs you, waiting {}", fmt::mins((now - s.active).max(60.) as u64)),
+        LiveKind::Wait => format!("Needs you, waiting {}", fmt::mins((now - s.waits_since()).max(60.) as u64)),
         LiveKind::Run => "Working".into(),
         LiveKind::Warm => format!("Warm, {} left", sb_core::live::clock(l.left)),
         LiveKind::Cold => format!("Cold, {} to re-read", s.ctx_label()),
@@ -83,7 +86,10 @@ fn state_sentence(s: &Session, l: &Live, now: f64, offline: bool) -> String {
             "Waiting for your answer since {}. After a day it leaves Needs you, and you can still answer it.{costs}",
             fmt::when(s.active, now)
         ),
-        LiveKind::Wait => format!("Waiting for your answer since {}.{costs}", fmt::when(s.active, now)),
+        LiveKind::Wait if s.works_on() => {
+            format!("Working, and waiting for your answer since {}.", fmt::when(s.waits_since(), now))
+        }
+        LiveKind::Wait => format!("Waiting for your answer since {}.{costs}", fmt::when(s.waits_since(), now)),
         LiveKind::Run => "Working right now.".into(),
         LiveKind::Stall => format!(
             "It has been silent for {} and never finished its turn. It might be stuck on one step.",
@@ -236,24 +242,31 @@ impl BoardView {
             })
     }
 
-    fn ins_title(&self, c: &Ctx, topic: &str, tag: Option<&String>, kind: Option<TagKind>) -> impl IntoElement {
+    fn ins_title(
+        &self,
+        c: &Ctx,
+        mark: AnyElement,
+        topic: &str,
+        tag: Option<(&String, Option<TagKind>)>,
+    ) -> impl IntoElement {
         let t = c.t;
-        // The title wraps; the tag sits on its first line.
+        // The title wraps; the icon and the tag sit on its first line.
         div()
             .flex()
             .items_start()
             .gap(px(8.))
+            .child(mark)
             .child(
                 div()
                     .min_w_0()
                     .flex_shrink(1.)
                     .text_size(px(18.))
-                    .line_height(relative(1.3))
+                    .line_height(px(TITLE))
                     .font_weight(FontWeight::BOLD)
                     .text_color(t.ink)
                     .child(topic.to_string()),
             )
-            .when_some(tag, |d, tg| d.child(ui::name_tag(&t, tg, kind).mt(px(2.5))))
+            .when_some(tag, |d, (tg, kind)| d.child(ui::name_tag(&t, tg, kind).mt(px(2.5))))
     }
 
     fn ins_sub(&self, c: &Ctx, machine: &str, label: &str, folder: &str, active: f64) -> impl IntoElement {
@@ -338,9 +351,21 @@ impl BoardView {
                 // a double-click on the name renames it, as on a terminal tab
                 let k = s.key.clone();
                 let can = !o.detached && c.app.snap.can_rename(&s.machine);
+                let runs = c.app.runs(s);
+                // (the line below says Antigravity in words)
+                let mark = if s.is_antigravity() {
+                    crate::acct_ui::chat_mark(&t, runs, TITLE).into_any_element()
+                } else {
+                    crate::acct_ui::said_mark(&t, runs, TITLE).into_any_element()
+                };
                 div()
                     .id("ins-title")
-                    .child(self.ins_title(c, &s.topic, s.tag.as_ref().filter(|_| !s.is_sent()), s.tag_kind))
+                    .child(self.ins_title(
+                        c,
+                        mark,
+                        &s.topic,
+                        s.tag.as_ref().filter(|_| !s.is_sent()).map(|g| (g, s.tag_kind)),
+                    ))
                     .when(can, |d| {
                         d.on_click(c.cx.listener(move |this, ev: &ClickEvent, window, cx| {
                             if ev.click_count() >= 2 {
@@ -358,13 +383,12 @@ impl BoardView {
                     .gap(px(6.))
                     .text_size(px(12.5))
                     .text_color(t.dim)
-                    .when(s.is_antigravity(), |d| {
-                        d.child(crate::acct_ui::outline_mark(sb_core::accounts::Agent::Antigravity, 16., t.dim))
-                            .child(div().flex_none().mr(px(6.)).child("Antigravity"))
-                    })
+                    .when(s.is_antigravity(), |d| d.child(div().flex_none().mr(px(6.)).child("Antigravity")))
                     .child(ui::icon("folder", 13., t.faint).flex_none())
                     .child(ui::wrap(format!("{}, {}", s.machine_label, s.folder)).flex_1()),
             )
+            .children(self.parent_link(c, s))
+            .children(self.subs_link(c, s))
             // A task a chat sent: its mark and who sent it (click to go there). On the sender: its tasks out.
             .when_some(s.sent.as_ref(), |d, x| {
                 let ink = t.ink;
@@ -401,6 +425,7 @@ impl BoardView {
             })
             // A waiting chat's "Needs you" card, the only place with the full controls (askcard.rs).
             .children(self.ask_card(c, s, offline))
+            .children(crate::startask::start_card(&t, &self.app, c.app, s, crate::startask::At::Details))
             .child(
                 ui::wrap(state_sentence(s, &live, now, offline))
                     .mt(px(8.))
@@ -1458,7 +1483,12 @@ impl BoardView {
             .pt(px(16.))
             .px(px(16.))
             .pb(px(22.))
-            .child(self.ins_title(c, &r.topic, r.tag.as_ref(), r.tag_kind))
+            .child(self.ins_title(
+                c,
+                crate::acct_ui::said_mark(&t, c.app.replaced_runs(r), TITLE).into_any_element(),
+                &r.topic,
+                r.tag.as_ref().map(|g| (g, r.tag_kind)),
+            ))
             .child(self.ins_sub(c, &r.machine, &r.machine_label, &r.folder, r.active))
             .child(
                 div()

@@ -126,7 +126,8 @@ class CodexBase(unittest.TestCase):
         self.cdir.mkdir(parents=True)
         keys = ('SB_ROOT', 'SB_CLAUDE_DIR', 'SB_CLAUDE_JSON', 'SB_USER_HOME', 'CLAUDE_CONFIG_DIR', 'SB_CODEX_EXE', 'SB_TMUX_EXE',
                 'OPENAI_API_KEY', 'CODEX_HOME', 'SB_CODEX_RUN')
-        self.saved = {k: os.environ.get(k) for k in keys}
+        if not hasattr(self, 'saved'):  # (a test may set up again for its next round: what counts is how it was before the first)
+            self.saved = {k: os.environ.get(k) for k in keys}
         exe = self.tmp / 'bin' / 'codex'
         exe.parent.mkdir()
         exe.write_text(FAKE_CODEX.replace('/usr/bin/env python3', sys.executable))
@@ -304,6 +305,7 @@ class FindCodexTest(CodexBase):
 
     def tearDown(self):
         for k, v in self.saved_mgr.items():
+            os.environ.pop(k, None)
             if v is not None:
                 os.environ[k] = v
         super().tearDown()
@@ -586,6 +588,19 @@ class ChatsTest(CodexBase):
         self.assertEqual(self.run.calls, [])  # no tmux, no Codex login screen in a background terminal
         (self.chome('personal') / 'signed-in-marker').write_text('')  # signed in since: the kept "no" is asked again
         self.assertTrue(self.start(signed_in=False)['ok'])
+
+    def test_a_restart_ends_the_running_chat_only_for_an_account_that_is_signed_in(self):
+        self.add()
+        r = self.start()
+        run = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
+        self.hook('UserPromptSubmit', run, prompt='x')
+        for says, why in (({'signed_in': False}, "isn't signed in"), (None, "Couldn't check")):
+            for kept in (True, False):
+                self.sb._jput(self.sb.paths()['state'] / 'auth_status.personal.json', {'at': NOW, 'status': {'signed_in': kept}})
+                self.sb.codex_status_ask = lambda aid, timeout=20: says
+                with self.assertRaisesRegex(ValueError if says else self.sb.RpcError, why):
+                    self.sb.rpc_codex('resume', {'sid': SID_X, 'relaunch': True}, NOW, self.sb.codex_find(SID_X), runner=self.run)
+                self.assertEqual(self.run.alive, {run})
 
     def test_a_start_runs_codex_in_switchboards_own_tmux(self):
         self.add()
@@ -1872,7 +1887,7 @@ class ChatsTest(CodexBase):
         self.assertEqual(self.sb.run_term(f'term {run}', isatty=lambda: True, execve=lambda *a: None), self.sb.TERM_LEFT)
 
     def test_lean_start_for_the_long_lived_wrapper(self):
-        self.assertIn("'codex-run'", Path(self.sb.__file__).read_text().split('def lean_argv', 1)[1].split('\n\n')[0])
+        self.assertIn("'codex-run'", Path(self.sb.__file__).read_text(encoding='utf-8').split('def lean_argv', 1)[1].split('\n\n')[0])
 
 
 class OptionsTest(CodexBase):

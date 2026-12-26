@@ -253,7 +253,7 @@ class SecretsTest(AccountsBase):
             self.assertNotIn(leak, text)
 
     def test_nothing_reads_credentials(self):
-        src = (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').read_text()
+        src = (Path(__file__).resolve().parents[1] / 'agent' / 'sb.py').read_text(encoding='utf-8')
         for word in ('.credentials.json', 'oauthAccount', "'accessToken'", "'refreshToken'"):
             self.assertNotIn(word, src)
 
@@ -350,6 +350,7 @@ class LaunchTest(AccountsBase):
     def setUp(self):
         super().setUp()
         self.sb.trigger_launcher = lambda: None
+        self.sb.signed_in_now = lambda *a: True
 
         def no_claude(*a, **kw):
             raise RuntimeError('no claude in tests')

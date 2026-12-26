@@ -19,7 +19,7 @@ shown below.
 
 The chip at the top right of the Mac app names the account the chat in front runs on, such as Personal Max,
 then its 5-hour and week meters. The tick on a meter marks an even pace for the week. Other accounts that are
-running chats or at a limit show after a thin line. Each one shows as its mark and a number. With only the default account,
+running chats or at a limit show after a thin line. Each one shows as its mark in the account's color, or with a dot in it, and a number. With only the default account,
 the chip shows that account and nothing more.
 
 When an account is at a limit, the chip says when it's back, such as "Limit, back Fri 2:00 PM". It also says
@@ -92,6 +92,10 @@ tools to the folder, the same as it does for `~/.claude`.
 Switchboard never reads your sign-in. It doesn't open, copy or send Claude Code's credentials or keychain items.
 To see whether an account is signed in, it runs `claude auth status` and keeps only yes or no and the kind of
 sign-in.
+
+It asks again right before a new chat starts. If the account is signed out, the chat doesn't start and the app says
+to sign in first. When you switch a chat to another agent, the old chat is only stopped if the new account says it
+is signed in. If that can't be checked, nothing changes and you can try again.
 
 ## Add an account
 

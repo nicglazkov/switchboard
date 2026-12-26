@@ -433,6 +433,12 @@ pub struct Settings {
     /// Machines Settings has already asked about their Claude folder (it asks once per machine).
     #[serde(default)]
     pub root_asked: Vec<String>,
+    /// Chats whose sub-chats are folded on the board (their keys, the latest last).
+    #[serde(default)]
+    pub folded_subs: Vec<String>,
+    /// Chats whose sub-chats stay unfolded, also once they're all done.
+    #[serde(default)]
+    pub open_subs: Vec<String>,
     /// Where the board window was and how big, so it reopens the same way.
     #[serde(default)]
     pub window: Option<SavedWindow>,
@@ -561,6 +567,8 @@ fn toast_ok(title: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     Select(String),
+    /// The list of a chat's sub-chats, asked for from its own page: the board shows it.
+    Subs(String),
     /// "Try again" after the harbor went away.
     Harbor,
     /// Run setup again, from Settings: the board window opens it.
@@ -778,6 +786,14 @@ pub struct AppState {
     pub settings: Settings,
     /// Actions in flight, "key:verb", so their buttons can say so.
     pub busy: HashSet<String>,
+    /// Answers to the server's questions about sub-chats, by the question's id (startask.rs), the ones with every rule
+    /// showing, and the ones folded over their chat's page.
+    pub start_sent: HashMap<String, sb_core::startask::Sent>,
+    pub start_all: HashSet<String>,
+    /// The questions of that kind that were open, and when that last changed: their buttons stay dead for a moment then.
+    pub start_open: Vec<String>,
+    pub start_moved: Option<std::time::Instant>,
+    pub start_shut: HashSet<String>,
     /// Chats whose Start fresh was clicked in their own terminal: that tab opens the new chat when it is ready.
     pub fresh_here: HashSet<String>,
     /// Chats opened again while the stop from closing their tab was still on its way: the stop is called off once
@@ -1083,6 +1099,11 @@ impl AppState {
                 toast_hover: None,
                 settings,
                 busy: HashSet::new(),
+                start_sent: HashMap::new(),
+                start_all: HashSet::new(),
+                start_open: Vec::new(),
+                start_moved: None,
+                start_shut: HashSet::new(),
                 fresh_here: HashSet::new(),
                 stop_off: HashSet::new(),
                 close_stop: HashSet::new(),
@@ -1349,6 +1370,7 @@ impl AppState {
                 self.before = before;
                 self.snap = snap;
                 self.settle_sign_ins();
+                self.settle_starts();
                 self.apply_stars(now);
                 self.groups_server = self.snap.groups.clone();
                 self.apply_groups(now);
@@ -2938,6 +2960,18 @@ impl AppState {
         sb_core::accounts::build(&src, Self::now())
     }
 
+    /// What a chat of the board runs on: whose icon it shows.
+    pub fn runs(&self, s: &sb_core::Session) -> sb_core::accounts::Runs {
+        let rows = self.snap.machine(&s.machine).map(|m| m.accounts.as_slice()).unwrap_or_default();
+        sb_core::accounts::chat_runs(s.agent.as_deref(), s.account.as_deref(), rows)
+    }
+
+    /// The same for a chat a newer one replaced.
+    pub fn replaced_runs(&self, r: &sb_core::Replaced) -> sb_core::accounts::Runs {
+        let rows = self.snap.machine(&r.machine).map(|m| m.accounts.as_slice()).unwrap_or_default();
+        sb_core::accounts::chat_runs(r.agent.as_deref(), r.account.as_deref(), rows)
+    }
+
     /// The accounts with what each computer said itself about its default one: for Accounts and setup, which ask the
     /// computers when they open. Not for the top bar: it never asks, so it would go on saying what was true once.
     pub fn accounts_told(&self) -> Vec<sb_core::accounts::Account> {
@@ -3009,25 +3043,30 @@ impl AppState {
         let machines: Vec<String> =
             self.snap.machines.iter().filter(|m| !m.is_offline()).map(|m| m.name.clone()).collect();
         for m in machines {
-            let body = serde_json::json!({"op": "status", "machine": m, "refresh": true});
-            self.told
-                .entry(m.clone())
-                .and_modify(|t| {
-                    if *t == Told::Unsure {
-                        *t = Told::Asking
-                    }
-                })
-                .or_insert(Told::Asking);
-            self.call(
-                cx,
-                move |core| core.account_op(&body),
-                move |st, res, cx| {
-                    st.heard_accounts(&m, res.as_ref().ok());
-                    st.reload_accounts(cx);
-                    cx.notify();
-                },
-            );
+            self.ask_accounts(m, cx);
         }
+    }
+
+    /// Asks one computer for its accounts, whether or not it shows as offline.
+    pub fn ask_accounts(&mut self, m: String, cx: &mut Context<Self>) {
+        let body = serde_json::json!({"op": "status", "machine": m, "refresh": true});
+        self.told
+            .entry(m.clone())
+            .and_modify(|t| {
+                if *t == Told::Unsure {
+                    *t = Told::Asking
+                }
+            })
+            .or_insert(Told::Asking);
+        self.call(
+            cx,
+            move |core| core.account_op(&body),
+            move |st, res, cx| {
+                st.heard_accounts(&m, res.as_ref().ok());
+                st.reload_accounts(cx);
+                cx.notify();
+            },
+        );
     }
 
     /// A computer answered op status with its accounts, or didn't. What it said before stays when it doesn't know now.
@@ -4263,6 +4302,75 @@ impl AppState {
                 cx.notify();
             },
         );
+    }
+
+    /// The same chat on another model of its provider, for the agents that `relaunch` can't give one (Codex and
+    /// Antigravity). The server waits for the reply going on now.
+    pub fn other_model(
+        &mut self,
+        key: &str,
+        req: sb_core::handover::HandoverRequest,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self.snap.session(key) else { return };
+        let busy = format!("{key}:relaunch");
+        if !self.busy.insert(busy.clone()) {
+            return;
+        }
+        let (label, title, key) = (s.machine_label.clone(), s.title.clone(), key.to_string());
+        cx.notify();
+        self.call(
+            cx,
+            move |core| core.handover(&req, &id),
+            move |st, res, cx| {
+                st.busy.remove(&busy);
+                match res {
+                    Ok(Some(job)) => {
+                        st.start_job(&job, JobKind::Relaunch, Some(key.clone()), &label, &label, Some(title), None, cx);
+                        cx.emit(AppEvent::Relaunching { key });
+                    }
+                    Ok(None) => {}
+                    Err(e) => st.toast(e.to_string(), None, true, cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Hands a chat to another provider's model. `done` hears what came of it, also when the page that asked is gone.
+    pub fn hand_over(
+        &mut self,
+        req: sb_core::handover::HandoverRequest,
+        once: String,
+        done: impl FnOnce(Result<Option<String>, CoreError>, Entity<AppState>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let me = cx.entity();
+        self.call(cx, move |core| core.handover(&req, &once), move |_, res, cx| cx.defer(move |cx| done(res, me, cx)));
+    }
+
+    /// A chat goes on with another provider's model: the job is followed, and the new chat opens in a tab
+    /// (`show`: unless the person went on to something else by then).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handed_over(
+        &mut self,
+        job: String,
+        key: String,
+        machine: String,
+        label: String,
+        title: String,
+        talks: bool,
+        show: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if talks {
+            self.talk_jobs.insert(job.clone());
+        }
+        self.start_job(&job, JobKind::Switch, Some(key), &label, &label, Some(title.clone()), Some(title.clone()), cx);
+        if show {
+            cx.emit(AppEvent::OpenJobTerm { job, machine, label, title });
+        }
     }
 
     /// New session. `done` hears whether the server took it (the sheet stays open on an error), and the job's id.

@@ -1,7 +1,7 @@
 """What the helper reads from a project: a downloaded one can bring a file with no end, a pipe nobody writes to, a file of
 many gigabytes, or a link to somebody else's computer (#466). None of them may use up the memory, hang the helper or be
 followed. The endless ones run in a process of their own with little memory, so a reader without a limit only ends that."""
-import contextlib, io, json, os, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, pathlib, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 from tests.helpers import fresh_sb, net_path, sb_options
@@ -188,7 +188,10 @@ class LinksOutTest(Base):
                 self.it.close()
         # what Path.is_dir and the like ask on Windows, without os.stat
         looks = {n: spy(getattr(os.path, n), n != 'lexists') for n in ('lexists', 'isdir', 'isfile', 'exists', '_getfinalpathname') if n == 'lexists' or os.name == 'nt'}
-        with mock.patch.multiple(os.path, **looks), mock.patch.multiple(os, scandir=Scan, stat=spy(os.stat, True), listdir=spy(os.listdir, True), open=spy(os.open, True),
+        own = getattr(pathlib, '_normal_accessor', None)  # until Python 3.10 pathlib keeps the functions it asks with
+        kept = {n: Scan if n == 'scandir' else spy(getattr(own, n), n != 'lstat') for n in ('stat', 'lstat', 'open', 'listdir', 'scandir') if own}
+        with mock.patch.multiple(own, **kept) if own else contextlib.nullcontext(), mock.patch.multiple(os.path, **looks), \
+                mock.patch.multiple(os, scandir=Scan, stat=spy(os.stat, True), listdir=spy(os.listdir, True), open=spy(os.open, True),
                                  lstat=spy(os.lstat, False), readlink=spy(os.readlink, False)), \
                 mock.patch.object(io, 'open', spy(io.open, True)):
             yield

@@ -507,7 +507,7 @@ class Mcp(unittest.TestCase):
         self.assertIn('tools', r['result']['capabilities'])
         self.assertIsNone(self.sb.mcp_handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
         names = [t['name'] for t in self.rpc('tools/list')['result']['tools']]
-        self.assertEqual(names, ['machines', 'run_on', 'check', 'continue_on', 'computer_use', 'publish_tool', 'library', 'usage'])
+        self.assertEqual(names, ['machines', 'run_on', 'start_chat', 'tell_chat', 'check', 'continue_on', 'computer_use', 'publish_tool', 'library', 'usage'])
         self.assertEqual(self.rpc('ping')['result'], {})
         self.assertEqual(self.rpc('nope')['error']['code'], -32601)
         self.assertEqual(self.rpc('tools/call', {'name': 'rm_rf'})['error']['code'], -32602)
@@ -712,7 +712,7 @@ class Mcp(unittest.TestCase):
         got = {r['id']: r for r in map(json.loads, p.stdout.splitlines())}
         self.assertEqual(sorted(got), [1, 2, 3])
         self.assertEqual(got[1]['result']['protocolVersion'], '2025-06-18')
-        self.assertEqual(len(got[2]['result']['tools']), 8)
+        self.assertEqual(len(got[2]['result']['tools']), 10)
         self.assertTrue(got[3]['result']['isError'])
         self.assertEqual(p.stderr, '')
 

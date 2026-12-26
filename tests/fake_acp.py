@@ -2,8 +2,9 @@
 agentclientprotocol.com describes version 1. It needs no account and reaches nothing. What a message to it says decides
 what it does (see `turn`). FAKE_ACP_DIR holds its chats, so that another start can open them again, and `got.txt`, every
 line it was sent. FAKE_ACP_VERSION is what --version says: below 1.5.0 it knows no `acp`. FAKE_ACP_BE changes the start.
-`login`, `login --status` and `logout` go by the file signed_in there; cli.txt is every such call. With
-AGY_CLI_FORCE_FILE_TOKEN_STORAGE it is the file in_file instead, and a file named locked makes every chat need the right one."""
+`login`, `login --status` and `logout` go by the file signed_in there; cli.txt is every such call, and `models`. With
+AGY_CLI_FORCE_FILE_TOKEN_STORAGE it is the file in_file instead, and a file named locked makes every chat need the right one.
+Each chat keeps its model as agy does (<chat>.model). A model named in the file gone is offered no more."""
 import json
 import os
 import subprocess
@@ -15,6 +16,11 @@ from pathlib import Path
 DIR, BE = Path(os.environ['FAKE_ACP_DIR']), os.environ.get('FAKE_ACP_BE', '')
 VERSION = os.environ.get('FAKE_ACP_VERSION', '1.5.30')
 IN_FILE = os.environ.get('AGY_CLI_FORCE_FILE_TOKEN_STORAGE') == 'true'
+MODELS = [('gemini-4-neon-high', 'Gemini Neon (High)'), ('gemini-4-neon-low', 'Gemini Neon (Low)'), ('gemini-helium-low', 'Gemini Helium (Low)'),
+          ('gemini-helium-medium', 'Gemini Helium (Medium)'), ('gemini-pro-orchestrator', 'Orchestrator (Carbon)')]
+# how it was asked: about its file, and whether it could reach the session's bus, and so a keyring that asks for its password
+MODE = (' (file)' if IN_FILE else '') + (' (no bus)' if '/nonexistent' in os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')
+                                        and not {'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'GNOME_KEYRING_CONTROL'} & set(os.environ) else '')
 lock = threading.Lock()
 answers, stopped, ready, active = {}, {}, False, set()
 
@@ -129,6 +135,10 @@ def turn(rid, sid, text):
             end = 'cancelled'
         else:
             say(sid, f'You said {o.get("optionId") or o.get("outcome")}')
+    elif text == 'other model':  # it goes on with another one by itself
+        (DIR / f'{sid}.model').write_text('gemini-helium-low')
+        update(sid, 'config_option_update', configOptions=settings(sid))
+        say(sid, 'On another one')
     elif text in ('ask', 'ask and take it back'):
         got = ask(sid, 7)
         if text != 'ask':
@@ -175,6 +185,50 @@ def turn(rid, sid, text):
     send(id=rid, result={'stopReason': end})
 
 
+def offered():
+    gone = (DIR / 'gone').read_text().split() if (DIR / 'gone').exists() else []
+    return [(i, n) for i, n in MODELS if i.rpartition('-')[0] not in gone]
+
+
+def split(full):
+    base, _, effort = full.rpartition('-')
+    return (base, effort) if effort in ('low', 'medium', 'high') else (full, None)
+
+
+def runs(sid):
+    """The model a chat runs on. One that is gone: the first there is, as agy does it."""
+    f = DIR / f'{sid}.model'
+    now = f.read_text() if f.exists() else 'gemini-4-neon-high'
+    return now if now in [i for i, _ in offered()] else offered()[0][0]
+
+
+def settings(sid):
+    base, effort = split(runs(sid))
+    pick = lambda i, now, vals: {'id': i, 'category': i, 'type': 'select', 'currentValue': now, 'options': [{'value': v, 'name': v} for v in vals]}
+    levels = [e for b, e in (split(i) for i, _ in offered()) if b == base and e]
+    return [pick('model', base, dict.fromkeys(split(i)[0] for i, _ in offered()))] + ([pick('thought_level', effort, levels)] if levels else [])
+
+
+def opened(sid):
+    if BE == 'no models':
+        return {}
+    return {'models': {'currentModelId': runs(sid), 'availableModels': [{'modelId': i, 'name': n} for i, n in offered()]},
+            **({'configOptions': settings(sid)} if BE != 'old models' else {})}
+
+
+def choose(rid, sid, full, reply):
+    if (DIR / 'slow').exists():  # it takes until that file is gone
+        (DIR / 'choosing').write_text('')
+        while (DIR / 'slow').exists():
+            time.sleep(0.02)
+    if full not in [i for i, _ in offered()]:
+        return send(id=rid, error={'code': -32602, 'message': 'Unknown model ID'})
+    (DIR / f'{sid}.model').write_text(full)
+    if BE != 'old models':
+        update(sid, 'config_option_update', configOptions=settings(sid))
+    send(id=rid, result={'configOptions': settings(sid)} if reply else {})
+
+
 def chatter(sid):
     while True:
         update(sid, 'agent_message_chunk', content={'type': 'text', 'text': 'Any moment now'})
@@ -212,7 +266,7 @@ def handle(d):
         sid = f'sess/{len(list(DIR.glob("*.chat")))}'.replace('/', '_')
         (DIR / f'{sid}.chat').touch()
         active.add(sid)
-        send(id=rid, result={'sessionId': sid})
+        send(id=rid, result={'sessionId': sid, **opened(sid)})
     elif m in ('session/load', 'session/resume', 'session/prompt', 'session/close') and not (DIR / f'{sid}.chat').exists():
         send(id=rid, error={'code': -32002, 'message': f'Session not found: {sid}'})
     elif m in ('session/load', 'session/resume'):
@@ -223,7 +277,16 @@ def handle(d):
             kind, text = json.loads(line)
             update(sid, kind, content={'type': 'text', 'text': text})
             time.sleep(0.01)
-        send(id=rid, result={})
+        send(id=rid, result=opened(sid))
+    elif m == 'session/set_model' and BE != 'no models':
+        choose(rid, sid, p['modelId'], False)
+    elif m == 'session/set_config_option' and BE not in ('no models', 'old models'):
+        base, effort = split(runs(sid))
+        if p['configId'] == 'thought_level':
+            return choose(rid, sid, f"{base}-{p['value']}", True)
+        has = [i for i, _ in offered() if split(i)[0] == p['value']]
+        same = f"{p['value']}-{effort}"
+        choose(rid, sid, same if same in has else (has or [p['value']])[-1], True)
     elif m == 'session/prompt' and p['prompt'][0]['text'] == 'flood':  # and takes in nothing
         while True:
             send(id=rid, method='terminal/create', params={})
@@ -247,13 +310,17 @@ def main():
     signed = DIR / ('in_file' if IN_FILE else 'signed_in')
     if sys.argv[1:2] in (['login'], ['logout']):
         with open(DIR / 'cli.txt', 'a', encoding='utf-8') as f:
-            f.write(' '.join(sys.argv[1:]) + (' (file)' if IN_FILE else '') + '\n')
+            f.write(' '.join(sys.argv[1:]) + MODE + '\n')
         print('a code nobody may keep: 12345')
         if sys.argv[2:3] == ['--status']:
             sys.exit(0 if signed_in() else 1)
         if sys.argv[1] == 'login':
             return signed.write_text('')
         return signed.unlink(missing_ok=True)
+    if sys.argv[1:] == ['models']:
+        with open(DIR / 'cli.txt', 'a', encoding='utf-8') as f:
+            f.write('models' + MODE + '\n')
+        return print('Fetching available models...\n' + '\n'.join(f'{i}\t{n}' for i, n in offered()))
     if sys.argv[1:2] != ['acp'] or tuple(int(x) for x in VERSION.split('.')) < (1, 5, 0):
         sys.exit('unknown command')
     if BE == 'stuck':  # it does not even go when its input ends

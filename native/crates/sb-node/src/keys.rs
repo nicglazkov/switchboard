@@ -698,7 +698,8 @@ mod handover {
     use std::time::Duration;
     pub const TAKES_IT: Duration = Duration::from_millis(1500);
     pub const WORKS_FOR: Duration = Duration::from_millis(400);
-    pub const REACHES_IN: Duration = Duration::from_secs(5);
+    // (opening the endpoint counts too, and a Windows that turns its WMI question down takes 5 seconds to say so)
+    pub const REACHES_IN: Duration = Duration::from_secs(10);
     pub const RESTS: Duration = Duration::from_millis(600);
     pub const TRIES_AGAIN: Duration = Duration::from_secs(1);
 }

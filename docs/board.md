@@ -73,6 +73,34 @@ the chat was last active.
 When a computer hasn't reported for 45 seconds, its cards turn gray and say how old their state is, such as
 "As of 2m ago".
 
+### Sub-chats
+
+A chat can start other chats to help it, and you can start one yourself from the button at the top right of a
+chat. They show under the chat they belong to, joined to it by thin lines, one row each: the provider's mark, the
+chat's name and how it's doing. In a narrow column a dot stands in for the word "working".
+
+At most three show: first the ones that need you, then the ones at work, then the newest. In a small window it's one.
+The line above them has the counts and folds the group, and the board remembers that for each chat. Once none of them
+needs you or works, they fold on their own.
+
+**Show all** opens a list of all of them beside the board. Search it, or choose **Needs you**, **Working** or
+**Done**. Click one to see its details, and go back to the same place in the list. The arrow keys, ++enter++ and
+++esc++ work there too. The chat's details and the button at its top right open the same list.
+
+A sub-chat that asks you something also gets a card in **Needs you**, with a line saying which chat it came from.
+Click that line to go to that chat. When the chat above needs you too, the sub-chat has only that card. When more than
+two from the same chat ask, two have a card, and a line such as **18 more from Release notes** opens the list with the
+rest. One on a computer that's offline has no card: it's part of that line, or a row under its chat.
+
+When a chat wants a sub-chat that wouldn't follow its rules, or that would work outside its folder, Switchboard asks
+you first. The chat's card in **Needs you** says which agent, model and folder it would be and why you're asked, and
+has the buttons **Start it anyway** and **Don't start**. The same question shows in the chat's details and at the top
+of the open chat. The chat can keep working while it waits for your answer. Once you've answered on one computer,
+the question is gone from the others too. See [what a sub-chat may do](features/chats-sent-by-claude.md).
+
+A sub-chat can run on another computer than its parent. If the parent isn't on the board anymore, the sub-chat
+shows as a chat of its own.
+
 ### The top line
 
 Above the grid, one line tells you what to look at first. Switchboard picks the first of these that applies:
@@ -81,9 +109,12 @@ Above the grid, one line tells you what to look at first. Switchboard picks the 
 2. A big chat that goes cold within 5 minutes, with **Reply now**, which selects that chat.
 3. Usage that is climbing much faster than usual.
 4. A 5-hour window at 80% or more, or a week that is on pace to run out.
-5. How the week is going.
+5. A chat that needs you on a computer that's offline. The line says so.
+6. How the week is going.
 
-The last three are about your plan and have no button. The details are under the **Week** meter at the top of
+"3 more need you too" counts chats on an offline computer as well, like the red number on the **Board** tab.
+
+The lines about your plan have no button. The details are under the **Week** meter at the top of
 the window and in **Settings**, under **Budget**. When none applies, the line says "Nothing needs you right
 now."
 
@@ -94,7 +125,7 @@ The label at the left of a row shows:
 - The computer's name, with an arrow that folds the row and a window button that opens the row in a window of
   its own.
 - Its system and chat count, for example "macOS, 4 chats". A computer that can't be reached says **Offline**,
-  and its chats reappear when it's back.
+  and its chats reappear when it's back. A line such as **2 need you** leads to the ones there that wait for you.
 - How much memory Claude is using on that computer.
 - The tools the computer reports, when it reports any.
 - **New terminal**, which starts a new chat on that computer.

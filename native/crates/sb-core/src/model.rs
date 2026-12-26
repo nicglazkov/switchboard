@@ -308,6 +308,14 @@ pub struct Session {
     /// Claude started this chat (the server's `started_by`), not you. False from a server that does not say.
     #[serde(default)]
     pub by_claude: bool,
+    /// The chat it belongs to ("machine:sid"): a sub-chat, whoever started it.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// The chat it was handed over from, and the one it was handed over to.
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub went_to: Option<String>,
     /// The account it runs on (None: the default one).
     #[serde(default)]
     pub account: Option<String>,
@@ -344,6 +352,12 @@ pub struct Session {
     /// What it needs, shaped by kind, as the agent built it (None on older servers: `ask_now` falls back to `needs`).
     #[serde(default)]
     pub ask: Option<crate::ask::Ask>,
+    /// What the server asks about the chats this one wants to start or write to, the oldest first.
+    #[serde(default)]
+    pub starts: Vec<crate::startask::StartAsk>,
+    /// That is all it waits for: the chat itself asked nothing, and may be working.
+    #[serde(default)]
+    pub starts_only: bool,
     /// A chat started this one (run_on): who sent it. None: the person's own chat.
     #[serde(default)]
     pub sent: Option<Sent>,
@@ -616,7 +630,7 @@ impl Session {
     /// It asked something and its cache has since gone cold (Switchboard stops a chat only once it has), so the
     /// answer re-reads the whole chat. Said beside "Needs you", never instead of it.
     pub fn asked_cold(&self, now: f64) -> bool {
-        self.asked() && (self.is_cold(now) || self.stopped())
+        self.asked() && !self.starts_only && (self.is_cold(now) || self.stopped())
     }
     /// The server lists it as stopped (not merely a row with no process named, which older rows and tests have).
     fn stopped(&self) -> bool {
@@ -695,12 +709,32 @@ impl Session {
     /// Like any chat's need, it lasts a day: after that the task is back in the "Sent by Claude" line, where its row
     /// still says it waits (`sent_waits`).
     pub fn sent_asks(&self, now: f64) -> bool {
-        self.is_sent() && (self.held || (self.lamp(now) == Lamp::Wait && self.status.as_deref() == Some("waiting")))
+        self.is_sent() && (self.held || (self.lamp(now) == Lamp::Wait && self.at_prompt()))
     }
 
     /// A sent task stopped at a prompt (or with a message held), however long ago: the truth its row tells.
     pub fn sent_waits(&self) -> bool {
-        self.is_sent() && (self.held || (self.asked() && self.status.as_deref() == Some("waiting")))
+        self.is_sent() && (self.held || (self.asked() && self.at_prompt()))
+    }
+
+    /// Only the person can move it on: it stands at a prompt, or the server asks about it.
+    fn at_prompt(&self) -> bool {
+        self.status.as_deref() == Some("waiting") || !self.starts.is_empty()
+    }
+
+    /// It works on while the question about another chat waits.
+    pub fn works_on(&self) -> bool {
+        self.starts_only && self.status.as_deref() == Some("busy")
+    }
+
+    /// It writes right now, also while a question about another chat waits.
+    pub fn working(&self, now: f64) -> bool {
+        self.lamp(now) == Lamp::Run || self.works_on()
+    }
+
+    /// Since when it waits for the person.
+    pub fn waits_since(&self) -> f64 {
+        self.starts.first().filter(|a| self.starts_only && a.asked > 0.0).map_or(self.active, |a| a.asked)
     }
 
     /// Where a sent task stands (None for the person's own chat).
@@ -769,6 +803,9 @@ impl Session {
         if self.held || !self.asked() {
             return None;
         }
+        if self.starts_only {
+            return self.needs.clone();
+        }
         let need = self.needs.as_deref().map(|n| match max {
             Some(m) => clip(n, m),
             None => n.to_string(),
@@ -787,7 +824,7 @@ impl Session {
     /// A parked chat can still be answered, so this does not go by the lamp.
     pub fn ask_now(&self, _now: f64) -> Option<crate::ask::Ask> {
         // (Antigravity's questions are answered on its own page, with its own answers)
-        if self.held || !self.asked() || self.is_antigravity() {
+        if self.held || !self.asked() || self.is_antigravity() || self.starts_only {
             return None;
         }
         Some(self.ask.clone().unwrap_or_else(|| crate::ask::Ask::open(self.needs.as_deref())))
@@ -844,6 +881,8 @@ impl Session {
                 .t(" tokens. ")
                 .b("Start fresh")
                 .t(" carries your notes and that message into a new chat.");
+        } else if let Some(a) = self.starts.first().filter(|_| self.starts_only) {
+            r.t(&format!("It {}. That waits for your answer.", a.title().replacen('W', "w", 1)));
         } else if self.asked() {
             r.t(&format!("{who} asked something and is waiting for your answer"));
             if self.url.is_some() {
@@ -1077,6 +1116,8 @@ pub struct Replaced {
     pub url: Option<String>,
     pub bg_id: Option<String>,
     pub reaped: Option<Reaped>,
+    pub agent: Option<String>,
+    pub account: Option<String>,
 }
 
 impl Replaced {
@@ -1099,6 +1140,7 @@ impl Replaced {
             Some("same-topic") => "A newer chat picked up the same topic".into(),
             Some("handoff") => "A newer chat started from its handoff".into(),
             Some("compacted") => "Compacted with its thread into a fresh chat".into(),
+            Some("handover") => "Went on with another model".into(),
             Some("linked") => "You linked a newer chat to it".into(),
             Some("continued") => match &self.by_machine {
                 Some(m) => format!("Continued on {}", label_of(m).unwrap_or_else(|| m.clone())),
@@ -1402,6 +1444,9 @@ pub struct Snapshot {
     /// Something to bring up about the optional settings.
     #[serde(default)]
     pub optional: Option<crate::api::ApiOptional>,
+    /// What the server can do that an older one can't.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 fn root_label(root: &str) -> String {
@@ -1608,11 +1653,21 @@ pub fn session_at(
         _ => 0,
     };
     let stale = !held && s.stale.unwrap_or(idle > if open { STALE_OPEN } else { STALE_CLOSED });
+    let key = format!("{}:{}", m.name, s.sid);
+    // The row's line is the first question's own unless the chat waits for something itself.
+    let starts: Vec<_> = s.asks.iter().filter_map(|q| crate::startask::StartAsk::from_api(q, offset)).collect();
+    let hint = s.asks.iter().find(|q| starts.first().is_some_and(|a| a.id == q.id)).and_then(|q| q.hint.as_deref());
+    let starts_only = activity == Activity::Needs && s.ask.is_none() && hint.is_some() && hint == s.needs.as_deref();
+    let needs = if starts_only {
+        starts.first().map(|a| a.title())
+    } else {
+        text_field(s.needs.as_deref().filter(|n| hint != Some(*n)), 300)
+    };
     Session {
         machine: m.name.clone(),
         machine_label: label.to_string(),
         sid: s.sid.clone(),
-        key: format!("{}:{}", m.name, s.sid),
+        key: key.clone(),
         title: names::plain(&raw_title),
         raw_title,
         tag_kind: names::tag_kind(tag.as_deref()),
@@ -1654,6 +1709,9 @@ pub fn session_at(
         cut: cut_by_restart(alive(s.kind.as_deref(), status), active, local(m.boot)),
         chrome_missing: s.chrome_missing.unwrap_or(false),
         by_claude: s.started_by.as_deref() == Some("claude"),
+        parent: s.parent.as_ref().and_then(|p| p.key()).filter(|k| *k != key),
+        from: s.link.as_ref().and_then(|l| l.from.as_ref()?.key()).filter(|k| *k != key),
+        went_to: s.link.as_ref().and_then(|l| l.to.as_ref()?.key()).filter(|k| *k != key),
         group: s.group.clone().filter(|g| !g.is_empty()),
         reaped: Reaped::from_api(s.reaped.as_ref()),
         thread: s.thread.clone().filter(|t| !t.is_empty()),
@@ -1665,10 +1723,13 @@ pub fn session_at(
         account: s.account.clone().filter(|a| !a.trim().is_empty()),
         agent: s.agent.clone().filter(|a| !a.trim().is_empty() && a != "claude"),
         queued: s.queued.unwrap_or(0),
-        needs: text_field(s.needs.as_deref(), 300),
+        needs,
+        starts,
+        starts_only,
         suggested_reply: text_field(s.suggested_reply.as_deref(), 200),
         ask: s.ask.as_ref().map(|a| crate::ask::Ask::from_api(a, s.needs.as_deref())),
-        sent: s.sent.as_ref().map(|x| Sent {
+        // A sub-chat is a chat of its own under its parent, never one of the "Sent by Claude" tasks.
+        sent: s.sent.as_ref().filter(|_| s.parent.as_ref().and_then(|p| p.key()).is_none()).map(|x| Sent {
             machine: x.machine.clone().filter(|m| !m.is_empty()),
             label: x
                 .label
@@ -1718,6 +1779,8 @@ pub fn replaced(r: &ApiReplaced, m: &ApiMachine, label: &str, root_lbl: &str) ->
         url: r.url.clone().filter(|u| !u.is_empty()),
         bg_id: r.bg_id.clone().filter(|u| !u.is_empty()),
         reaped: Reaped::from_api(r.reaped.as_ref()),
+        agent: r.agent.clone(),
+        account: r.account.clone(),
     }
 }
 
@@ -1783,6 +1846,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
         .collect();
     let s = &raw.summary;
     Snapshot {
+        features: raw.features.clone(),
         machines,
         plan: Plan {
             week: s.seven_day,
@@ -1810,6 +1874,7 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
 impl Snapshot {
     pub fn empty() -> Snapshot {
         Snapshot {
+            features: Vec::new(),
             machines: Vec::new(),
             plan: Plan::default(),
             fetched_at: 0.0,
@@ -2133,6 +2198,34 @@ mod tests {
         session(&a, &m, "Studio", "Claude", NOW)
     }
 
+    /// A chat that wants to start another one: the server's question is the row's only need, or stands beside the
+    /// chat's own.
+    #[test]
+    fn a_question_about_a_sub_chat_stands_on_its_own() {
+        let hint = "Wants to start a Codex chat. To answer, open the newest Switchboard app on a computer.";
+        let at = |needs: &str, status: &str| {
+            let raw = serde_json::json!({"sid": "s1", "title": "Ship it", "kind": "background", "status": status,
+                "activity": "needs", "needs": needs, "active": NOW - 7200.0, "mtime": NOW - 7200.0, "ctx": 40000,
+                "cache": "cold", "cold_at": 1.0, "asks": [{"id": "own-1", "kind": "permission"},
+                    {"id": "q-1", "by": "switchboard", "asked": NOW - 300.0, "hint": hint, "about": {"do": "start",
+                        "agent": "codex", "on": "Studio", "folder": "work", "why": [{"text": "Rules.", "items": []}]}}]});
+            let m = ApiMachine { name: "studio".into(), ..Default::default() };
+            session(&serde_json::from_value(raw).unwrap(), &m, "Studio", "Claude", NOW)
+        };
+        let s = at(hint, "busy");
+        assert_eq!((s.starts.len(), s.starts_only, s.works_on()), (1, true, true));
+        assert!(s.needs_you(NOW) && !s.asked_cold(NOW));
+        assert_eq!(s.ask_now(NOW), None, "no second card with a box to type in");
+        assert_eq!(s.phrase(NOW), "Wants to start a Codex chat");
+        assert_eq!(s.waits_since(), NOW - 300.0);
+        assert_eq!(crate::actions::suggest(&s, NOW).pick, None, "it works, so nothing is suggested");
+        // The chat waits for something of its own as well: both show.
+        let s = at("Allow it to run npm install?", "waiting");
+        assert_eq!((s.starts.len(), s.starts_only, s.works_on()), (1, false, false));
+        assert_eq!(s.ask_now(NOW).unwrap().summary, "Allow it to run npm install?");
+        assert_eq!(s.waits_since(), NOW - 7200.0);
+    }
+
     #[test]
     fn folders_outside_the_claude_folder_read_nicely() {
         let at = |folder: &str| {
@@ -2256,11 +2349,11 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_computer_has_antigravity_only_once_it_was_tried_there() {
-        for (os, there) in [("mac", true), ("linux", true), ("windows", crate::talk::AGY_ON_WINDOWS)] {
+    fn every_system_has_antigravity() {
+        for os in ["mac", "linux", "windows"] {
             let raw = serde_json::json!({"machines": [{"name": "tower", "os": os, "antigravity": {"state": "ok"}}]});
             let snap = normalize(&serde_json::from_value(raw).unwrap(), NOW);
-            assert_eq!(snap.antigravity_on(), there, "{os}");
+            assert!(snap.antigravity_on(), "{os}");
         }
     }
 

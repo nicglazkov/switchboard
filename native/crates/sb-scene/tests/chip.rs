@@ -158,6 +158,7 @@ fn harbor(needs: bool) -> Harbor {
         agent: Agent::Claude,
         computer: on.into(),
         doing,
+        under: None,
     };
     Harbor {
         computers: vec![computer("a", Kind::Home), computer("b", Kind::Laptop)],

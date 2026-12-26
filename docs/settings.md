@@ -197,7 +197,7 @@ page.
 |---|---|---|---|
 | **About this computer** | **Rename** | The name it was added with | Changes the name shown on the board. Its **Id** never changes |
 | **Agents** | **Install**, **Update**, **Sign in** | | Installs, updates or signs in to Claude Code, Codex and Antigravity on that computer, in a terminal tab. Install and Update show the command first, and ask when chats are running there |
-| **Agents** | **Google Antigravity chats** | Off | Starts and follows chats with Google's Antigravity, on all your computers. Windows computers aren't offered yet. When you turn it off, Antigravity chats stay in the list but take no new messages. A running answer goes on, but any question it asks gets a no. Messages that already wait in a chat still go out |
+| **Agents** | **Google Antigravity chats** | Off | Starts and follows chats with Google's Antigravity, on all your computers. A Windows computer has to be linked with the node for this, because SSH can't use its sign-in. When you turn it off, Antigravity chats stay in the list but take no new messages. A running answer goes on, but any question it asks gets a no. Messages that already wait in a chat still go out |
 | **Claude folder** | **Choose**, **Type a path** | Not picked, so chats start in the home folder | Sets where new chats start on that computer |
 | **Beyond the Claude folder** | **Anywhere in home** | On | Lets chats and Files use any folder in that computer's home folder. Claude still asks before it works in a folder for the first time |
 | **Capabilities** | **Let Auto send work here** | | Lets Auto count this computer in, with the tools Switchboard found there |
@@ -246,9 +246,23 @@ See [Updates](updates.md) and [Install Switchboard](install.md).
 |---|---|
 | **Check now** | Looks for a new version of the app now. The app also checks on its own once a day |
 | **Try it again** | Offers a version again after it was rolled back because it didn't start |
+| **Keep model notes up to date** | Lets the home computer look for newer [model notes](#model-notes) once a day. On unless you turn it off |
 
 Updates never change your settings or what you chose when you set Switchboard up. A build that can't update
 itself says so here. See [Updates](updates.md).
+
+## Model notes {#model-notes}
+
+The notes on what each model is good and bad at come with the home computer's software. Once a day the home computer also
+looks for newer ones and fetches one public file from GitHub:
+
+`https://raw.githubusercontent.com/nicglazkov/switchboard/model-notes/v1/model_notes.json`
+
+The request says nothing about you, your computers or the models you use. A file that is damaged, too big or older than
+the last one is ignored.
+
+To turn the daily look off, open **Settings**, then **Updates**, and switch off **Keep model notes up to date**. The notes
+the home computer has stay. The switch isn't there while the home computer runs a version that doesn't know it.
 
 ## About
 

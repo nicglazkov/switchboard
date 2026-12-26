@@ -3,9 +3,15 @@ import io, os, time, unittest
 from pathlib import Path
 from unittest import mock
 from tests.test_acp_chats import ChatBase, WIN
-from tests.test_rpc import RpcBase, NOW
+from tests.test_rpc import RpcBase, NOW, fresh_sb
 
 ME = 'antigravity'
+
+
+def fake_models():
+    import ast
+    src = (Path(__file__).with_name('fake_acp.py')).read_text(encoding='utf-8')
+    return next(ast.literal_eval(n.value) for n in ast.parse(src).body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) == 'MODELS')
 
 
 class FindTest(RpcBase):
@@ -74,6 +80,46 @@ class FindTest(RpcBase):
         self.sb.option = lambda key: True
         self.assertTrue(self.sb.rpc({'verb': 'agent_install', 'agent': ME}, time.time(), agents=[])['ok'], 'so it can be installed again')
 
+
+    @unittest.skipIf(WIN, 'macOS marks a download, and the paths in its scripts start with /')
+    def test_the_mark_of_a_download_that_nobody_opened(self):
+        real, wrapper, linked = self.tmp / 'cask' / 'antigravity', self.tmp / 'cask' / 'wrap' / 'agy', self.tmp / 'bin' / 'agy'
+        wrapper.parent.mkdir(parents=True)
+        linked.parent.mkdir(parents=True, exist_ok=True)
+        real.write_bytes(bytes([0xcf, 0xfa]) + b'program')
+        wrapper.write_text(f'#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE="true" exec "{real}"  "$@"\n')  # as Homebrew writes it
+        linked.write_text(wrapper.read_text())
+        marks = {}
+        with mock.patch.object(self.sb, 'ON_MAC', True), mock.patch.object(self.sb, '_mac_mark', lambda p: marks.get(os.path.basename(p))):
+            for mark, held in ((None, False), ('0381;6b2ec774;;5C52D52A', True), ('03c1;6b2ec774;;5C52D52A', False), ('01c1;0;;', False), ('', True), ('odd', True)):
+                marks['antigravity'] = mark
+                self.assertEqual([self.sb._mac_held(str(p)) for p in (real, wrapper, linked)], [held] * 3, mark)
+            self.assertTrue(self.sb._mac_held(str(self.tmp / 'gone')), 'when nobody can tell, it is not started')
+            with mock.patch.object(self.sb, 'ON_MAC', False):
+                self.assertFalse(self.sb._mac_held(str(real)))
+
+    def test_one_that_macos_would_ask_about_is_never_started_by_itself(self):
+        self.put(self.own, '1.6.4')
+        self.sb.option = lambda key: True
+        held, begun = [True], []
+        with mock.patch.object(self.sb, '_mac_held', lambda exe: held[0]), mock.patch.object(self.sb, 'agy_look_soon', begun.append), \
+                mock.patch.object(self.sb, 'agy_check'), mock.patch.object(self.sb, 'agy_models_look'):
+            for _ in range(2):
+                w = self.sb.agy_or_nothing(time.time())[ME]
+                self.assertEqual((w['state'], w.get('held')), ('unknown', True))
+            self.sb.agy_look()
+            for go in (lambda: self.sb.agy_sure(time.time()), lambda: self.sb.agy_client('.')):
+                with self.assertRaisesRegex(Exception, 'run agy once and choose Open'):
+                    go()
+            self.assertEqual((self.asked, begun), ([], []))
+            again = lambda: self.sb.rpc({'verb': 'accounts', 'account': ME, 'refresh': True}, time.time(), agents=[])[ME]
+            self.assertEqual(again()['state'], 'ok', 'a person asked')
+            self.assertEqual((self.sb.agy_or_nothing(time.time() + self.sb.AGY_KEEP_S + 1)[ME]['state'], len(begun)), ('ok', 1), 'it ran, so it may')
+            os.utime(self.own, (NOW, NOW))  # updated: it may ask again
+            self.assertEqual(self.sb.agy_or_nothing(time.time())[ME].get('held'), True)
+            held[0] = False  # opened by its owner
+            self.sb.agy_look()
+            self.assertEqual(self.sb.agy_or_nothing(time.time())[ME]['state'], 'ok')
 
     def test_a_stuck_one_never_holds_up_the_list(self):
         import subprocess
@@ -316,6 +362,36 @@ class SetupTest(RpcBase):
                 (self.tmp / 'other' / 'claude').symlink_to(self.tmp / 'nowhere')
             self.assertIs(here(), True, 'in another folder of the PATH')
 
+    def test_a_new_download_of_claude_or_codex_is_not_started_by_itself(self):
+        self.sb = fresh_sb(self.tmp)  # with the real run_claude_cmd
+        exe, claude, ran = self.put('codex', 'x/codex', None), self.put('codex', 'x/claude', None), []
+        def run(argv, **kw):
+            ran.append('codex')
+            return mock.Mock(returncode=0, stdout='codex-cli 0.180.0')
+        def out(argv, timeout, **kw):
+            ran.append(' '.join(argv[1:]))
+            return 0, '2.1.300 (Claude Code)' if '--version' in argv else '[]'
+        with mock.patch.object(self.sb, '_codex_candidates', return_value=[str(exe)]), mock.patch.object(self.sb, 'IS_WIN', False), \
+                mock.patch.object(self.sb.subprocess, 'run', run), mock.patch.object(self.sb, '_claude_exe', return_value=str(claude)), \
+                mock.patch.object(self.sb, '_run_to_file', out), mock.patch.object(self.sb, 'run_tree', lambda *a, **k: ran.append('usage')), \
+                mock.patch.object(self.sb, '_mac_held', return_value=True):
+            there = lambda: self.sb.setup_or_nothing(time.time(), self.sb.claude_version())['agent_setup']
+            held = {'here': True, 'held': True, 'version': None, 'update': None}
+            self.assertEqual(there(), {'claude': held, 'codex': held})
+            self.assertFalse(self.sb.agents_known(self.sb._account_agents(self.sb.ACCOUNT_DEFAULT)))
+            self.assertRaises(self.sb.ClaudeHeld, self.sb.ask_account_usage)
+            self.assertRaises(self.sb.ClaudeHeld, self.sb.run_claude_opus, 'text', 'system')
+            self.assertFalse(self.sb.wake_launcher(run=lambda *a: ran.append('wake')))
+            self.assertEqual((ran, self.sb.codex_exe()), ([], None))
+            for agent, v in (('claude', '2.1.300'), ('codex', '0.180.0')):
+                self.assertEqual(self.ask('accounts', agent=agent, refresh=True)['agent_setup'][agent]['version'], v, 'a person asked')
+            self.assertEqual(self.sb.codex_exe(), str(exe))
+            for p in (exe, claude):  # an update of one that ran here: macOS may know it, and its chats must not go blank
+                os.utime(p, (5, 5))
+            self.sb._CODEX_PROBE.clear()
+            self.assertEqual([there()[a]['version'] for a in ('claude', 'codex')], ['2.1.300', '0.180.0'])
+            self.assertTrue(self.sb.agents_known(self.sb._account_agents(self.sb.ACCOUNT_DEFAULT)))
+
     def test_one_that_is_slow_says_so_and_is_asked_again_on_a_press(self):
         import subprocess
         exe, said = self.put('codex', 'x/codex', None), {'codex': None, 'claude': None}
@@ -402,7 +478,9 @@ class VersionTest(RpcBase):
 class SwitchTest(RpcBase):
     def test_a_server_turns_it_on_and_off(self):
         ask = lambda **o: self.sb.rpc({'verb': 'list', 'options': o}, NOW, agents=[])
-        with mock.patch.object(self.sb, 'agy_find', return_value=('agy', '1.6.4')):
+        with mock.patch.object(self.sb, 'agy_find', return_value=('agy', '1.6.4')), mock.patch.dict(os.environ):
+            for k in ('SSH_CONNECTION', 'SSH_CLIENT'):  # the tests themselves may run over ssh
+                os.environ.pop(k, None)
             self.assertNotIn(ME, ask())
             r = ask(acp_chats=True, acp_cards=True)
             self.assertEqual(r[ME], {'state': 'ok', 'version': '1.6.4', 'need': '1.5.28', 'signed_in': None, 'checked': None,
@@ -468,7 +546,8 @@ class SignInTest(ChatBase):
         (self.fake / 'signed_in').write_text('')
         self.assertEqual(self.ok('accounts', account=ME)[ME]['state'], 'signed_out')
         self.assertEqual(self.ok('accounts', account=ME, refresh=True)[ME]['state'], 'ok')
-        self.assertEqual(self.ran(), ['login --status'] * 2)
+        self.assertEqual(self.ran(), ['login --status'] * 2 + ['models'])
+        self.assertEqual(self.ok('accounts', account=ME)[ME]['models'], [{'id': i, 'label': n} for i, n in fake_models()])
         for f in (self.tmp).rglob('*'):
             if f.is_file() and self.fake not in f.parents:
                 self.assertNotIn(b'12345', f.read_bytes(), f'what it printed is in {f.name}')
@@ -491,7 +570,14 @@ class SignInTest(ChatBase):
         with mock.patch.dict(os.environ, SSH_CONNECTION='192.0.2.1 1 192.0.2.2 22'):
             with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(self.sb, 'agy_find', lambda *a: ('agy', '1.6.4')):
                 say(1)
-                self.assertEqual(self.state(), ('ok', None))
+                self.assertEqual(self.state(), ('signed_out', None))
+                with self.assertRaises(self.sb.RpcError) as e:  # before a chat starts
+                    self.sb.agy_sure(time.time())
+                self.assertIn('Link this computer with the Switchboard node', str(e.exception))
+                with mock.patch.object(self.sb, '_agy_shut', lambda: False):
+                    say(0)
+                    self.assertEqual(self.state(), ('ok', True))
+                self.assertEqual(self.state(), ('signed_out', None), 'who is signed in at the computer is not over SSH')
                 say(0)
                 say(1)
                 self.assertEqual(self.state(), ('ok', True))
@@ -504,10 +590,11 @@ class SignInTest(ChatBase):
 
     def test_in_and_out_in_a_terminal(self):
         self.assertEqual(self.term('account_login', method='device'), 0)
-        self.assertEqual(self.ran(), ['login --no-browser', 'login --status'])
+        self.assertEqual(self.ran(), ['login --no-browser', 'login --status', 'models'])
         self.assertEqual(self.state(), ('ok', True))
         self.assertEqual(self.term('account_logout'), 0)
-        self.assertEqual(self.ran()[2:], ['logout', 'login --status'])
+        self.assertEqual(self.ran()[3:], ['logout', 'login --status'])
+        self.assertNotIn('models', self.sb.agy_wire(time.time()))  # signed out: nothing is offered
         self.assertEqual(self.state(), ('signed_out', False))
         self.assertFalse(self.rpc('account_login', account=ME, method='console')['ok'])
         self.assertFalse(self.rpc('account_key', account=ME, key='k')['ok'])
@@ -563,7 +650,7 @@ class InFileTest(SignInTest):
     def test_someone_signed_in_through_the_keyring_stays_with_it(self):
         self.put('signed_in', 'in_file')
         self.assertEqual(self.check(), 'ok')
-        self.assertEqual(self.ran(), ['login --status'])
+        self.assertEqual(self.ran(), ['login --status', 'models'])
         self.assertNotIn(self.sb.AGY_IN_FILE, self.sb.agy_env())
 
     def test_a_chat_uses_the_file_when_the_keyring_says_no(self):
@@ -587,7 +674,7 @@ class InFileTest(SignInTest):
             self.ok('say', sid=sid, text='more')
             self.quiet(sid)
         self.assertEqual(self.sb.agy_env().get(self.sb.AGY_IN_FILE), 'true')
-        self.assertEqual(self.ran(), ['login --status', 'login --status (file)'] * 2)
+        self.assertEqual(self.ran(), ['login --status', 'login --status (file)', 'models (file)', 'login --status', 'login --status (file)'])
 
     def test_an_agy_that_ignores_it_is_signed_out(self):
         self.put('locked')
@@ -599,14 +686,14 @@ class InFileTest(SignInTest):
 
     def test_signing_in_goes_to_the_file_only_when_the_keyring_is_no_use(self):
         self.assertEqual(self.term('account_login', method='device'), 0)
-        self.assertEqual(self.ran(), ['login --no-browser (file)', 'login --status', 'login --status (file)'])
+        self.assertEqual(self.ran(), ['login --no-browser (file)', 'login --status', 'login --status (file)', 'models (file)'])
         self.assertEqual(self.state(), ('ok', True))
         self.assertEqual(self.term('account_logout'), 0)
-        self.assertEqual(self.ran()[3:], ['logout (file)', 'login --status', 'login --status (file)'])
+        self.assertEqual(self.ran()[4:], ['logout (file)', 'login --status', 'login --status (file)'])
         self.assertEqual(self.state(), ('signed_out', False))
         self.linux(True, keyring=True)
         self.assertEqual(self.term('account_login', method='device'), 0)
-        self.assertEqual(self.ran()[6:], ['login --no-browser', 'login --status'])
+        self.assertEqual(self.ran()[7:], ['login --no-browser', 'login --status', 'models'])
 
     def test_a_check_ends_in_time(self):
         import subprocess

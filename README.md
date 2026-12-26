@@ -134,5 +134,7 @@ See [Building and releasing](https://nicglazkov.github.io/switchboard/building/)
 
 ## License
 
-[GNU AGPL-3.0](LICENSE). Switchboard is not made by or affiliated with Anthropic. Claude and Claude Code are
-trademarks of Anthropic.
+[GNU AGPL-3.0](LICENSE).
+
+Claude and Claude Code are trademarks of Anthropic. OpenAI, ChatGPT and Codex are trademarks of OpenAI. Google,
+Gemini and Antigravity are trademarks of Google LLC. Switchboard is not made by, affiliated with or endorsed by any of them.

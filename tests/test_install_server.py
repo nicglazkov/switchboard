@@ -6,7 +6,7 @@ first on PATH, and the stand-in server listens on a free port of its own."""
 import hashlib, html, http.server, json, os, plistlib, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import unittest, urllib.request
 from pathlib import Path
-from tests import no_tasks
+from tests import no_tasks, temproot
 from tests.helpers import free_port
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,6 +93,7 @@ class Scripts(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-install-')).resolve() / self.FOLDER
+        self.addCleanup(self.cleanup)
         self.home = self.tmp / 'home'
         self.fake = self.tmp / 'bin'
         self.home.mkdir(parents=True)
@@ -111,11 +112,13 @@ class Scripts(unittest.TestCase):
                         LANG='C', DBUS_SESSION_BUS_ADDRESS='unix:path=/nowhere', SWITCHBOARD_CGROUP='/dev/null', SWITCHBOARD_APPLICATIONS=str(self.tmp / 'Applications'), SB_TEST_PORT=str(self.port), SWITCHBOARD_INSTALL_CHECK_URL=self.url,
                         SWITCHBOARD_RETRY_SLEEP='0.01', FAKE_LOG=str(self.tmp / 'calls.log'),
                         # no test reaches a hub that really runs on this computer: nothing listens on this port
-                        SWITCHBOARD_HUB_URL=f'http://127.0.0.1:{free_port()}', SWITCHBOARD_HUB_WAIT='1')
-        self.addCleanup(self.cleanup)
+                        SWITCHBOARD_HUB_URL=f'http://127.0.0.1:{free_port()}', SWITCHBOARD_HUB_WAIT='1',
+                        **{k: v for k, v in ((temproot.MARK, os.environ.get(temproot.MARK)), (temproot.BOX, str(self.tmp.parent))) if v})
 
     def cleanup(self):
-        for f in (self.share / 'run').glob('*.pid') if (self.share / 'run').is_dir() else []:
+        """Also what no pid file names: a script that was cut short can go on, and start the server after this."""
+        temproot.stop(os.environ.get(temproot.MARK), str(self.tmp.parent))
+        for f in (self.share / 'run').glob('*.pid') if not sys.platform.startswith('linux') and (self.share / 'run').is_dir() else []:
             try:
                 os.kill(int(f.read_text().strip()), signal.SIGKILL)
             except (OSError, ValueError):
@@ -1273,6 +1276,19 @@ class Checksums(Scripts):
         self.assertIn('No SHA-256 to check it against', out)
         self.assertIn('the kit did not unpack', out)
         self.assertFalse(self.share.exists())
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'only Linux shows what a program was started with')
+class Leftovers(Installs):
+    def test_nothing_of_a_box_runs_on_after_its_test(self):
+        code, out = self.install('1.0.0', '--hub-binary', self.hub('A'))
+        self.assertEqual(code, 0, out)
+        box = lambda: [p for p in temproot._others() if temproot._env(p).get(temproot.BOX) == str(self.tmp.parent)]
+        self.assertGreaterEqual(len(box()), 2, 'the server and the hub have the mark')
+        for f in (self.share / 'run').glob('*.pid'):
+            f.unlink()  # as when the test ended before the script wrote it
+        self.cleanup()
+        self.assertEqual(box(), [])
 
 
 class Why(Scripts):

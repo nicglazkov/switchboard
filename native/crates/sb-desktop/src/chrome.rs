@@ -1206,7 +1206,7 @@ impl BoardView {
         let old = c.app.snap.plan.limits_old(c.now) && chip.who.default;
         let who = &chip.who;
         let mut row = div().flex().items_center().gap(px(10.)).child(
-            div().flex().items_center().gap(px(7.)).child(au::acct_mark(&t, who, 18.)).child(
+            div().flex().items_center().gap(px(7.)).child(au::color_mark(&t, who.runs(), who.color, 18.)).child(
                 div()
                     .flex()
                     .items_baseline()
@@ -1267,8 +1267,12 @@ impl BoardView {
             row = row.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.line2));
             for o in &chip.others {
                 row = row.child(
-                    div().flex().items_center().gap(px(5.)).child(au::mark(&t, o.agent, o.color, 14.)).child(
-                        if o.limit {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(au::color_mark(&t, o.runs.clone(), o.color, 14.))
+                        .child(if o.limit {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(12.))
@@ -1276,8 +1280,7 @@ impl BoardView {
                                 .child(o.value.clone())
                         } else {
                             au::value(&t, o.value.clone(), o.tone, 11.5)
-                        },
-                    ),
+                        }),
                 );
             }
         }

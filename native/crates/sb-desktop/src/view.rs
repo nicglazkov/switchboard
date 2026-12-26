@@ -67,6 +67,7 @@ actions!(
         FocusNext,
         FocusPrev,
         ToggleHarbor,
+        SwitchModel,
         TurnLeft,
         TurnRight,
         TurnUp,
@@ -86,6 +87,7 @@ pub fn bind_keys(cx: &mut App) {
     // The harbor's keys: like the letters, only while nothing could be typing.
     let s = Some("Board && harbor");
     let hb = Some("HarborBox > Input");
+    let sw = Some("ModelSwitch");
     cx.bind_keys([
         // Before the plain "n": the Mac's File menu shows an action's first binding beside it.
         KeyBinding::new("secondary-n", NewSession, b),
@@ -123,6 +125,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", PalNext, Some("LinkSheet > Input")),
         KeyBinding::new("up", PalPrev, Some("Palette > Input")),
         KeyBinding::new("down", PalNext, Some("Palette > Input")),
+        // The same in the list of sub-chats: the arrows walk it while the search has the keyboard.
+        KeyBinding::new("up", Prev, Some("SubList > Input")),
+        KeyBinding::new("down", Next, Some("SubList > Input")),
+        KeyBinding::new("tab", FocusNext, Some("SubList > Input")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("SubList > Input")),
         KeyBinding::new("ctrl-p", PalPrev, Some("Palette > Input")),
         KeyBinding::new("ctrl-n", PalNext, Some("Palette > Input")),
         KeyBinding::new("secondary-q", Quit, None),
@@ -136,6 +143,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-o", ChatPalette, b),
         KeyBinding::new("secondary-b", Browse, b),
         KeyBinding::new("secondary-shift-h", ToggleHarbor, b),
+        KeyBinding::new("secondary-shift-m", SwitchModel, b),
         KeyBinding::new("left", TurnLeft, s),
         KeyBinding::new("right", TurnRight, s),
         KeyBinding::new("up", TurnUp, s),
@@ -152,6 +160,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-enter", StartNew, hb),
         KeyBinding::new("tab", FocusNext, hb),
         KeyBinding::new("shift-tab", FocusPrev, hb),
+        // The panel at a chat's top right: arrows walk it, Enter presses, Escape goes one page back.
+        KeyBinding::new("down", Next, sw),
+        KeyBinding::new("up", Prev, sw),
+        KeyBinding::new("tab", FocusNext, sw),
+        KeyBinding::new("shift-tab", FocusPrev, sw),
+        KeyBinding::new("enter", gpui::NoAction, sw),
+        KeyBinding::new("tab", FocusNext, Some("ModelSwitch > Input")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("ModelSwitch > Input")),
+        KeyBinding::new("secondary-enter", StartNew, Some("ModelSwitch > Input")),
         KeyBinding::new("secondary-1", Tab1, b),
         KeyBinding::new("secondary-2", Tab2, b),
         KeyBinding::new("secondary-3", Tab3, b),
@@ -359,6 +376,12 @@ pub struct BoardView {
     pub spare_open: bool,
     /// Machines whose "Sent by Claude" line is open. Shut on every start: the line is there to stay out of the way.
     pub sent_open: HashSet<String>,
+    /// The list of one chat's sub-chats, beside the board (sublist.rs), its search and its scroll. `sub_fresh`: it
+    /// just opened, so the search is emptied and gets the keyboard at the next frame.
+    pub sub_list: Option<crate::sublist::SubList>,
+    pub sub_find: Entity<InputState>,
+    pub sub_scroll: gpui::UniformListScrollHandle,
+    pub sub_fresh: bool,
     /// The two-step stop armed now.
     pub stop_armed: Option<crate::stop::Armed>,
     /// The header's "+" menu (from the chevron beside "+": with the local shells first), and the update popover.
@@ -378,11 +401,15 @@ pub struct BoardView {
     /// A terminal shown as a floating sheet over the board (focus it on the next frame).
     pub float: Option<Entity<TermTab>>,
     pub focus_float: bool,
+    /// Since when a question has the keyboard that a terminal had (see `question_keys`).
+    pub(crate) asked_over: Option<std::time::Instant>,
+    /// What had it then: the terminal, or something in one of its panels.
+    asked_from: Option<FocusHandle>,
     pub solo: Option<String>,
     pub focus: FocusHandle,
     pub sel: Option<String>,
     /// When the selection was last changed by hand: a job that began before then leaves it alone when it finishes.
-    sel_at: f64,
+    pub sel_at: f64,
     /// A text field somewhere in this window has the keyboard, as of the last frame drawn (single letters type
     /// there), and what had the focus then.
     field_focus: bool,
@@ -562,6 +589,7 @@ impl BoardView {
         let app = crate::state::app(cx);
         let focus = cx.focus_handle();
         let pal = cx.new(|cx| InputState::new(window, cx).placeholder(crate::palette::HINT));
+        let sub_find = cx.new(|cx| InputState::new(window, cx).placeholder("Find a sub-chat"));
         let group_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name this group"));
         let chat_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name this chat"));
         let server_field = cx.new(|cx| InputState::new(window, cx).placeholder("192.0.2.10:8130"));
@@ -590,6 +618,7 @@ impl BoardView {
                 if moved {
                     this.remember_tabs(cx);
                 }
+                this.sub_list_parent(cx);
                 // The selected chat left the board (dismissed or gone on its machine): nothing stays selected out
                 // of sight, where the next Esc would close it and New would start on its machine.
                 let gone = {
@@ -605,6 +634,7 @@ impl BoardView {
                 };
                 if gone {
                     this.sel = None;
+                    this.sub_list = None;
                     this.cont_open = None;
                 }
                 cx.notify()
@@ -613,6 +643,14 @@ impl BoardView {
                 AppEvent::Select(key) => {
                     if this.shows_machine_of(key) {
                         this.select(Some(key.clone()), cx);
+                        window.activate_window();
+                    }
+                }
+                AppEvent::Subs(key) => {
+                    if this.solo.is_none() {
+                        this.set_tab(0, cx);
+                        this.view_board(cx);
+                        this.open_subs(key, false, Default::default(), cx);
                         window.activate_window();
                     }
                 }
@@ -786,6 +824,12 @@ impl BoardView {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&sub_find, window, |this, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::Change = ev {
+                    this.sub_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    cx.notify();
+                }
+            }),
             // Back on screen (or in front again): make sure frames are flowing, no corner drag needed.
             crate::wake::watch(window),
             // In front again: frames flowing. The terminals need no nudge: the hub keeps their screens (Redraw, Cmd+Shift+R,
@@ -793,6 +837,7 @@ impl BoardView {
             cx.observe_window_activation(window, |_, window, cx| {
                 if window.is_window_active() {
                     crate::wake::soon(window, cx);
+                    crate::provider_icons::look(cx);
                 }
             }),
         ];
@@ -869,6 +914,10 @@ impl BoardView {
             pier: crate::harbor::Pier { on: kept_harbor, ..Default::default() },
             spare_open: false,
             sent_open: HashSet::new(),
+            sub_list: None,
+            sub_find,
+            sub_scroll: gpui::UniformListScrollHandle::new(),
+            sub_fresh: false,
             stop_armed: None,
             add_open: false,
             tabs_open: false,
@@ -880,6 +929,8 @@ impl BoardView {
             hist,
             float: None,
             focus_float: false,
+            asked_over: None,
+            asked_from: None,
             solo,
             focus,
             sel: None,
@@ -1078,7 +1129,17 @@ impl BoardView {
                 }
             }
         }
-        keys
+        // The sub-chat rows under each, as they show. One that has a card too is only stepped on once.
+        let mut out: Vec<String> = Vec::new();
+        for k in keys {
+            let subs = self.subs_showing(app, &b, &k).rows;
+            for x in std::iter::once(&k).chain(&subs) {
+                if !out.contains(x) {
+                    out.push(x.clone());
+                }
+            }
+        }
+        out
     }
 
     /// This window shows the machine of the chat at `key` (a torn-off lane shows one).
@@ -1091,7 +1152,7 @@ impl BoardView {
 
     /// On the board with nothing over it and nothing being typed: a finished job may move the selection.
     fn idle_on_board(&self, cx: &App) -> bool {
-        self.overlay.is_none() && self.menu.is_none() && letter_keys_ok(&self.key_state(cx))
+        self.overlay.is_none() && self.menu.is_none() && self.sub_list.is_none() && letter_keys_ok(&self.key_state(cx))
     }
 
     pub fn select(&mut self, key: Option<String>, cx: &mut Context<Self>) {
@@ -1111,12 +1172,14 @@ impl BoardView {
                 if row >= self.cap_for(col) {
                     self.open.insert(machine);
                 }
+                self.show_sub(k, &b, cx);
                 self.board_scroll.scroll_to_item(li);
                 // ...and out from under the details panel, which floats over the board's right side.
                 self.reveal_col(col.index(), cx);
             }
         }
         self.harbor_pick(key.as_ref());
+        self.sub_list_follow(key.as_deref(), cx);
         self.sel = key;
         cx.notify();
     }
@@ -1144,6 +1207,9 @@ impl BoardView {
         }
         if !self.overlay.is_none() || self.confirm.is_some() {
             return;
+        }
+        if self.sub_list_shows() {
+            return self.sub_list_step(d, cx);
         }
         let order = self.order(cx);
         if order.is_empty() {
@@ -1199,8 +1265,16 @@ impl BoardView {
         // Setup's picture has nothing to press: there it's the page's main button too.
         let picture = self.picture.as_ref().is_some_and(|p| p.read(cx).focus.is_focused(window));
         let button = window.focused(cx).is_some_and(|f| f != self.focus && Some(&f) != self.setup_handle());
+        let finding = gpui::Focusable::focus_handle(self.sub_find.read(cx), cx).is_focused(window);
+        if self.sub_list_shows() && nav_keys_ok(&self.key_state(cx)) && (finding || !button) {
+            return self.sub_list_enter(window, cx);
+        }
         if button && !picture && nav_keys_ok(&self.key_state(cx)) {
             cx.propagate();
+            return;
+        }
+        // It came up while someone typed in a terminal: that Enter was for the program, so it answers nothing.
+        if self.asked_over.is_some_and(|at| at.elapsed() < ASKED_JUST_NOW) {
             return;
         }
         if self.app.read(cx).trust_ask.is_some() {
@@ -1385,6 +1459,7 @@ impl BoardView {
             }
         } else if self.pier.view.is_some() {
             self.harbor_escape(window, cx);
+        } else if self.tab == 0 && self.main == Main::Board && self.sub_list_escape(window, cx) {
         } else if self.sel.is_some() && self.tab == 0 && self.main == Main::Board {
             // Only where the selection shows: behind History or a terminal there is nothing to see close.
             self.sel = None;
@@ -1719,7 +1794,7 @@ impl BoardView {
                 .snap
                 .session(&key)
                 .filter(|s| s.background() && s.alive && !s.keep)
-                .map(|s| matches!(s.lamp(now), sb_core::Lamp::Run | sb_core::Lamp::Stall));
+                .map(|s| s.working(now) || s.lamp(now) == sb_core::Lamp::Stall);
             if let Some(working) = stop {
                 self.app.update(cx, |s, cx| s.stop_on_close(&key, working, cx));
             }
@@ -1993,6 +2068,39 @@ impl BoardView {
         // Cmd+1 is the board, also when History was what the first tab showed last.
         if n == 1 {
             self.view_board(cx);
+        }
+    }
+
+    /// A question in front of a terminal takes the keyboard from it, however it came up, and gives it back after.
+    /// Otherwise the Enter meant for the question would answer whatever the program asks.
+    fn question_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = self.app.read(cx);
+        if self.confirm.is_some() || app.busy_ask.is_some() || app.trust_ask.is_some() {
+            let has = |t: &Entity<TermTab>| t.read(cx).focus.contains_focused(window, cx);
+            if self.tabs.iter().chain(&self.float).any(has) {
+                self.asked_over = Some(std::time::Instant::now());
+                self.asked_from = window.focused(cx);
+                window.focus(&self.focus, cx);
+            }
+        } else if self.asked_over.take().is_some() {
+            let from = self.asked_from.take();
+            // (Tab may have moved it on. A field that opened since keeps it.)
+            let named = self.group_edit.is_some() || self.chat_edit.is_some();
+            if self.field_focus || named || !self.overlay.is_none() {
+                return;
+            }
+            let shown = self.float.as_ref().or_else(|| self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)));
+            let own = shown.map(|t| t.read(cx).focus.clone());
+            if let Some(f) = from.filter(|f| own.is_some_and(|o| o.contains(f, window))) {
+                return window.focus(&f, cx);
+            }
+            match &self.float {
+                Some(f) => {
+                    let h = f.read(cx).focus.clone();
+                    window.focus(&h, cx)
+                }
+                None => self.focus_current(window, cx),
+            }
         }
     }
 
@@ -2326,6 +2434,20 @@ impl BoardView {
                         tb.update(cx, |tb, cx| tb.shot_live(arg, cx));
                     }
                 }
+                // models: the shown chat's model panel; models=codex with that provider's handover, models=sub.
+                "models" => {
+                    if let Some(tb) = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)).cloned() {
+                        let (sw, step) = (tb.read(cx).switcher(cx), arg.to_string());
+                        // once the bar was drawn: that is when it knows its chat
+                        cx.spawn_in(window, async move |_, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
+                            let _ = cx.update(|window, cx| sw.update(cx, |s, cx| s.shot("", window, cx)));
+                            cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+                            let _ = cx.update(|window, cx| sw.update(cx, |s, cx| s.shot(&step, window, cx)));
+                        })
+                        .detach();
+                    }
+                }
                 "fold" => self.toggle_fold(arg, cx),
                 "groupmenu" => self.group_menu = Some((arg.to_string(), gpui::point(px(360.), px(ui::header() - 6.)))),
                 // rename=<i>: tab i with its name field open; rename=<machine/sid>: that chat's, where it would open.
@@ -2401,6 +2523,22 @@ impl BoardView {
                         self.sent_open = self.app.read(cx).snap.machines.iter().map(|m| m.name.clone()).collect();
                     } else {
                         self.sent_open.insert(arg.to_string());
+                    }
+                }
+                // subs: every group open; subs=auto: as they are; subs=fold: every group folded; subs=list: the list of
+                // the chat that has the most.
+                "subs" => {
+                    let b = self.board(cx);
+                    let parents: Vec<String> = b.subs.keys().cloned().collect();
+                    match arg {
+                        "auto" => {}
+                        "fold" => self.app.update(cx, |s, _| s.settings.folded_subs = parents),
+                        "list" => {
+                            if let Some(k) = parents.iter().max_by_key(|k| b.under(k).len()) {
+                                self.open_subs(k, false, Default::default(), cx);
+                            }
+                        }
+                        _ => self.app.update(cx, |s, _| s.settings.open_subs = parents),
                     }
                 }
                 "add" => self.add_open = true,
@@ -2979,6 +3117,7 @@ fn capture_when_ready(out: std::path::PathBuf, window: &mut Window, cx: &mut Con
 
 impl Render for BoardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let had = window.focused(cx);
         self.frame_drawn(window.is_window_active());
         ui::set_full_screen(window.is_fullscreen());
         if let Some(shot) = self.shot.clone()
@@ -3007,6 +3146,17 @@ impl Render for BoardView {
         self.join_seen = join_showing;
         if let Some(k) = self.pending_link.take() {
             self.open_link(k, window, cx);
+        }
+        // The search left the screen with the keyboard still in it: without this, Escape and the arrows go nowhere.
+        let drawn = self.sub_list_shows() && self.tab == 0 && self.main == Main::Board && self.pier.view.is_none();
+        if !drawn && gpui::Focusable::focus_handle(self.sub_find.read(cx), cx).is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
+        if std::mem::take(&mut self.sub_fresh) {
+            self.sub_find.update(cx, |f, cx| {
+                f.set_value("", window, cx);
+                f.focus(window, cx);
+            });
         }
         if let Some(k) = self.pending_rename.take() {
             self.rename_chat(k, window, cx);
@@ -3124,6 +3274,11 @@ impl Render for BoardView {
                 self.focus_current(window, cx);
             }
         }
+        self.question_keys(window, cx);
+        if window.focused(cx) != had {
+            // The terminal's grid is drawn from its cache, and with it the place typed text goes to: draw it again.
+            window.defer(cx, |window, _| window.refresh());
+        }
         let term_tab = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)).cloned();
         let vp = window.viewport_size();
         let (w, h) = (f32::from(vp.width), f32::from(vp.height));
@@ -3155,7 +3310,7 @@ impl Render for BoardView {
             && term_tab.is_none()
             && self.main == Main::Board
             && self.pier.view.is_none()
-            && self.detached.is_none()
+            && (self.detached.is_none() || self.sub_list_shows())
             && selected.is_some();
         let g = crate::lanes::Geo::at(w, self.solo.is_some(), 0.);
         let tail = g.tail(if sheet_open { sheet_w } else { 0. });
@@ -3176,6 +3331,11 @@ impl Render for BoardView {
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_activate))
+            .on_action(cx.listener(|this, _: &SwitchModel, window, cx| {
+                let Some(tb) = this.tab.checked_sub(1).and_then(|i| this.tabs.get(i)) else { return };
+                let sw = tb.read(cx).switcher(cx);
+                sw.update(cx, |s, cx| s.toggle(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
                 if !this.harbor_tab(window, cx) {
                     window.focus_next(cx);
@@ -3297,7 +3457,10 @@ impl Render for BoardView {
                 .shadow(t.drop())
                 .overflow_hidden()
                 .occlude()
-                .child(self.inspector_panel(&c, k))
+                .child(match self.sub_list_panel(&c).filter(|_| self.sub_list_shows()) {
+                    Some(list) => list,
+                    None => self.inspector_panel(&c, k),
+                })
                 .child(self.ins_handle(&c))
                 .with_animation(
                     "sheet-in",
@@ -3843,6 +4006,7 @@ impl BoardView {
                     sb_core::JobKind::Handoff => "handoff",
                     sb_core::JobKind::Relaunch => "relaunch",
                     sb_core::JobKind::Resume => "resume",
+                    sb_core::JobKind::Switch => "cube",
                     _ => "fresh",
                 };
                 let card = div()
@@ -3949,6 +4113,23 @@ impl BoardView {
                                             let id = jid.clone();
                                             this.app.update(cx, |s, cx| s.drop_job(&id, false, cx));
                                             this.open_terminal(nk.clone(), false, cx);
+                                        }))
+                                        .into_any_element()
+                                } else if let Some((m, s)) = j.stopped.as_deref().and_then(|k| k.split_once(':')) {
+                                    // The switch stopped the old chat's reply and then failed.
+                                    let (jid, m, s, from) =
+                                        (j.id.clone(), m.to_string(), s.to_string(), j.from.clone());
+                                    ui::line_btn(&t, SharedString::from(format!("job-back-{}", j.id)), 28.)
+                                        .px(px(10.))
+                                        .text_size(px(12.5))
+                                        .child("Carry on there")
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            let (id, m, s, f) = (jid.clone(), m.clone(), s.clone(), from.clone());
+                                            this.app.update(cx, |st, cx| {
+                                                st.drop_job(&id, false, cx);
+                                                st.resume_chat(&m, &s, f, cx);
+                                            });
                                         }))
                                         .into_any_element()
                                 } else if done && j.url.is_some() {
@@ -4304,6 +4485,9 @@ pub(crate) struct KeyState {
     /// There is at least one machine (none: the setup screen shows, and no shortcut has anything to act on).
     machines: bool,
 }
+
+/// How long a question that took the keyboard from a terminal leaves Enter alone.
+const ASKED_JUST_NOW: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// The arrows, Tab, Shift+Enter and Alt+Enter are the board's.
 pub(crate) fn nav_keys_ok(s: &KeyState) -> bool {

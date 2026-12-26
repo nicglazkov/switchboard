@@ -76,6 +76,7 @@ it by hand.
 | File | What it holds |
 |---|---|
 | `prefs.json` | The choices you make in the app's Settings that belong to the home computer |
+| `model_notes.json` | The newest notes on what each model is good and bad at, and when the server last looked for them |
 | `names.json`, `keep.json`, `tabs.json` | The names you gave chats, the chats you keep, and the tabs each app has open |
 | `machines.json`, `nodes.json` | The list of computers the server writes for the hub, and the computers linked with a code |
 | `devices.json`, `widget_tokens.json` | The phones to notify, and which paired device each one is |
@@ -193,6 +194,14 @@ starts again empty.
 On Linux, the download page's line used to save the app as `~/.local/bin/switchboard`, which is the name of the home
 computer's command. An app that's still there moves to its new name by itself the second time it starts after an
 update, or when you install the server. The old name stays as a link to it until the server needs the name.
+
+The app draws a shape with a letter for each agent. To see icons of your own, put PNG files in a folder named
+`provider-icons` beside `settings.json`: `claude.png`, `codex.png` and `antigravity.png`. An account on another
+API works the same way, with the name of its preset. In lists of that API's models, the maker's icon shows beside a
+model when there is a file for it. Add `-dark` to a name for the dark look and `-small` for small sizes (`codex-dark.png`, `antigravity-small.png`,
+`antigravity-small-dark.png`). A file can be up to 512 x 512 pixels and 256 KB, best with a clear background. The app
+reads the folder when it starts, and again when its window comes to the front and a file has changed. One that can't be
+used is noted in the log, and the shape stays.
 
 The settings file is `settings.json`. The log is `Switchboard.log`. Past 2 MB it becomes `Switchboard.log.1`, and
 five files are kept. A crash also writes `crash-<time>.txt` beside it, and the ten newest are kept. The log writes

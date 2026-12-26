@@ -423,10 +423,8 @@ mod tests {
         assert!(!agy_note(&[], &there, true).contains("Studio"), "its row says it isn't installed");
 
         let tower = machine(serde_json::json!({"os": "windows", "label": "Tower"}));
-        let held = !sb_core::talk::AGY_ON_WINDOWS;
-        assert_eq!(agy_note(std::slice::from_ref(&tower), &there, true).ends_with("Not on Windows yet."), held);
-        assert_eq!(agy_note(std::slice::from_ref(&tower), &tower, true).ends_with("Not on Windows yet."), held);
-        assert!(!agy_note(std::slice::from_ref(&there), &there, true).contains("Windows"), "only when there is one");
+        assert!(!agy_note(std::slice::from_ref(&tower), &there, true).contains("Windows"));
+        assert!(agy_note(std::slice::from_ref(&tower), &tower, true).contains("Tower hasn't said yet"));
     }
 
     #[test]
@@ -490,6 +488,8 @@ mod tests {
         assert_eq!((out.sign_in.len(), out.run), (1, None));
         let far = agy(serde_json::json!({"state": "signed_out", "can_sign_in": false})).unwrap();
         assert!(far.sign_in.is_empty() && far.line.ends_with(talk::NO_SIGN_IN));
+        let nobody_knows = agy(serde_json::json!({"state": "ok", "version": "1.6.4", "can_sign_in": false})).unwrap();
+        assert_eq!(nobody_knows.line, far.line);
         // nobody knows yet, or a word from a newer helper: the row stays, and never says it is missing
         for word in ["unknown", "later"] {
             let r = agy(serde_json::json!({"state": word, "install": {"command": "get it"}})).unwrap();

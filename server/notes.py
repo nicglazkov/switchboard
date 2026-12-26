@@ -1,7 +1,7 @@
 """The one status line every client shows under the plan gauges: the thing most worth knowing right now, from the
 user's own sessions and usage. In order: something needs them (a chat waiting on them, warm or cold, for up to a day), a
 big warm chat is about to go cold, usage is climbing much faster than usual, the week or the 5-hour window is
-running out, then plain pace. Short and calm; None when there is nothing to say.
+running out, something needs them on a computer that is offline, then plain pace. Short and calm; None when there is nothing to say.
 
 {"kind": "need"|"cooling"|"burn"|"week"|"five"|"pace", "tone": "need"|"warm"|"warn"|"bad"|"ok", "text": "...",
  "machine": "<name>", "sid": "<session id>"}   (machine and sid only when the line is about one chat)
@@ -68,22 +68,31 @@ def _week_rate(sm, now):
 def pick(machines, sm, now=None, held=lambda m, sid: False):
     """machines: the snapshot's machines (sessions marked with stale, stalled); sm: the fleet summary."""
     now = time.time() if now is None else now
-    live = [(m, s) for m in machines if m.get('online') is not False for s in m.get('sessions') or [] if not s.get('stale')]
+    every = [(m, s) for m in machines for s in m.get('sessions') or [] if not s.get('stale')]
+    live = [(m, s) for m, s in every if m.get('online') is not False]
     # 1. Something needs you: Claude asked a question less than a day ago, or a message is held at the cold-chat guard.
-    need = [(m, s) for m, s in live if _waiting(s) or held(m['name'], s.get('sid'))]
+    # The count is the apps' red number, so chats on an offline computer are in it. One of those leads the line only when
+    # nothing that can be answered now waits, and then only before the plain pace.
+    need, off = [(m, s) for m, s in every if _waiting(s) or held(m['name'], s.get('sid'))], None
     if need:
         # the person's own chats first: a sent task leads the line only when nothing of theirs waits
-        m, s = max(need, key=lambda x: (not x[1].get('sent'), x[1].get('active') or 0))
+        m, s = max(need, key=lambda x: (x[0].get('online') is not False, not x[1].get('sent'), x[1].get('active') or 0))
         more = len(need) - 1
         if held(m['name'], s.get('sid')) and not _waiting(s):
             text = f'A message to {_title(s)} is waiting for your OK.'
         elif s.get('sent'):
             text = f'A task Claude sent is waiting on {m.get("label") or m["name"]}: {_title(s)}.'
         else:
-            text = f'{_title(s)} is waiting for you on {m.get("label") or m["name"]}.'
+            of = f" (from {_title(s['parent'])})" if (s.get('parent') or {}).get('title') else ''
+            text = f'{_title(s)}{of} is waiting for you on {m.get("label") or m["name"]}.'
+        if m.get('online') is False:
+            text += ' Its computer is offline.'
         if more:
             text += f' {more} more {"needs" if more == 1 else "need"} you too.'
-        return {'kind': 'need', 'tone': 'need', 'text': text, 'machine': m['name'], 'sid': s.get('sid')}
+        line = {'kind': 'need', 'tone': 'need', 'text': text, 'machine': m['name'], 'sid': s.get('sid')}
+        if m.get('online') is not False:
+            return line
+        off = line
     # 2. A big chat is warm for a few more minutes: replying now is cheap, later it re-reads everything.
     cooling = []
     for m, s in live:
@@ -106,7 +115,7 @@ def pick(machines, sm, now=None, held=lambda m, sid: False):
     age = now - seen if isinstance(seen, (int, float)) and seen > 0 else None
     old = age is not None and age > OLD_LIMITS
     if week is not None and reset and reset <= now:
-        return {'kind': 'pace', 'tone': 'ok', 'text': "Your week has reset. You'll see new numbers once a chat replies."}
+        return off or {'kind': 'pace', 'tone': 'ok', 'text': "Your week has reset. You'll see new numbers once a chat replies."}
     aged = (lambda text: f'{text} (Updated {_left(age)} ago.)') if old else (lambda text: text)
     # 3. Usage is climbing much faster than this week's usual.
     rate = _week_rate(sm, now)
@@ -124,7 +133,9 @@ def pick(machines, sm, now=None, held=lambda m, sid: False):
                 'Lighter chats make it last.')}
     if proj is not None and proj > 85:
         return {'kind': 'week', 'tone': 'warn', 'text': aged(f"At this rate you'll end the week around {proj}%, so there's not much room for long runs.")}
-    # 5. Plain pace, or nothing.
+    # 5. Something needs you on a computer that is offline, else plain pace, or nothing.
+    if off:
+        return off
     if week is None:
         return {'kind': 'pace', 'tone': 'ok', 'text': 'Usage shows up once a chat replies.'}
     if proj is not None:

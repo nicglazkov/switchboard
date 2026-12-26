@@ -151,20 +151,17 @@ impl BoardView {
         if agent == Agent::Codex && m.is_some_and(|m| m.os.as_deref() == Some("windows")) {
             return Some(Next::Never);
         }
-        // The computer doesn't say, so its accounts do. An older helper knows Claude Code only by those.
+        // The computer doesn't say, so its accounts do. Not for Claude Code: the helper goes on saying what it knew of
+        // a sign-in when it can't ask.
         let mine = Self::states(app, agent);
         if mine.iter().any(|(_, s)| *s == State::NotInstalled) {
             return Some(Next::Install(None));
         }
-        let there = |(a, s): &(Account, State)| match agent {
-            Agent::Claude => Self::ready(a, s) || *s != State::Unknown,
-            _ => *s == State::SignedIn,
-        };
-        if mine.iter().any(there) {
+        if agent == Agent::Codex && mine.iter().any(|(_, s)| *s == State::SignedIn) {
             return None;
         }
         let old = m.is_some_and(|m| !m.is_offline() && !Self::says_setup(m));
-        Some(if old && agent != Agent::Claude { Next::Update } else { Next::Ask(false) })
+        Some(if old { Next::Update } else { Next::Ask(false) })
     }
 
     /// The helper there can say which agents it has.
@@ -600,7 +597,9 @@ impl BoardView {
         let next = Self::next_account(c.app, agent);
         let here = Self::here_name(c.app).unwrap_or_default();
         let (opening, tab) = (c.app.setup_opening(&here, agent), c.app.setup_tab(&here, agent));
-        let checking = matches!(next, Next::Ask(_) | Next::Unsure) && c.app.setup_checking(&here, agent);
+        let checking = matches!(next, Next::Ask(_) | Next::Unsure)
+            && (c.app.setup_checking(&here, agent) || c.app.told.get(&here) == Some(&Told::Asking));
+        let off = c.app.snap.machine(&here).is_some_and(|m| m.is_offline());
         let label = match (&next, mine.is_empty()) {
             (Next::Install(Some(_)), _) if opening => "Opening",
             (Next::Install(Some(_)), _) if tab => "In progress",
@@ -619,6 +618,9 @@ impl BoardView {
             (Next::Install(Some(_)), _) if tab => Some("Finish in the window that opened."),
             (Next::Install(_), _) => Some("It isn't on this computer yet."),
             (Next::Never, _) => Some("Switchboard can't run it on this kind of computer yet."),
+            (Next::Ask(_) | Next::Unsure, _) if off => {
+                Some("This computer shows as offline, so Switchboard couldn't tell whether it's here.")
+            }
             (Next::Ask(true), _) => Some("It's on this computer, but it didn't answer in time."),
             (Next::Ask(false), _) => Some("Switchboard couldn't tell whether it's on this computer."),
             (Next::Update, _) => Some("The Switchboard helper on this computer needs an update first."),
@@ -686,7 +688,7 @@ impl BoardView {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(crate::acct_ui::outline_mark(agent, 22., t.ink))
+            .child(crate::acct_ui::outline_mark(t, agent, 22., t.ink))
             .child(
                 div()
                     .flex_1()
@@ -779,6 +781,11 @@ impl BoardView {
             Next::Update => crate::state::open_link(cx, HOW_TO_UPDATE),
             Next::Unsure | Next::Ask(_) => self.app.update(cx, |a, cx| {
                 a.refresh_accounts(cx);
+                let here = Self::here_name(a).and_then(|h| a.snap.machine(&h));
+                // (it may be back, and the list of computers not know that yet)
+                if let Some(m) = here.filter(|m| m.is_offline()).map(|m| m.name.clone()) {
+                    a.ask_accounts(m, cx);
+                }
                 let here = Self::here_name(a).and_then(|h| a.snap.machine(&h));
                 if let Some(m) = here.filter(|m| Self::says_setup(m)).map(|m| m.name.clone()) {
                     a.setup_check(m, agent, cx);

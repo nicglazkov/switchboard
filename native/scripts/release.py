@@ -1096,6 +1096,9 @@ def main(argv=None):
         rel.go()
         say(f'\nfinished. The files, SHA256SUMS and parts.json are in {rel.out}')
         if rel.real:
+            where = load(os.path.join(REPO, 'scripts/changelog.py'), 'release_changelog').REPO.split('github.com/')[1]
+            say('A push to the public main starts no workflow (docs/model-notes.md, What publishes). Start CI and the site by hand:\n' + '\n'.join(
+                f'  gh workflow run {f} --ref main -R {where}' for f in ('ci.yml', 'docs.yml')))
             say("Next: update your own computers (docs/rebuild.md, After a release).")
         return 0
     except Stop as e:

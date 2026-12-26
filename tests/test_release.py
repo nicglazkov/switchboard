@@ -250,8 +250,8 @@ class ReleaseTest(unittest.TestCase):
         os.write(master, (typed + '\n').encode())
         said = b''
         try:
-            while True:
-                said += os.read(master, 4096)
+            while got := os.read(master, 4096):  # (nothing on a Mac: the other end closed)
+                said += got
         except OSError:
             pass  # the other end closed
         p.wait()
@@ -416,7 +416,9 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn(' win= ', calls[-1])
         self.assertFalse([c for c in calls[:-1] if 'publish=yes' in c])
         self.fail.unlink()
-        self.release('--real')
+        said = self.release('--real')
+        for f in ('ci.yml', 'docs.yml'):
+            self.assertIn(f'gh workflow run {f} --ref main', said)
         self.assertEqual([c for c in self.called() if c != 'gh list'], [calls[-1]])
 
         out = self.folder('release') / 'out'

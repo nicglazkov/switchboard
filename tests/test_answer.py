@@ -2,7 +2,7 @@
 import json, os, stat, subprocess, sys, threading, time, unittest
 from pathlib import Path
 from unittest import mock
-from tests.helpers import ROOT, until, user, assistant, write_transcript
+from tests.helpers import ROOT, shut_dir, until, user, assistant, write_transcript
 from tests.test_jobs import JobBase
 from tests.test_rpc import RpcBase, NOW, SID_A, SID_B
 
@@ -38,9 +38,9 @@ class AnswerBase(RpcBase):
 
     def agents(self):
         """What the fake Claude Code says runs: a chat goes on once its last prompt was answered."""
-        status, asks = self.status, self.sb.SB_HOME / 'state' / 'asks'
-        took = sorted(asks.glob('*.taken.json'), key=lambda f: f.stat().st_mtime_ns)
-        if status == 'waiting' and took and not list(asks.glob('*.open')):
+        status, asks = self.status, self.sb._gate_glob
+        took = sorted(asks('*.taken.json'), key=lambda f: f.stat().st_mtime_ns)
+        if status == 'waiting' and took and not asks('*.open'):
             status = 'idle' if self.sb._jdict(took[-1]).get('choice') == 'interrupt' else 'busy'
         return [{'sessionId': SID_A, 'id': 'aaaaaaaa', 'kind': self.kind, 'status': status, 'pid': 5}]
 
@@ -517,6 +517,105 @@ class AnswerTest(AnswerBase):
         self.assertEqual(len(self.rpc('asks')['past']), 1)
         self.sb.gate_prune(time.time() + 31 * 86400)
         self.assertEqual(list(self.sb._gate_dir().iterdir()), [])
+
+
+@unittest.skipIf(os.name == 'nt', 'the fake claude is a shell script')
+class ShutFolderTest(AnswerBase):
+    """#631: the folder of questions was made by an administrator over SSH, so this helper can't write in it."""
+    def why(self):
+        self.transcript(SID_A, str(self.root / 'proj'), time.time())
+        with mock.patch.object(self.sb, 'gate_opens', lambda *a, **kw: []):
+            r = self.rpc('asks')
+        return r['why'], r['says']
+
+    def test_the_question_is_shown_all_the_same(self):
+        d = self.sb._gate_dir()
+        (d / 'q-old.taken.json').write_text('{}')
+        shut_dir(self, d)
+        box, qid = self.ask()
+        self.assertTrue(qid, 'the hook let the question go')
+        self.assertTrue(self.answer(qid, 'allow')['ok'])
+        self.assertEqual(self.decision(box), {'behavior': 'allow'})
+        d.chmod(0o700)
+        self.assertEqual([f.name for f in d.iterdir()], ['q-old.taken.json'], 'what was in the old one is kept')
+        self.assertIn('questions are in asks-2 now', (self.sb.SB_HOME / 'sb.log').read_text(encoding='utf-8'))
+
+    def test_two_at_once_keep_both_questions(self):
+        d = self.sb._gate_dir()
+        shut_dir(self, d)
+        recs = [{'id': f'q-{i:032x}', 'sid': SID_A} for i in range(8)]
+        said = []
+        ts = [threading.Thread(target=lambda r=r: said.append(self.sb.gate_write(r))) for r in recs]
+        [t.start() for t in ts]
+        [t.join(30) for t in ts]
+        self.assertEqual(said, [None] * 8)
+        self.assertEqual(len(list(self.sb._gate_dir().glob('*.open'))), 8)
+        [f.unlink() for f in self.sb._gate_dir().glob('*.open')]
+
+    def test_when_nothing_helps_the_chat_says_why(self):
+        d = self.sb._gate_dir()
+        shut_dir(self, d)
+        new = d.with_name('asks-2')
+        new.mkdir()
+        shut_dir(self, new)
+        self.assertEqual(self.ask()[1], None)
+        why, says = self.why()
+        self.assertEqual(why, 'unshown')
+        self.assertIn(self.sb.GATE_UNSHOWN, says)
+        self.assertIn(f"This computer can't write in {new}.", says)
+        self.assertIn("can't write in", (self.sb.SB_HOME / 'sb.log').read_text(encoding='utf-8'))
+        new.chmod(0o700)
+        self.assertTrue(self.ask()[1])  # the next one is fine, and what was said is over
+        self.let_go()
+        self.assertEqual(self.why()[0], 'prompt')
+
+    def test_a_question_that_waits_in_the_first_folder_stays_open(self):
+        box, qid = self.ask()
+        d = self.sb._gate_dir()
+        with mock.patch.object(self.sb, 'gate_move'):  # whoever has it doesn't know the second folder
+            d.with_name('asks-2').mkdir()
+            self.assertEqual([r['id'] for r in self.sb.gate_opens(time.time())], [qid])
+            self.assertTrue(self.answer(qid, 'allow')['ok'])
+            self.assertEqual(self.decision(box), {'behavior': 'allow'})
+        self.assertEqual([p['id'] for p in self.rpc('asks')['past']], [qid])
+
+    def test_whoever_has_a_question_in_the_first_folder_brings_it_over(self):
+        box, qid = self.ask()
+        new = self.sb._gate_dir().with_name('asks-2')
+        new.mkdir()
+        until(lambda: (new / f'{SID_A}.{qid}.open').exists(), 'it is in the second one')
+        until(lambda: not (new.with_name('asks') / f'{qid}.json').exists(), 'and not in the first')
+        self.assertEqual([r['id'] for r in self.sb.gate_opens(time.time())], [qid])
+        self.assertTrue(self.answer(qid, 'deny')['ok'])
+        self.assertEqual(self.decision(box)['behavior'], 'deny')
+
+    def test_an_old_reason_goes_when_the_chat_moves_on(self):
+        self.sb._jput(self.sb._gate_unshown(SID_A), {'why': 'Full.'})
+        self.assertEqual(self.why()[0], 'unshown')
+        self.sb.gate_moved({'hook_event_name': 'Stop', 'session_id': SID_A})
+        self.assertEqual(self.why()[0], 'prompt')
+
+    def test_the_first_folder_is_tidied_too(self):
+        d, now = self.sb._gate_dir(), time.time()
+        d.with_name('asks-2').mkdir()
+        for x in (d, d.with_name('asks-2')):
+            for age in (29, 31):
+                (x / f'{age}.json').touch()
+                os.utime(x / f'{age}.json', (now - age * 86400,) * 2)
+        self.sb.gate_prune(now)
+        self.assertEqual([[f.name for f in x.iterdir()] for x in (d, d.with_name('asks-2'))], [['29.json']] * 2)
+
+    def test_on_windows_a_new_folder_takes_what_its_parent_allows(self):
+        real, modes = Path.mkdir, []
+
+        def mkdir(p, mode=0o777, **kw):
+            modes.append((p.name, mode))
+            return real(p, **kw)
+        for win, mode in ((True, 0o777), (False, 0o700)):
+            modes.clear()
+            with mock.patch.object(self.sb, 'IS_WIN', win), mock.patch.object(Path, 'mkdir', mkdir):
+                self.sb._gate_dir()
+            self.assertIn(('asks', mode), modes)
 
 
 @unittest.skipIf(os.name == 'nt', 'the fake claude is a shell script')

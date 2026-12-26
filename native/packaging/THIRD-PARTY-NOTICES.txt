@@ -3,6 +3,9 @@ Third-party notices for Switchboard
 Switchboard is built from the open source software listed below. Their licenses ask that these notices ship
 with it. Switchboard's own code is under the GNU AGPL-3.0.
 
+Claude and Claude Code are trademarks of Anthropic. OpenAI, ChatGPT and Codex are trademarks of OpenAI. Google,
+Gemini and Antigravity are trademarks of Google LLC. Switchboard is not made by, affiliated with or endorsed by any of them.
+
 Rust crates
 ===========
 

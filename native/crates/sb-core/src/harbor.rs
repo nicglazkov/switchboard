@@ -1,11 +1,11 @@
 //! The harbor: the board's chats as ships and its computers as lighthouses. Pure, and built from the same `Board` the
 //! columns show, so the two always say the same.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::board::{self, Column};
 use crate::fmt;
-use crate::model::{Lamp, Session, Snapshot};
+use crate::model::{Lamp, Machine, Session, Snapshot};
 
 /// Where a ship is. How near it is says how much it needs you.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -47,14 +47,25 @@ pub struct Ship {
     pub line: String,
     /// When something last happened in it.
     pub active: f64,
+    /// A sub-chat is a boat behind the ship of the chat it belongs to: that one's key and name.
+    pub under: Option<(String, String)>,
+    /// The line about its own sub-chats: "3 sub-chats, 1 needs you".
+    pub subs: String,
 }
 
 impl Ship {
     /// The whole of it for a screen reader.
     pub fn say(&self) -> String {
         let line = self.line.trim_end_matches('.');
-        let line = if line.is_empty() { String::new() } else { format!(" {line}.") };
-        format!("{}. {} on {}.{line}", self.name.trim_end_matches('.'), self.berth.word(), self.computer)
+        let mut out = format!("{}. ", self.name.trim_end_matches('.'));
+        if let Some((_, parent)) = &self.under {
+            out += &format!("Sub-chat of {}. ", parent.trim_end_matches('.'));
+        }
+        out += &format!("{} on {}.", self.berth.word(), self.computer);
+        for more in [line, &self.subs].into_iter().filter(|l| !l.is_empty()) {
+            out += &format!(" {more}.");
+        }
+        out
     }
 }
 
@@ -70,7 +81,8 @@ pub struct Tower {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Harbor {
     pub towers: Vec<Tower>,
-    /// Those that need you first, then working, waiting and done. Inside each, the board's own order.
+    /// Those that need you first, then working, waiting and done. Inside each, the board's own order. Sub-chats come
+    /// right after the chat they belong to, and one that needs you brings that chat to the front.
     pub ships: Vec<Ship>,
 }
 
@@ -78,29 +90,51 @@ impl Harbor {
     /// `link`: the app's own link to the server is up. Without it nobody knows what still works, so nothing sails.
     pub fn build(snap: &Snapshot, now: f64, hidden: &HashSet<String>, link: bool) -> Harbor {
         let b = board::build(snap, now, hidden, None);
-        let (mut towers, mut ships) = (vec![], vec![]);
+        let ship = |s: &Session, m: &Machine, col: Column, under: Option<&Session>| {
+            let on = !m.is_offline();
+            let berth = berth(s, col, now, on && link);
+            Ship {
+                key: s.key.clone(),
+                name: s.title.clone(),
+                codex: s.is_codex(),
+                machine: m.name.clone(),
+                computer: m.label.clone(),
+                berth,
+                lit: col == Column::Warm,
+                line: line(s, berth, now, on),
+                active: s.active,
+                under: under.map(|p| (p.key.clone(), p.title.clone())),
+                subs: String::new(),
+            }
+        };
+        // A sub-chat that needs you has a card of its own on the board too. Here it's only behind its parent.
+        let below: HashSet<&String> = b.subs.values().flatten().collect();
+        let (mut towers, mut groups) = (vec![], vec![]);
         for lane in &b.lanes {
             let Some(m) = snap.machine(&lane.machine) else { continue };
-            let on = !m.is_offline();
-            towers.push(Tower { machine: m.name.clone(), label: m.label.clone(), os: m.os.clone(), on });
+            let (name, label, os) = (m.name.clone(), m.label.clone(), m.os.clone());
+            towers.push(Tower { machine: name, label, os, on: !m.is_offline() });
+            let sessions: HashMap<&String, &Session> = m.sessions.iter().map(|s| (&s.key, s)).collect();
             for (col, cell) in Column::ALL.iter().zip(&lane.cells) {
-                ships.extend(cell.iter().filter_map(|k| m.sessions.iter().find(|s| s.key == *k)).map(|s| {
-                    let berth = berth(s, *col, now, on && link);
-                    Ship {
-                        key: s.key.clone(),
-                        name: s.title.clone(),
-                        codex: s.is_codex(),
-                        machine: m.name.clone(),
-                        computer: m.label.clone(),
-                        berth,
-                        lit: *col == Column::Warm,
-                        line: line(s, berth, now, on),
-                        active: s.active,
+                for s in cell.iter().filter(|k| !below.contains(k)).filter_map(|k| sessions.get(k)) {
+                    let mut group = vec![ship(s, m, *col, None)];
+                    for k in b.under(&s.key) {
+                        let Some(x) = snap.session(k) else { continue };
+                        let Some(on) = snap.machine(&x.machine) else { continue };
+                        group.push(ship(x, on, Column::of(x.lamp(now)), Some(s)));
                     }
-                }));
+                    if group.len() > 1 {
+                        let n = |b: Berth| group[1..].iter().filter(|x| x.berth == b).count();
+                        let line = board::subs_line(group.len() - 1, n(Berth::Needs), n(Berth::Working));
+                        group[0].subs = line;
+                    }
+                    groups.push(group);
+                }
             }
         }
-        ships.sort_by_key(|s: &Ship| s.berth);
+        // The first one that needs you: the chat itself, or one of its sub-chats.
+        groups.sort_by_key(|g| if g.iter().any(|s| s.berth == Berth::Needs) { Berth::Needs } else { g[0].berth });
+        let ships = groups.into_iter().flatten().collect();
         Harbor { towers, ships }
     }
 
@@ -108,8 +142,9 @@ impl Harbor {
         self.ships.iter().find(|s| s.key == key)
     }
 
+    /// As the board counts: a sub-chat counts only when it needs you.
     pub fn count(&self, b: Berth) -> usize {
-        self.ships.iter().filter(|s| s.berth == b).count()
+        self.ships.iter().filter(|s| s.berth == b && (s.under.is_none() || b == Berth::Needs)).count()
     }
 
     /// "2 need you, 5 working, 12 done"
@@ -182,6 +217,7 @@ mod tests {
             at.sessions.push(Session {
                 machine: m.to_string(),
                 machine_label: m.to_string(),
+                sid: name.to_string(),
                 key: format!("{m}:{name}"),
                 title: name.to_string(),
                 activity: *activity,
@@ -235,6 +271,35 @@ mod tests {
         assert_eq!(on_board, ships);
         assert_eq!(h.count(Berth::Needs) as u32, b.column_counts[Column::Need.index()]);
         assert_eq!(h.towers.len(), s.machines.len());
+    }
+
+    #[test]
+    fn a_sub_chat_is_with_the_chat_it_belongs_to() {
+        let mut s = snap(&[
+            ("studio", "other", Activity::Working),
+            ("studio", "boss", Activity::Quiet),
+            ("laptop", "asks", Activity::Needs),
+            ("studio", "works", Activity::Working),
+        ]);
+        for m in &mut s.machines {
+            for x in m.sessions.iter_mut().filter(|x| x.title == "asks" || x.title == "works") {
+                x.parent = Some("studio:boss".into());
+            }
+        }
+        let h = build(&s);
+        let keys: Vec<&str> = h.ships.iter().map(|x| x.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["studio:boss", "laptop:asks", "studio:works", "studio:other"],
+            "each once, the group in front"
+        );
+        let say = |k: &str| h.ship(k).unwrap().say();
+        assert_eq!(
+            say("studio:boss"),
+            "boss. Done on studio. Last active 1m ago. 2 sub-chats, 1 needs you, 1 working."
+        );
+        assert!(say("laptop:asks").starts_with("asks. Sub-chat of boss. Needs you on laptop."));
+        assert_eq!(h.sum(), "1 needs you, 1 working, 1 done", "the counts are the board's");
     }
 
     #[test]

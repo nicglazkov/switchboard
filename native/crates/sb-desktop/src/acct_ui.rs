@@ -10,8 +10,9 @@ use gpui::{
     relative, svg,
 };
 use sb_core::Tone;
-use sb_core::accounts::{Account, Agent, Color, Shape, State, Win};
+use sb_core::accounts::{Account, Color, Runs, Shape, State, Win};
 
+use crate::provider_icons;
 use crate::theme::{NUM, Theme};
 
 /// How long a meter takes to fill, and the gap between rows that fill one after another.
@@ -174,8 +175,23 @@ fn shape_icon(s: Shape, outline: bool) -> &'static str {
     }
 }
 
-/// An agent's mark filled with the profile's color, the letter on it.
-pub fn mark(t: &Theme, agent: Agent, c: Color, size: f32) -> Div {
+/// The built-in shape and what's written on it.
+fn built_in(runs: &Runs) -> (Shape, &'static str) {
+    match runs {
+        Runs::Agent(a) => (a.shape(), a.letter()),
+        Runs::OwnApi => (Shape::Square, "{}"),
+        Runs::Unknown(_) => (Shape::Square, "?"),
+    }
+}
+
+/// An agent's mark: the provider's own icon as it is (provider_icons.rs), else the built-in shape filled with the
+/// profile's color, the letter on it.
+pub fn mark(t: &Theme, runs: impl Into<Runs>, c: Color, size: f32) -> Div {
+    let runs = runs.into();
+    if let Some(d) = provider_icons::icon(&runs, t.dark, size) {
+        return d;
+    }
+    let (shape, letter) = built_in(&runs);
     let ink: Hsla = gpui::rgb(Color::letter_rgb(t.dark)).into();
     div()
         .relative()
@@ -184,15 +200,7 @@ pub fn mark(t: &Theme, agent: Agent, c: Color, size: f32) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            svg()
-                .path(shape_icon(agent.shape(), false))
-                .absolute()
-                .top_0()
-                .left_0()
-                .size(px(size))
-                .text_color(color(c, t)),
-        )
+        .child(svg().path(shape_icon(shape, false)).absolute().top_0().left_0().size(px(size)).text_color(color(c, t)))
         .child(
             div()
                 .relative()
@@ -201,17 +209,40 @@ pub fn mark(t: &Theme, agent: Agent, c: Color, size: f32) -> Div {
                 .text_size(px((size * 0.46).max(7.)))
                 .line_height(px(size))
                 .text_color(ink)
-                .child(agent.letter()),
+                .child(letter),
         )
 }
 
-/// An account's mark.
-pub fn acct_mark(t: &Theme, a: &Account, size: f32) -> Div {
-    mark(t, a.agent, a.color, size)
+/// An account's mark. Its tooltip names the provider, which the account's own name beside it doesn't.
+pub fn acct_mark(t: &Theme, a: &Account, size: f32) -> gpui::Stateful<Div> {
+    let runs = a.runs();
+    let tip = crate::ui::tip_text(runs.name().to_string());
+    color_mark(t, runs, a.color, size).id(SharedString::from(format!("whose-{}", a.id))).tooltip(tip)
 }
 
-/// The agent's mark as an outline in the text color, for group headers.
-pub fn outline_mark(agent: Agent, size: f32, ink: Hsla) -> Div {
+/// An agent's mark with an account's color. A provider's own icon never takes that color: it's a dot beside the icon,
+/// outside the clear space an icon asks for. A built-in shape is filled with it, and keeps the dot's room where there's a
+/// folder with icons, so the names stay in line and nothing moves once they're read.
+pub fn color_mark(t: &Theme, runs: Runs, c: Color, size: f32) -> Div {
+    let (gap, dot) = (px(size * 0.41), px((size * 0.32).clamp(8., 10.)));
+    let row = || div().flex_none().flex().items_center().gap(gap);
+    match provider_icons::icon(&runs, t.dark, size) {
+        Some(icon) => row().child(icon).child(div().flex_none().size(dot).rounded_full().bg(color(c, t))),
+        None if provider_icons::folder_there() => {
+            row().child(mark(t, runs, c, size)).child(div().flex_none().size(dot))
+        }
+        None => mark(t, runs, c, size),
+    }
+}
+
+/// The agent's mark beside a name or a group's header: the provider's own icon, else the built-in shape as an outline
+/// in `ink`.
+pub fn outline_mark(t: &Theme, runs: impl Into<Runs>, size: f32, ink: Hsla) -> Div {
+    let runs = runs.into();
+    if let Some(d) = provider_icons::icon(&runs, t.dark, size) {
+        return d;
+    }
+    let (shape, letter) = built_in(&runs);
     div()
         .relative()
         .flex_none()
@@ -219,7 +250,7 @@ pub fn outline_mark(agent: Agent, size: f32, ink: Hsla) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .child(svg().path(shape_icon(agent.shape(), true)).absolute().top_0().left_0().size(px(size)).text_color(ink))
+        .child(svg().path(shape_icon(shape, true)).absolute().top_0().left_0().size(px(size)).text_color(ink))
         .child(
             div()
                 .relative()
@@ -228,8 +259,20 @@ pub fn outline_mark(agent: Agent, size: f32, ink: Hsla) -> Div {
                 .text_size(px((size * 0.45).max(6.)))
                 .line_height(px(size))
                 .text_color(ink)
-                .child(agent.letter()),
+                .child(letter),
         )
+}
+
+/// The mark before a chat's title, the same size everywhere: beside the title's first line, `line` px high.
+pub fn chat_mark(t: &Theme, runs: Runs, line: f32) -> Div {
+    div().flex_none().h(px(line)).flex().items_center().child(outline_mark(t, runs, 14., t.dim))
+}
+
+/// The same where nothing around it says the provider: its tooltip does, and a screen reader, once per chat.
+pub fn said_mark(t: &Theme, runs: Runs, line: f32) -> gpui::Stateful<Div> {
+    let name = SharedString::from(runs.name().to_string());
+    let mark = chat_mark(t, runs, line).id("runs-on").role(gpui::Role::Image).aria_label(name.clone());
+    mark.tooltip(crate::ui::tip_text(name))
 }
 
 thread_local! {

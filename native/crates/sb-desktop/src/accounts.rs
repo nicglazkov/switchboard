@@ -464,6 +464,7 @@ pub(crate) fn blank(id: &str) -> Account {
         model_rows: Vec::new(),
         models_note: None,
         usage_error: None,
+        listed: true,
     }
 }
 
@@ -629,7 +630,7 @@ fn group_row(t: &Theme, agent: Agent) -> AnyElement {
         .items_end()
         .pb(px(8.))
         .gap(px(8.))
-        .child(au::outline_mark(agent, 15., t.ink2))
+        .child(au::outline_mark(t, agent, 15., t.ink2))
         .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink2).child(agent.name()))
         .into_any_element()
 }
@@ -845,9 +846,9 @@ impl AccountsView {
         let marks = div()
             .flex()
             .items_center()
-            .gap(px(8.))
-            .child(au::outline_mark(Agent::Claude, 22., t.dim))
-            .child(au::outline_mark(Agent::Codex, 22., t.dim));
+            .gap(px(10.))
+            .child(au::outline_mark(t, Agent::Claude, 22., t.dim))
+            .child(au::outline_mark(t, Agent::Codex, 22., t.dim));
         div()
             .mt(px(20.))
             .px(px(24.))

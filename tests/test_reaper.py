@@ -401,7 +401,7 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual((self.state / 'cleanup_seen.json').read_text(), seen, 'nothing is forgotten and told again')
         said[0] = hub()
         settled(r)
-        r._open = (0, r._open[1])
+        r._open = (features.NEVER, r._open[1])  # (not 0: with Python 3.9 on a Mac the clock starts with the process)
         self.assertEqual(len(app.get('/api/cleanup')['items']), 3, 'the hub is back')
         self.assertNotIn('note', app.get('/api/cleanup'))
         self.assertEqual(len(self.pushes), pushes)

@@ -69,7 +69,7 @@ LATER = (('stop-check-2026-12', ('ai_stop_check',)),)
 LATER_KEYS = tuple(k for _, keys in LATER for k in keys)
 # Options that start off on every server, new or not: an install only has one once the user turns it on.
 OFF_KEYS = ('setup_shared_context', 'setup_own_codex')
-SENT = KEYS + ('antigravity', 'compact_at', 'summary_model')  # what a poll tells the computers
+SENT = KEYS + ('antigravity', 'compact_at', 'summary_model', 'chat_starts')  # what a poll tells the computers
 MIGRATIONS = (MIGRATION,) + tuple(name for name, _ in LATER)
 # In prefs.json: true where whatever is on was chosen, because the settings started off or the person was asked. Installs
 # from before #276 was fixed don't have it, and are asked once whether to keep what that bug turned on (asked).
@@ -225,9 +225,10 @@ def clean(d):
 
 def sent(prefs, wait=()):
     """What every computer's helper hears of them, without the ones in `wait`. One setting of the server, `antigravity`,
-    is two of the helper's: chats with it, and its questions as answer cards."""
+    is two of the helper's: chats with it, and its questions as answer cards. `chat_starts` is on until someone turns it off."""
     on = prefs.get('antigravity') is True
-    return dict({k: v for k, v in clean(prefs).items() if k not in wait}, **({} if 'antigravity' in wait else {'acp_chats': on, 'acp_cards': on}))
+    return dict({k: v for k, v in clean(prefs).items() if k not in wait}, **({} if 'antigravity' in wait else {'acp_chats': on, 'acp_cards': on}),
+                **({} if 'chat_starts' in wait else {'chat_starts': prefs.get('chat_starts') is not False}))
 
 
 def unsent(raw):

@@ -4,6 +4,9 @@
 //! mast, it needs you. At its computer's jetty with its lights on, it waits for your next message; tied up dark, it's
 //! finished. A computer that's off is dark, and its working ships lie still far out.
 //!
+//! A chat that belongs to another one is a small boat on a line behind that one's ship, wherever it runs. When it needs
+//! you, it has a light up its own mast and the ship brings it in to the front.
+//!
 //! The app says what's true (`Harbor`), where there's room (`View`) and what the hand does (`Hand`). A thread of its own
 //! draws, and hands back pictures. Each one carries a `Map` that says what's under a point and where names go, so
 //! a click always hits what the picture on the screen shows.
@@ -61,6 +64,9 @@ pub struct Chat {
     /// The `Computer::id` it runs on. A chat on a computer that isn't in the list isn't drawn.
     pub computer: String,
     pub doing: Doing,
+    /// The chat it belongs to: it's a boat behind that one's ship. There's room for `BOATS`, the first ones in the list.
+    /// If that chat isn't there, or is a boat itself, this one isn't drawn.
+    pub under: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -93,16 +99,30 @@ pub struct Harbor {
     pub hot: Option<What>,
 }
 
+/// How many boats a ship can have.
+pub const BOATS: usize = 3;
+
 /// How many ships of one computer there's room for: under way, in front and at the jetty.
-pub(crate) const ROOM: [usize; 3] = [8, 3, 3];
+pub(crate) const ROOM: [usize; 3] = crate::traffic::COUNTS;
 
 impl Harbor {
+    /// It needs you, as far as anybody knows: its computer isn't off.
+    pub(crate) fn needs(&self, c: &Chat) -> bool {
+        c.doing == Doing::NeedsYou && self.computers.iter().all(|x| x.id != c.computer || x.online)
+    }
+
+    /// The boats behind a chat's ship.
+    pub(crate) fn boats<'a>(&'a self, chat: &'a str) -> impl Iterator<Item = &'a Chat> {
+        self.chats.iter().filter(move |c| c.under.as_deref() == Some(chat)).take(BOATS)
+    }
+
     /// How many chats of a computer have no room in the harbor and stay out of sight.
     pub fn away(&self, computer: &str) -> usize {
         let online = self.computers.iter().any(|c| c.id == computer && c.online);
         let mut n = [0usize; 3];
-        for c in self.chats.iter().filter(|c| c.computer == computer) {
+        for c in self.chats.iter().filter(|c| c.computer == computer && c.under.is_none()) {
             n[match c.doing {
+                _ if online && self.boats(&c.id).any(|b| self.needs(b)) => 1,
                 Doing::Finished => 2,
                 _ if !online => 0,
                 Doing::Idle => 2,
@@ -385,6 +405,7 @@ mod tests {
             agent: Agent::Claude,
             computer: "a".into(),
             doing,
+            under: None,
         };
         let away = |online, [work, need, idle]: [usize; 3]| {
             let all = [(work, Doing::Working), (need, Doing::NeedsYou), (idle, Doing::Idle)];
@@ -392,11 +413,12 @@ mod tests {
             let a = Computer { id: "a".into(), name: "Studio".into(), kind: Kind::Home, online };
             Harbor { computers: vec![a], chats, ..Default::default() }.away("a")
         };
-        assert_eq!(away(true, [8, 3, 3]), 0);
-        assert_eq!(away(true, [8, 4, 3]), 1);
+        assert_eq!(away(true, [7, 3, 3]), 0);
+        assert_eq!(away(true, [8, 3, 3]), 1);
+        assert_eq!(away(true, [7, 4, 3]), 1);
         assert_eq!(away(true, [2, 5, 7]), 4);
         // Off, they all lie where the working ones are.
-        assert_eq!(away(false, [2, 5, 7]), 6);
+        assert_eq!(away(false, [2, 5, 7]), 7);
     }
 
     #[test]

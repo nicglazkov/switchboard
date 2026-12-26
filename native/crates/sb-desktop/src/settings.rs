@@ -12,7 +12,7 @@ use gpui::{
     Window, div, prelude::*, px, relative,
 };
 use gpui_base::input::{InputEvent, InputState, TextareaState};
-use sb_core::api::{ApiCapsView, ApiMachineRow, ApiMachines, ApiMcp, ApiRootDirs};
+use sb_core::api::{ApiCapsView, ApiMachineRow, ApiMachines, ApiMcp, ApiPrefs, ApiRootDirs};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -128,6 +128,14 @@ pub(crate) const CMD_STOP_CHOICES: [(f64, &str); 5] =
     [(0., "Never"), (6., "6 hours"), (24., "1 day"), (72., "3 days"), (168., "1 week")];
 const CMD_STOP_NOTE: &str = "Every computer. A chat kept up only by a command it left running, such as a dev server, sleeps after this long. Switchboard checks first and skips a chat whose command is still busy.";
 const CLAUDE_PROCS_NOTE: &str = "Every computer. Switchboard cleans up helpers Claude left behind. Turn on to see them on the cleanup card first. Sessions you started outside Switchboard always show.";
+
+const CHAT_STARTS: &str = "Let chats start other chats";
+const CHAT_STARTS_NOTE: &str =
+    "A sub-chat uses its account's plan like any other chat, and you can always start one yourself.";
+
+const MODEL_NOTES: &str = "Keep model notes up to date";
+const MODEL_NOTES_NOTE: &str =
+    "Once a day, your home computer looks at one public file on GitHub. Nothing about you is sent.";
 
 /// The choice a saved wait lights up: its own, or none for a wait set elsewhere to something not offered.
 pub(crate) fn wait_choice(choices: &[(f64, &str)], hours: f64) -> Option<usize> {
@@ -317,6 +325,10 @@ pub struct SettingsView {
     add_label: Entity<InputState>,
     add_target: Entity<InputState>,
     error: Option<String>,
+    /// "Let chats start other chats" is being saved.
+    starts_saving: bool,
+    /// "Keep model notes up to date" is being saved.
+    notes_saving: bool,
     scroll: ScrollHandle,
     nav_scroll: ScrollHandle,
     /// The sidebar line last brought into sight (its place in the list, and how long the list was), and how many
@@ -438,6 +450,8 @@ impl SettingsView {
             add_label,
             add_target,
             error: None,
+            starts_saving: false,
+            notes_saving: false,
             scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
             nav_reveal: (None, 0),
@@ -946,6 +960,8 @@ impl SettingsView {
                         })),
                         sub: None,
                         fold: None,
+                        about: None,
+                        icon: None,
                     }
                 })
                 .collect();
@@ -1069,6 +1085,77 @@ impl SettingsView {
             ));
         }
         Some(Self::group(t, "Idle chats", None, rows))
+    }
+
+    /// Whether chats may start other chats on their own. Not shown for a server that does not know the setting.
+    fn chat_starts_row(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let on = self.app.read(cx).prefs.as_ref()?.chat_starts?;
+        let sw = ui::switch(t, "st-chat-starts", on, self.starts_saving)
+            .role(gpui::Role::Switch)
+            .aria_label(CHAT_STARTS)
+            .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_chat_starts(!on, cx)));
+        let row = Self::crow(t, CHAT_STARTS, Some(CHAT_STARTS_NOTE.into()), Some(sw.into_any_element()));
+        Some(Self::group(t, "Sub-chats", None, vec![row]))
+    }
+
+    fn set_chat_starts(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.save_switch("chat_starts", on, |v| &mut v.starts_saving, |p| &mut p.chat_starts, cx)
+    }
+
+    /// Whether the home computer looks for newer model notes. Not shown for a server that does not know the setting.
+    fn model_notes_row(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        let on = self.app.read(cx).prefs.as_ref()?.model_notes_updates?;
+        let sw = ui::switch(t, "st-model-notes", on, self.notes_saving)
+            .role(gpui::Role::Switch)
+            .aria_label(MODEL_NOTES)
+            .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_model_notes(!on, cx)));
+        Some(Self::row(t, MODEL_NOTES, Some(MODEL_NOTES_NOTE), sw.into_any_element()))
+    }
+
+    fn set_model_notes(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.save_switch("model_notes_updates", on, |v| &mut v.notes_saving, |p| &mut p.model_notes_updates, cx)
+    }
+
+    /// Saves a switch of the server's, one save at a time (`saving`). It moves at once, and goes back with the
+    /// reason when that fails.
+    fn save_switch(
+        &mut self,
+        key: &'static str,
+        on: bool,
+        saving: fn(&mut Self) -> &mut bool,
+        field: fn(&mut ApiPrefs) -> &mut Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if std::mem::replace(saving(self), true) {
+            return;
+        }
+        let put =
+            move |s: &mut AppState, on: Option<bool>| s.prefs.as_mut().and_then(|p| std::mem::replace(field(p), on));
+        let was = self.app.update(cx, |s, _| put(s, Some(on)));
+        let (app, core) = (self.app.clone(), self.app.read(cx).core.clone());
+        cx.spawn(async move |this, cx| {
+            let body = serde_json::json!({ key: on });
+            let res = cx.background_executor().spawn(async move { core.set_prefs(&body) }).await;
+            // The window may be closed by now. A failure is still told, on the board.
+            app.update(cx, |s, cx| {
+                match res {
+                    Ok(()) => s.load_prefs(|_, _| {}, cx),
+                    Err(e) => {
+                        put(s, was);
+                        s.toast("That change wasn't saved", Some(e.to_string()), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+            let _ = this.update(cx, |v, cx| {
+                *saving(v) = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// A titled group of rows on a card, like the Mac's own Settings.
@@ -2268,7 +2355,8 @@ impl SettingsView {
             .map(|v| (v, sb_core::actions::model_menu_name(&menu, v)))
             .collect();
         for (i, (v, l)) in offered.into_iter().enumerate() {
-            seg = seg.child(ui::seg_btn(t, ("st-sum", i), model == v, false).child(l).on_click(cx.listener(
+            let about = menu.iter().find(|m| m.id == v).and_then(|m| m.about.as_ref());
+            let btn = ui::seg_btn(t, ("st-sum", i), model == v, false).child(l.clone()).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.app.update(cx, |s, cx| {
                         if let Some(p) = s.prefs.as_mut() {
@@ -2277,7 +2365,14 @@ impl SettingsView {
                         s.save_prefs(serde_json::json!({"summary_model": v}), Some("Saved".into()), cx)
                     })
                 },
-            )));
+            ));
+            seg = seg.child(crate::modelcard::with_card(
+                btn,
+                ("st-sum-card", i),
+                &l,
+                sb_core::accounts::Agent::Claude,
+                about,
+            ));
         }
         let mut setups = vec![];
         if presets.is_empty() {
@@ -2351,6 +2446,7 @@ impl SettingsView {
                 Some(seg.into_any_element()),
             )]))
             .child(Self::group(t, "Saved setups", Some("The New sheet offers these, along with Defaults and Last used."), setups))
+            .children(self.chat_starts_row(t, cx))
             .children(self.idle_stop_row(t, cx))
             .into_any_element()
     }
@@ -2941,6 +3037,7 @@ impl SettingsView {
                 ),
             ))
             .child(Self::row(t, "New versions", Some(&crate::update::status_line(app)), ctl))
+            .children(self.model_notes_row(t, cx))
             .into_any_element()
     }
 }
@@ -3422,6 +3519,62 @@ mod view_tests {
             assert!(v.error.is_some() && v.order.is_none());
             let Some(Ok(m)) = &v.machines else { panic!("the list is gone") };
             assert_eq!(m.machines[0].name, "studio");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_switch_for_chats_that_start_chats_goes_back_when_it_is_not_saved(cx: &mut TestAppContext) {
+        let w = settings(Section::NewSessions, cx);
+        w.update(cx, |v, _, cx| {
+            let t = Theme::get(cx);
+            for (sent, shown) in
+                [("{}", false), (r#"{"chat_starts": false}"#, true), (r#"{"chat_starts": true}"#, true)]
+            {
+                v.app.update(cx, |s, _| s.prefs = serde_json::from_str(sent).ok());
+                assert_eq!(v.chat_starts_row(&t, cx).is_some(), shown, "{sent}");
+            }
+            let on = |v: &SettingsView, cx: &gpui::App| v.app.read(cx).prefs.as_ref().unwrap().chat_starts;
+            v.set_chat_starts(false, cx);
+            assert_eq!(on(v, cx), Some(false), "it moves at once");
+            v.set_chat_starts(true, cx);
+            assert_eq!(on(v, cx), Some(false), "one save at a time");
+        })
+        .unwrap();
+        // there is no server in a test: nothing can be saved
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            let s = v.app.read(cx);
+            assert_eq!(s.prefs.as_ref().unwrap().chat_starts, Some(true));
+            assert!(s.toasts.iter().any(|t| t.title.contains("wasn't saved")));
+            assert!(!v.starts_saving);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_switch_for_model_notes_goes_back_when_it_is_not_saved(cx: &mut TestAppContext) {
+        let w = settings(Section::Updates, cx);
+        w.update(cx, |v, _, cx| {
+            let t = Theme::get(cx);
+            for (sent, shown) in
+                [("{}", false), (r#"{"model_notes_updates": false}"#, true), (r#"{"model_notes_updates": true}"#, true)]
+            {
+                v.app.update(cx, |s, _| s.prefs = serde_json::from_str(sent).ok());
+                assert_eq!(v.model_notes_row(&t, cx).is_some(), shown, "{sent}");
+            }
+            v.set_model_notes(false, cx);
+            assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().model_notes_updates, Some(false), "it moves at once");
+            assert!(v.notes_saving && !v.starts_saving, "only this switch waits");
+        })
+        .unwrap();
+        // there is no server in a test: nothing can be saved
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            let s = v.app.read(cx);
+            assert_eq!(s.prefs.as_ref().unwrap().model_notes_updates, Some(true));
+            assert!(s.toasts.iter().any(|t| t.title.contains("wasn't saved")));
+            assert!(!v.notes_saving);
         })
         .unwrap();
     }

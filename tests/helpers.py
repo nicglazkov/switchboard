@@ -108,6 +108,25 @@ def settled(reaper):
     reaper._since, reaper._heard_at, reaper._out = float('-inf'), float('inf'), {}
 
 
+def shut_dir(test, d):
+    """From now on this process can't write in d, as when an administrator made it over SSH."""
+    import subprocess, unittest
+    if os.name == 'nt':
+        icacls = lambda *a: subprocess.run(['icacls', str(d), *a], check=True, capture_output=True)
+        test.addCleanup(icacls, '/remove:d', '*S-1-1-0')
+        icacls('/deny', '*S-1-1-0:(RD,WD,AD)')
+    else:
+        if os.geteuid() == 0:
+            raise unittest.SkipTest('root can write everywhere')
+        test.addCleanup(d.chmod, 0o700)
+        d.chmod(0)
+    try:
+        (d / 'try').touch()
+    except PermissionError:
+        return
+    test.fail(f'{d} can still be written to')
+
+
 def until(test, what='', secs=30):
     """Waits for something to happen, and gives what `test` gave. Never sleep a moment and then expect it to be there:
     a busy computer takes longer."""

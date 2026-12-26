@@ -21,6 +21,9 @@ NAME=${NAME:-Switchboard}
   echo "$NAME is built from the open source software listed below. Their licenses ask that these notices ship"
   echo "with it. $NAME's own code is under the GNU AGPL-3.0."
   echo
+  echo "Claude and Claude Code are trademarks of Anthropic. OpenAI, ChatGPT and Codex are trademarks of OpenAI. Google,"
+  echo "Gemini and Antigravity are trademarks of Google LLC. $NAME is not made by, affiliated with or endorsed by any of them."
+  echo
 } >"$TMP"
 
 # The workspace's own crates (sb-*) are this app, not third-party code.

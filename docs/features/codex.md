@@ -120,7 +120,8 @@ knew, and starting, stopping and removing an account wait until it does.
 
 - macOS and Linux only for now.
 - Start fresh, handoff, compact and Continue on another computer are for Claude Code chats.
-- Switchboard's tools (run_on, continue_on and the others) aren't added to Codex.
+- Of Switchboard's tools, a Codex chat has the ones to [start other chats](chats-sent-by-claude.md#chats-a-chat-starts-next-to-it).
+  The others, such as run_on and continue_on, are for Claude Code. Chats you start in your own terminal have none.
 - Claude in Chrome uses the Chrome on the chat's own computer. Picking another computer's Chrome is for Claude
   chats.
 - Codex reads `AGENTS.md`, not `CLAUDE.md`. To give Codex chats your Claude instructions, memory and skills, turn on

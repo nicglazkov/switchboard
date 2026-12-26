@@ -59,6 +59,28 @@ has the repository you name, then the one with the most free memory.
 
 See [Start a chat](features/start-a-chat.md#how-it-works).
 
+## Switch models, or start a sub-chat
+
+The button at the top right of a chat shows the model it runs on. Click it, or press ++ctrl+shift+m++
+(++cmd+shift+m++ on a Mac), and choose one of three things:
+
+- **Keep going** leaves everything as it is.
+- **Pick another model.** With a model from the same provider, on the same account, the chat keeps going with
+  everything in it. With another provider or another account, a new chat gets the full transcript to read and a
+  short note. You see the note first, you can change it, and you can say what to do next. The page also lists what
+  carries over and what doesn't. The old chat stays in History.
+- **Start a sub-chat** starts a second chat that works for this one. It shows under this chat on the board. It
+  runs on this chat's account, unless you pick another. With another provider it's that provider's default account.
+  A chat that has sub-chats also shows a line that opens [the list of them](board.md#sub-chats).
+
+If you have more than one account with a provider, you pick which one to use. An account whose plan is used up says
+so, and when it's back. While Claude is still replying, a switch waits until the reply is done. **Stop the reply
+and switch now** doesn't wait.
+
+What you type there stays when you go back or close the panel, and it's there when you open it again.
+
+Point at a model, or move to it with the arrow keys, to see what it's good and bad at.
+
 ## Continue on another computer
 
 **Continue on another computer** writes a summary of a chat on the computer where it runs and starts a new chat

@@ -68,6 +68,7 @@ pub struct ChatPage {
     mine: HashSet<String>,
     looks: u32,
     calm: u32,
+    pub switch: Entity<crate::modelswitch::ModelSwitch>,
     _tick: gpui::Task<()>,
     _sub: Subscription,
 }
@@ -86,6 +87,8 @@ impl ChatPage {
                 }
             }
         });
+        let switch = cx.new(|cx| crate::modelswitch::ModelSwitch::new(app.clone(), cx));
+        switch.update(cx, |s, cx| s.set(Some(&format!("{machine}:{sid}")), None, false, cx));
         let mut p = ChatPage {
             app,
             machine,
@@ -109,6 +112,7 @@ impl ChatPage {
             mine: HashSet::new(),
             looks: 0,
             calm: 0,
+            switch,
             _tick: tick,
             _sub: sub,
         };
@@ -173,7 +177,8 @@ impl ChatPage {
     }
 
     fn asking(&self, cx: &App) -> bool {
-        self.lamp(cx) == Some(Lamp::Wait)
+        // (the server's question about a sub-chat is no question of its own: it has its own card above the page)
+        self.lamp(cx) == Some(Lamp::Wait) && !self.session(cx).is_some_and(|s| s.starts_only)
     }
 
     /// Why nothing can be written now, when nothing can.
@@ -273,9 +278,10 @@ impl ChatPage {
         .detach();
     }
 
-    fn asked(&mut self, r: talk::ApiRequests) {
+    fn asked(&mut self, mut r: talk::ApiRequests) {
+        r.asks.retain(|a| a.by.as_deref() != Some("switchboard"));
         self.answers.retain(|id, _| r.asks.iter().any(|a| a.id == *id));
-        self.asks_why = r.why.filter(|_| r.asks.is_empty());
+        self.asks_why = r.says.or(r.why).filter(|_| r.asks.is_empty());
         self.asks = r.asks;
     }
 
@@ -502,7 +508,7 @@ impl ChatPage {
             .gap(px(10.))
             .border_b_1()
             .border_color(t.line)
-            .child(crate::acct_ui::outline_mark(sb_core::accounts::Agent::Antigravity, 18., t.dim))
+            .child(crate::acct_ui::outline_mark(t, sb_core::accounts::Agent::Antigravity, 18., t.dim))
             .child(ui::line(format!("Antigravity on {}", self.label(cx))).flex_1().text_size(px(13.)).text_color(t.dim))
             .child(div().flex_none().text_size(px(12.5)).text_color(ink).child(word))
             .when(work || ask, |d| {
@@ -517,6 +523,7 @@ impl ChatPage {
                     b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
                 })
             })
+            .child(self.switch.clone())
     }
 
     fn you(&self, t: &Theme, text: &str) -> Div {

@@ -941,6 +941,11 @@ impl Install {
         }
     }
 
+    /// It ended with the server that was here before not back in its place (what install-server.sh and .ps1 say then).
+    pub fn not_back(&self) -> bool {
+        self.ended == Some(false) && self.tail.iter().any(|l| l.contains("could not be put back"))
+    }
+
     /// Its last lines, oldest first.
     pub fn tail(&self) -> &[String] {
         &self.tail

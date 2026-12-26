@@ -139,16 +139,16 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_windows_computer_has_no_card_yet(cx: &mut gpui::TestAppContext) {
+    fn a_windows_computer_has_the_card_too(cx: &mut gpui::TestAppContext) {
         let app = cx.update(crate::state::init_for_test);
         app.update(cx, |a, _| {
             a.prefs = Some(serde_json::from_value(serde_json::json!({"antigravity": true})).unwrap());
-            for (os, there) in [("linux", true), ("windows", sb_core::talk::AGY_ON_WINDOWS)] {
+            for os in ["linux", "windows"] {
                 let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "os": os,
                     "online": true, "sessions": [], "antigravity": {"state": "missing"}}]});
                 a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
-                assert_eq!(BoardView::agy_here(a).is_some(), there, "{os}");
-                assert_eq!(BoardView::agy_house(a).is_some(), there, "{os}");
+                assert!(BoardView::agy_here(a).is_some(), "{os}");
+                assert!(BoardView::agy_house(a).is_some(), "{os}");
             }
         });
     }

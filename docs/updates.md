@@ -161,7 +161,8 @@ The helper doesn't update automatically, and the installer keeps a helper that i
 `--update`.
 
 Update the home computer first. Until a computer's helper is version 0.9.25 or newer, its page in **Settings** doesn't
-show **Install** and **Update** for Claude Code and Codex.
+show **Install** and **Update** for Claude Code and Codex. Switching a chat to another agent, sub-chats and
+picking a Gemini model need version 0.9.26 or newer on both.
 
 === "macOS and Linux"
 
@@ -215,6 +216,7 @@ home computer:
 
 - To read another GitHub repository, set the environment variable `SWITCHBOARD_RELEASES` to `owner/name`.
 - To never look at GitHub, set `SWITCHBOARD_RELEASES` to `off`.
+  `off` also turns off the daily look for [model notes](settings.md#model-notes).
 - To use your own download page, write `{"url": "http://192.0.2.10/app"}` to
   `~/.config/switchboard/downloads.json`. The home computer then reads `latest.json` and `latest.json.sig` from
   that page instead of GitHub.

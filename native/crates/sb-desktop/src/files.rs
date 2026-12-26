@@ -1447,6 +1447,8 @@ impl FilesView {
                         })),
                         sub: None,
                         fold: None,
+                        about: None,
+                        icon: None,
                     })
                     .collect();
                 ui::drop_menu(

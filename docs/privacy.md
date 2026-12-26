@@ -82,6 +82,7 @@ A paired phone keeps these in the app. The phone apps that pair are not released
 | What | Goes to | When |
 |---|---|---|
 | The newest release's list of builds, and the builds | GitHub. The home computer fetches them | An app checks for updates, at most every 5 minutes, or downloads one. See [Updates](updates.md#where-updates-come-from) |
+| A request for the newest model notes, the short texts on what each model is good and bad at. It says nothing about you, your computers or the models you use | GitHub. The home computer fetches one file | Once a day, unless you [turn it off](settings.md#model-notes) |
 | A request for the helper's programs | GitHub. The new computer fetches them | You add a computer with the app's line while your home computer has no downloads of its own |
 | iPhone notifications: chat names, computer names, short status lines and what a chat asks you | Apple's push service | Only once you add an Apple push key to the home computer. Each kind has its own switch |
 | A waiting chat's last message, the command it's waiting to run and what it says it needs | Claude, on your own plan | Only with **Summarize waiting chats** on |

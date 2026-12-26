@@ -61,6 +61,8 @@ pub struct PalRow {
     pub title: String,
     pub sub: Option<String>,
     pub icon: PalIcon,
+    /// What a chat runs on: its icon before the name.
+    pub runs: Option<sb_core::accounts::Runs>,
     pub key: Option<String>,
     pub run: PalRun,
     score: u32,
@@ -75,7 +77,7 @@ pub enum PalItem {
 }
 
 fn row(title: impl Into<String>, sub: Option<String>, icon: PalIcon, key: Option<&str>, run: PalRun) -> PalRow {
-    PalRow { title: title.into(), sub, icon, key: key.map(str::to_string), run, score: 1, group: None }
+    PalRow { title: title.into(), sub, icon, runs: None, key: key.map(str::to_string), run, score: 1, group: None }
 }
 
 /// Needs you first, then working; a chat parked for a day or more waits below the working ones.
@@ -282,8 +284,9 @@ impl BoardView {
             .filter_map(|s| {
                 let chips: Vec<String> = s.chips(true).into_iter().map(|c| c.long).collect();
                 let group = app.snap.group_of(s).map(|g| g.name.as_str()).unwrap_or("");
+                let under = app.parent_name(s).unwrap_or_default();
                 let text = format!(
-                    "{} {} {} {} {} {} {group}{}",
+                    "{} {} {} {} {} {} {group} {under}{}",
                     s.topic,
                     s.machine_label,
                     s.project,
@@ -313,7 +316,7 @@ impl BoardView {
         list.into_iter()
             .take(n)
             .map(|(sc, s)| {
-                let agent = if s.is_antigravity() { "Antigravity, " } else { "" };
+                let under = app.parent_name(s).map(|p| format!("Under {p}, ")).unwrap_or_default();
                 let (sub, run) = if term {
                     let how = if s.is_antigravity() || s.background() && s.alive {
                         ""
@@ -323,13 +326,13 @@ impl BoardView {
                         ", resumes first"
                     };
                     (
-                        format!("{agent}{}, {}{how}", s.phrase(now), s.machine_label),
+                        format!("{under}{}, {}{how}", s.phrase(now), s.machine_label),
                         PalRun::Term(s.key.clone(), !s.alive),
                     )
                 } else {
                     (
                         format!(
-                            "{agent}{}{}, {}",
+                            "{under}{}{}, {}",
                             if s.stale { "Older, " } else { "" },
                             s.phrase(now),
                             s.machine_label
@@ -345,6 +348,7 @@ impl BoardView {
                     run,
                 );
                 r.score = sc;
+                r.runs = Some(app.runs(s));
                 r.group = app.snap.group_of(s).map(|g| g.color);
                 r
             })
@@ -665,6 +669,7 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<Boa
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pal_run(i, window, cx)))
         .overflow_hidden()
         .child(icon)
+        .children(r.runs.clone().map(|runs| crate::acct_ui::said_mark(t, runs, 20.)))
         // one line each: the name keeps at least half the row, a long status ("Needs: ...") ends in an ellipsis
         // instead of pushing the name into a column of letters
         .child(div().flex_1().min_w(relative(0.5)).truncate().child(r.title.clone()))

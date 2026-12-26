@@ -196,7 +196,7 @@ class Alerts:
         if s.get('status') == 'busy' and s.get('child_ts'):  # a command it left running kept it "working" past its reply
             over = min(over, max(active, s['child_ts']) + (m.get('skew') or 0))
         took = over - t['since']
-        if took < LONG_TURN or by_chat or quiet or not prefs['notify'][FINISHED]:
+        if took < LONG_TURN or by_chat or s.get('started_by') == 'chat' or quiet or not prefs['notify'][FINISHED]:
             return None
         self._tell(k, m, s, FINISHED, f'Finished after {lasted(took)}.', now)
         return None
@@ -255,13 +255,15 @@ class Alerts:
 
     # ---- telling the devices
     def _alert(self, m, s, kind, text, now):
-        sid = s['sid']
+        sid, up = s['sid'], ' '.join(str((s.get('parent') or {}).get('title') or '').split())[:60]
+        if up:  # a sub-chat: which chat it belongs to
+            text = f'{text} (from {up})'
         return {'id': f'{kind}-{sid}-{int(now)}', 'kind': kind, 'machine': m['name'], 'where': m.get('label') or m['name'], 'sid': sid,
                 'title': ' '.join(str(s.get('title') or 'A chat').split())[:80], 'text': text, 'at': now, 'url': f'/s/{m["name"]}/{sid}'}
 
     def _tell(self, k, m, s, kind, text, now):
         a = self.open[k] = self._alert(m, s, kind, text, now)
-        self._out.append(lambda: self.app._push(a['title'], f'{a["where"]}: {text}', a['url'], kind, f'chat-{a["sid"]}'))
+        self._out.append(lambda: self.app._push(a['title'], f'{a["where"]}: {a["text"]}', a['url'], kind, f'chat-{a["sid"]}'))
 
     def _close(self, k, now):
         a = self.open.pop(k, None)

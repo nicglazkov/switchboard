@@ -1,0 +1,433 @@
+//! Every sub-chat of one chat, in a list beside the board (#627): where the details float, with a search and a filter.
+//! The board itself shows three. A click opens a sub-chat's details in the same place, and Back returns to the list as
+//! it was: the rows keep their order while it's open, and only the ones in sight are drawn.
+
+use gpui::{
+    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*, px, relative,
+};
+use sb_core::Session;
+use sb_core::board::{self, SubFilter};
+
+use crate::state::AppState;
+use crate::theme::Theme;
+use crate::ui;
+use crate::view::{BoardView, Ctx};
+
+const ROW: f32 = 32.;
+
+/// The list as it stands. The search's text and the scroll are kept by the view.
+#[derive(Default)]
+pub struct SubList {
+    pub parent: String,
+    filter: SubFilter,
+    /// The row the arrows are on, or the one that was opened last.
+    at: Option<String>,
+    /// A sub-chat's details show in the list's place.
+    inside: bool,
+    /// Opened from the parent's own details: Back goes there.
+    from_details: bool,
+    /// The rows as they stood when it opened.
+    order: Vec<String>,
+}
+
+impl BoardView {
+    /// The list shows now (and not a sub-chat opened from it).
+    pub fn sub_list_shows(&self) -> bool {
+        self.sub_list.as_ref().is_some_and(|l| !l.inside)
+    }
+
+    /// This sub-chat was opened from the list.
+    pub fn in_sub_list(&self, key: &str) -> bool {
+        self.sub_list.as_ref().is_some_and(|l| l.inside && l.at.as_deref() == Some(key))
+    }
+
+    pub fn open_subs(&mut self, parent: &str, from_details: bool, filter: SubFilter, cx: &mut Context<Self>) {
+        self.select(Some(parent.to_string()), cx);
+        let app = self.app.read(cx);
+        let order = board::subs_of(&app.snap, AppState::now(), &app.hidden_set(), parent)
+            .iter()
+            .map(|s| s.key.clone())
+            .collect();
+        self.sub_list = Some(SubList { parent: parent.to_string(), from_details, filter, order, ..Default::default() });
+        self.sub_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.sub_fresh = true;
+        cx.notify();
+    }
+
+    /// The board's selection moved to `key`: a sub-chat of the list shows in its place, anything else closes it.
+    /// With the details in a window of their own, the list stays on the board beside them.
+    pub fn sub_list_follow(&mut self, key: Option<&str>, cx: &Context<Self>) {
+        let Some(l) = &self.sub_list else { return };
+        let app = self.app.read(cx);
+        let mine = key.is_some_and(|k| {
+            board::subs_of(&app.snap, AppState::now(), &app.hidden_set(), &l.parent).iter().any(|s| s.key == k)
+        });
+        if !mine {
+            self.sub_list = None;
+        } else if let Some(l) = &mut self.sub_list {
+            l.at = key.map(str::to_string);
+            l.inside = self.detached.is_none();
+        }
+    }
+
+    /// The chats changed. After /clear, Start fresh or another model, a newer chat has the sub-chats: the list goes on
+    /// with that one. With none it closes, and the board has the keyboard again.
+    pub fn sub_list_parent(&mut self, cx: &Context<Self>) {
+        let Some(l) = &mut self.sub_list else { return };
+        let snap = &self.app.read(cx).snap;
+        if snap.session(&l.parent).is_some() {
+            return;
+        }
+        let newer = snap.latest_key(&l.parent);
+        let newer = Some(newer).filter(|k| snap.session(k).is_some());
+        if self.sel.as_ref() == Some(&l.parent) {
+            self.sel = newer.clone();
+        }
+        match newer {
+            Some(k) => l.parent = k,
+            None => self.sub_list = None,
+        }
+    }
+
+    /// From a sub-chat back to the list, at the place it was left.
+    pub fn sub_list_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(l) = &mut self.sub_list else { return };
+        l.inside = false;
+        self.sel = Some(l.parent.clone());
+        self.sub_find.update(cx, |f, cx| f.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Escape: a sub-chat goes back to the list, the search empties, then the list closes. False: nothing to do here.
+    pub fn sub_list_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(l) = &self.sub_list else { return false };
+        if l.inside {
+            self.sub_list_back(window, cx);
+        } else if !self.sub_find.read(cx).value().is_empty() {
+            self.sub_find.update(cx, |f, cx| f.set_value("", window, cx));
+        } else {
+            self.sub_list_close(window, cx);
+        }
+        true
+    }
+
+    /// Back to the parent's details when the list was opened from there, else the panel closes.
+    fn sub_list_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sub_list.take().is_some_and(|l| !l.from_details) {
+            self.sel = None;
+            self.sel_at = AppState::now();
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn sub_list_rows<'a>(&self, app: &'a AppState, find: &str, now: f64) -> (usize, Vec<&'a Session>) {
+        let Some(l) = &self.sub_list else { return (0, Vec::new()) };
+        let mut rows = board::subs_of(&app.snap, AppState::now(), &app.hidden_set(), &l.parent);
+        let all = rows.len();
+        board::hold_order(&mut rows, &l.order, now);
+        rows.retain(|s| l.filter.takes(s, now) && board::sub_matches(s, find));
+        (all, rows)
+    }
+
+    /// The arrows: one row up or down.
+    pub fn sub_list_step(&mut self, d: i32, cx: &mut Context<Self>) {
+        let find = self.sub_find.read(cx).value().to_string();
+        let (_, rows) = self.sub_list_rows(self.app.read(cx), &find, AppState::now());
+        let Some(last) = rows.len().checked_sub(1) else { return };
+        let at = self.sub_list.as_ref().and_then(|l| l.at.as_ref()).and_then(|k| rows.iter().position(|s| s.key == *k));
+        let i = at.map_or(0, |i| (i as i32 + d).clamp(0, last as i32) as usize);
+        let key = rows[i].key.clone();
+        if let Some(l) = &mut self.sub_list {
+            l.at = Some(key);
+        }
+        self.sub_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Enter: the row the arrows are on, else the first.
+    pub fn sub_list_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let find = self.sub_find.read(cx).value().to_string();
+        let (_, rows) = self.sub_list_rows(self.app.read(cx), &find, AppState::now());
+        let at = self.sub_list.as_ref().and_then(|l| l.at.as_deref());
+        let row = rows.iter().find(|s| Some(s.key.as_str()) == at).or(rows.first());
+        if let Some(key) = row.map(|s| s.key.clone()) {
+            self.select(Some(key), cx);
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// A chat's own details: how many sub-chats it has, and the way to their list.
+    pub fn subs_link(&self, c: &Ctx, s: &Session) -> Option<AnyElement> {
+        let keys: Vec<String> =
+            board::subs_of(&c.app.snap, c.now, &c.app.hidden_set(), &s.key).iter().map(|x| x.key.clone()).collect();
+        if keys.is_empty() {
+            return None;
+        }
+        let key = s.key.clone();
+        Some(
+            ui::ghost(&c.t, "ins-subs", None, None)
+                .mt(px(8.))
+                .ml(px(-6.))
+                .max_w_full()
+                .text_size(px(12.5))
+                .child(ui::line(c.app.subs_said(&keys, c.now).0))
+                .child(ui::icon("chev", 11., c.t.dim).flex_none())
+                .on_click(
+                    c.cx.listener(move |this, _: &ClickEvent, _, cx| this.open_subs(&key, true, SubFilter::All, cx)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub fn back_to_list(&self, c: &Ctx) -> AnyElement {
+        let name = self.sub_list.as_ref().and_then(|l| c.app.snap.session(&l.parent)).map(|p| p.topic.clone());
+        ui::ghost(&c.t, "ins-sublist", None, Some("back"))
+            .mt(px(8.))
+            .ml(px(-6.))
+            .max_w_full()
+            .text_size(px(12.5))
+            .child(ui::line(format!("All sub-chats of {}", name.unwrap_or_default())))
+            .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| this.sub_list_back(window, cx)))
+            .into_any_element()
+    }
+
+    /// The list, for the floating panel. None when its chat is gone.
+    pub fn sub_list_panel(&self, c: &Ctx) -> Option<AnyElement> {
+        let t = c.t;
+        let l = self.sub_list.as_ref()?;
+        let parent = c.app.snap.session(&l.parent)?;
+        let find = self.sub_find.read(c.cx).value().to_string();
+        let (all, rows) = self.sub_list_rows(c.app, &find, c.now);
+        let every: Vec<String> = l.order.clone();
+        let (line, _) = if all == every.len() {
+            c.app.subs_said(&every, c.now)
+        } else {
+            let now: Vec<String> = board::subs_of(&c.app.snap, c.now, &c.app.hidden_set(), &l.parent)
+                .iter()
+                .map(|s| s.key.clone())
+                .collect();
+            c.app.subs_said(&now, c.now)
+        };
+        let key = parent.key.clone();
+        let head = div()
+            .flex_none()
+            .h(px(48.))
+            .pl(px(if l.from_details { 12. } else { 20. }))
+            .pr(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .when(l.from_details, |d| {
+                d.child(
+                    ui::icon_btn(&t, "sl-back", "back", 26.)
+                        .aria_label("Back")
+                        .on_click(c.cx.listener(|this, _: &ClickEvent, window, cx| this.sub_list_close(window, cx))),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.dim)
+                    .child("Sub-chats"),
+            )
+            .child(ui::icon_btn(&t, "sl-close", "x", 26.).aria_label("Close").on_click(c.cx.listener(
+                |this, _: &ClickEvent, window, cx| {
+                    if let Some(l) = &mut this.sub_list {
+                        l.from_details = false;
+                    }
+                    this.sub_list_close(window, cx)
+                },
+            )));
+        let title = div()
+            .id("sl-title")
+            .cursor_pointer()
+            .line_clamp(2)
+            .text_size(px(18.))
+            .line_height(relative(1.3))
+            .font_weight(FontWeight::BOLD)
+            .text_color(t.ink)
+            .child(parent.topic.clone())
+            .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| this.select(Some(key.clone()), cx)));
+        let search = div()
+            .h(px(34.))
+            .px(px(11.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(ui::R_CTRL))
+            .border_1()
+            .border_color(t.line2)
+            .bg(t.bg)
+            .text_size(px(13.))
+            .text_color(t.ink)
+            .child(ui::icon("search", 14., t.faint).flex_none())
+            .child(div().flex_1().min_w_0().child(gpui_base::input::Input::new(&self.sub_find)));
+        let filters = ui::seg_box(&t).children(SubFilter::ALL.into_iter().map(|f| {
+            ui::seg_btn(&t, SharedString::from(format!("sl-{}", f.name())), l.filter == f, false)
+                .child(f.name())
+                .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(l) = &mut this.sub_list {
+                        (l.filter, l.at) = (f, None);
+                    }
+                    this.sub_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }))
+        }));
+        let body = if rows.is_empty() {
+            let why = match (find.trim().is_empty(), l.filter) {
+                (false, _) => "No sub-chat matches.",
+                (_, SubFilter::Need) => "None of them needs you.",
+                (_, SubFilter::Working) => "None of them is working.",
+                (_, SubFilter::Done) => "None of them is done.",
+                _ => "No sub-chats.",
+            };
+            div().flex_1().px(px(20.)).pt(px(10.)).text_size(px(13.)).text_color(t.dim).child(why).into_any_element()
+        } else {
+            let keys: std::rc::Rc<Vec<String>> = std::rc::Rc::new(rows.iter().map(|s| s.key.clone()).collect());
+            let list = gpui::uniform_list(
+                "sub-list",
+                keys.len(),
+                c.cx.processor(move |this: &mut BoardView, range: std::ops::Range<usize>, _, cx| {
+                    let app_e = this.app.clone();
+                    let cx = &*cx;
+                    let app = app_e.read(cx);
+                    let c = Ctx { t: Theme::get(cx), app, now: AppState::now(), cx, card_w: 400. };
+                    let Some(l) = &this.sub_list else { return Vec::new() };
+                    let Some(parent) = app.snap.session(&l.parent) else { return Vec::new() };
+                    range
+                        .map(|i| {
+                            let s = keys.get(i).and_then(|k| app.snap.session(k));
+                            let on = s.is_some() && s.map(|s| &s.key) == l.at.as_ref();
+                            let cell = s.map(|s| this.sub_cell(&c, s, parent, "sl-row", on, false));
+                            div().h(px(ROW)).w_full().py(px(1.)).flex().children(cell)
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.sub_scroll)
+            .size_full()
+            .px(px(15.))
+            .pb(px(10.));
+            div().relative().flex_1().min_h_0().child(list).child(ui::scrollbar(&self.sub_scroll)).into_any_element()
+        };
+        Some(
+            div()
+                .key_context("SubList")
+                .size_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(head)
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(20.))
+                        .pb(px(8.))
+                        .flex()
+                        .flex_col()
+                        .child(title)
+                        .child(ui::line(line).mt(px(4.)).text_size(px(12.5)).text_color(t.dim))
+                        .child(search.mt(px(12.)))
+                        .child(div().mt(px(8.)).flex().child(filters)),
+                )
+                .child(body)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Focusable, TestAppContext, WindowHandle};
+
+    /// What the server names: chats (id, the chat above it), and the ones a newer chat replaced (old id, new id).
+    fn say(w: WindowHandle<BoardView>, chats: &[(&str, Option<&str>)], old: &[(&str, &str)], cx: &mut TestAppContext) {
+        let now = AppState::now();
+        let chats: Vec<_> = chats
+            .iter()
+            .map(|(id, up)| {
+                serde_json::json!({"sid": id, "title": id, "status": "idle", "mtime": now, "active": now,
+                    "parent": up.map(|p| serde_json::json!({"machine": "studio", "sid": p}))})
+            })
+            .collect();
+        let old: Vec<_> = old
+            .iter()
+            .map(|(id, by)| {
+                serde_json::json!({"sid": id, "title": id, "how": "cleared", "by": {"machine": "studio", "sid": by}})
+            })
+            .collect();
+        let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
+            "sessions": chats, "replaced": old}]});
+        let snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), now);
+        let app = w.update(cx, |v, _, _| v.app.clone()).unwrap();
+        app.update(cx, |s, cx| {
+            s.snap = snap;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn open(cx: &mut TestAppContext) -> WindowHandle<BoardView> {
+        cx.update(crate::state::init_for_test);
+        cx.update(crate::view::bind_keys);
+        let w = cx.add_window(|window, cx| BoardView::new(None, window, cx));
+        say(w, &[("boss", None), ("a", Some("boss")), ("b", Some("boss"))], &[], cx);
+        w.update(cx, |v, _, cx| v.open_subs("studio:boss", false, SubFilter::All, cx)).unwrap();
+        cx.run_until_parked();
+        w
+    }
+
+    const NEXT: [(&str, Option<&str>); 3] = [("next", None), ("a", Some("next")), ("b", Some("next"))];
+
+    #[gpui::test]
+    fn the_list_goes_on_with_the_chat_that_replaced_its_own(cx: &mut TestAppContext) {
+        let w = open(cx);
+        say(w, &NEXT, &[("boss", "next")], cx);
+        w.update(cx, |v, window, cx| {
+            assert!(v.sub_list_shows() && v.sub_find.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(v.sub_list.as_ref().unwrap().parent, "studio:next");
+            assert_eq!(v.sel.as_deref(), Some("studio:next"));
+            assert_eq!(v.sub_list_rows(v.app.read(cx), "", AppState::now()).0, 2);
+        })
+        .unwrap();
+        // with a sub-chat open, Back leads to the newer one's list
+        let w = open(cx);
+        w.update(cx, |v, _, cx| v.select(Some("studio:a".into()), cx)).unwrap();
+        say(w, &NEXT, &[("boss", "next")], cx);
+        w.update(cx, |v, window, cx| {
+            assert!(v.in_sub_list("studio:a"));
+            assert_eq!(v.sel.as_deref(), Some("studio:a"));
+            v.sub_list_back(window, cx);
+            assert_eq!(v.sel.as_deref(), Some("studio:next"));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn with_no_newer_chat_the_list_closes_and_the_board_has_the_keyboard(cx: &mut TestAppContext) {
+        for old in [&[][..], &[("boss", "nowhere")][..]] {
+            let w = open(cx);
+            say(w, &[("other", None), ("a", None)], old, cx);
+            w.update(cx, |v, window, _| {
+                assert!(v.sub_list.is_none() && v.sel.is_none());
+                assert!(v.focus.is_focused(window), "not the search, which is gone");
+            })
+            .unwrap();
+            cx.simulate_keystrokes(w.into(), "down");
+            w.update(cx, |v, _, _| assert!(v.sel.is_some(), "the arrows work right away")).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn history_takes_the_keyboard_from_the_list(cx: &mut TestAppContext) {
+        let w = open(cx);
+        w.update(cx, |v, _, cx| v.view_history(cx)).unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, window, cx| assert!(!v.sub_find.read(cx).focus_handle(cx).is_focused(window))).unwrap();
+    }
+}

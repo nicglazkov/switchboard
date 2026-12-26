@@ -29,6 +29,7 @@ pub mod firstrun;
 pub mod flags;
 pub mod fmt;
 pub mod groups;
+pub mod handover;
 pub mod harbor;
 pub mod hostsetup;
 pub mod jobs;
@@ -44,6 +45,7 @@ pub mod quiet;
 pub mod search;
 pub mod servers;
 pub mod setup;
+pub mod startask;
 pub mod talk;
 pub mod term;
 pub mod update;
@@ -664,6 +666,19 @@ impl Core {
         self.client.models_of(account).ok().filter(|m| !m.models.is_empty())
     }
 
+    /// What any computer's Codex lists (GET /api/models?agent=), or None when the server has none for it.
+    pub fn models_for(&self, agent: &str) -> Option<api::ApiModels> {
+        self.client.models_for(agent).ok().filter(|m| !m.models.is_empty())
+    }
+
+    pub fn handover_preview(&self, req: &handover::HandoverRequest) -> Result<handover::Preview, CoreError> {
+        self.client.handover_preview(req)
+    }
+
+    pub fn handover(&self, req: &handover::HandoverRequest, id: &str) -> Result<Option<String>, CoreError> {
+        Ok(self.client.handover(req, id)?.job)
+    }
+
     pub fn set_prefs(&self, body: &serde_json::Value) -> Result<(), CoreError> {
         self.client.set_prefs(body)
     }
@@ -728,6 +743,11 @@ impl Core {
 
     pub fn answer(&self, machine: &str, sid: &str, id: &str, choice: talk::Choice) -> Result<(), CoreError> {
         self.client.answer(machine, sid, id, choice)
+    }
+
+    /// Yes or no to a question the server asks about a sub-chat (startask.rs). Some: why nothing started after a yes.
+    pub fn answer_start(&self, machine: &str, sid: &str, id: &str, yes: bool) -> Result<Option<String>, CoreError> {
+        self.client.answer_start(machine, sid, id, yes)
     }
 
     /// A message to a chat; the job that takes it there. The same `id` is one message, however often it is sent.

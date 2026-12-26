@@ -501,6 +501,8 @@ pub struct TermTab {
     /// An Antigravity chat (#95): it has no terminal, so this tab shows its page and none of the rest runs.
     talk: bool,
     page: Option<Entity<ChatPage>>,
+    /// The model it runs on, at the strip's right end, and what can be done from there.
+    pub switch: Entity<crate::modelswitch::ModelSwitch>,
     /// Try again was clicked in a sign-in tab: the new try's tab takes its place when it opens.
     login_retry: bool,
     /// The program a test says runs here.
@@ -666,6 +668,7 @@ impl TermTab {
             login: None,
             talk: false,
             page: None,
+            switch: cx.new(|cx| crate::modelswitch::ModelSwitch::new(app.clone(), cx)),
             login_retry: false,
             #[cfg(test)]
             test_busy: None,
@@ -926,6 +929,16 @@ impl TermTab {
         if self.phase == Phase::Open && self.owner && self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
             self.send(b"\x1b[O".to_vec());
         }
+    }
+
+    /// What the server asks about a chat this one wants to start, above the page.
+    fn question(&self, t: &Theme, cx: &App) -> Option<AnyElement> {
+        crate::startask::start_card(t, &self.app, self.app.read(cx), self.chat(cx)?, crate::startask::At::Page)
+    }
+
+    /// The model button this tab shows: its page's own, when it has a page.
+    pub fn switcher(&self, cx: &App) -> Entity<crate::modelswitch::ModelSwitch> {
+        self.page.as_ref().map_or_else(|| self.switch.clone(), |p| p.read(cx).switch.clone())
     }
 
     /// Screenshots: show the strip in a state (run, warm, warmend, cold, wait, parked) with no connection.
@@ -2472,7 +2485,7 @@ impl TermTab {
         }
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = &k.modifiers;
         if self.colors_open && k.key == "escape" {
@@ -2481,6 +2494,11 @@ impl TermTab {
             self.colors_open = false;
             cx.notify();
             cx.stop_propagation();
+            return;
+        }
+        // A key pressed on a button of the bar or in one of its panels is not for the program: Enter there would say
+        // yes to whatever it asks.
+        if !self.focus.is_focused(window) {
             return;
         }
         // Ctrl+C with text selected copies it, as in Windows Terminal; the selection goes, so the next one interrupts.
@@ -3803,7 +3821,15 @@ impl Render for TermTab {
             if self.focus.is_focused(window) {
                 page.update(cx, |p, cx| p.focus(window, cx));
             }
-            return div().id("term-tab").track_focus(&self.focus).size_full().child(page);
+            let question = self.question(&Theme::get(cx), cx);
+            return div()
+                .id("term-tab")
+                .track_focus(&self.focus)
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(question)
+                .child(div().flex_1().min_h_0().child(page));
         }
         let t = Theme::get(cx);
         let pal = colors::current(cx);
@@ -3880,6 +3906,8 @@ impl Render for TermTab {
             let dot = reconnect_dot(&ct);
             self.reconnect_anim.update(cx, |a, _| a.0 = Some(dot));
         }
+        let key = self.chat(cx).map(|s| s.key.clone());
+        self.switch.update(cx, |s, cx| s.set(key.as_deref(), Some(ct), strip_w < 1000., cx));
         let strip = live.map(|l| {
             use sb_core::live::LiveKind as K;
             // The same chat the tab's dot reads (after /clear too), so the strip and the dot never disagree.
@@ -3910,7 +3938,12 @@ impl Render for TermTab {
             let fresh_key = snap_s
                 .as_ref()
                 .filter(|s| {
-                    !s.is_codex() && s.ctx > 0 && !l.working() && !matches!(l.kind, K::Stall) && self.local.is_none()
+                    !s.is_codex()
+                        && s.ctx > 0
+                        && !l.working()
+                        && !s.works_on()
+                        && !matches!(l.kind, K::Stall)
+                        && self.local.is_none()
                 })
                 .map(|s| s.key.clone());
             // The detail goes first as room runs out (an ellipsis), then the context label shortens, then the meter.
@@ -4011,7 +4044,9 @@ impl Render for TermTab {
                                 .child(sb_core::live::ctx_label(ctx_k, ctx_max, ctx_short)),
                         )
                 })
+                .child(self.switch.clone())
         });
+        let question = self.question(&ct, cx);
         let back = self.term.grid().display_offset();
         if self.phase == Phase::Open && !self.flags_asked {
             self.flags_asked = true;
@@ -4071,6 +4106,7 @@ impl Render for TermTab {
             .flex_col()
             .bg(pal.bg)
             .when_some(strip, |d, s| d.child(s))
+            .children(question)
             .child(
                 div()
                     .id("term-grid")
@@ -4882,6 +4918,226 @@ mod held_paste_tests {
 
     fn notes(t: &TermTab) -> usize {
         t.uploads.iter().filter(|u| matches!(u.state, upload::UpState::Note(..))).count()
+    }
+
+    /// `attached`, on a chat with everything that has buttons, and the app's own keys.
+    fn attached_chat(cx: &mut TestAppContext) -> (Entity<TermTab>, Receiver<ToHub>) {
+        let (tab, rx) = attached(cx);
+        cx.update(crate::view::bind_keys);
+        let ask = serde_json::json!({"id": "q-1", "by": "switchboard", "asked": 100.0, "kind": "question",
+            "hint": "Wants to start a Codex chat.",
+            "about": {"do": "start", "agent": "codex", "on": "Tower", "folder": "work/site", "task": "Review it.",
+                "yes": "Start it", "no": "Don't start", "why": [{"text": "Codex won't follow these:", "items": ["Read(.env)"]}]}});
+        let raw = serde_json::json!({"features": ["sub_chats"], "machines": [{"name": "studio", "label": "Studio",
+            "online": true, "features": ["codex", "handover", "rename", "sub_chats"],
+            "sessions": [{"sid": "a1", "title": "Fix the search", "model": "claude-opus-5-5", "folder": "code/site",
+                "status": "idle", "asks": [ask]}],
+            "accounts": [{"id": "codex", "name": "Codex", "agent": "codex", "signed_in": true, "default": true}]}]});
+        tab.update(cx, |t, cx| {
+            t.key = Some("studio:a1".into());
+            t.app.update(cx, |a, _| {
+                a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.)
+            });
+        });
+        (tab, rx)
+    }
+
+    /// Walks every button there is on and over the terminal, so a new one is in here by itself.
+    #[gpui::test]
+    fn a_key_on_a_button_never_reaches_the_program(cx: &mut TestAppContext) {
+        type Set = fn(&mut TermTab, &mut Window, &mut Context<TermTab>);
+        // what is up, and the fewest buttons it has
+        let up: [(&str, usize, Set); 5] = [
+            ("the bar", 1, |_, _, _| {}),
+            ("the model panel", 3, |t, window, cx| t.switch.update(cx, |s, cx| s.show(window, cx))),
+            ("the colors", 3, |t, _, _| t.colors_open = true),
+            ("a file that wasn't sent", 2, |t, _, cx| t.send_bytes("notes.txt".into(), vec![], cx)),
+            ("the card over it", 2, |t, _, _| t.phase = Phase::Failed("No answer.".into())),
+        ];
+        let (tab, rx) = attached_chat(cx);
+        let shown = tab.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Shown(shown));
+        let own = tab.read_with(cx, |t, _| t.focus.clone());
+        for (what, least, set) in up {
+            tab.update_in(cx, |t, window, cx| {
+                t.phase = Phase::Open;
+                t.colors_open = false;
+                t.uploads.clear();
+                own.focus(window, cx);
+                set(t, window, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let mut stops: Vec<FocusHandle> = vec![];
+            loop {
+                let at = cx.update(|window, cx| {
+                    window.focus_next(cx);
+                    window.focused(cx)
+                });
+                cx.run_until_parked();
+                let Some(at) = at.filter(|f| !stops.contains(f)) else { break };
+                stops.push(at);
+            }
+            assert!(stops.len() >= least, "{what}: {} buttons", stops.len());
+            sent(&rx); // (what the program was told of the focus)
+            for (i, f) in stops.iter().enumerate() {
+                for key in ["enter", "space", "shift-enter", "alt-space"] {
+                    cx.update(|window, cx| f.focus(window, cx));
+                    cx.simulate_keystrokes(key);
+                    assert_eq!(sent(&rx), "", "{what}, button {i}: {key}");
+                }
+            }
+            if what == "the card over it" {
+                let still = tab.read_with(cx, |t, _| matches!(t.phase, Phase::Failed(_)));
+                assert!(still, "Enter on a button is not the card's own Enter too");
+            }
+        }
+        // and on the terminal itself they are the program's
+        tab.update_in(cx, |t, window, cx| {
+            t.phase = Phase::Open;
+            own.focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter space");
+        assert_eq!(sent(&rx), "\r ");
+    }
+
+    struct Shown(Entity<TermTab>);
+
+    impl Render for Shown {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    /// A question that comes up by itself while the keyboard is in a terminal, in a tab or in the floating sheet.
+    #[gpui::test]
+    fn enter_answers_the_question_in_front_and_not_the_program(cx: &mut TestAppContext) {
+        use crate::view::BoardView;
+        let (tab, rx) = attached_chat(cx);
+        let app = tab.read_with(cx, |t, _| t.app.clone());
+        let (v, cx) = cx.add_window_view(|window, cx| BoardView::new(None, window, cx));
+        let ask = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |a, cx| {
+                a.busy_ask = Some(crate::state::BusyAsk {
+                    what: "Stop",
+                    message: "It works.".into(),
+                    busy: vec![],
+                    retry: crate::state::BusyRetry::Clean(vec![]),
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let asked = |cx: &gpui::VisualTestContext| app.read_with(cx, |a, _| a.busy_ask.is_some());
+        for float in [false, true] {
+            v.update(cx, |v, cx| {
+                (v.tabs, v.tab, v.float) = (vec![], 0, None);
+                if float {
+                    v.place(tab.clone(), crate::place::Place::Float, cx);
+                } else {
+                    v.tabs.push(tab.clone());
+                    v.tab = 1;
+                    v.focus_tab = true;
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            assert_eq!(sent(&rx), "\r", "the keyboard is in the terminal (sheet: {float})");
+
+            ask(cx);
+            cx.simulate_keystrokes("enter space");
+            assert_eq!((sent(&rx).as_str(), asked(cx)), ("", true), "this Enter was still for the program");
+            v.update(cx, |v, _| v.asked_over = v.asked_over.map(|at| at - Duration::from_secs(1)));
+            cx.simulate_keystrokes("enter");
+            assert_eq!((sent(&rx).as_str(), asked(cx)), ("", false));
+
+            cx.simulate_keystrokes("enter");
+            assert_eq!(sent(&rx), "\r", "and the terminal has the keyboard again");
+
+            ask(cx);
+            cx.simulate_keystrokes("tab escape");
+            assert!(!asked(cx));
+            cx.simulate_keystrokes("enter");
+            assert_eq!(sent(&rx), "\r", "also when Tab moved it on (sheet: {float})");
+
+            // what had the keyboard in the model panel has it again, a button and a field
+            let switch = tab.read_with(cx, |t, _| t.switch.clone());
+            for field in [false, true] {
+                switch.update_in(cx, |s, window, cx| {
+                    s.show(window, cx);
+                    if field {
+                        s.start_sub(window, cx);
+                    }
+                });
+                cx.run_until_parked();
+                if !field {
+                    cx.update(|window, cx| window.focus_next(cx));
+                    cx.run_until_parked();
+                }
+                sent(&rx); // (what the program was told of the focus)
+                let had = cx.update(|window, cx| window.focused(cx));
+                ask(cx);
+                assert_ne!(cx.update(|window, cx| window.focused(cx)), had);
+                cx.simulate_keystrokes("escape");
+                assert!(!asked(cx));
+                assert_eq!(cx.update(|window, cx| window.focused(cx)), had, "field: {field}, sheet: {float}");
+                cx.simulate_keystrokes("x");
+                assert_eq!(sent(&rx), "", "field: {field}, sheet: {float}");
+                switch.update_in(cx, |s, window, cx| s.toggle(window, cx));
+                cx.run_until_parked();
+            }
+            tab.update_in(cx, |t, window, cx| t.focus.focus(window, cx));
+            cx.run_until_parked();
+            sent(&rx);
+
+            v.update(cx, |v, cx| {
+                let (title, ok) = ("Start fresh?".into(), "Start fresh".into());
+                let c = sb_core::actions::Confirm { title, body: "".into(), ok, cancel: "Cancel".into() };
+                v.confirm = Some(("studio:a1".into(), c));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("space escape");
+            assert_eq!(sent(&rx), "", "Escape is the question's");
+            assert!(v.read_with(cx, |v, _| v.confirm.is_none()));
+            cx.simulate_keystrokes("enter");
+            assert_eq!(sent(&rx), "\r");
+        }
+    }
+
+    #[gpui::test]
+    fn a_name_typed_after_rename_never_reaches_the_program(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        let (v, cx) = cx.add_window_view(|window, cx| crate::view::BoardView::new(None, window, cx));
+        let mut got = vec![];
+        for float in [false, true] {
+            v.update(cx, |v, cx| {
+                (v.tabs, v.tab, v.float, v.chat_edit) = (vec![], 0, None, None);
+                if float {
+                    v.place(tab.clone(), crate::place::Place::Float, cx);
+                } else {
+                    (v.tabs, v.tab, v.focus_tab) = (vec![tab.clone()], 1, true);
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            sent(&rx);
+            cx.simulate_keystrokes("space");
+            assert_eq!(sent(&rx), " ", "the keyboard is in the terminal (sheet: {float})");
+            v.update(cx, |v, cx| {
+                v.pending_rename = Some("studio:a1".into());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(v.read_with(cx, |v, _| v.chat_edit.is_some()));
+            sent(&rx); // (what the program was told of the focus)
+            cx.simulate_keystrokes("space x");
+            got.push(sent(&rx));
+        }
+        assert_eq!(got, ["", ""], "in a tab, in the sheet");
     }
 
     #[gpui::test]

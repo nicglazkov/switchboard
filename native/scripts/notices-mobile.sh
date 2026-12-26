@@ -19,6 +19,8 @@ NAME=${NAME:-Switchboard}
   # (each paragraph is one line: the apps show this on a narrow screen and wrap it themselves)
   echo "The part of $NAME that connects to your home computer is built from the open source software listed below. Their licenses ask that these notices ship with it. $NAME's own code is under the GNU AGPL-3.0."
   echo
+  echo "Claude and Claude Code are trademarks of Anthropic. OpenAI, ChatGPT and Codex are trademarks of OpenAI. Google, Gemini and Antigravity are trademarks of Google LLC. $NAME is not made by, affiliated with or endorsed by any of them."
+  echo
 } >"$TMP"
 
 # The workspace's own crates (sb-*) are this app, not third-party code.

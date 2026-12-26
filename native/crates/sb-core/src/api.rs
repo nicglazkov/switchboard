@@ -39,6 +39,9 @@ pub struct ApiSessions {
     /// Something to bring up about the optional settings. Missing when there's nothing, and on older servers.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub optional: Option<ApiOptional>,
+    /// What this server can do that an older one can't.
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub features: Vec<String>,
 }
 
 /// The settings an earlier install is asked about, or the ones an update brought: keys of GET /api/setup/options.
@@ -530,6 +533,12 @@ pub struct ApiPrefs {
     /// that does not hide them.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub show_all_chats: Option<bool>,
+    /// Whether chats may start other chats on their own (#627). None from a server that does not know the setting.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub chat_starts: Option<bool>,
+    /// Whether the home computer looks for newer model notes once a day. None from a server that does not know it.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub model_notes_updates: Option<bool>,
     /// Google Antigravity chats, on every computer (#95). None from a server that does not know them.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub antigravity: Option<bool>,
@@ -762,6 +771,76 @@ pub struct ApiModel {
     /// The agent's own default model (Codex).
     #[serde(default, deserialize_with = "lenient_opt")]
     pub default: Option<bool>,
+    /// What it's good and bad at. Missing when nobody has written a note for exactly this model.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub about: Option<ApiModelAbout>,
+}
+
+/// A model's note (server/model_notes.json).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiModelAbout {
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub strengths: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub weaknesses: Vec<String>,
+    /// "2026-12-25", or only the month.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub checked: Option<String>,
+}
+
+impl ApiModelAbout {
+    /// Enough to show: a sentence, and something on both sides or on neither ("Too new to say"). One side alone
+    /// would read as praise or as a warning.
+    pub fn usable(&self) -> bool {
+        !self.summary.trim().is_empty() && self.strengths.is_empty() == self.weaknesses.is_empty()
+    }
+    /// "Checked December 2026"
+    pub fn checked_line(&self) -> Option<String> {
+        const MONTHS: [&str; 12] = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        let mut at = self.checked.as_deref()?.trim().split('-');
+        let year = at.next()?.parse::<u32>().ok().filter(|y| (2000..3000).contains(y))?;
+        let month = MONTHS.get(at.next()?.parse::<usize>().ok()?.checked_sub(1)?)?;
+        Some(format!("Checked {month} {year}"))
+    }
+}
+
+#[cfg(test)]
+mod about_tests {
+    use super::*;
+
+    #[test]
+    fn a_models_note_says_when_it_was_checked() {
+        let line = |c: &str| ApiModelAbout { checked: Some(c.into()), ..Default::default() }.checked_line();
+        assert_eq!(line("2026-12-25").as_deref(), Some("Checked December 2026"));
+        assert_eq!(line("2026-01").as_deref(), Some("Checked January 2026"));
+        assert_eq!((line("soon"), line("2026-13"), line("2026-00")), (None, None, None));
+    }
+
+    #[test]
+    fn half_a_note_or_an_odd_one_is_not_shown() {
+        let m: ApiModel =
+            serde_json::from_str(r#"{"id": "x", "about": {"summary": "Fast.", "strengths": ["Speed"]}}"#).unwrap();
+        assert!(!m.about.unwrap().usable());
+        let new = ApiModelAbout { summary: "Too new to say.".into(), ..Default::default() };
+        assert!(new.usable(), "a model nobody can judge yet still says so");
+        let m: ApiModel = serde_json::from_str(r#"{"id": "x", "about": 7}"#).unwrap();
+        assert_eq!(m.about, None);
+    }
 }
 
 /// GET /api/models: the main list, and `more`, the other versions the catalog offers (an older server sends none).
@@ -774,6 +853,9 @@ pub struct ApiModels {
     pub more: Vec<ApiModel>,
     #[serde(default, deserialize_with = "lenient_strings")]
     pub efforts: Vec<String>,
+    /// Whose models these are: "codex", "antigravity". Not said for Claude's.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub agent: Option<String>,
 }
 
 /// A New sheet setup: the last one used, or a preset.
@@ -1254,9 +1336,18 @@ pub struct ApiSession {
     /// What a waiting chat needs, shaped by kind (see `ask`). Present only while it waits; missing on older servers.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub ask: Option<ApiAsk>,
+    /// What it asks, in short: its own questions, and the server's about its sub-chats (see `startask`).
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub asks: Vec<crate::startask::ApiQuestion>,
     /// A chat started this one (run_on): who sent it. Missing on a person's chat and on older servers.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub sent: Option<ApiSent>,
+    /// The chat that started this one, or that the person started it from (#627): it sits under that chat.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub parent: Option<ApiChatRef>,
+    /// Where this chat came from or went on to, when it was handed to another model (#628).
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub link: Option<ApiChatLink>,
     /// What the chat was at when Switchboard stopped it by itself (a question it had asked, work in the middle,
     /// a command left running). Dropped once it runs again and has a newer message. Missing on older servers.
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -1264,6 +1355,34 @@ pub struct ApiSession {
     /// A running chat with a scheduled task: its daily check says the person is needed, in a sentence or two.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub check: Option<ApiChatNote>,
+}
+
+/// One chat, as another chat's row names it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiChatRef {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub machine: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub sid: Option<String>,
+}
+
+impl ApiChatRef {
+    /// "machine:sid", when both are there.
+    pub fn key(&self) -> Option<String> {
+        let word = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        Some(format!("{}:{}", word(&self.machine)?, word(&self.sid)?))
+    }
+}
+
+/// `link` on a session row: `from` on the newer chat, `to` on the older one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiChatLink {
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub from: Option<ApiChatRef>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub to: Option<ApiChatRef>,
 }
 
 /// The `ask` object on a session row, as the agent builds it. Every field is optional and an odd one is dropped, so
@@ -1728,6 +1847,10 @@ pub struct ApiFlagObject {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiReplaced {
     pub sid: String,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub agent: Option<String>,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub account: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -1910,6 +2033,9 @@ pub struct ApiJob {
     /// On an error: the computer may have got it all the same (a message, a start), and nobody can tell.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub maybe_sent: Option<bool>,
+    /// A failed switch of models: the old chat's reply was stopped, and it doesn't go on by itself.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub stopped: Option<ApiChatRef>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
